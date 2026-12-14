@@ -74,9 +74,18 @@ as a progressive pull.  The credentials of a pull from a private registry
 the reads of its containers as for a completion; when the service restarts
 they are lost, and an on-demand image of such a registry reads no more file
 it lacks until a lazy pull of it (`image pull --lazy=on-demand --creds ...`)
-brings them again.  The containers of one pull share its staging: a file is
-fetched once.  A container that completes the pull (`full`) does not break the
-others on it: they go on, and read from the store when it is complete.
+brings them again.  The service keeps them by repository and `--creds` and
+`--cert-dir` are used only for the repository the command names, never for
+another, the same registry's included: a layer that two pulls share is fetched
+from the repository of the last one, so a command about the other may be
+asked for credentials until it names that one.  The entries of an auth file
+are used by their keys, and those of an earlier command are kept for the ones
+its keys do not name (an earlier `host/repository` still beats a later
+`host`).  `image complete` by the id of a pull known under several
+repositories refuses `--creds` and `--cert-dir`.  The containers of one
+pull share its staging: a file is fetched once.  A container that
+completes the pull (`full`) does not break the others on it: they go on,
+and read from the store when it is complete.
 `image list --filter lazy` and
 the `LAZY` column say whether the image is still a pull in progress, not
 which policy it has.  Which to

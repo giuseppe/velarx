@@ -34,6 +34,7 @@
 //! --creds` starts it again with them, which are never stored).
 
 use super::lazy::Plan;
+use super::lazy_fetch::access_repository;
 use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -63,8 +64,14 @@ pub trait PullHandOff: Send + Sync {
         lazy: LazyPolicy,
         options: &PullOptions,
     ) -> ImageResult<PullResult>;
-    /// Complete the pull `id` in the service, and wait for it.
-    async fn complete(&self, id: &str, access: &RegistryAccess) -> ImageResult<TransferStats>;
+    /// Complete the pull `id` in the service, and wait for it; `repository`
+    /// is the one `access` is for.
+    async fn complete(
+        &self,
+        id: &str,
+        repository: Option<&str>,
+        access: &RegistryAccess,
+    ) -> ImageResult<TransferStats>;
     /// Cancel the pull `id` in the service.
     async fn cancel(&self, id: &str, force: bool) -> ImageResult<()>;
     /// Make sure the service runs: it takes over the open pulls nobody
@@ -120,7 +127,6 @@ struct Held {
     id: String,
     area: Staging,
     lease: Lease,
-    access: RegistryAccess,
     /// What the try works on
     plan: Option<Arc<Plan>>,
     /// What the try moved
@@ -312,8 +318,8 @@ impl Task {
                 let held = self.pulls.get_mut(&pull)?;
                 held.progress.error = None;
                 held.written = None;
-                let (id, access) = (held.id.clone(), held.access.clone());
-                let job = async move { service.prepare(&id, access).await };
+                let id = held.id.clone();
+                let job = async move { service.prepare(&id).await };
                 self.spawn(Work::Pull(pull), job, move |t, plan| t.prepared(pull, plan));
             }
             Action::Fetch(group) => {
@@ -608,7 +614,7 @@ impl ImageService {
     /// engine service a command's engine finds or starts.  Nothing for a
     /// pull that failed, waits for credentials or was cancelled (a command
     /// that asks for it again opens it again).
-    pub fn ensure_completer(&self, id: &str, access: &RegistryAccess) {
+    pub fn ensure_completer(&self, id: &str) {
         let area = self.staging_area();
         match area.state(id) {
             Ok(s) if s.state.is_open() => {}
@@ -623,13 +629,13 @@ impl ImageService {
                     }
                 }
             }
-            Owner::Service(c) => self.add_completion(c, id, access),
+            Owner::Service(c) => self.add_completion(c, id),
         }
     }
 
     /// Have the task of `completions` complete the pull `id`, unless another
     /// process holds its lease.
-    fn add_completion(&self, completions: &Completions, id: &str, access: &RegistryAccess) {
+    fn add_completion(&self, completions: &Completions, id: &str) {
         let area = self.staging_area();
         let lease = match area.take_lease(id) {
             Ok(Some(lease)) => lease,
@@ -651,7 +657,6 @@ impl ImageService {
             id: id.to_string(),
             area,
             lease,
-            access: access.clone(),
             plan: None,
             stats: TransferStats::default(),
             started: Instant::now(),
@@ -688,7 +693,7 @@ impl ImageService {
             }
             Owner::Service(_) => {
                 for id in orphans {
-                    self.ensure_completer(&id, &RegistryAccess::default());
+                    self.ensure_completer(&id);
                 }
             }
             _ => {}
@@ -705,6 +710,17 @@ impl ImageService {
         id: &str,
         access: RegistryAccess,
     ) -> ImageResult<TransferStats> {
+        self.complete_waiting_for(id, id, access).await
+    }
+
+    /// [`Self::complete_waiting`] of a command that names the pull
+    /// `reference`: its credentials are for the repository of that name.
+    pub(super) async fn complete_waiting_for(
+        &self,
+        id: &str,
+        reference: &str,
+        access: RegistryAccess,
+    ) -> ImageResult<TransferStats> {
         let area = self.staging_area();
         let Some(pull) = area.pull(id)? else {
             return Ok(TransferStats::default());
@@ -717,9 +733,14 @@ impl ImageService {
                 completions.cfg.retries = false;
                 Arc::new(completions)
             }
-            Owner::HandOff(h) => return h.complete(id, &access).await,
+            Owner::HandOff(h) => {
+                let repository =
+                    access_repository(&pull, reference, &access)?.filter(|_| !access.is_empty());
+                return h.complete(id, repository.as_deref(), &access).await;
+            }
             Owner::Service(c) => c.clone(),
         };
+        self.set_lazy_access(id, reference, &access)?;
         let start = std::time::Instant::now();
         let cancelled = || ImageError::Pulling(format!("the pull of image {id} was cancelled"));
         for round in 0..3 {
@@ -729,7 +750,7 @@ impl ImageService {
                 Asked::Reopen => area.set_state(id, PullState::Queued, None)?,
                 Asked::Goes => {}
             }
-            self.add_completion(&completions, id, &access);
+            self.add_completion(&completions, id);
             let moved = match completions.tell(id, Event::Hurry).await {
                 Some(mut done) => done
                     .wait_for(Option::is_some)

@@ -2903,10 +2903,12 @@ pub trait EngineProxy {
     ) -> zlink::Result<Result<PullingAnswer, EngineError>>;
 
     /// Fetch what a lazily pulled image lacks and prove its layers; the
-    /// credentials as `ImageSearch`'s.
+    /// credentials as `ImageSearch`'s.  `repository`: the one they are for,
+    /// when `name` is the id of the pull.
     async fn image_complete(
         &mut self,
         name: &str,
+        repository: Option<&str>,
         access: Option<u32>,
         #[zlink(fds)] fds: Vec<OwnedFd>,
     ) -> zlink::Result<Result<ImageCompleted, EngineError>>;

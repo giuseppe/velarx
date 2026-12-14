@@ -242,12 +242,13 @@ impl PullHandOff for PullService {
     async fn complete(
         &self,
         id: &str,
+        repository: Option<&str>,
         access: &RegistryAccess,
     ) -> ImageResult<velarx_core::services::TransferStats> {
         let mut conn = self.conn().await?;
         let (access, fds) = sealed_access(access)?;
         let done = conn
-            .image_complete(id, access, fds)
+            .image_complete(id, repository, access, fds)
             .await
             .map_err(call_error)?
             .map_err(image_error)?;

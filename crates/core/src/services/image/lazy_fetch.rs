@@ -23,7 +23,7 @@
 
 use super::*;
 use futures::future::{BoxFuture, FutureExt, RemoteHandle, Shared};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex as StdMutex, Weak};
 use velarx_base::sync::Locked;
 use velarx_content::fetcher::fetch::{Parts, Urgency};
@@ -224,9 +224,66 @@ pub(crate) struct LazyFunnel {
     layer_ids: StdMutex<HashMap<LayerKey, velarx_lazy_core::LayerId>>,
     /// What a fetch of each staged layer needs, read once
     layers: StdMutex<HashMap<LayerKey, Arc<LayerCtx>>>,
-    /// The credentials and certificates of a command that completes a pull:
-    /// in memory only
-    access: StdMutex<RegistryAccess>,
+    /// The credentials and certificates of the commands, by the repository
+    /// (`registry/repository`) they are for: in memory only
+    access: StdMutex<HashMap<String, KeptAccess>>,
+}
+
+/// The repositories the pull `pull` is known under.
+pub(super) fn repositories_of(
+    pull: &velarx_content::pull::staged::StagedPull,
+) -> ImageResult<BTreeSet<String>> {
+    let mut repositories: BTreeSet<String> = pull
+        .tags
+        .iter()
+        .map(|t| t.repository.clone())
+        .chain(pull.digest_names.iter().map(|(n, _)| n.clone()))
+        .collect();
+    if let Some(pulled_from) = &pull.registry_ref {
+        repositories.insert(ImageReference::parse(pulled_from)?.name());
+    }
+    Ok(repositories)
+}
+
+/// The repository the `--creds` and `--cert-dir` of a command that names
+/// the pull `pull` `reference` are for (none: there are none, and the
+/// entries of an auth file say what they are for).  By the id of a pull known
+/// under several repositories they cannot say which one: an error.
+pub(super) fn access_repository(
+    pull: &velarx_content::pull::staged::StagedPull,
+    reference: &str,
+    access: &RegistryAccess,
+) -> ImageResult<Option<String>> {
+    let repositories = repositories_of(pull)?;
+    // (as the staging finds a pull: an id, or a prefix of one, before a name)
+    let bare = reference
+        .strip_prefix("sha256:")
+        .or_else(|| reference.strip_prefix("sha512:"))
+        .unwrap_or(reference);
+    let by_id = !bare.is_empty()
+        && bare.chars().all(|c| c.is_ascii_hexdigit())
+        && pull.id.starts_with(bare);
+    let named = ImageReference::parse(reference)
+        .ok()
+        .map(|r| r.name())
+        .filter(|name| !by_id && repositories.contains(name));
+    match named {
+        Some(name) => Ok(Some(name)),
+        None if repositories.len() == 1 => Ok(repositories.first().cloned()),
+        None if access.creds.is_none() && access.certs.is_none() => Ok(None),
+        None => {
+            let all = Vec::from_iter(repositories).join(", ");
+            Err(ImageError::Invalid(format!(
+                "the image was pulled as {all}: name it in the repository that --creds \
+                 and --cert-dir are for"
+            )))
+        }
+    }
+}
+
+/// What the fetches from one repository may use of what commands gave.
+struct KeptAccess {
+    access: RegistryAccess,
 }
 
 /// `work` on the blocking pool.
@@ -269,18 +326,63 @@ fn unshared(e: Arc<ImageError>) -> ImageError {
 }
 
 impl ImageService {
-    /// The credentials and certificates of a command that completes a pull,
-    /// for the fetches of the layers that were pulled with such (they are
-    /// not stored).
-    pub(crate) fn set_lazy_access(&self, access: RegistryAccess) {
-        if access.creds.is_none() && access.auths.is_empty() && access.certs.is_none() {
-            return;
+    /// Keep the credentials and certificates of a command about the pull
+    /// `id`, which it names `reference`, for the fetches of the layers that
+    /// were pulled with such (they are not stored).  They are for the
+    /// repository the command names, and for no other: a layer recorded
+    /// under another one gets none of `--creds` and `--cert-dir`.  The
+    /// entries of an auth file, whose keys name what they are for, also
+    /// serve the repositories of such layers that no command named.  A
+    /// command that names by its id a pull of several repositories cannot
+    /// say which one `--creds` and `--cert-dir` are for: an error.
+    pub(crate) fn set_lazy_access(
+        &self,
+        id: &str,
+        reference: &str,
+        access: &RegistryAccess,
+    ) -> ImageResult<()> {
+        if access.is_empty() {
+            return Ok(());
         }
-        *self.funnel.access.locked() = access;
+        let area = self.staging_area();
+        let Some(pull) = area.pull(id)? else {
+            return Ok(());
+        };
+        let given_for = access_repository(&pull, reference, access)?;
+        let mut others = BTreeSet::new();
+        if !access.auths.is_empty() {
+            for key in pull.layers.iter().filter_map(|k| LayerKey::parse(k)) {
+                if let Some(from) = area.layer(&key)?.and_then(|l| l.meta.registry_ref.clone()) {
+                    others.insert(ImageReference::parse(&from)?.name());
+                }
+            }
+        }
+        let mut kept = self.funnel.access.locked();
+        for repository in others {
+            match kept.get_mut(&repository) {
+                Some(k) => k.access.auths.extend(access.auths.clone()),
+                None => {
+                    let access = RegistryAccess {
+                        auths: access.auths.clone(),
+                        ..Default::default()
+                    };
+                    kept.insert(repository, KeptAccess { access });
+                }
+            }
+        }
+        if let Some(repository) = given_for {
+            let mut own = access.clone();
+            if let Some(before) = kept.get(&repository) {
+                own.auths = before.access.auths.clone();
+                own.auths.extend(access.auths.clone());
+            }
+            kept.insert(repository, KeptAccess { access: own });
+        }
         // (the lists opened without them are opened again)
         self.funnel
             .access_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 
     /// Stage the files `files` (fs-verity digests) of the lazily staged
@@ -974,9 +1076,9 @@ impl ImageService {
     }
 
     /// A list of fetchers of the repository of `walk`, and the number of the
-    /// credentials it was opened with: the credentials of a command only to
-    /// layers that were pulled with some, and the stored ones of the
-    /// registry.
+    /// credentials it was opened with: the credentials a command gave for
+    /// that repository, only to layers that were pulled with some, and the
+    /// stored ones of the registry.
     async fn open_lazy_walker(
         &self,
         (walk, manifest): (&WalkKey, &[u8]),
@@ -986,7 +1088,10 @@ impl ImageService {
             .access_epoch
             .load(std::sync::atomic::Ordering::SeqCst);
         let (repository, tls_verify, creds, _) = walk;
-        let given = self.funnel.access.locked().clone();
+        let name = ImageReference::parse(repository)?.name();
+        let given = (self.funnel.access.locked().get(&name))
+            .map(|k| k.access.clone())
+            .unwrap_or_default();
         // (what the pull brought and was not stored, the completion has to
         // bring again: a refusal of the access, which the completer of the
         // pull waits for, `needs-credentials`)
@@ -1660,5 +1765,172 @@ mod tests {
         assert!(area.state(&b.id).is_err());
         assert!(layer_has_window(&area, "toc:b"));
         assert!(!layer_has_window(&area, "toc:a"));
+    }
+
+    fn published(area: &velarx_content::pull::staged::Staging, tags: &[(&str, &str)]) -> String {
+        let mut pull = staged_pull(1, &[]);
+        pull.tags = tags
+            .iter()
+            .map(|(r, t)| velarx_content::pull::staged::StagedTag {
+                repository: r.to_string(),
+                tag: t.to_string(),
+            })
+            .collect();
+        area.publish_pull(&pull).unwrap();
+        pull.id
+    }
+
+    fn creds(user_password: &str) -> RegistryAccess {
+        RegistryAccess {
+            creds: Some(velarx_registry::Credentials::parse_creds(user_password).unwrap()),
+            ..Default::default()
+        }
+    }
+
+    /// An id, or a prefix of one, is an id also when a pull has a tag that
+    /// reads as it: the pull is known under two repositories, and `--creds`
+    /// are not for one of them.
+    #[tokio::test]
+    async fn an_id_names_no_repository_for_creds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service(tmp.path()).await;
+        let area = service.staging_area();
+        let hex = Digest::of(Algorithm::Sha256, &[1]).hex().to_string();
+        let id = published(&area, &[("library/sha256", &hex), ("example.com/b", "t")]);
+        let refused = |reference: &str| {
+            let e = service
+                .set_lazy_access(&id, reference, &creds("a:b"))
+                .unwrap_err();
+            assert!(matches!(e, ImageError::Invalid(_)), "{reference}: {e}");
+        };
+        // (read as the repository `library/sha256` and its tag, it is one the
+        // pull has)
+        refused(&format!("sha256:{hex}"));
+        assert!(service.funnel.access.locked().is_empty());
+        // (a name of the repository is not an id)
+        service
+            .set_lazy_access(&id, &format!("library/sha256:{hex}"), &creds("a:b"))
+            .unwrap();
+    }
+
+    /// The entries of an auth file for other registries do not take the
+    /// place of the ones an earlier command gave for the registry of a layer.
+    #[tokio::test]
+    async fn an_auth_file_for_others_keeps_the_entries_for_a_layer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service(tmp.path()).await;
+        let area = service.staging_area();
+        let key = LayerKey::Toc(Digest::of(Algorithm::Sha256, b"layer"));
+        let mut pull = staged_pull(1, &[&key.to_string()]);
+        pull.tags = vec![velarx_content::pull::staged::StagedTag {
+            repository: "example.com/b".into(),
+            tag: "t".into(),
+        }];
+        area.publish_pull(&pull).unwrap();
+        area.publish_layer(&velarx_content::pull::staged::NewLayer {
+            meta: velarx_content::pull::staged::StagedLayerMeta {
+                key: key.to_string(),
+                blob: Digest::of(Algorithm::Sha256, b"blob").to_string(),
+                size: 1,
+                registry_ref: Some("example.com/a:t".into()),
+                reach: velarx_db::LayerReach {
+                    tls_verify: true,
+                    creds: true,
+                    certs: false,
+                },
+                erofs: "sha256:00".into(),
+                owners: "[[0],[0]]".into(),
+                inline: 0,
+                inlined: Vec::new(),
+                created_at: String::new(),
+            },
+            tarsplit: b"ts",
+            toc_z: b"tz",
+        })
+        .unwrap();
+        let entry = |key: &str| RegistryAccess {
+            auths: [(
+                key.to_string(),
+                velarx_registry::Credentials::parse_creds("u:p").unwrap(),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        service
+            .set_lazy_access(&pull.id, "example.com/b:t", &entry("example.com/a"))
+            .unwrap();
+        service
+            .set_lazy_access(&pull.id, "example.com/b:t", &entry("example.com/c"))
+            .unwrap();
+        let kept = service.funnel.access.locked();
+        assert!(kept["example.com/a"]
+            .access
+            .auths
+            .contains_key("example.com/a"));
+        // (and for the repository the command names)
+        let own = &kept["example.com/b"].access.auths;
+        assert!(own.contains_key("example.com/a") && own.contains_key("example.com/c"));
+    }
+
+    /// The entry of an auth file that a command gives by the id of a pull
+    /// replaces the older one of the same key for a repository that a
+    /// command named, which keeps its own `--creds`.
+    #[tokio::test]
+    async fn an_auth_file_by_id_renews_the_entries_of_a_named_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service(tmp.path()).await;
+        let area = service.staging_area();
+        let key = LayerKey::Toc(Digest::of(Algorithm::Sha256, b"layer"));
+        let mut pull = staged_pull(1, &[&key.to_string()]);
+        pull.tags = ["a", "b"]
+            .map(|r| velarx_content::pull::staged::StagedTag {
+                repository: format!("example.com/{r}"),
+                tag: "t".into(),
+            })
+            .to_vec();
+        area.publish_pull(&pull).unwrap();
+        area.publish_layer(&velarx_content::pull::staged::NewLayer {
+            meta: velarx_content::pull::staged::StagedLayerMeta {
+                key: key.to_string(),
+                blob: Digest::of(Algorithm::Sha256, b"blob").to_string(),
+                size: 1,
+                registry_ref: Some("example.com/a:t".into()),
+                reach: velarx_db::LayerReach {
+                    tls_verify: true,
+                    creds: true,
+                    certs: false,
+                },
+                erofs: "sha256:00".into(),
+                owners: "[[0],[0]]".into(),
+                inline: 0,
+                inlined: Vec::new(),
+                created_at: String::new(),
+            },
+            tarsplit: b"ts",
+            toc_z: b"tz",
+        })
+        .unwrap();
+        let file = |password: &str| RegistryAccess {
+            auths: [(
+                "example.com/a".to_string(),
+                velarx_registry::Credentials::parse_creds(&format!("u:{password}")).unwrap(),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let named = RegistryAccess {
+            creds: Some(velarx_registry::Credentials::parse_creds("alice:secret").unwrap()),
+            ..file("old")
+        };
+        service
+            .set_lazy_access(&pull.id, "example.com/a:t", &named)
+            .unwrap();
+        service
+            .set_lazy_access(&pull.id, &pull.id, &file("new"))
+            .unwrap();
+        let kept = service.funnel.access.locked();
+        let own = &kept["example.com/a"].access;
+        assert_eq!(own.auths["example.com/a"].password, "new");
+        assert_eq!(own.creds.as_ref().unwrap().username, "alice");
     }
 }

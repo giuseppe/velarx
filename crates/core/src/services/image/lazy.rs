@@ -256,8 +256,53 @@ impl ImageService {
         reference: &str,
         access: RegistryAccess,
     ) -> ImageResult<TransferStats> {
+        self.complete_image_in(reference, None, access).await
+    }
+
+    /// The pull in progress that `reference` names now, as its id and the
+    /// repository the credentials are for (`repository`, else as `access`
+    /// says): to complete that pull
+    /// even if the name moves to another meanwhile.
+    pub fn pinned_pull(
+        &self,
+        reference: &str,
+        repository: Option<&str>,
+        access: &RegistryAccess,
+    ) -> ImageResult<Option<(String, Option<String>)>> {
+        let Some(entry) = self.staging_area().find(reference) else {
+            return Ok(None);
+        };
+        // (the repository a command named is checked against the pull's by
+        // the completion)
+        let repository = match repository {
+            Some(r) => Some(r.to_string()),
+            None => lazy_fetch::access_repository(&entry.pull, reference, access)?,
+        };
+        Ok(Some((entry.pull.id, repository)))
+    }
+
+    /// [`Self::complete_image_with`], the credentials for the repository
+    /// `repository` (else the one `reference` names).
+    pub async fn complete_image_in(
+        &self,
+        reference: &str,
+        repository: Option<&str>,
+        access: RegistryAccess,
+    ) -> ImageResult<TransferStats> {
         match self.staging_area().find(reference) {
-            Some(entry) => self.complete_waiting(&entry.pull.id, access).await,
+            Some(entry) => {
+                let named = match repository {
+                    Some(r) if !lazy_fetch::repositories_of(&entry.pull)?.contains(r) => {
+                        return Err(ImageError::Invalid(format!(
+                            "the image was not pulled as {r}"
+                        )));
+                    }
+                    Some(r) => r,
+                    None => reference,
+                };
+                self.complete_waiting_for(&entry.pull.id, named, access)
+                    .await
+            }
             None => {
                 // (an image of the store is complete; one that is not
                 // known is an error)
@@ -309,13 +354,9 @@ impl ImageService {
     }
 
     /// What a try of the completion of the pull `id` works on, once the
-    /// layers the store lacks are staged and proven against their tables
-    /// (`access`: the credentials of the command).  None: the pull is gone.
-    pub(super) async fn prepare(
-        &self,
-        id: &str,
-        access: RegistryAccess,
-    ) -> ImageResult<Option<Arc<Plan>>> {
+    /// layers the store lacks are staged and proven against their tables.
+    /// None: the pull is gone.
+    pub(super) async fn prepare(&self, id: &str) -> ImageResult<Option<Arc<Plan>>> {
         let area = self.staging_area();
         let Some(pull) = area.pull(id)? else {
             return Ok(None);
@@ -350,9 +391,6 @@ impl ImageService {
                     .ok_or_else(|| ImageError::Layer(format!("{k:?} is no layer key")))
             })
             .collect::<ImageResult<_>>()?;
-        // (the credentials of the command reach the tar-splits that the
-        // start did without, fetched before the files)
-        self.set_lazy_access(access);
         let layers: Arc<[LazyLayer]> = self
             .lazy_layers(&area, &manifest, &config, &keys)
             .await?

@@ -1604,7 +1604,7 @@ impl EngineClient {
         access: &RegistryAccess,
     ) -> ClientResult<TransferStats> {
         let completed = self.typed_access("ImageComplete", access, |conn, access, fds| {
-            ask(conn.image_complete(image, access, fds))
+            ask(conn.image_complete(image, None, access, fds))
         })?;
         Ok(completed.stats)
     }
