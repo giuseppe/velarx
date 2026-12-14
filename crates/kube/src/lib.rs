@@ -18,5 +18,6 @@ pub mod fuzzing;
 pub mod generate;
 pub mod peers;
 pub mod play;
+pub mod signer;
 pub mod validate;
 pub mod yaml;
