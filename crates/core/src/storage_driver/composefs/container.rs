@@ -94,8 +94,11 @@ impl ContainerRoots for ComposefsDriver {
         // is the root of the top layer, or a plain one when it has none)
         if let Some(top) = prepared.m.layers.last() {
             let root_of_top = || -> std::io::Result<()> {
+                // (the layer reads a copy of the descriptor: the lock is
+                // let go, for a forked copy too, when the root is read)
+                let image = cfs::read_layer_image(&top.image)?;
                 let layer = velarx_fuse::erofs_tree::Layer::of_checked_file(
-                    cfs::open_layer_image(&top.image)?,
+                    image.file().try_clone()?,
                     &top.image,
                 )?;
                 set_root(&p.upper, &layer, b.translate)
