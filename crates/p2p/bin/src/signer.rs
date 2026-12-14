@@ -8,10 +8,12 @@
 //! the directory of the authority (the key, each time it signs: one that
 //! is replaced is the next one's), the service account of its pod and
 //! what a request to the API server reads (the libraries, the certificate
-//! stores, the files of the resolver), it writes nothing, and it connects
-//! to the port of the API server and to nothing else
+//! stores, the files of the resolver), it writes nothing, and its TCP
+//! connections are to the port of the API server and to no other
 //! (`velarx_proto::confine`, with every right of Landlock a must, as
-//! `velarx-kube` does it).
+//! `velarx-kube` does it).  That is a port, on whatever host, and the
+//! resolver's UDP is not narrowed: what keeps the process from other
+//! hosts is the network it runs in.
 
 use std::path::{Path, PathBuf};
 use velarx_kube::peers::Cluster;
@@ -77,12 +79,19 @@ pub fn run(asked: &Asked<'_>) -> anyhow::Result<()> {
     ca::certificate(asked.dir)
         .map_err(|e| anyhow::anyhow!("the authority of {}: {e}", asked.dir.display()))?;
     let sign = |request: &str, node: &str| {
-        ca::sign_for_cluster(asked.dir, request, node, asked.days).map_err(|e| match e {
-            ca::Unsigned::Request(e) => Unsigned::Request(e.to_string()),
-            ca::Unsigned::Authority(e) => {
-                Unsigned::Signer(format!("the authority of {}: {e}", asked.dir.display()))
+        match ca::sign_for_cluster(asked.dir, request, node, asked.days) {
+            Ok((certificates, peer)) => {
+                // (a node is revoked by its peer, and a request is gone
+                // from the cluster after a while)
+                eprintln!("a certificate of the node {node} is made for the peer {peer}");
+                Ok(certificates)
             }
-        })
+            Err(ca::Unsigned::Request(e)) => Err(Unsigned::Request(e.to_string())),
+            Err(ca::Unsigned::Authority(e)) => Err(Unsigned::Signer(format!(
+                "the authority of {}: {e}",
+                asked.dir.display()
+            ))),
+        }
     };
     let reach = reach(asked.dir, &cluster);
     // (one thread: the confinement is of the process, entered before any

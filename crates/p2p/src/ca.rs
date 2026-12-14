@@ -346,15 +346,23 @@ pub enum Unsigned {
 }
 
 /// The certificate of the authority of `dir` (PEM), when its key is there
-/// and the certificate is for that key.
+/// and the certificate is for that key.  The certificates of other
+/// authorities may follow it in its file (an authority that is being
+/// replaced, or replaces another): they are given with it.
 pub fn certificate(dir: &Path) -> io::Result<String> {
     let (_, raw, _) = authority(dir)?;
+    certificate_of(dir, &raw)
+}
+
+/// The file of the certificate of the authority of `dir`, whose first
+/// certificate is for the key `raw`.
+fn certificate_of(dir: &Path, raw: &[u8; 32]) -> io::Result<String> {
     let path = dir.join(CERT);
     let text = std::fs::read_to_string(&path)?;
     let of = pem_certificates(&text)
         .and_then(|certificates| Ok(read_certificate(&certificates[0])?.0))
         .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
-    if of != raw {
+    if of != *raw {
         return Err(invalid(format!(
             "{} is not the certificate of the key of the authority",
             path.display()
@@ -365,25 +373,28 @@ pub fn certificate(dir: &Path) -> io::Result<String> {
 
 /// What the signer of a cluster writes for the PKCS#10 request `request`
 /// of the node the cluster names `name`: its certificate, valid for
-/// `days`, then the certificate of the authority of `dir` (PEM).  The node
-/// is admitted to pull and to serve, in no zone.
+/// `days`, then the file of the certificate of the authority of `dir`
+/// (PEM); and the peer the certificate is for.  The node is admitted to
+/// pull and to serve, in no zone.  The key is read once, and the
+/// certificate that is given with it is for that key: an authority that is
+/// replaced meanwhile gives a whole answer of the one or of the other.
 pub fn sign_for_cluster(
     dir: &Path,
     request: &str,
     name: &str,
     days: u32,
-) -> Result<String, Unsigned> {
+) -> Result<(String, PeerId), Unsigned> {
     let (peer, raw) = read_pkcs10(request).map_err(Unsigned::Request)?;
     let signed = || {
-        let of_authority = certificate(dir)?;
-        let (key, _, ca) = authority(dir)?;
+        let (key, of_key, ca) = authority(dir)?;
+        let of_authority = certificate_of(dir, &of_key)?;
         let who = Admitted {
             peer_id: peer,
             name: name.to_string(),
             zone: None,
             role: Role::Both,
         };
-        Ok(issue(&key, ca, &raw, &who, days)? + &of_authority)
+        Ok((issue(&key, ca, &raw, &who, days)? + &of_authority, peer))
     };
     signed().map_err(Unsigned::Authority)
 }
@@ -523,7 +534,8 @@ mod tests {
         let of_authority = init(dir.path(), 30).unwrap();
         let node = Keypair::generate_ed25519();
         let text = request_pkcs10(&node).unwrap();
-        let pem = sign_for_cluster(dir.path(), &text, "node-a", 30).unwrap();
+        let (pem, peer) = sign_for_cluster(dir.path(), &text, "node-a", 30).unwrap();
+        assert_eq!(peer, node.public().to_peer_id());
         let (first, rest) = pem.split_at(pem.len() - of_authority.len());
         assert_eq!(rest, of_authority);
         let mut certificates = pem_certificates(first).unwrap();
@@ -535,6 +547,24 @@ mod tests {
             (admitted.name.as_str(), admitted.zone, admitted.role),
             ("node-a", None, Role::Both)
         );
+    }
+
+    /// The certificates of other authorities that follow the authority's
+    /// own in its file are given with it: that is how an authority is
+    /// replaced.  One that comes first is not the certificate of the key.
+    #[test]
+    fn the_signer_of_a_cluster_gives_the_authorities_that_follow_its_own() {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let own = init(dir.path(), 30).unwrap();
+        let another = init(other.path(), 30).unwrap();
+        let text = request_pkcs10(&Keypair::generate_ed25519()).unwrap();
+        std::fs::write(dir.path().join(CERT), format!("{own}{another}")).unwrap();
+        let (pem, _) = sign_for_cluster(dir.path(), &text, "node-a", 30).unwrap();
+        assert!(pem.ends_with(&format!("{own}{another}")));
+        assert_eq!(pem_certificates(&pem).unwrap().len(), 3);
+        std::fs::write(dir.path().join(CERT), format!("{another}{own}")).unwrap();
+        let e = sign_for_cluster(dir.path(), &text, "node-a", 30).unwrap_err();
+        assert!(matches!(e, Unsigned::Authority(_)), "{e:?}");
     }
 
     /// A request that is not one to sign is told apart from an authority
