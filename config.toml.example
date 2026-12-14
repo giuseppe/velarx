@@ -918,6 +918,9 @@ private_key_path = "/etc/velarx/swarm.key"
 # certificate is for the key of `identity_path`.  Both files are read again
 # when they change (the service may read their directories), so a renewed
 # certificate needs no restart: sign again before it ends.  See docs/THREAT-MODEL.md.
+# In a Kubernetes cluster the two files can be kept by the cluster instead
+# (contrib/velarx-kube-certificate.yaml: `velarx-kube certificate` on each
+# node, `velarx-p2p ca signer` for the authority).
 # ca_path = "/etc/velarx/ca.crt"
 # certificate_path = "/etc/velarx/node.crt"
 # The revocation lists of the authority (`ca revoke`: every peer revoked so

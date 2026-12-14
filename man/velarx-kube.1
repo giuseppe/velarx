@@ -336,6 +336,12 @@ and
 .B watch
 on
 .IR certificatesigningrequests .
+For the certificates of
+.BR velarx\-p2p (8)
+the signer is
+.B velarx\-p2p ca signer
+.RI ( contrib/velarx\-kube\-certificate.yaml
+has both).
 Whoever may write the status of a request of the signer chooses what is
 written to the two files, the authorities included; so does whoever answers
 for an API server that is not checked (a kubeconfig whose server is
