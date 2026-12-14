@@ -184,6 +184,35 @@ pub enum CaCommand {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Sign the requests of the nodes of a Kubernetes cluster, as they come:
+    /// the CertificateSigningRequests for the name of this signer that the
+    /// service account of `--service-account` made with the token of a pod
+    /// (`velarx-kube certificate`, one pod on each node) are approved and
+    /// signed, each for the node of its pod, by the name the cluster has
+    /// for the node; every other request for the name is refused.  It runs
+    /// until it is stopped.  Where it runs the key of the authority is: in
+    /// the cluster, whoever reads the key there signs for the swarm
+    Signer {
+        /// The directory of the authority
+        #[arg(long)]
+        ca: PathBuf,
+        /// The kubeconfig of the cluster (default: the service account of
+        /// the pod this command runs in)
+        #[arg(long, short)]
+        kubeconfig: Option<PathBuf>,
+        /// The name of this signer: the spec.signerName of the requests it
+        /// answers (`--signer` of `velarx-kube certificate`)
+        #[arg(long)]
+        name: String,
+        /// Who makes the requests that are signed: the service account of
+        /// the pods that run `velarx-kube certificate`
+        #[arg(long, value_name = "NAMESPACE:NAME")]
+        service_account: String,
+        /// Days a certificate is valid: a node asks for the next one after
+        /// two thirds of them
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
+        days: u32,
+    },
     /// Revoke nodes by peer id: writes `revoked` in the directory of the
     /// authority (every peer revoked so far, signed), which goes to the
     /// nodes (`revocation_path`).  A revoked key does not come back

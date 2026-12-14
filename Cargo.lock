@@ -5412,6 +5412,7 @@ name = "velarx-p2p-bin"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "clap",
  "rustix",
  "serde_json",
@@ -5419,7 +5420,10 @@ dependencies = [
  "tokio",
  "velarx-base",
  "velarx-config",
+ "velarx-kube",
  "velarx-p2p",
+ "velarx-proto",
+ "velarx-sandbox",
  "velarx-wire",
 ]
 

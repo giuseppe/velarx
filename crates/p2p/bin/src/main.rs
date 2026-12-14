@@ -10,6 +10,8 @@ use velarx_p2p::settings::Settings;
 use velarx_p2p::{control, overlay_helper, overlay_service, sandbox, service, Role};
 use velarx_wire::logging;
 
+mod signer;
+
 /// The settings of the service: those of its source in the configuration
 /// file, whose directory the relative paths in them are relative to.
 fn load_settings(config: &Config, args: &Args) -> anyhow::Result<Settings> {
@@ -112,6 +114,22 @@ fn run_ca(command: &CaCommand, args: &Args) -> anyhow::Result<()> {
                     eprintln!("Signed {} ({}) for {days} days", who.name, who.peer_id);
                 }
             }
+        }
+        CaCommand::Signer {
+            ca: dir,
+            kubeconfig,
+            name,
+            service_account,
+            days,
+        } => {
+            let asked = signer::Asked {
+                dir,
+                kubeconfig: kubeconfig.as_deref(),
+                name,
+                service_account,
+                days: *days,
+            };
+            return signer::run(&asked);
         }
         CaCommand::Revoke { ca: dir, peers } => {
             let peers = peers
