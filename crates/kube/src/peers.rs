@@ -56,19 +56,19 @@ use velarx_proto::peers::{PeersError, PeersProxy, INTERFACE, MIN_PEERS, PROTO};
 const PAGE: usize = 500;
 /// The most bytes of one answer of a list.
 const MAX_PAGE: usize = 64 * 1024 * 1024;
-/// The most bytes of one event of a watch (a pod is at most what etcd
+/// The most bytes of one event of a watch (an object is at most what etcd
 /// stores of it).
-const MAX_EVENT: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_EVENT: usize = 4 * 1024 * 1024;
 /// How long one request of a list may take, answer included.
 const LIST_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the API server keeps a watch at least, in seconds, and how much
 /// longer by the node (so that the nodes do not come back together).
-const WATCH_SECS: u64 = 300;
-const WATCH_SPREAD_SECS: u64 = 300;
+pub(crate) const WATCH_SECS: u64 = 300;
+pub(crate) const WATCH_SPREAD_SECS: u64 = 300;
 /// How much longer than that this process waits for the server to end it.
-const WATCH_GRACE: Duration = Duration::from_secs(60);
+pub(crate) const WATCH_GRACE: Duration = Duration::from_secs(60);
 /// A watch that ended sooner than this was not kept: the server failed.
-const WATCH_AT_LEAST: Duration = Duration::from_secs(WATCH_SECS / 2);
+pub(crate) const WATCH_AT_LEAST: Duration = Duration::from_secs(WATCH_SECS / 2);
 /// The first wait before an API server that failed is asked again, and the
 /// longest, in seconds.
 const RETRY_SECS: u64 = 1;
@@ -326,7 +326,7 @@ impl Cluster {
         })
     }
 
-    fn token(&self) -> Result<Option<String>, String> {
+    pub(crate) fn token(&self) -> Result<Option<String>, String> {
         match &self.token_file {
             Some(path) => std::fs::read_to_string(path)
                 .map(|t| Some(t.trim().to_string()))
@@ -480,7 +480,11 @@ fn event(line: &[u8]) -> Result<Event, String> {
 }
 
 /// The body of an answer, at most `max` bytes of it.
-async fn body(mut res: reqwest::Response, url: &str, max: usize) -> Result<Vec<u8>, String> {
+pub(crate) async fn body(
+    mut res: reqwest::Response,
+    url: &str,
+    max: usize,
+) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     while let Some(chunk) = res.chunk().await.map_err(|e| format!("{url}: {e}"))? {
         if body.len() + chunk.len() > max {
@@ -491,8 +495,8 @@ async fn body(mut res: reqwest::Response, url: &str, max: usize) -> Result<Vec<u
     Ok(body)
 }
 
-/// A watch of the pods: the lines of its answer.
-struct Watch {
+/// A watch of the API server: the lines of its answer.
+pub(crate) struct Watch {
     res: reqwest::Response,
     url: String,
     /// What came and is not a whole line yet, from `read` on
@@ -501,9 +505,19 @@ struct Watch {
 }
 
 impl Watch {
+    /// The watch whose answer is `res`, asked at `url`.
+    pub(crate) fn new(res: reqwest::Response, url: String) -> Self {
+        Self {
+            res,
+            url,
+            buffer: Vec::new(),
+            read: 0,
+        }
+    }
+
     /// The next event, none when the server ended the watch (it does after
     /// the time it was asked to keep it).
-    async fn line(&mut self) -> Result<Option<Vec<u8>>, String> {
+    pub(crate) async fn line(&mut self) -> Result<Option<Vec<u8>>, String> {
         loop {
             let rest = &self.buffer[self.read..];
             let end = rest.iter().position(|b| *b == b'\n');
@@ -617,12 +631,7 @@ impl Api {
             )
             .await?;
         match res.status().as_u16() {
-            200 => Ok(Some(Watch {
-                res,
-                url,
-                buffer: Vec::new(),
-                read: 0,
-            })),
+            200 => Ok(Some(Watch::new(res, url))),
             410 => Ok(None),
             _ => Err(apply::refusal(res, &url).await),
         }
@@ -631,7 +640,7 @@ impl Api {
 
 /// A number of `what`, the same each time this build computes it (a node
 /// orders the others for itself: no two nodes compare theirs).
-fn number(what: impl std::hash::Hash) -> u64 {
+pub(crate) fn number(what: impl std::hash::Hash) -> u64 {
     use std::hash::Hasher;
     let mut hasher = std::hash::DefaultHasher::new();
     what.hash(&mut hasher);
@@ -809,15 +818,22 @@ struct Again {
     failed: u32,
 }
 
+/// The wait before an API server that failed `failed` times is asked again,
+/// cut by up to half by `who` asks.
+pub(crate) fn retry_wait(who: impl std::hash::Hash, failed: u32) -> Duration {
+    let whole = RETRY_SECS
+        .saturating_mul(1 << failed.min(16))
+        .min(RETRY_MAX_SECS)
+        * 1000;
+    let cut = number((who, failed)) % (whole / 2 + 1);
+    Duration::from_millis(whole - cut)
+}
+
 impl Again {
     fn wait(&mut self) -> Duration {
-        let whole = RETRY_SECS
-            .saturating_mul(1 << self.failed.min(16))
-            .min(RETRY_MAX_SECS)
-            * 1000;
-        let cut = number((self.own, self.failed)) % (whole / 2 + 1);
+        let wait = retry_wait(self.own, self.failed);
         self.failed = self.failed.saturating_add(1);
-        Duration::from_millis(whole - cut)
+        wait
     }
 
     fn kept_a_watch(&mut self) {

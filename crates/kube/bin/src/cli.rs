@@ -255,6 +255,40 @@ pub enum Command {
         peers_socket: Vec<PathBuf>,
     },
 
+    #[command(
+        about = "Keep the certificate of this node one that a signer of a Kubernetes cluster gave for its request"
+    )]
+    Certificate {
+        /// The kubeconfig of the cluster (default: the service account of
+        /// the pod this command runs in)
+        #[arg(long, short)]
+        kubeconfig: Option<PathBuf>,
+        /// The name of the signer the certificate is asked of (the
+        /// spec.signerName of the CertificateSigningRequest)
+        #[arg(long, value_name = "NAME")]
+        signer: String,
+        /// The PKCS#10 request of this node, in PEM: the key it is for
+        /// stays on the node
+        #[arg(long, value_name = "FILE")]
+        request: PathBuf,
+        /// The file the certificate is written to (its directory is there)
+        #[arg(long, value_name = "FILE")]
+        certificate: PathBuf,
+        /// The file the certificates that follow it in the answer of the
+        /// signer are written to (default: they follow it in its file)
+        #[arg(long, value_name = "FILE")]
+        authorities: Option<PathBuf>,
+        /// The shortest life of a certificate that is taken: a signer that
+        /// gives one that lives less ends the command (default: `[kube]
+        /// certificate_min_life_secs` of the configuration, 600)
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        min_life: Option<u64>,
+    },
+
     /// Confine the process as a command does, try what it forbids and what it
     /// allows, and print the results as JSON (the tests)
     #[command(hide = true)]

@@ -9,16 +9,20 @@
 //! not run the command):
 //!
 //! * the files: nothing is readable but the libraries and the certificate
-//!   stores of a command that makes requests (`apply`, `peers`, which
-//!   also reads the files of the service account of its pod: the kubelet
-//!   replaces the token), nothing is writable and no file or directory is
-//!   made: the host paths of a play (`DirectoryOrCreate`, `FileOrCreate`)
-//!   are made, and the file `generate` writes is opened, before;
+//!   stores of a command that makes requests (`apply`, `peers` and
+//!   `certificate`, which also read the files of the service account of
+//!   their pod: the kubelet replaces the token), nothing is writable and no
+//!   file or directory is made: the host paths of a play
+//!   (`DirectoryOrCreate`, `FileOrCreate`) are made, and the file `generate`
+//!   writes is opened, before.  `certificate` alone makes files, writes
+//!   them and removes them, in the directories of the files it keeps and
+//!   beneath, as long as it runs (a new certificate comes later): it may
+//!   overwrite or remove any file there, and read none;
 //! * the network: UNIX sockets to the engine (the directory of its socket,
 //!   and the socket systemd is told `READY` on; for `peers`, the services
 //!   of the peers instead, each through a connector of its own), and, for
-//!   `apply` and `peers` only, TCP connections to the port of the API
-//!   server and to no other; no bind;
+//!   `apply`, `peers` and `certificate` only, TCP connections to the port
+//!   of the API server and to no other; no bind;
 //!   abstract UNIX sockets and signals outside the process are denied;
 //! * seccomp: no `execve`, no process but threads, no mount, no namespace,
 //!   no `ptrace`, `bpf` or `io_uring`; sockets of the UNIX, IPv4 and IPv6
@@ -30,11 +34,14 @@ use velarx_proto::confine::{self, Reach};
 /// What the process may reach once it confined itself.
 #[derive(Debug, Default, Clone)]
 pub struct Needs {
-    /// The port of the API server (`apply`, `peers`)
+    /// The port of the API server (`apply`, `peers`, `certificate`)
     pub api_port: Option<u16>,
     /// What else is readable (the self-test reads the threads of the
     /// process: `/proc/self`; `peers` the service account of its pod)
     pub read: Vec<PathBuf>,
+    /// The directories where, and beneath which, it makes files, writes
+    /// them and removes them (`certificate`: those of the files it keeps)
+    pub replace: Vec<PathBuf>,
 }
 
 impl Needs {
@@ -55,6 +62,8 @@ impl Needs {
         }
         Reach {
             read,
+            create: self.replace.clone(),
+            remove: self.replace.clone(),
             connect_tcp: self.api_port.into_iter().collect(),
             strict: true,
             ..Reach::default()

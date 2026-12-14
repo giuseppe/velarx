@@ -31,6 +31,9 @@ velarx\-kube \- play, take down, generate and apply Kubernetes YAML
 .br
 .B velarx\-kube peers
 .I OPTIONS
+.br
+.B velarx\-kube certificate
+.I OPTIONS
 .SH DESCRIPTION
 .B velarx\-kube
 is run by the user, as
@@ -277,6 +280,66 @@ containers, pods or volumes of the engine whose YAML is made first.
 .TP
 .B \-s, \-\-service
 With names: add a Service of the published ports.
+.TP
+.B certificate
+Keep the certificate of this node one that a signer of a Kubernetes cluster
+gave (the engine is not used, and none is started).  It runs in a pod, one on
+each node, and is given a PKCS#10 request made on the node for a key that
+stays there
+.RB ( "velarx\-p2p ca request \-\-pkcs10" ).
+It carries the request to the cluster as a
+.I CertificateSigningRequest
+.RI ( certificates.k8s.io/v1 ,
+usages digital signature, client auth and server auth) for the signer of
+.BR \-\-signer ,
+and watches it.  The API server records who made the request (the service
+account of the pod, its pod and its node), which is what a signer decides on:
+the request cannot say it itself.  When the request is approved and signed
+(a certificate of a request that was not approved is not taken, and neither
+is that of another request that took the name of this one) the first
+certificate of the answer is written to the file of
+.BR \-\-certificate ,
+and those after it to the file of
+.BR \-\-authorities ;
+the service that reads the files takes them when they change.  Another
+certificate is asked for, with a new request to the signer, after two thirds
+of the life of the one the node has, less up to a tenth of it by the node; a
+certificate that is in the file when the command starts, is for the key of
+the request, is signed by one of the authorities next to it and has not
+expired is kept until then, whichever signer gave it: remove the file to
+have one of another signer at once.
+.IP
+A request that is denied, that the signer fails to sign, or that is answered
+with a certificate that is not for its key, or that none of the certificates
+after it signed, or that is to be replaced already
+(it has expired, or two thirds of its life are past), or that lives less than
+.BR \-\-min\-life ,
+ends the command with an error, for the kubelet to start it again: a new
+request is made then.  So does a request the API server says is not valid
+(the name of the signer, for one), and an answer of more than 64 KiB of
+certificates.  An API server that fails is asked again after a wait that doubles each
+time, with the same request when it is still there, and a request that was
+removed before it was signed is made again.  Each start of the command that
+finds no certificate to keep, or one that is to be replaced, makes one
+request: the cluster removes the old
+ones after a while.
+.IP
+A file is replaced by a whole one, written with no name and given the name
+once the one before it is removed: for a moment there is no file by that
+name.  With \fB\-\-authorities\fR the certificate is removed first and
+written last, so a command that is stopped between the two files leaves no
+certificate, never one next to authorities that are not its own; the next
+start finds none to keep and asks again.  The account of the pod needs the verbs
+.BR create ,
+.B get
+and
+.B watch
+on
+.IR certificatesigningrequests .
+Whoever may write the status of a request of the signer chooses what is
+written to the two files, the authorities included; so does whoever answers
+for an API server that is not checked (a kubeconfig whose server is
+\fIhttp\fR, not \fIhttps\fR).
 .SH OPTIONS OF PEERS
 .TP
 .BI "\-k, \-\-kubeconfig " FILE
@@ -312,6 +375,36 @@ The socket of a service that offers \fIorg.velarx.Peers\fR on this node
 service.  The flags take the place of \fB[kube] peers\fR of the configuration
 file, which is then not looked at.  The timeouts of \fB[kube]\fR are still
 those of the file, when there is one: no file is needed.
+.SH OPTIONS OF CERTIFICATE
+.TP
+.BI "\-k, \-\-kubeconfig " FILE
+The kubeconfig of the cluster.  Default: the service account of the pod the
+command runs in, as for \fBpeers\fR.
+.TP
+.BI "\-\-signer " NAME
+The name of the signer the certificate is asked of (the \fIspec.signerName\fR
+of the request), such as \fIexample.com/nodes\fR.
+.TP
+.BI "\-\-request " FILE
+The PKCS#10 request of this node, in PEM, at most 64 KiB.  It is read once,
+and its signature is checked before the signer is asked.
+.TP
+.BI "\-\-certificate " FILE
+The file the certificate is written to.  Its directory is there already, on
+a file system that makes files with no name (\fBO_TMPFILE\fR), and holds
+nothing the command is not to replace: the confined command may make files
+in it and beneath it, overwrite those that are there, and remove them (it
+reads none).  Give it a directory of its own.
+.TP
+.BI "\-\-authorities " FILE
+The file the certificates after the first of the answer are written to (an
+answer with none is an error).  Default: they follow the certificate in its
+file.
+.TP
+.BI "\-\-min\-life " SECONDS
+The shortest life of a certificate that is taken, at least 1 (default:
+\fB[kube] certificate_min_life_secs\fR of the configuration file, 600).  A signer
+whose certificates live a few seconds would be asked for one without end.
 .SH CONFINEMENT
 Once it has read its inputs the process gives up what it does not need, with
 every right of Landlock ABI 9 a must (a kernel that cannot enforce them does
@@ -321,8 +414,10 @@ Kubernetes creates (\fBDirectoryOrCreate\fR, \fBFileOrCreate\fR) and of the
 file of \fBgenerate \-\-filename\fR; it looks up UNIX sockets only beneath the
 directory of the engine's socket (and of \fBNOTIFY_SOCKET\fR); it connects to
 no TCP port, except, for \fBapply\fR, the port of the API server of the
-kubeconfig (for \fBpeers\fR, of the cluster, and the files of its service
-account stay readable: the kubelet replaces the token); for \fBpeers\fR it
+kubeconfig (for \fBpeers\fR and \fBcertificate\fR, of the cluster, and the
+files of their service account stay readable: the kubelet replaces the token);
+\fBcertificate\fR makes files, overwrites them and removes them, in the
+directories of its two files and beneath, and nowhere else; for \fBpeers\fR it
 reaches the socket of each of its services through a helper process of its
 own, forked before it confines itself, and looks up none by name; it executes nothing,
 makes no process, and signals nothing outside itself.

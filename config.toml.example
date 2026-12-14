@@ -118,6 +118,10 @@ shutdown_timeout_secs = 30
 # to the sockets of --peers-socket too.  Not 0.
 # connect_timeout_secs = 5
 # answer_timeout_secs = 10
+# Seconds a certificate a signer gave has to live for `velarx-kube
+# certificate` to take it: a signer of certificates that live a moment would
+# be asked without end.  --min-life is over it.  Not 0.
+# certificate_min_life_secs = 600
 
 [services]
 # The limits of each varlink service of velarx: the engine, the store
