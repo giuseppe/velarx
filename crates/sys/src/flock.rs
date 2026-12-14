@@ -73,6 +73,11 @@ impl Held {
     pub fn new(file: std::fs::File) -> Self {
         Self(file)
     }
+
+    /// The file, to read it.
+    pub fn file(&self) -> &std::fs::File {
+        &self.0
+    }
 }
 
 impl AsFd for Held {

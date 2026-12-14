@@ -55,8 +55,8 @@ pub const VIEW_ROOT: usize = 0;
 /// that name the files (a file system without fs-verity, or whose blocks are
 /// smaller than 4096 bytes, has none of those digests).
 pub fn layer_image_has_verity(image: &std::path::Path) -> bool {
-    crate::composefs::open_layer_image(image)
-        .is_ok_and(|f| velarx_storage::canonical_algorithm(&f).is_some())
+    crate::composefs::read_layer_image(image)
+        .is_ok_and(|f| velarx_storage::canonical_algorithm(f.file()).is_some())
 }
 
 impl ImageView {
