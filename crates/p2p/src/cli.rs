@@ -155,6 +155,9 @@ pub enum CaCommand {
         /// of Kubernetes); `ca sign` takes either form
         #[arg(long)]
         pkcs10: bool,
+        /// Write the request here instead of the standard output
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Sign the request of a node: prints its certificate (PEM), for
     /// `certificate_path` on that node

@@ -58,7 +58,11 @@ fn run_ca(command: &CaCommand, args: &Args) -> anyhow::Result<()> {
             ca::init(dir, *days)?;
             println!("Made the authority in {}", dir.display());
         }
-        CaCommand::Request { identity, pkcs10 } => {
+        CaCommand::Request {
+            identity,
+            pkcs10,
+            output,
+        } => {
             let file = match identity {
                 Some(file) => file.clone(),
                 None => {
@@ -68,10 +72,15 @@ fn run_ca(command: &CaCommand, args: &Args) -> anyhow::Result<()> {
             };
             let key = velarx_p2p::identity::load_or_create(&file)
                 .map_err(|e| anyhow::anyhow!("the identity of the node: {e}"))?;
-            if *pkcs10 {
-                print!("{}", ca::request_pkcs10(&key)?);
+            let request = if *pkcs10 {
+                ca::request_pkcs10(&key)?
             } else {
-                print!("{}", ca::request(&key));
+                ca::request(&key)
+            };
+            match output {
+                Some(file) => std::fs::write(file, &request)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?,
+                None => print!("{request}"),
             }
         }
         CaCommand::Sign {
