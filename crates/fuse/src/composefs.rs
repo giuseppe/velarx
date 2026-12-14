@@ -249,14 +249,28 @@ pub fn lock_unused_layer_image(path: &Path) -> std::io::Result<LayerUse> {
 /// The image at `path`, opened (`open_layer_image`) and checked against the
 /// fs-verity digests `accepted` (`measure_layer_image`) through the same
 /// descriptor, which is what the caller mounts or serves.  An image that
-/// fails the check is closed.
+/// fails the check is closed, and let go also for the copy a process
+/// forked meanwhile has: nothing was handed it.
 pub fn open_checked_layer_image(
     path: &Path,
     accepted: &[String],
     strict: bool,
 ) -> std::io::Result<std::fs::File> {
-    let file = open_layer_image(path)?;
-    measure_layer_image(&file, path, accepted, strict)?;
+    checked_layer_image(open_layer_image(path)?, path, accepted, strict)
+}
+
+/// `file`, the open image at `path`, when it passes the check of
+/// `open_checked_layer_image`; let go when it fails it.
+fn checked_layer_image(
+    file: std::fs::File,
+    path: &Path,
+    accepted: &[String],
+    strict: bool,
+) -> std::io::Result<std::fs::File> {
+    if let Err(e) = measure_layer_image(&file, path, accepted, strict) {
+        drop(velarx_sys::flock::Held::new(file));
+        return Err(e);
+    }
     Ok(file)
 }
 
@@ -416,8 +430,8 @@ mod tests {
     /// An image a reader of this process let go is unused at once, though
     /// a process forked while it was read (by another thread, to spawn a
     /// program) still has a copy of its descriptor, and so is one that was
-    /// checked to be read; one that was opened to be handed on is in use
-    /// for as long as that copy lives.
+    /// checked to be read and one that failed its check; one that was
+    /// opened to be handed on is in use for as long as that copy lives.
     #[test]
     fn an_image_a_reader_let_go_is_unused_while_a_forked_process_has_its_descriptor() {
         use std::io::{Read, Write};
@@ -428,6 +442,8 @@ mod tests {
             image
         };
         let (read, checked, handed) = (image("read"), image("checked"), image("handed"));
+        let failed = image("failed");
+        let failing = open_layer_image(&failed).unwrap();
         let reader = read_layer_image(&read).unwrap();
         let digests = ["sha256:00".to_string()];
         let checker = read_checked_layer_image(&checked, &digests, false).unwrap();
@@ -458,19 +474,28 @@ mod tests {
         let spawn = std::thread::spawn(move || cmd.status().unwrap());
         forked_r.read_exact(&mut [0u8; 1]).unwrap();
         drop((reader, checker, mount));
+        // (measured while the child has its copy: no file system of a test
+        // has fs-verity, which the strict check asks for)
+        let refused = checked_layer_image(failing, &failed, &digests, true).is_err();
         let unused = |image: &Path| {
             matches!(
                 lock_unused_layer_image(image).unwrap(),
                 LayerUse::Unused(Some(_))
             )
         };
-        let while_forked = (unused(&read), unused(&checked), unused(&handed));
+        let while_forked = (
+            unused(&read),
+            unused(&checked),
+            refused && unused(&failed),
+            unused(&handed),
+        );
         drop(go);
         assert!(spawn.join().unwrap().success());
         assert_eq!(
             while_forked,
-            (true, true, false),
-            "the image that was read, the one checked to be read, the one that is handed on"
+            (true, true, true, false),
+            "the image that was read, the one checked to be read, the one that failed \
+             its check, the one that is handed on"
         );
     }
 
