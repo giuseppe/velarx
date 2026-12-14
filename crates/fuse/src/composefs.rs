@@ -153,6 +153,17 @@ pub fn open_layer_image(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
+/// The image at `path` for a reader of this process that hands the
+/// descriptor to nothing (no mount, no server, no program it starts):
+/// opened as [`open_layer_image`], and let go when it is dropped also for
+/// the copy a process forked meanwhile by another thread has.  A collection
+/// that follows the reader would find the layer in use otherwise
+/// ([`lock_unused_layer_image`]), and keep it, until that process runs its
+/// program.
+pub fn read_layer_image(path: &Path) -> std::io::Result<velarx_sys::flock::Held> {
+    open_layer_image(path).map(velarx_sys::flock::Held::new)
+}
+
 /// An image that could not be opened, with the error the kernel gave
 /// ([`open_errno`] finds it again).
 #[derive(Debug)]
@@ -247,6 +258,16 @@ pub fn open_checked_layer_image(
     let file = open_layer_image(path)?;
     measure_layer_image(&file, path, accepted, strict)?;
     Ok(file)
+}
+
+/// The image at `path`, opened and checked (`open_checked_layer_image`) to
+/// be read by this process and then let go, as `read_layer_image` has it.
+pub fn read_checked_layer_image(
+    path: &Path,
+    accepted: &[String],
+    strict: bool,
+) -> std::io::Result<velarx_sys::flock::Held> {
+    open_checked_layer_image(path, accepted, strict).map(velarx_sys::flock::Held::new)
 }
 
 /// The fs-verity digest of the open image `file` (`sha256:HEX` or
@@ -390,6 +411,67 @@ mod tests {
             drop(hold);
             open_layer_image(&image).unwrap();
         });
+    }
+
+    /// An image a reader of this process let go is unused at once, though
+    /// a process forked while it was read (by another thread, to spawn a
+    /// program) still has a copy of its descriptor, and so is one that was
+    /// checked to be read; one that was opened to be handed on is in use
+    /// for as long as that copy lives.
+    #[test]
+    fn an_image_a_reader_let_go_is_unused_while_a_forked_process_has_its_descriptor() {
+        use std::io::{Read, Write};
+        let d = tempfile::tempdir().unwrap();
+        let image = |name: &str| {
+            let image = d.path().join(name);
+            std::fs::write(&image, b"an image").unwrap();
+            image
+        };
+        let (read, checked, handed) = (image("read"), image("checked"), image("handed"));
+        let reader = read_layer_image(&read).unwrap();
+        let digests = ["sha256:00".to_string()];
+        let checker = read_checked_layer_image(&checked, &digests, false).unwrap();
+        let mount = open_layer_image(&handed).unwrap();
+        // a spawn whose child, forked with the images open, waits between
+        // its fork and its exec until it is told to go on
+        let (mut forked_r, forked_w) = std::io::pipe().unwrap();
+        let (go_r, go_w) = std::io::pipe().unwrap();
+        /// Tells the child to go on when it is dropped, also when the
+        /// test fails before.
+        struct Go(std::io::PipeWriter);
+        impl Drop for Go {
+            fn drop(&mut self) {
+                let _ = self.0.write_all(b"g");
+            }
+        }
+        let go = Go(go_w);
+        // (the child closes its copy of the end that tells it: it sees the
+        // end closed, and goes, when the test is killed)
+        let its_copy = std::os::fd::AsRawFd::as_raw_fd(&go.0);
+        let mut cmd = std::process::Command::new("true");
+        velarx_sys::spawn::pre_exec(&mut cmd, move |child| {
+            child.close(its_copy);
+            (&forked_w).write_all(b"f")?;
+            (&go_r).read_exact(&mut [0u8; 1])?;
+            Ok(())
+        });
+        let spawn = std::thread::spawn(move || cmd.status().unwrap());
+        forked_r.read_exact(&mut [0u8; 1]).unwrap();
+        drop((reader, checker, mount));
+        let unused = |image: &Path| {
+            matches!(
+                lock_unused_layer_image(image).unwrap(),
+                LayerUse::Unused(Some(_))
+            )
+        };
+        let while_forked = (unused(&read), unused(&checked), unused(&handed));
+        drop(go);
+        assert!(spawn.join().unwrap().success());
+        assert_eq!(
+            while_forked,
+            (true, true, false),
+            "the image that was read, the one checked to be read, the one that is handed on"
+        );
     }
 
     /// A process that dies (killed, nothing runs in it) holds no lock: the

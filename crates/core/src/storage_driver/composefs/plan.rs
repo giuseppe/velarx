@@ -317,9 +317,9 @@ impl ComposefsDriver {
     /// file system that does, or cannot be opened (the measure says why).
     fn unmeasurable(first: Option<&Path>) -> bool {
         first.is_some_and(|image| {
-            cfs::open_layer_image(image).is_ok_and(|f| {
+            cfs::read_layer_image(image).is_ok_and(|f| {
                 matches!(
-                    velarx_storage::measure_file(&f),
+                    velarx_storage::measure_file(f.file()),
                     Err(velarx_storage::FsVerityError::NotSupported)
                 ) || !rustix::fs::fstatfs(&f).is_ok_and(|s| s.f_bsize >= 4096)
             })

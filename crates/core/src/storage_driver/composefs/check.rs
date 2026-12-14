@@ -71,8 +71,9 @@ pub(super) fn layer_problems(
         ));
     }
     // (measured and read through one descriptor, opened as the monitor
-    // opens the images it mounts)
-    let mut file = match cfs::open_checked_layer_image(path, &[recorded.to_string()], false) {
+    // opens the images it mounts; let go for a forked copy too when the
+    // check is done with it: a layer that is removed next is not in use)
+    let file = match cfs::read_checked_layer_image(path, &[recorded.to_string()], false) {
         Ok(f) => f,
         Err(e) => {
             found.push(problem(
@@ -92,12 +93,18 @@ pub(super) fn layer_problems(
         .map_or(Algorithm::Sha256, |d| d.alg());
     if let Some((threshold, extents)) = held {
         found.extend(held_problems(
-            path, &file, alg, recorded, threshold, toc, extents,
+            path,
+            file.file(),
+            alg,
+            recorded,
+            threshold,
+            toc,
+            extents,
         ));
         return found;
     }
     let mut bytes = Vec::new();
-    if let Err(e) = std::io::Read::read_to_end(&mut file, &mut bytes) {
+    if let Err(e) = std::io::Read::read_to_end(&mut file.file(), &mut bytes) {
         found.push(problem(
             ProblemKind::ArtifactUnreadable,
             path,
