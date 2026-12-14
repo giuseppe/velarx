@@ -229,8 +229,9 @@ fn with_condition(
 enum Event {
     /// A request as it is now, and the version of the watch after it
     Request(serde_json::Value, String),
-    /// The request of this uid was removed
-    Removed(String),
+    /// The request of this uid was removed, and the version of the watch
+    /// after it
+    Removed(String, String),
     /// The version of the watch, nothing else
     Bookmark(String),
     /// The version the watch was asked from is gone: the requests are
@@ -258,7 +259,7 @@ fn event(line: &[u8]) -> Result<Event, String> {
     let head = Head::deserialize(&line.object).map_err(bad)?;
     match line.r#type.as_str() {
         "ADDED" | "MODIFIED" => Ok(Event::Request(line.object, head.metadata.version)),
-        "DELETED" => Ok(Event::Removed(head.metadata.uid)),
+        "DELETED" => Ok(Event::Removed(head.metadata.uid, head.metadata.version)),
         "BOOKMARK" => Ok(Event::Bookmark(head.metadata.version)),
         "ERROR" if head.code == 410 => Ok(Event::Expired),
         "ERROR" => Err(format!(
@@ -515,7 +516,8 @@ impl Api<'_> {
                                 version = after;
                                 self.answer_once(object, &mut answered).await?;
                             }
-                            Event::Removed(uid) => {
+                            Event::Removed(uid, after) => {
+                                version = after;
                                 answered.remove(&uid);
                             }
                             Event::Bookmark(after) => version = after,

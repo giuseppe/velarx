@@ -511,8 +511,8 @@ async fn an_api_server_that_fails_is_asked_again_from_the_list() {
         .await;
 }
 
-/// A watch that ended is asked again from where it was, and one whose
-/// version is gone from a new list.
+/// A watch that ended is asked again from where it was, after a removal
+/// too, and one whose version is gone from a new list.
 #[tokio::test]
 async fn a_watch_that_ended_is_asked_again_and_one_that_is_gone_is_listed() {
     tokio::task::LocalSet::new()
@@ -526,6 +526,9 @@ async fn a_watch_that_ended_is_asked_again_and_one_that_is_gone_is_listed() {
             lines.send(changed("BOOKMARK", &bookmark)).unwrap();
             drop(lines);
             let lines = watched(&mut requests, &mut command, &replies, 7).await;
+            lines.send(changed("DELETED", &of_a_node("r1", 8))).unwrap();
+            drop(lines);
+            let lines = watched(&mut requests, &mut command, &replies, 8).await;
             let expired = serde_json::json!({"code": 410, "message": "too old"});
             lines.send(changed("ERROR", &expired)).unwrap();
             listed(&mut requests, &mut command, &replies, &[], 9).await;
