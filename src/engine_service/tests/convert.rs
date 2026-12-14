@@ -119,3 +119,16 @@ fn a_label_filter_value_selects_no_mode() {
     let literal = spec("k=\0", Some(true));
     assert!(label_matches(nul, &literal) && !label_matches(empty, &literal));
 }
+
+#[test]
+fn a_filter_given_twice_is_refused() {
+    // (the first would be the only one some of the calls read)
+    let pod = |values: &[&str]| Filter {
+        key: "pod".into(),
+        values: values.iter().map(|v| v.to_string()).collect(),
+        empty_value_only: None,
+    };
+    let e = filters_of(vec![pod(&[]), pod(&["web"])]).unwrap_err();
+    assert!(matches!(e, EngineError::InvalidArgument { .. }), "{e:?}");
+    assert!(e.message().contains("pod"), "{e:?}");
+}

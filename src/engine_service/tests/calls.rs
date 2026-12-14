@@ -312,6 +312,22 @@ async fn the_service_answers_a_frontend_over_a_socket() {
                     replies.into_iter().next().unwrap().unwrap(),
                     Err(EngineError::InvalidArgument { .. })
                 ));
+                // a key given twice: the second must not widen the first
+                let pod = |values: Vec<String>| Filter {
+                    key: "pod".into(),
+                    values,
+                    empty_value_only: None,
+                };
+                let replies: Vec<_> = conn
+                    .container_list(vec![pod(vec![]), pod(vec!["web".into()])], true, false, false, -1)
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await;
+                assert!(matches!(
+                    replies.into_iter().next().unwrap().unwrap(),
+                    Err(EngineError::InvalidArgument { .. })
+                ));
             }
 
             // the records of the CRI: empty lists, a name for what is not there
