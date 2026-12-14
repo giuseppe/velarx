@@ -20,11 +20,18 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
 pub const IDENTIFIER: &str = "velarx";
 /// podman's default `events_logfile_max_size`.
 pub const DEFAULT_MAX_SIZE: u64 = 1024 * 1024;
+/// How long an event waits for a journal whose queue is full before it is
+/// given up.
+const JOURNAL_WAIT: Duration = Duration::from_secs(1);
+/// Whether the last entry of this process was given up.
+static JOURNAL_STUCK: AtomicBool = AtomicBool::new(false);
 
 /// The backend of the events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,12 +162,28 @@ impl EventLog {
     }
 
     /// Keep an event.  The one writer: the engine's hub and the monitors
-    /// of the containers call it.
+    /// of the containers call it.  A journal that does not read is waited
+    /// for a second at most: the event is then not kept, and the error says
+    /// so.
     pub fn write(&self, ev: &Event) -> io::Result<()> {
+        self.keep(ev, true)
+    }
+
+    /// [`Self::write`] for a caller that holds what others wait for: a
+    /// journal with no room is not waited for, the event is not kept and the
+    /// error is of the kind `WouldBlock`.
+    pub fn write_now(&self, ev: &Event) -> io::Result<()> {
+        self.keep(ev, false)
+    }
+
+    fn keep(&self, ev: &Event, wait: bool) -> io::Result<()> {
         match self {
-            EventLog::Journald { root } => {
-                write_journal(Path::new(JOURNAL_SOCKET), root, &Stored::of(ev))
-            }
+            EventLog::Journald { root } => write_journal(
+                Path::new(JOURNAL_SOCKET),
+                &journal_entry(root, &Stored::of(ev)),
+                &JOURNAL_STUCK,
+                wait,
+            ),
             EventLog::File { path, max_size } => write_file(path, *max_size, &Stored::of(ev)),
             EventLog::None => Ok(()),
         }
@@ -239,10 +262,31 @@ fn journal_entry(root: &str, ev: &Stored) -> Vec<u8> {
     out
 }
 
-fn write_journal(socket: &Path, root: &str, ev: &Stored) -> io::Result<()> {
+/// Send `entry` to the journal of `socket`; with `wait`, waiting for room in
+/// its queue, but only so long.  `stuck`: whether an entry waited for was
+/// given up and none was taken since.
+fn write_journal(socket: &Path, entry: &[u8], stuck: &AtomicBool, wait: bool) -> io::Result<()> {
     let sock = std::os::unix::net::UnixDatagram::unbound()?;
-    sock.send_to(&journal_entry(root, ev), socket)?;
-    Ok(())
+    // (once one was given up, the next ones do not wait until the journal
+    // takes one again)
+    if wait && !stuck.load(Ordering::Relaxed) {
+        sock.set_write_timeout(Some(JOURNAL_WAIT))?;
+    } else {
+        sock.set_nonblocking(true)?;
+    }
+    match sock.send_to(entry, socket) {
+        Ok(_) => {
+            stuck.store(false, Ordering::Relaxed);
+            Ok(())
+        }
+        Err(e) if wait && e.kind() == io::ErrorKind::WouldBlock => {
+            if !stuck.swap(true, Ordering::Relaxed) {
+                tracing::warn!("The journal does not read: events are lost until it does");
+            }
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The cursor of the last entry of `journalctl -o json` output.
@@ -455,6 +499,59 @@ mod tests {
         });
         let back = parse_journal(format!("{json}\n{{\"MESSAGE\":\"other\"}}\n").as_bytes());
         assert_eq!(back, vec![s]);
+    }
+
+    #[test]
+    fn a_journal_that_does_not_read_is_not_waited_for_without_end() {
+        use std::os::unix::net::UnixDatagram;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("journal");
+        let journal = UnixDatagram::bind(&socket).unwrap();
+        // (its queue filled, a socket each: the limit of one sender is not
+        // the one that is met)
+        loop {
+            let sender = UnixDatagram::unbound().unwrap();
+            sender.set_nonblocking(true).unwrap();
+            match sender.send_to(b"MESSAGE=x\n", &socket) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let stuck = std::sync::Arc::new(AtomicBool::new(false));
+        let (done, result) = std::sync::mpsc::channel();
+        let (path, flag) = (socket.clone(), stuck.clone());
+        std::thread::spawn(move || {
+            for wait in [false, true] {
+                let sent = write_journal(&path, b"MESSAGE=a\n", &flag, wait);
+                let given_up = flag.load(Ordering::Relaxed);
+                done.send((sent.map_err(|e| e.kind()), given_up)).unwrap();
+            }
+        });
+        // (not waited for, then waited for so long)
+        for given_up in [false, true] {
+            let got = result
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the send has a bound");
+            assert_eq!(got, (Err(io::ErrorKind::WouldBlock), given_up));
+        }
+
+        // (a burst while it does not read costs no wait)
+        let start = std::time::Instant::now();
+        for _ in 0..200 {
+            let e = write_journal(&socket, b"MESSAGE=a\n", &stuck, true).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        }
+        assert!(start.elapsed() < Duration::from_millis(150));
+
+        // (it reads again: the next entry is taken, and waited for as before)
+        journal.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 64];
+        while journal.recv(&mut buf).is_ok() {}
+        write_journal(&socket, b"MESSAGE=b\n", &stuck, true).unwrap();
+        assert!(!stuck.load(Ordering::Relaxed));
+        let n = journal.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"MESSAGE=b\n");
     }
 
     #[test]
