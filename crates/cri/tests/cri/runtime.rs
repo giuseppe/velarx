@@ -3005,3 +3005,56 @@ async fn an_rdt_class_is_one_the_node_names_and_never_a_path() {
         .unwrap_err();
     assert!(e.message().contains("there are none"), "{}", e.message());
 }
+
+/// A sandbox whose infra container died has lost what it held, its network
+/// among them: it is not ready, and takes no container.
+#[tokio::test]
+async fn a_sandbox_whose_infra_container_died_is_not_ready() {
+    let (mock, cri) = Mock::cri();
+    let id = run_pod(&cri).await;
+    let ready = |state: PodSandboxState| ListPodSandboxRequest {
+        filter: Some(PodSandboxFilter {
+            state: Some(PodSandboxStateValue {
+                state: state as i32,
+            }),
+            ..Default::default()
+        }),
+    };
+    let listed = async |state| {
+        let asked = Request::new(ready(state));
+        cri.list_pod_sandbox(asked)
+            .await
+            .unwrap()
+            .into_inner()
+            .items
+    };
+    assert_eq!(listed(PodSandboxState::SandboxReady).await.len(), 1);
+
+    {
+        let mut st = mock.st.lock().unwrap();
+        st.pods[0].status = velarx_proto::workload::PodStatus::Degraded;
+        st.pods[0].members[0].state = velarx_proto::workload::RunState::Exited;
+    }
+    assert!(listed(PodSandboxState::SandboxReady).await.is_empty());
+    assert_eq!(listed(PodSandboxState::SandboxNotready).await.len(), 1);
+    let status = cri
+        .pod_sandbox_status(Request::new(PodSandboxStatusRequest {
+            pod_sandbox_id: id.clone(),
+            verbose: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .status
+        .unwrap();
+    assert_eq!(status.state, PodSandboxState::SandboxNotready as i32);
+    let e = cri
+        .create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: id,
+            config: Some(container_config()),
+            sandbox_config: Some(sandbox_config()),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition);
+}

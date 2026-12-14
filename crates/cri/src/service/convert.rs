@@ -1159,8 +1159,22 @@ pub fn container_user_of(
     })
 }
 
-pub fn sandbox_state(running: bool) -> cri::PodSandboxState {
-    if running {
+/// Whether the sandbox is ready: the pod runs and, when it has an infra
+/// container, which holds its network, that one is alive too.
+pub fn sandbox_ready(p: &PodRecord) -> bool {
+    p.status.is_running()
+        && (p.infra_id.is_empty()
+            || p.members.iter().any(|m| {
+                m.id == p.infra_id
+                    && matches!(
+                        m.state,
+                        RunState::Running | RunState::Paused | RunState::Stopping
+                    )
+            }))
+}
+
+pub fn sandbox_state(ready: bool) -> cri::PodSandboxState {
+    if ready {
         cri::PodSandboxState::SandboxReady
     } else {
         cri::PodSandboxState::SandboxNotready
@@ -1202,7 +1216,7 @@ pub fn sandbox_of(p: &PodRecord) -> Result<cri::PodSandbox> {
             namespace: sm.namespace,
             attempt: sm.attempt,
         }),
-        state: sandbox_state(p.status.is_running()) as i32,
+        state: sandbox_state(sandbox_ready(p)) as i32,
         created_at: p.created_ns,
         labels: labels.into_iter().collect(),
         annotations: sm.annotations.into_iter().collect(),
