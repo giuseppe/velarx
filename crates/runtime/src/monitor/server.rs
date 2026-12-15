@@ -763,6 +763,9 @@ impl Monitor {
                         diag(&format!("reopen the log: {e}"));
                     }
                 }
+                // (one that holds namespaces has no container: it ends, as
+                // a `Quit` ends it)
+                _ if self.cfg.hold => self.done = true,
                 _ => {
                     // Whoever stops the monitor (a service manager that
                     // stops the unit it is the main process of) wants the

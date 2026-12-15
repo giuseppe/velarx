@@ -81,6 +81,10 @@ pub(super) struct PolicyRestart {
     pub count: u32,
 }
 
+/// The run directory, below a container's, of a monitor that only keeps
+/// namespaces for it.
+pub(super) const HOLD_DIR: &str = "hold";
+
 /// What the start of a monitor is made of, beside its configuration.
 struct MonitorStart<'a> {
     container: &'a ContainerRecord,
@@ -571,6 +575,7 @@ impl ContainerService {
             fds: Default::default(),
             preserve_holes: self.supervision.preserve_holes.clone(),
             pod_ns: Vec::new(),
+            hold: false,
             notify_label: notify_label(config),
             private_mounts: !mounts_reach_the_host(config),
             seccomp_notifier: None,
@@ -1337,6 +1342,10 @@ impl ContainerService {
             Err(e) if no_monitor(&e) => return Ok(()),
             Err(e) => return Err(io_error(e)),
         };
+        // (for a test: the wait begins, with the process to wait for)
+        if velarx_base::trace::enabled() {
+            velarx_base::trace::point(&format!("monitor wait {}", dir.display()));
+        }
         let does_not_end = |_| {
             io_error(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -2135,6 +2144,235 @@ impl ContainerService {
         Ok(())
     }
 
+    /// Keep the namespaces of the pod of the container `id`, which is
+    /// restored when it starts, with a monitor that runs no container.  It
+    /// has a run directory of its own below the container's, so the monitor
+    /// of the restore starts while it lives.  `_start`: the start lock of
+    /// the container, which the caller holds from before it changes the
+    /// files of the container to after the staging is recorded or undone (a
+    /// start finds it staged whole, or not at all).  The lock of the
+    /// sandbox, which the caller holds until the staging is recorded: a stop
+    /// of the sandbox comes before, or ends this monitor.
+    pub(in crate::services) async fn hold_in_monitor(
+        self: &Arc<Self>,
+        id: &str,
+        _start: &StartLock,
+    ) -> ContainerResult<Option<SandboxGate>> {
+        let container = self.db.get_container(id).await?;
+        if container.state != RecordState::Created {
+            return Ok(None);
+        }
+        let config: ContainerConfig = serde_json::from_str(&container.config)?;
+        let Some(gate) = self.sandbox_enter(&config).await? else {
+            return Ok(None);
+        };
+        // (one that joins it through another container has its namespaces
+        // from the processes of that one: nothing to hold)
+        if !gate.direct() {
+            return Ok(Some(gate));
+        }
+        let sandbox = self.sandbox_join(&gate, &config).await?;
+        // (one that keeps the namespaces of the sandbox of now stays: none
+        // is ended before another holds them, which an engine that ends in
+        // between would leave with nothing to keep the sandbox)
+        let at = self.mon_dir(id).join(HOLD_DIR);
+        let held = tokio::task::spawn_blocking(move || monitor_alive(&at).map(|m| m.pid)).await;
+        if let Ok(Some(pid)) = held {
+            if (self.network.records())
+                .pod_held_by(&sandbox.pod, pid as i32)
+                .unwrap_or(false)
+            {
+                return Ok(Some(gate));
+            }
+        }
+        self.end_holding_monitor(id).await;
+        // (what it made is ended when it did not come up)
+        let made = async {
+            let dir = self.mon_dir(id).join(HOLD_DIR);
+            std::fs::create_dir_all(&dir)?;
+            // (the network namespace of the sandbox when the container joins
+            // it; one of its own is set up by the restore, not here)
+            let joins = config.network_mode == NetworkMode::Container(sandbox.pod.clone());
+            let netns = match joins {
+                true => self.network.live_netns(&sandbox.pod).await,
+                false => None,
+            };
+            let mut mc = self.monitor_config(&container, &config)?;
+            // (it has no container: nothing of one is its own)
+            mc.hold = true;
+            mc.leave_parent = false;
+            mc.image = None;
+            mc.log.driver = crate::monitor::config::LogDriver::None;
+            mc.pid_file = None;
+            mc.monitor_pid_file = None;
+            let start = MonitorStart {
+                container: &container,
+                config: &config,
+                dir: &dir,
+                netns: netns.as_ref(),
+                pod_ns: &sandbox.others,
+                restore: None,
+                early: None,
+            };
+            let mut launched = self
+                .launch_monitor(&start, &mut mc, Vec::new(), None)
+                .await?;
+            let answer = tokio::time::timeout(
+                CREATE_TIMEOUT,
+                launched
+                    .daemon_end
+                    .next::<velarx_wire::monitor::iface::Subscribed>(),
+            )
+            .await;
+            let (Ok(Ok(Some(_))), Some(monitor)) = (answer, launched.monitor_pid) else {
+                return Err(io_error(io::Error::other(
+                    "the monitor that keeps the namespaces of the pod did not start",
+                )));
+            };
+            let netns_number = netns.as_ref().map(|_| launched.netns_number);
+            let fds = sandbox.numbers(netns_number, &launched.pod_ns_numbers);
+            self.sandbox_holds(&sandbox.pod, monitor as i32, &fds);
+            Ok::<(), ContainerError>(())
+        }
+        .await;
+        if made.is_err() {
+            self.end_holding_monitor(id).await;
+        }
+        made.map(|()| Some(gate))
+    }
+
+    /// End the monitor that keeps the namespaces of a pod for the container
+    /// `id` (`hold_in_monitor`), if there is one.
+    pub(in crate::services) async fn end_holding_monitor(&self, id: &str) {
+        if let Err(e) = self.try_end_holding_monitor(id).await {
+            warn!("Cannot end the monitor that keeps the namespaces: {e}");
+        }
+    }
+
+    /// [`Self::end_holding_monitor`], an error when the monitor may still
+    /// run: its run directory stays then.
+    pub(in crate::services) async fn try_end_holding_monitor(
+        &self,
+        id: &str,
+    ) -> ContainerResult<()> {
+        let dir = self.mon_dir(id).join(HOLD_DIR);
+        if !dir.exists() {
+            return Ok(());
+        }
+        let at = dir.clone();
+        let _ = tokio::task::spawn_blocking(move || client::quit(&at)).await;
+        self.wait_monitor_gone(&dir).await?;
+        if let Err(e) = velarx_runtime::settle::remove::remove_tree(&dir) {
+            warn!("Cannot remove {}: {e}", dir.display());
+        }
+        Ok(())
+    }
+
+    /// A restored container was left running by an engine that did not get
+    /// to end the monitor that kept the namespaces for it: record the one
+    /// it runs under as their holder, then end that monitor.
+    pub(super) async fn retire_holding_monitor(&self, container: &ContainerRecord) {
+        let dir = self.mon_dir(&container.id);
+        if !dir.join(HOLD_DIR).exists() {
+            return;
+        }
+        let Ok(config) = serde_json::from_str::<ContainerConfig>(&container.config) else {
+            return;
+        };
+        // (the start lock before the lock of the sandbox, as a start takes
+        // them: a restore staged meanwhile is seen whole or not at all)
+        let _start = match self.start_lock(&container.id).await {
+            Ok(lock) => lock,
+            Err(e) => {
+                warn!(
+                    "The monitor that keeps the namespaces for {} stays: {e}",
+                    container.id
+                );
+                return;
+            }
+        };
+        let joined = match self.sandbox_gate_of(&config).await {
+            Ok(Some(gate)) if gate.direct() => {
+                (self.sandbox_join(&gate, &config).await).map(|s| Some((s, gate)))
+            }
+            Ok(Some(_)) => Ok(None),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        // (the monitor it runs under now, under the lock of the sandbox: a
+        // command that held it may have ended or replaced both)
+        if !dir.join(HOLD_DIR).exists() {
+            return;
+        }
+        let at = dir.clone();
+        let monitor = tokio::task::spawn_blocking(move || {
+            let pid = match monitor_alive(&at) {
+                Some(m) => m.pid,
+                None => return Some(None),
+            };
+            // (the numbers it keeps them at: those a monitor in a process of
+            // its own wrote, as the launch reads them, else those it was
+            // spawned with)
+            let held: Option<(Option<i32>, Vec<i32>)> =
+                std::fs::read(at.join(velarx_wire::monitor::proto::HELD_FDS_FILE))
+                    .ok()
+                    .and_then(|j| serde_json::from_slice(&j).ok());
+            let fds = match held {
+                Some(numbers) => numbers,
+                None => {
+                    let fds = MonitorConfig::read(&at).ok()?.fds;
+                    (fds.netns, fds.pod_ns)
+                }
+            };
+            Some(Some((pid, fds)))
+        })
+        .await;
+        // (a complete staging is a new restore, which keeps it)
+        let staged = self.checkpoint_record(&container.id);
+        let staged = staged.restore_on_start && staged.checkpointed && staged.path.is_some();
+        match (joined, monitor) {
+            (Ok(Some((sandbox, _gate))), Ok(Some(Some((pid, (netns, pod_ns)))))) => {
+                let fds = sandbox.numbers(netns, &pod_ns);
+                self.sandbox_holds(&sandbox.pod, pid as i32, &fds);
+                self.end_holding_monitor(&container.id).await;
+            }
+            // (no sandbox is left: nothing to keep)
+            (Ok(None), _) => self.end_holding_monitor(&container.id).await,
+            // (the restored one ended: nothing of it to keep, unless a
+            // restore was staged since)
+            (Ok(Some(_)), Ok(Some(None))) if !staged => {
+                self.end_holding_monitor(&container.id).await
+            }
+            _ => warn!(
+                "The monitor that keeps the namespaces for {} stays",
+                container.id
+            ),
+        }
+    }
+
+    /// End the monitor that keeps the namespaces for the container `id`,
+    /// never started, when no restore is staged in it: an engine that ended
+    /// while it staged one left it (`stage_restore`, under the start lock,
+    /// as this looks).
+    pub(super) async fn end_unstaged_holder(&self, id: &str) -> ContainerResult<()> {
+        if !self.mon_dir(id).join(HOLD_DIR).exists() {
+            return Ok(());
+        }
+        let _start = self.start_lock(id).await?;
+        let created = match self.db.get_container(id).await {
+            Ok(c) => c.state == RecordState::Created,
+            Err(velarx_types::DbError::NotFound(_)) => false,
+            Err(e) => return Err(e.into()),
+        };
+        // (a staging that ended half way leaves the flag, and no images: the
+        // flag stays, the monitor does not)
+        let staged = self.checkpoint_record(id);
+        if created && !(staged.restore_on_start && staged.checkpointed && staged.path.is_some()) {
+            self.end_holding_monitor(id).await;
+        }
+        Ok(())
+    }
+
     /// Whether the monitor in `dir` holds a container it did not start.
     pub(super) async fn monitor_created(&self, dir: &Path) -> bool {
         let dir = dir.to_path_buf();
@@ -2683,6 +2921,9 @@ impl ContainerService {
             .cgroups_path
             .as_deref()
             .and_then(crate::services::cgroups_mode::engine_scope_dir)
+            // (a monitor without a container leaves the scope to the one
+            // that has it)
+            .filter(|_| !mc.hold)
         {
             Some(scope_dir) => {
                 let id = container.id.clone();
@@ -2756,10 +2997,17 @@ impl ContainerService {
                 // `container` (`CgroupManager`); the file says which
                 // cgroups go with the container's files.
                 // (a systemd scope of `cgroup_manager = "systemd"` is the manager's)
+                // (that of a monitor that holds namespaces is the
+                // container's, where its removal looks: its own directory
+                // is below the container's)
+                let recorded = match mc.hold {
+                    true => self.mon_dir(&container.id),
+                    false => dir.to_path_buf(),
+                };
                 let server_monitor = match &server_cgroup {
                     Some((cm, path)) => match cm.prepare_container(path) {
                         Ok(monitor) => {
-                            if let Err(e) = std::fs::write(dir.join(CGROUP_FILE), path) {
+                            if let Err(e) = std::fs::write(recorded.join(CGROUP_FILE), path) {
                                 warn!("The cgroup of {} was not recorded: {e}", container.id);
                             }
                             Some(monitor)
@@ -2788,12 +3036,20 @@ impl ContainerService {
                     scope: (crate::services::cgroups_mode::monitor_needs_scope(
                         config.cgroups,
                         config.cgroups_path.as_deref(),
-                    ) && if self.caller_supervised {
-                        self.supervision.systemd_cgroups.get()?
-                    } else {
-                        config.cgroup_mode == Some(velarx_wire::request::CgroupMode::Scope)
-                    } && crate::services::cgroups_mode::scope_manager_answers()?)
-                    .then(|| crate::services::cgroups_mode::monitor_scope(&container.id)),
+                    ) && (mc.hold
+                        || if self.caller_supervised {
+                            self.supervision.systemd_cgroups.get()?
+                        } else {
+                            config.cgroup_mode == Some(velarx_wire::request::CgroupMode::Scope)
+                        })
+                        && crate::services::cgroups_mode::scope_manager_answers()?)
+                    .then(|| {
+                        let scope = crate::services::cgroups_mode::monitor_scope(&container.id);
+                        match mc.hold {
+                            true => format!("{scope}-hold"),
+                            false => scope,
+                        }
+                    }),
                     ..opts
                 };
                 let cmd = velarx_base::spawn::command(

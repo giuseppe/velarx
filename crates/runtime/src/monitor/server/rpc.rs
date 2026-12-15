@@ -63,7 +63,10 @@ impl Monitor {
         let restored = self.restore.is_some();
         // --conmon-pidfile: the pid that stays (after leaving the parent),
         // once there is a container
-        let created = self.create();
+        let created = match self.cfg.hold {
+            true => Ok(()),
+            false => self.create(),
+        };
         velarx_base::trace::point("monitor created");
         let created = created.and_then(|()| match &self.cfg.monitor_pid_file {
             Some(path) => write_pid_file(path, rustix::process::getpid().as_raw_nonzero().get()),
@@ -363,8 +366,12 @@ impl Monitor {
                         ),
                     ));
                 }
-                runtime_delete(&self.cfg);
-                crate::resctrl::remove_groups_of(&self.cfg.id);
+                // (a monitor without a container: the one of that id is
+                // another's)
+                if !self.cfg.hold {
+                    runtime_delete(&self.cfg);
+                    crate::resctrl::remove_groups_of(&self.cfg.id);
+                }
                 self.done = true;
                 Some(empty())
             }
@@ -537,6 +544,9 @@ impl Monitor {
 
     /// `Start`.
     fn start_call(&mut self, attach_wait_ms: u64) -> Vec<u8> {
+        if self.cfg.hold {
+            return error_reply(error::INVALID_STATE, "a holding monitor starts nothing");
+        }
         let started = |m: &Monitor| {
             encode_reply(
                 &StartReply {
