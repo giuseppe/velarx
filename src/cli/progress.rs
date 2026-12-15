@@ -3,19 +3,20 @@
 //! pulled, pushed, compressed...) with the bytes done, the total and the
 //! rate where the total is known, a spinner where it is not, and the steps
 //! of a build as lines above them.  On a terminal the bars are redrawn; on
-//! anything else (a pipe, a file, CI) there are plain lines on the standard
-//! error, one when a blob starts a new stage, without escape codes or
-//! carriage returns.  The events are those of a pull, whoever sends them.
+//! anything else (a pipe, a file, CI, a terminal whose `TERM` is unset or
+//! `dumb`) there are plain lines on the standard error, one when a blob
+//! starts a new stage, without escape codes or carriage returns.  The
+//! events are those of a pull, whoever sends them.
 
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use std::collections::HashMap;
 use std::io::Write;
 use velarx_proto::size::binary_size;
 use velarx_proto::workload::{TransferProgress, TransferStatus};
 
-/// Whether the progress goes to a terminal.
-pub fn on_terminal() -> bool {
-    std::io::IsTerminal::is_terminal(&std::io::stderr())
+/// Whether bars can be drawn on the standard error.
+pub fn draws_bars() -> bool {
+    !ProgressDrawTarget::stderr().is_hidden()
 }
 
 /// The first 12 hex digits of a digest, or the name of a blob without one.
@@ -71,14 +72,10 @@ enum Show {
 }
 
 impl Renderer {
-    /// Bars on a terminal, lines elsewhere.
+    /// Bars where they can be drawn, lines elsewhere.
     pub fn new() -> Self {
-        Self::on(on_terminal())
-    }
-
-    pub fn on(terminal: bool) -> Self {
         Self {
-            show: if terminal {
+            show: if draws_bars() {
                 Show::Bars(Box::new(Bars::new()))
             } else {
                 Show::Lines(Lines::new(Box::new(std::io::stderr())))
@@ -530,6 +527,36 @@ mod tests {
         t.finish();
         let out = String::from_utf8(text.0.lock().unwrap().clone()).unwrap();
         assert_eq!(out, "archive loading\narchive complete 2.9 KB\n");
+    }
+
+    #[test]
+    fn a_terminal_that_cannot_draw_bars_gets_lines() {
+        velarx_base::testing::in_child(|| {
+            use rustix::fs::{Mode, OFlags};
+            use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+            let terminal = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+            grantpt(&terminal).unwrap();
+            unlockpt(&terminal).unwrap();
+            let user = rustix::fs::open(
+                ptsname(&terminal, Vec::new()).unwrap(),
+                OFlags::RDWR | OFlags::NOCTTY,
+                Mode::empty(),
+            )
+            .unwrap();
+            let stderr = rustix::io::dup(std::io::stderr()).unwrap();
+            rustix::stdio::dup2_stderr(&user).unwrap();
+            let bars = [Some("xterm"), Some("dumb"), None].map(|term| {
+                match term {
+                    // child-only
+                    Some(term) => std::env::set_var("TERM", term),
+                    // child-only
+                    None => std::env::remove_var("TERM"),
+                }
+                matches!(Renderer::new().show, Show::Bars(_))
+            });
+            rustix::stdio::dup2_stderr(&stderr).unwrap();
+            assert_eq!(bars, [true, false, false]);
+        });
     }
 
     #[test]
