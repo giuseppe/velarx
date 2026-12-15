@@ -70,8 +70,9 @@ pub struct ApplyOptions {
     pub namespace: String,
 }
 
-/// The cluster and the user of a kubeconfig: podman takes the first of
-/// each.
+/// The cluster and the user of a kubeconfig: those of its
+/// `current-context`, as kubectl takes them, and with none the first of
+/// each, as podman takes them.
 #[derive(Default, PartialEq)]
 pub struct Cluster {
     pub server: String,
@@ -116,23 +117,46 @@ fn data(v: &Value, path: &str) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+/// The entry of the list `list` of a kubeconfig that has the name `name`.
+fn named<'a>(doc: &'a Value, list: &str, name: &str) -> Result<&'a Value, String> {
+    doc.get(list)
+        .and_then(Value::as_array)
+        .and_then(|entries| entries.iter().find(|e| s(e, "/name") == Some(name)))
+        .ok_or_else(|| format!("kubeconfig: {name:?} is not in its {list}"))
+}
+
 /// Read a kubeconfig.
 pub fn parse_kubeconfig(text: &str) -> Result<Cluster, String> {
     let docs = super::yaml::parse_documents(text).map_err(|e| format!("kubeconfig: {e}"))?;
     let doc = docs.first().ok_or("kubeconfig: empty")?;
-    let server = s(doc, "/clusters/0/cluster/server")
+    let (cluster, user) = match s(doc, "/current-context") {
+        Some(current) => {
+            let context = named(doc, "contexts", current)?;
+            let cluster = s(context, "/context/cluster")
+                .ok_or_else(|| format!("kubeconfig: the context {current:?} has no cluster"))?;
+            let user = match s(context, "/context/user") {
+                Some(user) => Some(named(doc, "users", user)?),
+                None => None,
+            };
+            (Some(named(doc, "clusters", cluster)?), user)
+        }
+        None => (doc.pointer("/clusters/0"), doc.pointer("/users/0")),
+    };
+    let cluster = cluster.unwrap_or(&Value::Null);
+    let user = user.unwrap_or(&Value::Null);
+    let server = s(cluster, "/cluster/server")
         .ok_or("kubeconfig: no cluster with a server")?
         .trim_end_matches('/')
         .to_string();
     Ok(Cluster {
         server,
-        ca_file: s(doc, "/clusters/0/cluster/certificate-authority").map(str::to_string),
-        ca_data: data(doc, "/clusters/0/cluster/certificate-authority-data")?,
-        cert_file: s(doc, "/users/0/user/client-certificate").map(str::to_string),
-        key_file: s(doc, "/users/0/user/client-key").map(str::to_string),
-        cert_data: data(doc, "/users/0/user/client-certificate-data")?,
-        key_data: data(doc, "/users/0/user/client-key-data")?,
-        token: s(doc, "/users/0/user/token").map(str::to_string),
+        ca_file: s(cluster, "/cluster/certificate-authority").map(str::to_string),
+        ca_data: data(cluster, "/cluster/certificate-authority-data")?,
+        cert_file: s(user, "/user/client-certificate").map(str::to_string),
+        key_file: s(user, "/user/client-key").map(str::to_string),
+        cert_data: data(user, "/user/client-certificate-data")?,
+        key_data: data(user, "/user/client-key-data")?,
+        token: s(user, "/user/token").map(str::to_string),
     })
 }
 
@@ -379,7 +403,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_kubeconfig_gives_the_first_cluster_and_user() {
+    fn a_kubeconfig_with_no_current_context_gives_the_first_cluster_and_user() {
         let c = parse_kubeconfig(
             "apiVersion: v1\nclusters:\n- cluster:\n    server: https://k:6443/\n    certificate-authority-data: YWJj\n  name: c\nusers:\n- name: u\n  user:\n    token: t0k\n    client-certificate: /c.pem\n    client-key: /k.pem\n",
         )
@@ -389,6 +413,47 @@ mod tests {
         assert_eq!(c.token.as_deref(), Some("t0k"));
         assert_eq!(c.cert_file.as_deref(), Some("/c.pem"));
         assert!(parse_kubeconfig("apiVersion: v1\n").is_err());
+    }
+
+    /// Two clusters and two users, and what `rest` adds.
+    fn two(rest: &str) -> Result<Cluster, String> {
+        parse_kubeconfig(&format!(
+            "apiVersion: v1\nclusters:\n- name: one\n  cluster:\n    server: https://one:6443\n    certificate-authority: /one.pem\n- name: two\n  cluster:\n    server: https://two:6443\n    certificate-authority: /two.pem\nusers:\n- name: first\n  user:\n    token: t-first\n- name: second\n  user:\n    token: t-second\n{rest}"
+        ))
+    }
+
+    #[test]
+    fn a_kubeconfig_gives_the_cluster_and_user_of_its_current_context() {
+        let contexts = "contexts:\n- name: a\n  context:\n    cluster: one\n    user: first\n- name: b\n  context:\n    cluster: two\n    user: second\n- name: nobody\n  context:\n    cluster: two\n- name: nowhere\n  context:\n    user: first\n- name: lost\n  context:\n    cluster: three\n    user: first\n- name: stranger\n  context:\n    cluster: one\n    user: third\n";
+        let of = |current: &str| two(&format!("{contexts}current-context: {current}\n"));
+        let c = of("b").unwrap();
+        assert_eq!(c.server, "https://two:6443");
+        assert_eq!(c.ca_file.as_deref(), Some("/two.pem"));
+        assert_eq!(c.token.as_deref(), Some("t-second"));
+        // (the first of each is not the answer because it is the first)
+        let c = of("a").unwrap();
+        assert_eq!(c.server, "https://one:6443");
+        assert_eq!(c.token.as_deref(), Some("t-first"));
+        // a context with no user: the cluster, and nobody's credentials
+        let c = of("nobody").unwrap();
+        assert_eq!(c.server, "https://two:6443");
+        assert_eq!(c.token, None);
+        // no other cluster or user is taken for one that is not there
+        for (current, said) in [
+            ("gone", "kubeconfig: \"gone\" is not in its contexts"),
+            (
+                "nowhere",
+                "kubeconfig: the context \"nowhere\" has no cluster",
+            ),
+            ("lost", "kubeconfig: \"three\" is not in its clusters"),
+            ("stranger", "kubeconfig: \"third\" is not in its users"),
+        ] {
+            assert_eq!(of(current).unwrap_err(), said);
+        }
+        // with no current-context the contexts say nothing
+        let c = two(contexts).unwrap();
+        assert_eq!(c.server, "https://one:6443");
+        assert_eq!(c.token.as_deref(), Some("t-first"));
     }
 
     #[test]
