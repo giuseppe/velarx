@@ -354,6 +354,12 @@ pub struct MonitorConfig {
     /// `fds.pod_ns`.
     #[serde(default)]
     pub pod_ns: Vec<String>,
+    /// `Create` calls the runtime for nothing: the monitor keeps the
+    /// namespaces it was given until it is told to quit (or to remove the
+    /// container), and another one makes the container then.  Its status is
+    /// `created`, with no pid.
+    #[serde(default)]
+    pub hold: bool,
     /// Which of them (0 is the container's 3) the container does not get:
     /// the gaps of `run --preserve-fd`.
     #[serde(default)]

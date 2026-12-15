@@ -1859,3 +1859,204 @@ async fn what_a_sandbox_took_before_its_pod_was_written_is_given_back() {
     with.containers.sweep_unowned().await.unwrap();
     assert_eq!(e.db.sandbox_reservations().await.unwrap(), [kept]);
 }
+
+/// Wait (10 s at most) until a thread is about to wait for the lock of
+/// the file `TOLD` was made for ([`velarx_sys::flock::on_wait`], made before
+/// what waits starts: none is missed).
+async fn until_lock_waited(told: std::sync::mpsc::Receiver<()>) {
+    let waited = tokio::task::spawn_blocking(move || {
+        told.recv_timeout(std::time::Duration::from_secs(10))
+            .is_ok()
+    })
+    .await
+    .unwrap();
+    assert!(waited, "nothing waits for the lock");
+}
+
+/// The staging of a checkpoint in a container (root: CRIU's) takes the
+/// lock of its start before it changes its files and holds it until the
+/// staging is recorded: a start meanwhile finds it staged whole or not at
+/// all, and one that came first leaves a container the staging refuses.
+#[tokio::test]
+async fn the_staging_of_a_checkpoint_holds_the_start_lock_of_the_container() {
+    use velarx_db::RecordState;
+    if velarx_base::ids::host_uid().unwrap() != 0 {
+        eprintln!("skipped: the staging of a checkpoint is root's");
+        return;
+    }
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let made = tmp.path().join("archive");
+    std::fs::create_dir_all(made.join("checkpoint")).unwrap();
+    std::fs::write(made.join("checkpoint/core.img"), b"x").unwrap();
+    let dump = serde_json::json!({
+        "version": 1,
+        "request": velarx_wire::request::CreateContainerRequest::default(),
+    });
+    std::fs::write(made.join("config.dump"), dump.to_string()).unwrap();
+    let archive = tmp.path().join("archive.tar");
+    let tarred = std::process::Command::new("tar")
+        .arg("-cf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&made)
+        .args(["config.dump", "checkpoint"])
+        .status()
+        .unwrap();
+    assert!(tarred.success());
+    let open = || std::fs::File::open(&archive).unwrap();
+    // (whether the start restores, whether the images are there)
+    let staged_dir = |id: &str| {
+        let r = with.containers.checkpoint_record(id);
+        let images = with.containers.checkpoint_dir(id).join("core.img");
+        (r.restore_on_start, images.exists())
+    };
+
+    // (what a create made of them: their bundles)
+    for id in ["staged", "started"] {
+        std::fs::create_dir_all(with.containers.bundle_dir(id)).unwrap();
+    }
+    e.db.insert_container(&with.record("staged", RecordState::Created))
+        .await
+        .unwrap();
+    let start = with.containers.change_lock("staged").await.unwrap();
+    let told = velarx_sys::flock::on_wait(&tmp.path().join("state/mon/staged.lock"));
+    let staging = tokio::spawn({
+        let svc = with.containers.clone();
+        let file = open();
+        async move { svc.stage_restore("staged", file, false).await }
+    });
+    until_lock_waited(told).await;
+    assert!(!staging.is_finished());
+    assert_eq!(staged_dir("staged"), (false, false), "nothing is changed");
+    drop(start);
+    staging.await.unwrap().unwrap();
+    assert_eq!(staged_dir("staged"), (true, true));
+
+    // a staging that fails once it changed the files of the container (here
+    // the diff of its root file system, which has no upper directory): a
+    // start restores, with no images, and never runs the command on them
+    std::fs::write(made.join("rootfs-diff.tar"), b"not a tar").unwrap();
+    let tarred = std::process::Command::new("tar")
+        .arg("-cf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&made)
+        .args(["config.dump", "checkpoint", "rootfs-diff.tar"])
+        .status()
+        .unwrap();
+    assert!(tarred.success());
+    assert!(with
+        .containers
+        .stage_restore("staged", open(), false)
+        .await
+        .is_err());
+    assert_eq!(staged_dir("staged"), (true, false));
+    std::fs::remove_file(made.join("rootfs-diff.tar")).unwrap();
+    let tarred = std::process::Command::new("tar")
+        .arg("-cf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&made)
+        .args(["config.dump", "checkpoint"])
+        .status()
+        .unwrap();
+    assert!(tarred.success());
+
+    // a staging that fails before it changes any file (no directory for
+    // its images) keeps what a staging before asked: a start restores
+    let images = with.containers.checkpoint_dir("staged");
+    std::fs::write(&images, b"").unwrap();
+    assert!(with
+        .containers
+        .stage_restore("staged", open(), false)
+        .await
+        .is_err());
+    assert_eq!(staged_dir("staged"), (true, false));
+    let _ = std::fs::remove_file(&images);
+
+    // a start that came first: the staging finds it started
+    e.db.insert_container(&with.record("started", RecordState::Created))
+        .await
+        .unwrap();
+    let start = with.containers.change_lock("started").await.unwrap();
+    let told = velarx_sys::flock::on_wait(&tmp.path().join("state/mon/started.lock"));
+    let staging = tokio::spawn({
+        let svc = with.containers.clone();
+        let file = open();
+        async move { svc.stage_restore("started", file, false).await }
+    });
+    until_lock_waited(told).await;
+    e.db.update_container_state("started", RecordState::Running, Some(1), None, None, None)
+        .await
+        .unwrap();
+    drop(start);
+    assert!(staging.await.unwrap().is_err());
+    assert_eq!(staged_dir("started"), (false, false));
+}
+
+/// A monitor that keeps the namespaces for a container that was never
+/// started is ended when the engine starts, unless a restore is staged in
+/// the container: an engine that ended while it staged one left it.
+#[tokio::test]
+async fn a_holder_left_by_a_staging_that_did_not_end_is_ended() {
+    use velarx_db::RecordState;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let hold = |id: &str| with.containers.mon_dir(id).join("hold");
+    for id in ["unstaged", "halfway", "staged"] {
+        e.db.insert_container(&with.record(id, RecordState::Created))
+            .await
+            .unwrap();
+        std::fs::create_dir_all(hold(id)).unwrap();
+    }
+    // (one whose staging ended has its images; one that ended half way has
+    // only the flag)
+    let bundle = with.containers.bundle_dir("staged");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let record = serde_json::json!({
+        "checkpointed": true,
+        "restore_on_start": true,
+        "path": bundle.join("checkpoint"),
+    });
+    std::fs::write(bundle.join("checkpoint.json"), record.to_string()).unwrap();
+    let halfway = with.containers.bundle_dir("halfway");
+    std::fs::create_dir_all(&halfway).unwrap();
+    std::fs::write(
+        halfway.join("checkpoint.json"),
+        r#"{"restore_on_start": true}"#,
+    )
+    .unwrap();
+    // (one whose start lock a command holds keeps the start of the engine
+    // waiting a moment at most, and is ended once the lock is free)
+    e.db.insert_container(&with.record("busy", RecordState::Created))
+        .await
+        .unwrap();
+    std::fs::create_dir_all(hold("busy")).unwrap();
+    let busy = with.containers.change_lock("busy").await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        with.containers.adopt_containers(),
+    )
+    .await
+    .expect("the start of the engine waits for the lock of busy")
+    .unwrap();
+    assert!(!hold("unstaged").exists(), "its staging did not end");
+    assert!(!hold("halfway").exists(), "its staging ended half way");
+    assert!(halfway.join("checkpoint.json").exists(), "its record stays");
+    assert!(hold("staged").exists(), "its start restores in it");
+    assert!(hold("busy").exists(), "its lock is held");
+    drop(busy);
+    // (off the async workers: the task that ends it runs meanwhile)
+    let path = hold("busy");
+    let gone = tokio::task::spawn_blocking(move || {
+        velarx_sys::watch::wait_removed(&path, std::time::Duration::from_secs(10))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(gone, "busy is not ended");
+}

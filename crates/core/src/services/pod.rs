@@ -1476,6 +1476,13 @@ impl PodService {
         self.store
             .modify_blocking(&pod.id, |p| p.closing = true)
             .await?;
+        // (a container to be restored keeps the namespaces by a monitor)
+        for id in &pod.container_ids {
+            (self.container_service)
+                .try_end_holding_monitor(id)
+                .await
+                .map_err(|e| PodError::Container(e.to_string()))?;
+        }
         self.container_service
             .sandbox_close(gate)
             .await
