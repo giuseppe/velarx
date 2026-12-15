@@ -113,6 +113,7 @@ fn add_infra_annotations(
     }
 }
 
+use velarx_proto::pod::INFRA_IMAGE_ERROR;
 pub use velarx_proto::pod::{
     PodDnsConfig, PodPortMapping, PodResources, PodSecurityContext, PodSpec,
 };
@@ -958,15 +959,25 @@ impl PodService {
                     ))),
                 };
             }
+            Err(velarx_types::ImageError::NotFound(_)) if spec.infra_image_no_pull => {
+                return Err(PodError::Container(velarx_proto::pod::infra_image_missing(
+                    &image,
+                )))
+            }
             Err(velarx_types::ImageError::NotFound(_)) => {}
-            Err(e) => return Err(PodError::Container(format!("the infra image {image}: {e}"))),
+            Err(e) => {
+                return Err(PodError::Container(format!(
+                    "{INFRA_IMAGE_ERROR} {image}: {e}"
+                )))
+            }
         }
         info!("Pulling the infra image {}", image);
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let pulled = images.pull(&image, Default::default(), tx).await;
         let _ = drain.await;
-        pulled.map_err(|e| PodError::Container(format!("pull the infra image {image}: {e}")))?;
+        pulled
+            .map_err(|e| PodError::Container(format!("pull {INFRA_IMAGE_ERROR} {image}: {e}")))?;
         Ok(image)
     }
 

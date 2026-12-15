@@ -147,6 +147,30 @@ ok = not missing and have["container_memory_working_set_bytes"] <= have["contain
 print("ok" if ok else (missing, have))' "$WORKDIR")"
 }
 
+# With `--share-parent=false` the members are outside the cgroup of the pod:
+# its counters are not the pod's, the members' are summed by the reader.
+@test "pod metrics: no usage of the cgroup of a pod whose members are outside it" {
+    sh_ pod create --share-parent=false --name nsp > /dev/null
+    sh_ container run -d --pod nsp --name nspc "$IMG" sleep 300 > /dev/null
+    check "the pod runs" 0 $?
+    check "no usage of the pod's cgroup" "None" "$(api "/pods/nsp/metrics" | py 'import json, sys; print(json.load(sys.stdin)[0].get("usage"))')"
+    sh_ pod rm -f -t 0 nsp > /dev/null
+}
+
+# A sandbox on the network of the host held without an infra container: its
+# counters are those of the network a member runs in, read through it (a
+# rootless engine may not enter the network of the host).
+@test "pod metrics: a held sandbox on the network of the host has its counters" {
+    held_pod hostheld '"networks": ["host"]'
+    check "the pod is made" 0 $?
+    sh_ pod start hostheld > /dev/null
+    sh_ container run -d --pod hostheld --name hostheldc "$IMG" sleep 300 > /dev/null
+    check "a member runs" 0 $?
+    check "its network has counters" "yes" "$(api "/pods/hostheld/metrics" | py 'import json, sys; print("yes" if any(s["name"].startswith("container_network_") for s in json.load(sys.stdin)[0]["samples"]) else "no")')"
+    sh_ container rm -f -t 0 hostheldc > /dev/null 2>&1
+    sh_ pod rm -f -t 0 hostheld > /dev/null 2>&1
+}
+
 @test "metrics of all the running pods and of a missing pod" {
     check "metrics: all the running pods" "1" "$(api "/pods/metrics" | py 'import json, sys; print(len(json.load(sys.stdin)))')"
     api "/pods/nosuchpod/metrics" > /dev/null 2>&1

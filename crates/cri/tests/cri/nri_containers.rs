@@ -367,3 +367,198 @@ async fn what_a_plugin_asks_at_the_stop_of_a_container_is_done() {
     assert_eq!(updates[0].0, other);
     assert_eq!(updates[0].1.cpuset_cpus.as_deref(), Some("0-3"));
 }
+
+/// A container the runtime cannot initialize in a sandbox with no infra
+/// container is removed: the plugins that saw it made are told it is gone,
+/// and never that it was created.  One that cannot be removed is told of by
+/// the removal that follows, once.
+#[tokio::test]
+async fn plugins_are_told_a_container_that_failed_to_initialize_is_removed() {
+    let (mock, cri, a) = cri_with_nri();
+    let m = Arc::new(MockPlugin::new(&[
+        Event::CreateContainer,
+        Event::PostCreateContainer,
+        Event::StopContainer,
+        Event::RemoveContainer,
+    ]));
+    connect(&a, &m, "00", "events").await.0.unwrap();
+    let pod = run_pod(&cri).await;
+    mock.st.lock().unwrap().init_fails = Some(super::mock::Fail::Unavailable);
+    let create = || {
+        cri.create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod.clone(),
+            config: Some(container_config()),
+            sandbox_config: Some(sandbox_config()),
+        }))
+    };
+    let removals = || {
+        m.calls_raw()
+            .into_iter()
+            .filter(|c| c.0 == "RemoveContainer")
+            .count()
+    };
+    create().await.unwrap_err();
+    assert_eq!(removals(), 1);
+    assert!(mock.st.lock().unwrap().containers.is_empty());
+    // (the removal fails too: the container is there, not gone)
+    mock.st.lock().unwrap().remove_fails = Some(super::mock::Fail::Unavailable);
+    create().await.unwrap_err();
+    assert_eq!(removals(), 1);
+    let id = mock.st.lock().unwrap().containers[0].id.clone();
+    mock.st.lock().unwrap().remove_fails = None;
+    cri.remove_container(Request::new(RemoveContainerRequest { container_id: id }))
+        .await
+        .unwrap();
+    assert_eq!(removals(), 2);
+    let methods: Vec<String> = m.calls_raw().into_iter().map(|c| c.0).collect();
+    assert!(
+        !methods.contains(&"PostCreateContainer".to_string()),
+        "{methods:?}"
+    );
+}
+
+/// A container being made in the runtime does not keep a plugin from
+/// registering: the sync gate is held around what the plugins are told,
+/// not across the initialization.  The plugin is synchronized with the
+/// container, then told it is created, or removed when its initialization
+/// fails.
+#[tokio::test]
+async fn a_plugin_registers_while_a_container_is_initialized() {
+    for fails in [false, true] {
+        let (mock, cri, a) = cri_with_nri();
+        let pod = run_pod(&cri).await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        mock.st.lock().unwrap().init_gate = Some(gate.clone());
+        let create = tokio::spawn({
+            let cri = cri.clone();
+            async move {
+                cri.create_container(Request::new(CreateContainerRequest {
+                    pod_sandbox_id: pod,
+                    config: Some(container_config()),
+                    sandbox_config: Some(sandbox_config()),
+                }))
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), mock.init_reached.notified())
+            .await
+            .expect("the initialization of the container reached its gate");
+        let id = mock.st.lock().unwrap().containers[0].id.clone();
+        let m = Arc::new(MockPlugin::new(&[
+            Event::CreateContainer,
+            Event::PostCreateContainer,
+            Event::RemoveContainer,
+        ]));
+        let connected =
+            tokio::time::timeout(Duration::from_secs(5), connect(&a, &m, "00", "late")).await;
+        assert!(
+            connected.is_ok_and(|(p, _)| p.is_ok()),
+            "the plugin registered"
+        );
+        let sync = &m.requests::<p::SynchronizeRequest>("Synchronize")[0];
+        assert!(
+            sync.containers.iter().any(|c| c.id == id),
+            "{:?}",
+            sync.containers
+        );
+        if fails {
+            mock.st.lock().unwrap().init_fails = Some(super::mock::Fail::Unavailable);
+        }
+        gate.notify_one();
+        let made = create.await.unwrap();
+        assert_eq!(made.is_err(), fails);
+        let told = m.calls_raw();
+        let told: Vec<_> = told
+            .iter()
+            .skip_while(|c| c.0 != "Synchronize")
+            .skip(1)
+            .map(|(method, bytes)| {
+                let c = match method.as_str() {
+                    "PostCreateContainer" => {
+                        p::PostCreateContainerRequest::decode(bytes.as_slice())
+                            .unwrap()
+                            .container
+                    }
+                    "RemoveContainer" => {
+                        p::RemoveContainerRequest::decode(bytes.as_slice())
+                            .unwrap()
+                            .container
+                    }
+                    _ => None,
+                };
+                (method.as_str(), c.map(|c| c.id))
+            })
+            .collect();
+        let event = if fails {
+            "RemoveContainer"
+        } else {
+            "PostCreateContainer"
+        };
+        assert_eq!(told, [(event, Some(id))]);
+    }
+}
+
+/// The pull of a missing infra image with the credentials of the frontend
+/// does not keep a plugin from registering: no sandbox is made while it
+/// runs, and the sync gate is not held.
+#[tokio::test]
+async fn a_plugin_registers_while_the_infra_image_is_pulled() {
+    let mock = Arc::new(Mock::default());
+    let a = velarx_cri::nri::Adaptation::new(
+        velarx_cri::nri::Config {
+            plugin_config_dir: "/nonexistent".into(),
+            ..Default::default()
+        },
+        Arc::new(velarx_cri::nri::host::EngineHost {
+            engine: mock.clone(),
+        }),
+    );
+    let access = velarx_registry::auth::RegistryAccess::default();
+    let cri = Arc::new(
+        Cri::new(
+            mock.clone(),
+            Arc::new(velarx_cri::stream::Sessions::default()),
+            "127.0.0.1:1".into(),
+        )
+        .with_nri(a.clone())
+        .with_sandbox_image("registry.k8s.io/pause:3.10")
+        .with_sandbox_image_access(access),
+    );
+    let gate = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.infra_needs_image = true;
+        s.pull_gate = Some(gate.clone());
+    }
+    let mut sharing = sandbox_config();
+    sharing.linux.as_mut().unwrap().security_context = Some(LinuxSandboxSecurityContext {
+        namespace_options: Some(NamespaceOption {
+            pid: NamespaceMode::Pod as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let run = tokio::spawn({
+        let cri = cri.clone();
+        async move {
+            cri.run_pod_sandbox(Request::new(RunPodSandboxRequest {
+                config: Some(sharing),
+                runtime_handler: String::new(),
+            }))
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), mock.pull_reached.notified())
+        .await
+        .expect("the pull of the infra image is under way");
+    let m = Arc::new(MockPlugin::new(&CONTAINER_EVENTS));
+    let connected =
+        tokio::time::timeout(Duration::from_secs(5), connect(&a, &m, "00", "late")).await;
+    assert!(
+        connected.is_ok_and(|(p, _)| p.is_ok()),
+        "the plugin registered"
+    );
+    gate.notify_one();
+    run.await.unwrap().unwrap();
+    assert_eq!(mock.st.lock().unwrap().pulls.len(), 1);
+}

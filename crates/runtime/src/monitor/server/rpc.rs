@@ -638,7 +638,11 @@ impl Monitor {
             None => None,
         };
         if let Some(fd) = resources {
-            if !self.running() {
+            // (one made and not started has its cgroup already; a monitor
+            // that only holds namespaces made none)
+            let created =
+                self.state == RunState::Created && self.init.is_some() && self.exited.is_none();
+            if !(self.running() || created) {
                 return Err((error::NOT_RUNNING, "the container is not running".into()));
             }
             let path = format!("/proc/{}/fd/{}", std::process::id(), fd.as_raw_fd());

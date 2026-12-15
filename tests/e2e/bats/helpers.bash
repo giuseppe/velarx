@@ -219,6 +219,9 @@ e2e_setup_file () {
     # the engine's socket (the command line, the thin client), and the REST
     # API's (velarx-api, started by the files that test it)
     export ESOCK=$WORKDIR/engine.sock SOCK=$WORKDIR/api.sock
+    # (E2E_TRACE: the trace points of every process of the file, which its
+    # tests wait for)
+    [ -z "${E2E_TRACE:-}" ] || export VELARX_TRACE_FILE=$WORKDIR/trace
     export REAL_RUNTIME_DIR=${XDG_RUNTIME_DIR:-}
     export HOME=$WORKDIR/home XDG_RUNTIME_DIR=$WORKDIR/run
     export XDG_CONFIG_HOME=$HOME/.config XDG_DATA_HOME=$HOME/data
@@ -586,4 +589,34 @@ e2e_system_bin () {
     cp --reflink=auto "$BIN"/velarx* "$WORKDIR/bin/" || e2e_die "copy the binaries"
     e2e_chcon -t bin_t "$WORKDIR/bin"/*
     BIN=$WORKDIR/bin
+}
+
+# A pod whose namespaces are held by descriptors (what the CRI makes: the
+# engine only, no command line makes one): `held_pod NAME [KEY=VALUE...]`,
+# the extra keys of its spec in JSON (`"userns": "keep-id"`); the answer of
+# the engine is in `$HELD_ANSWER`.
+held_pod() {
+    local name=$1
+    shift
+    HELD_ANSWER=$(python3 -I - "$ESOCK" "$name" "$@" << 'PY'
+import json, os, socket, sys
+spec = {"name": sys.argv[2], "held_namespaces": True, "networks": ["none"],
+        "share_net": True, "share_ipc": True, "share_uts": True}
+spec.update(json.loads("{" + ",".join(sys.argv[3:]) + "}"))
+fd, w = os.pipe()
+os.write(w, json.dumps(spec).encode())
+os.close(w)
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+socket.send_fds(s, [json.dumps({"method": "org.velarx.Engine.PodCreate", "parameters": {"spec": 0}}).encode() + b"\0"], [fd])
+buf = b""
+while not buf.endswith(b"\0"):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+print(buf.decode().rstrip("\0"))
+sys.exit(0 if b"error" not in buf else 1)
+PY
+    )
 }

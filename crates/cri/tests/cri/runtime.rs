@@ -59,32 +59,35 @@ pub async fn run_pod(cri: &velarx_cri::service::Cri<Mock>) -> String {
 }
 
 /// A kubelet that gives up on RunPodSandbox (its deadline) does not leave
-/// a created pod behind: the sandbox is started whatever became of the call.
+/// a pod behind in the way of its retry: the sandbox made for the call
+/// that ended is stopped and removed once its start is done.
 #[tokio::test]
-async fn a_run_pod_sandbox_that_is_dropped_still_starts_the_pod() {
+async fn a_run_pod_sandbox_that_is_dropped_leaves_no_pod() {
     let (mock, cri) = Mock::cri();
     let gate = std::sync::Arc::new(tokio::sync::Notify::new());
     mock.st.lock().unwrap().start_gate = Some(gate.clone());
-    // the handler is dropped while the engine starts the pod
-    let called = tokio::time::timeout(
-        std::time::Duration::from_millis(100),
+    let run = || {
         cri.run_pod_sandbox(Request::new(RunPodSandboxRequest {
             config: Some(sandbox_config()),
             runtime_handler: String::new(),
-        })),
-    )
-    .await;
-    assert!(called.is_err(), "the start was gated");
+        }))
+    };
+    // the handler is dropped while the engine starts the pod
+    let mut call = Box::pin(run());
+    tokio::select! {
+        _ = &mut call => panic!("the call answered while the start was gated"),
+        () = signalled(&mock.start_reached, "the start began") => {}
+    }
+    drop(call);
     gate.notify_one();
-    tokio::time::timeout(std::time::Duration::from_secs(10), mock.started.notified())
-        .await
-        .expect("the pod is started");
-    let st = mock.st.lock().unwrap();
-    assert_eq!(st.pods.len(), 1);
-    assert_eq!(
-        st.pods[0].status,
-        velarx_proto::workload::PodStatus::Running
-    );
+    signalled(&mock.pod_removed, "the pod is removed").await;
+    {
+        let st = mock.st.lock().unwrap();
+        assert!(st.pods.is_empty());
+        assert!(st.calls.iter().any(|c| c.starts_with("pod_stop ")));
+    }
+    mock.st.lock().unwrap().start_gate = None;
+    run().await.expect("the retry makes the pod");
 }
 
 pub fn container_config() -> ContainerConfig {
@@ -2450,7 +2453,50 @@ async fn a_missing_sandbox_image_is_pulled_with_its_credentials() {
         cri.with_sandbox_image("registry.k8s.io/pause:3.10")
             .with_sandbox_image_access(access)
     });
+    // (a sandbox with no infra container never pulls it, nor does a failure
+    // that is not about the image)
     run_pod(&cri).await;
+    assert!(mock.st.lock().unwrap().pulls.is_empty());
+    mock.st.lock().unwrap().pod_create_fails = Some(crate::mock::Fail::Unavailable);
+    cri.run_pod_sandbox(Request::new(RunPodSandboxRequest {
+        config: Some(sandbox_config()),
+        runtime_handler: String::new(),
+    }))
+    .await
+    .unwrap_err();
+    assert!(mock.st.lock().unwrap().pulls.is_empty());
+    mock.st.lock().unwrap().pod_create_fails = None;
+    // (one that shares its PID namespace has an infra container, which needs
+    // the image; one that does not has none)
+    mock.st.lock().unwrap().infra_needs_image = true;
+    run_pod(&cri).await;
+    assert!(mock.st.lock().unwrap().pulls.is_empty());
+    let mut sharing = sandbox_config();
+    sharing.linux.as_mut().unwrap().security_context = Some(LinuxSandboxSecurityContext {
+        namespace_options: Some(NamespaceOption {
+            pid: NamespaceMode::Pod as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    // (a store that cannot be read is no missing image)
+    mock.st.lock().unwrap().store_unreadable = true;
+    let e = cri
+        .run_pod_sandbox(Request::new(RunPodSandboxRequest {
+            config: Some(sharing.clone()),
+            runtime_handler: String::new(),
+        }))
+        .await
+        .unwrap_err();
+    assert!(e.message().contains("cannot be read"), "{}", e.message());
+    assert!(mock.st.lock().unwrap().pulls.is_empty());
+    mock.st.lock().unwrap().store_unreadable = false;
+    cri.run_pod_sandbox(Request::new(RunPodSandboxRequest {
+        config: Some(sharing),
+        runtime_handler: String::new(),
+    }))
+    .await
+    .unwrap();
     let pulls = mock.st.lock().unwrap().pulls.clone();
     assert_eq!(pulls.len(), 1, "{pulls:?}");
     assert_eq!(pulls[0].0, "registry.k8s.io/pause:3.10");
@@ -2839,6 +2885,50 @@ async fn a_container_is_restored_from_the_archive_that_is_its_image() {
         "the container that could not be staged is removed"
     );
 }
+/// A create from an archive that the kubelet gives up while the restore is
+/// staged leaves no container: its retry makes one of the same name.
+#[tokio::test]
+async fn a_create_from_an_archive_dropped_while_it_is_staged_leaves_no_container() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let create = |config: ContainerConfig| {
+        cri.create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod.clone(),
+            config: Some(config),
+            sandbox_config: Some(sandbox_config()),
+        }))
+    };
+    create(container_config()).await.unwrap();
+    let labels = mock.st.lock().unwrap().container_creates[0].labels.clone();
+    let dump = serde_json::json!({"version": 1, "request": {"labels": labels}});
+    mock.st
+        .lock()
+        .unwrap()
+        .archives
+        .insert("/ckpt/main.tar".into(), dump.to_string().into_bytes());
+    let mut config = container_config();
+    config.image = Some(ImageSpec {
+        image: "/ckpt/main.tar".into(),
+        ..Default::default()
+    });
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    mock.st.lock().unwrap().stage_gate = Some(gate.clone());
+    let mut call = Box::pin(create(config));
+    tokio::select! {
+        _ = &mut call => panic!("the create answered while the staging was gated"),
+        _ = signalled(&mock.stage_reached, "the staging is reached") => {}
+    }
+    assert_eq!(mock.st.lock().unwrap().containers.len(), 2);
+    drop(call);
+    gate.notify_one();
+    signalled(
+        &mock.removed,
+        "the container made for the archive is removed",
+    )
+    .await;
+    assert_eq!(mock.st.lock().unwrap().containers.len(), 1);
+}
+
 #[tokio::test]
 async fn an_archive_is_one_level_and_a_plain_path() {
     let (mock, cri) = Mock::cri();
@@ -3011,7 +3101,7 @@ async fn an_rdt_class_is_one_the_node_names_and_never_a_path() {
 #[tokio::test]
 async fn a_sandbox_whose_infra_container_died_is_not_ready() {
     let (mock, cri) = Mock::cri();
-    let id = run_pod(&cri).await;
+    let id = run_shared_pid_pod(&cri).await;
     let ready = |state: PodSandboxState| ListPodSandboxRequest {
         filter: Some(PodSandboxFilter {
             state: Some(PodSandboxStateValue {
@@ -3057,4 +3147,170 @@ async fn a_sandbox_whose_infra_container_died_is_not_ready() {
         .await
         .unwrap_err();
     assert_eq!(e.code(), Code::FailedPrecondition);
+}
+
+/// A sandbox whose containers share the PID namespace, which has an infra
+/// container.
+async fn run_shared_pid_pod(cri: &velarx_cri::service::Cri<Mock>) -> String {
+    let mut config = sandbox_config();
+    config.linux = Some(LinuxPodSandboxConfig {
+        security_context: Some(LinuxSandboxSecurityContext {
+            namespace_options: Some(NamespaceOption {
+                pid: NamespaceMode::Pod as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    cri.run_pod_sandbox(Request::new(RunPodSandboxRequest {
+        config: Some(config),
+        runtime_handler: String::new(),
+    }))
+    .await
+    .unwrap()
+    .into_inner()
+    .pod_sandbox_id
+}
+
+/// A sandbox with no infra container is ready with no container in it, and
+/// its containers are made in the runtime when they are created: their
+/// monitors keep its namespaces.
+#[tokio::test]
+async fn a_container_of_a_sandbox_without_infra_is_initialized() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let listed = cri
+        .list_pod_sandbox(Request::new(ListPodSandboxRequest::default()))
+        .await
+        .unwrap()
+        .into_inner()
+        .items;
+    assert_eq!(listed[0].state, PodSandboxState::SandboxReady as i32);
+    let create = || {
+        Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod.clone(),
+            config: Some(container_config()),
+            sandbox_config: Some(sandbox_config()),
+        })
+    };
+    let id = cri
+        .create_container(create())
+        .await
+        .unwrap()
+        .into_inner()
+        .container_id;
+    assert!(mock.calls().contains(&format!("container_init {id}")));
+    cri.remove_container(Request::new(RemoveContainerRequest { container_id: id }))
+        .await
+        .unwrap();
+
+    // one the runtime cannot make is not left behind
+    mock.st.lock().unwrap().init_fails = Some(crate::mock::Fail::Unavailable);
+    cri.create_container(create()).await.unwrap_err();
+    assert!(mock.st.lock().unwrap().containers.is_empty());
+}
+
+/// Wait for `n` (a signal of the mock), at most 10 seconds.
+async fn signalled(n: &tokio::sync::Notify, what: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), n.notified())
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// Poll the call `call` until the initialization of its container reached
+/// the gate of the mock: the kubelet gives up there.
+async fn until_init_gated<F: std::future::Future + Unpin>(mock: &Mock, call: &mut F) {
+    tokio::select! {
+        _ = call => panic!("the call answered while the initialization was gated"),
+        () = signalled(&mock.init_reached, "the initialization began") => {}
+    }
+}
+
+/// A kubelet that gives up on CreateContainer while the container is made in
+/// the runtime does not leave it behind: one the runtime cannot make is
+/// removed whatever became of the call, and its name is free for the retry.
+#[tokio::test]
+async fn a_create_container_that_is_dropped_still_rolls_back() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    {
+        let mut st = mock.st.lock().unwrap();
+        st.init_gate = Some(gate.clone());
+        st.init_fails = Some(crate::mock::Fail::Unavailable);
+    }
+    let mut call = Box::pin(cri.create_container(Request::new(CreateContainerRequest {
+        pod_sandbox_id: pod.clone(),
+        config: Some(container_config()),
+        sandbox_config: Some(sandbox_config()),
+    })));
+    until_init_gated(&mock, &mut call).await;
+    drop(call);
+    gate.notify_one();
+    signalled(&mock.removed, "the container is removed").await;
+    assert!(mock.st.lock().unwrap().containers.is_empty());
+}
+
+/// The same when the runtime makes it: a kubelet that gave up never learns
+/// of the container, and its retry makes one of the same name.
+#[tokio::test]
+async fn a_create_container_that_is_dropped_leaves_no_container() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    mock.st.lock().unwrap().init_gate = Some(gate.clone());
+    let create = || {
+        cri.create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod.clone(),
+            config: Some(container_config()),
+            sandbox_config: Some(sandbox_config()),
+        }))
+    };
+    let mut call = Box::pin(create());
+    until_init_gated(&mock, &mut call).await;
+    drop(call);
+    gate.notify_one();
+    signalled(&mock.removed, "the container is removed").await;
+    assert!(mock.calls().iter().any(|c| c.starts_with("container_init")));
+    assert!(mock.st.lock().unwrap().containers.is_empty());
+    mock.st.lock().unwrap().init_gate = None;
+    create().await.unwrap();
+}
+
+/// The same when the kubelet gives up after the container was handed to the
+/// call, before the call answered: it never learns of the container.  The
+/// call is polled with a waker of its own, which only the answer wakes once
+/// the call waits for it: woken, the container was handed over.
+#[tokio::test]
+async fn a_create_container_dropped_as_it_is_answered_leaves_no_container() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Wake, Waker};
+    struct Woken(tokio::sync::Notify);
+    impl Wake for Woken {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    mock.st.lock().unwrap().init_gate = Some(gate.clone());
+    let mut call = Box::pin(cri.create_container(Request::new(CreateContainerRequest {
+        pod_sandbox_id: pod.clone(),
+        config: Some(container_config()),
+        sandbox_config: Some(sandbox_config()),
+    })));
+    until_init_gated(&mock, &mut call).await;
+    // (the call waits for the answer of its task, which is at the gate:
+    // polled once more, with the waker of the test)
+    let woken = std::sync::Arc::new(Woken(tokio::sync::Notify::new()));
+    let waker = Waker::from(woken.clone());
+    let polled = call.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(matches!(polled, Poll::Pending));
+    gate.notify_one();
+    signalled(&woken.0, "the container is handed to the call").await;
+    drop(call);
+    signalled(&mock.removed, "the container is removed").await;
+    assert!(mock.st.lock().unwrap().containers.is_empty());
 }

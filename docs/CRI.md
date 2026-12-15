@@ -304,11 +304,32 @@ taint), then waits for the node and CoreDNS.  `up` can be repeated; `reset`
 undoes what it did (`--purge` also its module and sysctl files) and never
 touches the engine's store.
 
+## Sandboxes
+
+A pod whose containers share no PID namespace has no infra (pause) container.
+The engine makes the network, IPC, UTS and user namespaces of the sandbox,
+and they live as long as a descriptor of them does: the engine holds them, and
+so does the monitor of every container of the pod, from its creation
+(`CreateContainer` initializes it).  Such a sandbox is Ready until it is
+stopped or its namespaces are gone, so an engine that restarts keeps the
+sandboxes that have a container; one with no container running or created is
+NotReady after the restart, and the kubelet makes another.  The restart
+closes such a sandbox (it releases its network and published ports) when it
+finds no running member.  Its verbose status has no process (`pid` 0).
+
+A pod with a shared PID namespace has an infra container, as does one of a
+runtime that is not crun, runc or youki (a virtual machine runtime needs a
+container for the sandbox); `infra_container` of `[runtimes.NAME]` says it for
+a runtime.  Its sandbox is Ready while that container runs.
+
 ## CNI
 
 `velarx-cri --pod-network cni:` (or `cni:NAME`) puts the pods on the CNI
 configuration of the engine's `[network.cni] conf_dir` (the first one by
-file name, or NAME).  The engine runs the plugins as the CNI specification
+file name, or NAME).  The host name of a pod with no infra container is
+on its first IPv4 address in its `/etc/hosts` (on the loopback for a pod
+with IPv6 addresses only, or with an infra container).
+The engine runs the plugins as the CNI specification
 says (ADD in order with `prevResult`, DEL in reverse with the cached result
 of `[network.cni] cache_dir`); `CNI_ARGS` carries the identity of the pod.
 Under systemd: `systemctl edit velarx-cri.service`, `ExecStart=` emptied and

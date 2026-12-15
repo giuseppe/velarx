@@ -131,6 +131,9 @@ pub struct PodCreate {
     pub cni_ip_ranges: Vec<String>,
     /// The image of the infra container; empty: the engine's `infra_image`
     pub infra_image: String,
+    /// The engine does not pull a missing infra image: the frontend does,
+    /// with credentials of its own
+    pub infra_image_no_pull: bool,
     pub share_pid: bool,
     pub host_pid: bool,
     pub host_ipc: bool,
@@ -225,6 +228,9 @@ pub trait Engine: Send + Sync + 'static {
         &self,
         req: &CreateContainerRequest,
     ) -> impl Future<Output = Result<Preview>> + Send;
+    /// Make a created container in the OCI runtime without starting it: its
+    /// monitor runs from here on.
+    fn container_init(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
     fn container_start(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
     fn container_stop(
         &self,

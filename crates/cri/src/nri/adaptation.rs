@@ -16,12 +16,15 @@
 //! 2. the runtime calls `Configure` with the text of the plugin's
 //!    configuration file; the answer is the events the plugin subscribes to
 //!    (none: all) and what to do when it does not answer;
-//! 3. holding the sync gate for writing (so that no CRI call that changes
-//!    the state is under way: [`Adaptation::hold`]), the runtime calls
+//! 3. holding the sync gate for writing (so that the plugins are not being
+//!    told of a change: [`Adaptation::hold`]), the runtime calls
 //!    `Synchronize` with the pods and containers there are, cut in
 //!    chunks when they do not fit a message, and puts the plugin in the
 //!    table of the plugins: it is not called for an event before this, and
-//!    it misses no change after it.
+//!    it misses no event after it.  A CRI call may be under way between
+//!    two of its events (a container made, not yet initialized in a pod
+//!    with no infra container): the plugin is synchronized with what is
+//!    there then, and told of the next event.
 //!
 //! # The calls
 //!
@@ -310,11 +313,12 @@ impl Adaptation {
         !self.inner.plugins.locked().is_empty()
     }
 
-    /// Hold the gate that keeps plugins from being synchronized: every CRI
-    /// call that changes the state holds it from before it looks at the
-    /// state to after the plugins were told of the change, so that a plugin
-    /// that connects meanwhile is synchronized with the state before or
-    /// after it, never between.
+    /// Hold the gate that keeps plugins from being synchronized: a CRI call
+    /// that changes the state holds it from before it looks at the state to
+    /// after the plugins were told of the change, so that a plugin that
+    /// connects meanwhile is synchronized with the state before or after
+    /// it, never between.  (The creation of a container in a pod with no
+    /// infra container lets it go while the container is initialized.)
     pub async fn hold(&self) -> Held {
         Held(self.inner.gate.clone().read_owned().await)
     }
