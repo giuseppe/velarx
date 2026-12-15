@@ -6,14 +6,22 @@ use super::*;
 use velarx_base::sync::Locked;
 
 /// Whether the CNI attachment of the container ID may be in use: its
-/// container runs, or its namespace is pinned in PINS (it is being made or
-/// started, or its teardown is to come).
+/// container runs, or it is one of the CONTAINERS or SANDBOXES (of pods)
+/// and its namespace is recorded (it is being made or started, or its
+/// teardown is to come).  A container's whose release failed is not (its
+/// record says so until a setup records the namespace again): nothing
+/// else tries again.  A sandbox's is: the start of the engine releases
+/// the network of those nothing keeps.  None removed is.
 pub(super) fn cni_attachment_live(
     running: &std::collections::HashSet<String>,
+    containers: &std::collections::HashSet<String>,
+    sandboxes: &std::collections::HashSet<String>,
     records: &Records,
     id: &str,
 ) -> bool {
-    running.contains(id) || records.exists(id)
+    running.contains(id)
+        || (sandboxes.contains(id) && records.exists(id))
+        || (containers.contains(id) && records.exists(id) && !records.release_failed_at(id))
 }
 
 impl ContainerNetworks {
@@ -34,6 +42,27 @@ impl ContainerNetworks {
         let started = tokio::task::spawn_blocking(move || attach_all(&netns, &all));
         self.early_pasta.locked().insert(id.to_string(), started);
         Ok(())
+    }
+
+    /// The container ID, whose namespace NS this process holds again (an
+    /// engine that started while it lived): what its network left to the
+    /// process before, the watch of its pasta, is this one's now.
+    pub async fn watch_again(&self, id: &str, ns: &Netns) -> NetworkResult<()> {
+        Self::check_id(id)?;
+        let Some(spec) = self.spec(id).await? else {
+            return Ok(());
+        };
+        if spec.mode != Some(NetworkDriver::Pasta) {
+            return Ok(());
+        }
+        let all = self.attachments(id, &spec).await?;
+        let netns = ns.path();
+        tokio::task::spawn_blocking(move || {
+            all.iter()
+                .try_for_each(|a| a.driver.watch_again(&netns, &a.at))
+        })
+        .await
+        .map_err(|e| NetworkError::Netlink(e.to_string()))?
     }
 
     /// Before the runtime creates a container (or restores a checkpoint of
@@ -161,23 +190,39 @@ impl ContainerNetworks {
     /// still recorded is not stale: its container is being made or started
     /// (its record is not `running` yet), or its teardown, which DELs it
     /// with the namespace, is to come; every process of the engine runs
-    /// this at its start, while others make containers.
+    /// this at its start, while others make containers.  The store is read
+    /// after the cache is listed (`gc_listed`): a create has its row or
+    /// its reservations before it writes its attachment.
     pub async fn release_stale_cni(&self) -> usize {
         if self.rootless {
             return 0;
         }
-        let Ok(containers) = self.db.list_containers(true).await else {
-            return 0;
-        };
-        let running: std::collections::HashSet<String> = containers
-            .into_iter()
-            .filter(|c| c.state.is_alive())
-            .map(|c| c.id)
-            .collect();
-        let cfg = self.drivers.cni.clone();
-        let records = self.records.clone();
+        let (db, cfg, records) = (
+            self.db.clone(),
+            self.drivers.cni.clone(),
+            self.records.clone(),
+        );
+        let rt = tokio::runtime::Handle::current();
         let released = tokio::task::spawn_blocking(move || {
-            velarx_netkernel::cni::gc(&cfg, &|id| cni_attachment_live(&running, &records, id))
+            velarx_netkernel::cni::gc_listed(&cfg, || {
+                let (containers, sandboxes) = rt.block_on(async {
+                    (
+                        db.list_containers(true).await,
+                        db.sandbox_reservations().await,
+                    )
+                });
+                let (containers, sandboxes) = (containers.ok()?, sandboxes.ok()?);
+                let running: std::collections::HashSet<String> = containers
+                    .iter()
+                    .filter(|c| c.state.is_alive())
+                    .map(|c| c.id.clone())
+                    .collect();
+                let containers = containers.into_iter().map(|c| c.id).collect();
+                let sandboxes = sandboxes.into_iter().collect();
+                Some(Box::new(move |id: &str| {
+                    cni_attachment_live(&running, &containers, &sandboxes, &records, id)
+                }))
+            })
         })
         .await
         .unwrap_or(0);
@@ -252,6 +297,17 @@ impl ContainerNetworks {
         spec: &NetSpec,
     ) -> NetworkResult<Vec<(Remote, Attachment)>> {
         velarx_netdetach::input::remote_attachments(&self.drivers, id, spec)
+    }
+
+    /// The interface names the engine's own networks of the container ID
+    /// (its setup SPEC) have in it, as its attachments say: those of the
+    /// plan it was made with (`own_ifnames`).
+    pub async fn own_ifnames(&self, id: &str, spec: &NetSpec) -> NetworkResult<Vec<String>> {
+        Ok((self.db.net_attachments_of_container(id).await?)
+            .iter()
+            .filter(|r| r.remote.is_none())
+            .map(|r| spec.ifname(&r.network_id, r.idx))
+            .collect())
     }
 
     /// Before the spec of the container ID is made: `Prepare` of the

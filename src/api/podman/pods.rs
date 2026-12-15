@@ -267,7 +267,7 @@ fn device_nodes(devices: &[String]) -> Vec<velarx_proto::workload::DeviceNode> {
         .collect()
 }
 
-fn pod_error(e: PodError) -> ApiError {
+pub(super) fn pod_error(e: PodError) -> ApiError {
     match e {
         // podman's words, which its clients show
         PodError::NotFound(ref name) => {
@@ -1093,12 +1093,16 @@ mod tests {
             name: "n".into(),
             state,
             infra_container_id: Some("i".into()),
+            sandbox: None,
             container_ids: vec![],
             spec: PodSpec::default(),
             created_at: "2026-01-01T00:00:00Z".into(),
             started_at: started.then(|| "2026-01-01T00:00:01Z".into()),
             exit_code: None,
             removing: false,
+            closing: false,
+            paused: false,
+            close_on_exit: false,
         }
     }
 

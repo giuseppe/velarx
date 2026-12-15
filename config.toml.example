@@ -575,6 +575,10 @@ insecure_entitlements = []
 # still allows every device) and default_seccomp_profile (a file: the profile of
 # the containers that ask for none, in place of the engine's).  A table for
 # the runtime of [server] runtime sets them for the default handler.
+# A Kubernetes sandbox whose containers share no PID namespace has no infra
+# (pause) container with crun, runc and youki, and one with every other
+# runtime (those of virtual machines or sandboxes need one); infra_container
+# says otherwise for a runtime.
 # [runtimes]
 # krun = "/usr/bin/krun"
 # runc = ["/usr/bin/runc", "/usr/local/bin/runc"]
@@ -586,6 +590,7 @@ insecure_entitlements = []
 # allowed_annotations = ["org.example.vm/*"]
 # default_annotations = { "org.example.vm/memory" = "512" }
 # privileged_without_host_devices = true
+# infra_container = true
 
 # What the plugins of NRI may change in a container.  NRI is run by the CRI
 # frontend (velarx-cri); the engine applies what the plugins ask for and

@@ -32,6 +32,10 @@ pub const PID_FILE: &str = "pid";
 /// The number of the descriptor of the monitor that holds a network
 /// namespace the runtime made.
 pub const NETNS_FD_FILE: &str = "netns-fd";
+/// The descriptors a monitor that runs in the process of the command
+/// received, as JSON: the network namespace of the container and the other
+/// namespaces of its pod, at the numbers it has them as.
+pub const HELD_FDS_FILE: &str = "held-fds";
 
 /// What an attach client wants.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -397,7 +397,7 @@ impl ContainerService {
         let mut shared_level = None;
         if let Some(target) = share_with.filter(|_| !own) {
             // the settings of the target, as podman shares the label
-            let rec = self.db.get_container(target).await?;
+            let rec = self.share_target(target).await?;
             let theirs: ContainerConfig = serde_json::from_str(&rec.config)?;
             let named =
                 so.selinux_user.is_some() || so.selinux_role.is_some() || so.selinux_type.is_some();
@@ -433,7 +433,7 @@ impl ContainerService {
         // privileged one that asks for them labelled
         let needs_level = s.level.is_none() && (!privileged || s.files);
         if needs_level {
-            let used = self.db.container_selinux_levels().await?;
+            let used = self.db.selinux_levels().await?;
             let level = match preferred {
                 Some(p) if !used.iter().any(|u| selinux::levels_overlap(p, u)) => p.to_string(),
                 _ => selinux::allocate_level(&used).map_err(ContainerError::InvalidArgument)?,
@@ -463,11 +463,7 @@ impl ContainerService {
             NsMode::Ns(path) => Ok(path.clone()),
             // resolved at each start: the process of the target changes
             NsMode::Container(target) => {
-                let rec = self
-                    .db
-                    .get_container(target)
-                    .await
-                    .map_err(|_| ContainerError::NotFound(target.to_string()))?;
+                let rec = self.share_target(target).await?;
                 let o = serde_json::from_str::<ContainerConfig>(&rec.config)
                     .unwrap_or_default()
                     .options;
@@ -495,8 +491,9 @@ impl ContainerService {
     /// namespaces are: a rename or a new container of the same name does
     /// not change what it joins and starts first.  That of a container that
     /// has the host's network is the host's for a rootless engine, which
-    /// cannot join the host's namespace.  A target that does not exist is
-    /// left to the create.
+    /// cannot join the host's namespace, and that of the sandbox of a pod,
+    /// which has no process in it.  A target that does not exist is left to
+    /// the create.
     pub(super) async fn resolve_joined_network(
         &self,
         req: &mut CreateContainerRequest,
@@ -504,12 +501,13 @@ impl ContainerService {
         let NetworkMode::Container(target) = &req.network_mode else {
             return Ok(());
         };
-        let Ok(rec) = self.db.get_container(target).await else {
+        let Ok(rec) = self.share_target(target).await else {
             return Ok(());
         };
         let theirs = serde_json::from_str::<ContainerConfig>(&rec.config).unwrap_or_default();
-        let joined = if crate::userns::rootless::in_user_namespace()?
-            && config_has_network_mode(&theirs, &NetworkMode::Host)
+        let joined = if config_has_network_mode(&theirs, &NetworkMode::Host)
+            && (crate::userns::rootless::in_user_namespace()?
+                || self.sandbox_config_of(&rec.id).await.is_some())
         {
             NetworkMode::Host
         } else {
@@ -535,7 +533,7 @@ impl ContainerService {
         let Some(target) = ns.strip_prefix("container:") else {
             return Ok(ns);
         };
-        let rec = self.db.get_container(target).await?;
+        let rec = self.share_target(target).await?;
         let config: ContainerConfig = serde_json::from_str(&rec.config).unwrap_or_default();
         let o = &config.options;
         if o.ipc_ns.is_empty() && !o.shm_shareable && !o.no_shm {
@@ -734,10 +732,10 @@ impl ContainerService {
         &self,
         target: &str,
     ) -> ContainerResult<(String, String, Vec<IdMapping>, Vec<IdMapping>)> {
-        let record =
-            self.db.get_container(target).await.map_err(|_| {
-                ContainerError::NotFound(format!("container {target} for --userns"))
-            })?;
+        let record = self
+            .share_target(target)
+            .await
+            .map_err(|_| ContainerError::NotFound(format!("container {target} for --userns")))?;
         let config: ContainerConfig = serde_json::from_str(&record.config)?;
         if config.userns_mode == UsernsMode::Host {
             return Err(ContainerError::Runtime(

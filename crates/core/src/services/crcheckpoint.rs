@@ -413,24 +413,28 @@ impl ContainerService {
     ) -> ContainerResult<CheckpointRecord> {
         let container = self.db.get_container(id).await?;
         let _lock = self.start_lock(&container.id).await?;
+        let config: ContainerConfig = serde_json::from_str(&container.config)?;
+        let gate = self.sandbox_enter(&config).await?;
         // (the command that restores gives the digests: the engine goes by
         // none it records)
         let check = crate::services::StartCheck::User {
             digests: crate::services::verify_image_digests(&opts.verify_image)?,
             option: true,
         };
-        self.restore_in_place_locked(&container.id, opts, &check)
+        self.restore_in_place_locked(&container.id, opts, &check, gate.as_ref())
             .await
     }
 
-    /// `restore_in_place` by the holder of the lock of the start; `check`
-    /// the start it is (a start of a user restores a staged checkpoint with
-    /// the digests typed on it).
+    /// `restore_in_place` by the holder of the lock of the start, and of
+    /// that of the sandbox the container joins (`gate`); `check` the start
+    /// it is (a start of a user restores a staged checkpoint with the
+    /// digests typed on it).
     pub(super) async fn restore_in_place_locked(
         self: &Arc<Self>,
         id: &str,
         opts: &RestoreOptions,
         check: &crate::services::StartCheck,
+        gate: Option<&crate::services::container::SandboxGate>,
     ) -> ContainerResult<CheckpointRecord> {
         if opts.name.is_some()
             || opts.pod.is_some()
@@ -472,7 +476,7 @@ impl ContainerService {
             velarx_runtime::network::spec_netns::spec_netns(&bundle.join("config.json")).ok();
         let began = std::time::Instant::now();
         let restored = self
-            .create_in_monitor_with(&container, &config, &mon, Some(req), check)
+            .create_in_monitor_with(&container, &config, &mon, Some(req), check, gate)
             .await;
         let took = began.elapsed().as_micros() as i64;
         if let Some(netns) = netns {

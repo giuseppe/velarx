@@ -39,4 +39,15 @@ CREATE TABLE IF NOT EXISTS holder_fds (
     fd INTEGER NOT NULL,
     PRIMARY KEY (boot_id, scope, pid, start, kind)
 );
+
+-- the number of changes of `namespaces`: a process that holds namespaces
+-- looks at their records again only when it moved
+CREATE TABLE IF NOT EXISTS namespace_changes (n INTEGER NOT NULL);
+INSERT INTO namespace_changes (n) VALUES (0);
+CREATE TRIGGER namespaces_inserted AFTER INSERT ON namespaces
+    BEGIN UPDATE namespace_changes SET n = n + 1; END;
+CREATE TRIGGER namespaces_deleted AFTER DELETE ON namespaces
+    BEGIN UPDATE namespace_changes SET n = n + 1; END;
+CREATE TRIGGER namespaces_updated AFTER UPDATE ON namespaces
+    BEGIN UPDATE namespace_changes SET n = n + 1; END;
 ";

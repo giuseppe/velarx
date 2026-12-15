@@ -90,6 +90,12 @@ impl From<OwnedFd> for Netns {
     }
 }
 
+/// The scope that says the last release of the network of container `id`
+/// failed ([`Records::release_failed`]).
+fn release_failed_scope(id: &str) -> String {
+    format!("release-failed/{id}")
+}
+
 /// The records of the namespaces of the containers and of the pods: the
 /// namespaces tables of the store.
 #[derive(Clone)]
@@ -134,9 +140,34 @@ impl Records {
         self.with(|c, boot| {
             store::in_transaction(c, |c| {
                 store::clear_holders(c, boot, &scope)?;
+                store::drop_scope(c, boot, &release_failed_scope(id))?;
                 store::store(c, boot, &scope, Kind::Net, ns)
             })
         })
+    }
+
+    /// The release of the network of container `id` failed: its namespace
+    /// stays recorded for the next release to try again in, and is not one
+    /// a setup is making ([`Self::release_failed_at`]).
+    pub fn release_failed(&self, id: &str) -> io::Result<()> {
+        let scope = store::container_scope(id);
+        self.with(|c, boot| {
+            store::in_transaction(c, |c| {
+                let stored = store::load(c, boot, &scope)?;
+                match stored.namespace(Kind::Net) {
+                    Some(ns) => store::store(c, boot, &release_failed_scope(id), Kind::Net, ns),
+                    None => Ok(()),
+                }
+            })
+        })
+    }
+
+    /// Whether the last release of the network of container `id` failed,
+    /// and no setup recorded its namespace since.
+    pub fn release_failed_at(&self, id: &str) -> bool {
+        let scope = release_failed_scope(id);
+        self.with(|c, boot| store::load(c, boot, &scope))
+            .is_ok_and(|s| s.namespace(Kind::Net).is_some())
     }
 
     /// Process `pid` keeps the namespace of container `id` as its descriptor
@@ -164,7 +195,12 @@ impl Records {
     /// container's any more).
     pub fn forget(&self, id: &str) -> io::Result<()> {
         let scope = store::container_scope(id);
-        self.with(|c, boot| store::drop_scope(c, boot, &scope))
+        self.with(|c, boot| {
+            store::in_transaction(c, |c| {
+                store::drop_scope(c, boot, &release_failed_scope(id))?;
+                store::drop_scope(c, boot, &scope)
+            })
+        })
     }
 
     /// Whether a namespace of container `id` is recorded.
@@ -201,6 +237,179 @@ impl Records {
                     .is_ok_and(|got| got.is_same(recorded))
             })
             .map(PathBuf::from)
+    }
+
+    /// The namespaces of the pod `pod` are `made`; the holders it had are
+    /// not its holders.
+    pub fn record_pod(&self, pod: &str, made: &[(Kind, NamespaceId)]) -> io::Result<()> {
+        let scope = store::container_scope(pod);
+        self.with(|c, boot| {
+            store::in_transaction(c, |c| {
+                store::drop_scope(c, boot, &scope)?;
+                made.iter()
+                    .try_for_each(|(kind, id)| store::store(c, boot, &scope, *kind, id))
+            })
+        })
+    }
+
+    /// Process `pid` keeps the namespaces of the pod `pod` as the
+    /// descriptors of `fds`.
+    pub fn add_pod_holder(
+        &self,
+        pod: &str,
+        pid: i32,
+        fds: &[(Kind, i32)],
+        role: &str,
+    ) -> io::Result<()> {
+        let scope = store::container_scope(pod);
+        let Some(start) = velarx_nsid::start_time(pid) else {
+            return Ok(());
+        };
+        let holder = Holder {
+            pid,
+            start,
+            role: role.to_string(),
+        };
+        self.with(|c, boot| {
+            store::in_transaction(c, |c| {
+                fds.iter().try_for_each(|(kind, fd)| {
+                    store::add_held(c, boot, &scope, &holder, *kind, *fd)
+                })
+            })
+        })
+    }
+
+    /// Keep `net`, the network namespace made for the pod `pod`, which
+    /// nothing else may hold yet: a copy of its descriptor, recorded as one
+    /// this process holds as `role`, so that what is released in it later
+    /// (by any process) opens it.  It is kept for as long as the copy is.
+    pub fn keep_pod_net(&self, pod: &str, net: &Netns, role: &str) -> io::Result<OwnedFd> {
+        let kept = net.fd().try_clone_to_owned()?;
+        let me = std::process::id() as i32;
+        self.add_pod_holder(pod, me, &[(Kind::Net, kept.as_raw_fd())], role)?;
+        Ok(kept)
+    }
+
+    /// Whether processes other than this one keep every namespace of the
+    /// pod `pod` (one that keeps its IPC namespace alone does not keep its
+    /// network).
+    pub fn pod_held_elsewhere(&self, pod: &str) -> io::Result<bool> {
+        let me = std::process::id() as i32;
+        let held = self.pod_holders(pod)?;
+        Ok(!held.is_empty() && held.iter().all(|pids| pids.iter().any(|pid| *pid != me)))
+    }
+
+    /// Whether process `pid` keeps namespaces recorded for the pod `pod`:
+    /// not those of a sandbox of the pod that was stopped since.
+    pub fn pod_held_by(&self, pod: &str, pid: i32) -> io::Result<bool> {
+        let scope = store::container_scope(pod);
+        self.with(|c, boot| {
+            // (the descriptors of `pid` alone are opened, the first that is
+            // the namespace recorded is the answer)
+            for (kind, recorded) in store::load(c, boot, &scope)?.namespaces {
+                for (holder, fd) in store::held(c, boot, &scope, kind)? {
+                    if holder == pid && Self::holds(holder, fd, &recorded) {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    /// Whether the descriptor `fd` of the process `pid` is the namespace
+    /// `recorded` (one that closed it and lives on holds nothing).
+    fn holds(pid: i32, fd: i32, recorded: &velarx_nsid::NamespaceId) -> bool {
+        let opened = velarx_nsid::open_held(&velarx_nsid::path_in(pid as u32, fd));
+        opened.is_ok_and(|f| velarx_nsid::id_of(f.as_fd()).is_ok_and(|got| got.is_same(recorded)))
+    }
+
+    /// The processes that keep each namespace recorded for the pod `pod`.
+    fn pod_holders(&self, pod: &str) -> io::Result<Vec<Vec<i32>>> {
+        let scope = store::container_scope(pod);
+        self.with(|c, boot| {
+            let mut out = Vec::new();
+            // (one that closed its descriptors and lives on holds nothing:
+            // each is opened and is the namespace recorded)
+            for (kind, recorded) in store::load(c, boot, &scope)?.namespaces {
+                let mut pids = Vec::new();
+                for (pid, fd) in store::held(c, boot, &scope, kind)? {
+                    if Self::holds(pid, fd, &recorded) {
+                        pids.push(pid);
+                    }
+                }
+                out.push(pids);
+            }
+            Ok(out)
+        })
+    }
+
+    /// A number that moves when a namespace is recorded or forgotten.
+    pub fn changes(&self) -> io::Result<i64> {
+        self.with(|c, _| c.query_row("SELECT n FROM namespace_changes", [], |r| r.get(0)))
+    }
+
+    /// Whether namespaces are recorded for the pod `pod`.
+    pub fn pod_recorded(&self, pod: &str) -> bool {
+        let scope = store::container_scope(pod);
+        self.with(|c, boot| Ok(!store::load(c, boot, &scope)?.namespaces.is_empty()))
+            .unwrap_or(false)
+    }
+
+    /// Whether the namespaces recorded for the pod `pod` are those of `ids`:
+    /// another process may have stopped or started it since they were opened.
+    pub fn pod_is(&self, pod: &str, ids: &[(Kind, NamespaceId)]) -> io::Result<bool> {
+        Ok(self.pods_are(&[(pod, ids.to_vec())])?[0])
+    }
+
+    /// [`Records::pod_is`] for each of `pods`, in one look at the records.
+    pub fn pods_are(&self, pods: &[(&str, Vec<(Kind, NamespaceId)>)]) -> io::Result<Vec<bool>> {
+        self.with(|c, boot| {
+            pods.iter()
+                .map(|(pod, ids)| {
+                    let scope = store::container_scope(pod);
+                    let recorded = store::load(c, boot, &scope)?.namespaces;
+                    Ok(recorded.len() == ids.len()
+                        && ids
+                            .iter()
+                            .all(|(kind, id)| recorded.iter().any(|(k, r)| k == kind && r == id)))
+                })
+                .collect()
+        })
+    }
+
+    /// The namespaces of the pod `pod`, opened again as [`Records::open`]
+    /// does: through a holder, by its handle, else through one of `pids`
+    /// that is in it (a member whose monitor died, on a kernel without
+    /// handles).  `None` unless all of them can be.
+    pub fn open_pod(&self, pod: &str, pids: &[i32]) -> Option<Vec<(Kind, OwnedFd)>> {
+        let scope = store::container_scope(pod);
+        self.with(|c, boot| {
+            let mut out = Vec::new();
+            for (kind, id) in store::load(c, boot, &scope)?.namespaces {
+                // (the one recorded when the first was read: a stop and a
+                // start by another process in between give another; a
+                // member that moved to another namespace is not it)
+                let is_it =
+                    |fd: &OwnedFd| velarx_nsid::id_of(fd.as_fd()).is_ok_and(|o| o.is_same(&id));
+                let fd = store::reopen(c, boot, &scope, kind)?
+                    .filter(is_it)
+                    .or_else(|| {
+                        pids.iter().find_map(|pid| {
+                            velarx_nsid::open_of(&pid.to_string(), kind)
+                                .ok()
+                                .filter(is_it)
+                        })
+                    });
+                match fd {
+                    Some(fd) => out.push((kind, fd)),
+                    None => return Ok(None),
+                }
+            }
+            Ok((!out.is_empty()).then_some(out))
+        })
+        .ok()
+        .flatten()
     }
 
     /// The namespace of container `id`, opened again: as the descriptor a
@@ -431,5 +640,140 @@ mod tests {
             records.held_path("d", "monitor").is_none(),
             "no path to a namespace that is not the recorded one"
         );
+    }
+
+    #[test]
+    fn the_changes_move_with_the_namespaces_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(&dir.path().join("db.sqlite"));
+        let at = |r: &Records| r.changes().unwrap();
+        let first = at(&records);
+        records.record_pod("p", &[(Kind::Net, mine())]).unwrap();
+        let recorded = at(&records);
+        assert!(recorded > first);
+        // (a holder is no change of what is recorded)
+        records
+            .add_pod_holder("p", std::process::id() as i32, &[(Kind::Net, 0)], "engine")
+            .unwrap();
+        assert_eq!(at(&records), recorded);
+        records.forget("p").unwrap();
+        assert!(at(&records) > recorded);
+    }
+
+    /// A process that keeps one namespace of a pod does not keep the pod.
+    #[test]
+    fn a_pod_is_held_elsewhere_when_all_of_its_namespaces_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(&dir.path().join("db.sqlite"));
+        let uts = velarx_nsid::own(Kind::Uts).unwrap();
+        records
+            .record_pod("p", &[(Kind::Net, mine()), (Kind::Uts, uts)])
+            .unwrap();
+        let ns = |kind: &str| std::fs::File::open(format!("/proc/self/ns/{kind}")).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::from(ns("uts")))
+            .stdout(std::process::Stdio::from(ns("net")))
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        records
+            .add_pod_holder("p", pid, &[(Kind::Uts, 0)], "monitor")
+            .unwrap();
+        assert!(!records.pod_held_elsewhere("p").unwrap());
+        assert!(records.pod_held_by("p", pid).unwrap());
+        records
+            .add_pod_holder("p", pid, &[(Kind::Uts, 0), (Kind::Net, 1)], "monitor")
+            .unwrap();
+        assert!(records.pod_held_elsewhere("p").unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// With no holder (and no handle, for one that may not open them), the
+    /// namespaces of a pod open through a process that is in them, and only
+    /// those recorded: a process in another is not taken.
+    #[test]
+    fn a_pod_opens_through_a_process_in_its_namespaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(&dir.path().join("db.sqlite"));
+        let me = std::process::id() as i32;
+        let uts = velarx_nsid::own(Kind::Uts).unwrap();
+        records
+            .record_pod("p", &[(Kind::Net, mine()), (Kind::Uts, uts)])
+            .unwrap();
+        let open = records
+            .open_pod("p", &[me])
+            .expect("opened through this process");
+        assert_eq!(open.len(), 2);
+        // (recorded as a namespace that is gone: the process is in another)
+        let gone = velarx_nsid::NamespaceId {
+            ino: u64::MAX,
+            handle: None,
+            ..mine()
+        };
+        records.record_pod("q", &[(Kind::Net, gone)]).unwrap();
+        assert!(records.open_pod("q", &[me]).is_none());
+    }
+
+    /// The network namespace kept for a pod is held through the copy of
+    /// its descriptor (here: that of this process), whatever became of the
+    /// one it was copied from, and no longer once the copy is closed.
+    #[test]
+    fn a_kept_network_namespace_of_a_pod_is_held_by_its_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(&dir.path().join("db.sqlite"));
+        let me = std::process::id() as i32;
+        records.record_pod("p", &[(Kind::Net, mine())]).unwrap();
+        assert!(!records.pod_held_by("p", me).unwrap());
+        let ns = Netns::from(velarx_nsid::open_file("/proc/self/ns/net").unwrap());
+        let kept = records.keep_pod_net("p", &ns, "engine").unwrap();
+        drop(ns);
+        assert!(records.pod_held_by("p", me).unwrap(), "held by the copy");
+        drop(kept);
+        assert!(!records.pod_held_by("p", me).unwrap(), "the copy is closed");
+    }
+
+    #[test]
+    fn a_pod_is_what_was_recorded_for_it_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(&dir.path().join("db.sqlite"));
+        let made = [(Kind::Net, mine())];
+        let other = [(Kind::Net, velarx_nsid::own(Kind::Uts).unwrap())];
+
+        records.record_pod("p", &made).unwrap();
+        assert!(records.pod_is("p", &made).unwrap());
+        let fds = [(Kind::Net, 0)];
+        records
+            .add_pod_holder("p", std::process::id() as i32, &fds, "engine")
+            .unwrap();
+        assert!(!records.pod_held_elsewhere("p").unwrap());
+        // (a process that lives and keeps nothing of it holds nothing)
+        records.add_pod_holder("p", 1, &fds, "monitor").unwrap();
+        assert!(!records.pod_held_elsewhere("p").unwrap());
+        // (one that keeps the namespace open holds it)
+        let ns = std::fs::File::open("/proc/self/ns/net").unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::from(ns))
+            .spawn()
+            .unwrap();
+        records
+            .add_pod_holder("p", child.id() as i32, &fds, "monitor")
+            .unwrap();
+        assert!(records.pod_held_elsewhere("p").unwrap());
+        let pid = child.id() as i32;
+        assert!(records.pod_held_by("p", pid).unwrap());
+        assert!(!records.pod_held_by("p", 1).unwrap());
+        // (a holder of the namespaces of a sandbox made again since keeps
+        // none of the new one)
+        records.record_pod("p", &other).unwrap();
+        records.add_pod_holder("p", pid, &fds, "monitor").unwrap();
+        assert!(!records.pod_held_by("p", pid).unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!records.pod_is("p", &made).unwrap());
+        records.forget("p").unwrap();
+        assert!(!records.pod_is("p", &other).unwrap());
     }
 }

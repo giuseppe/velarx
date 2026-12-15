@@ -53,6 +53,10 @@ pub struct Pod {
     pub name: String,
     pub state: PodState,
     pub infra_container_id: Option<String>,
+    /// What the members of a pod with no infra container share besides its
+    /// namespaces: the network, `/etc` files, `/dev/shm`, label and user
+    /// mappings, as a configuration they look at
+    pub sandbox: Option<Box<crate::container::ContainerConfig>>,
     pub container_ids: Vec<String>,
     pub spec: PodSpec,
     pub created_at: String,
@@ -61,6 +65,20 @@ pub struct Pod {
     /// Being removed: no container joins it any more.
     #[serde(default)]
     pub removing: bool,
+    /// The stop of its sandbox began and did not end (its network may be
+    /// released in part): it is not ready, nothing joins it and it is not
+    /// started again until a stop ends it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closing: bool,
+    /// Paused by `pod pause` (until `pod unpause` or its next start): its
+    /// sandbox, which has no process, counts as paused as an infra
+    /// container would be.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    /// Killed by a signal its members may outlive: its sandbox is stopped
+    /// once they ended, unless a start of the pod comes first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_on_exit: bool,
 }
 
 /// What a member of a pod does.
@@ -111,7 +129,8 @@ impl PodStore {
     /// of its state, held while the members are looked at and the state
     /// written, never while a container is started or stopped; `op.lock`
     /// serializes the operations on the pod (start, stop, kill, remove...),
-    /// held across them.
+    /// held across them; `sandbox.lock` serializes the start of a member in
+    /// the namespaces of its sandbox with the stop of the sandbox.
     /// A pod that is gone (`NotFound`) has no lock: its removal unlinks the
     /// file while it holds it, so a lock taken on the file it unlinked, or
     /// on one made again after, is no lock of the pod.
@@ -195,8 +214,25 @@ impl PodStore {
             }
             let _ = std::fs::remove_file(dir.join(format!(".{id}.lock")));
             let _ = std::fs::remove_file(dir.join(format!(".{id}.op.lock")));
+            let _ = std::fs::remove_file(dir.join(format!(".{id}.sandbox.lock")));
             Ok(())
         })
+    }
+
+    /// The pod `id`, read from its own file: none for one that is not
+    /// there, and for what is no id (an id is a file name of the directory,
+    /// never a path).
+    pub fn read(&self, id: &str) -> StoreResult<Option<Pod>> {
+        if !velarx_types::digest::is_hex_id(id) {
+            return Ok(None);
+        }
+        match std::fs::read_to_string(self.dir.join(format!("{id}.json"))) {
+            Ok(content) => serde_json::from_str(&content).map(Some).map_err(|e| {
+                StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn list(&self) -> StoreResult<Vec<Pod>> {
@@ -235,18 +271,39 @@ impl PodStore {
 mod tests {
     use super::*;
 
+    /// One pod is read from its file; the others are not looked at.
+    #[test]
+    fn a_pod_is_read_by_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PodStore {
+            dir: dir.path().to_path_buf(),
+        };
+        let id = "a".repeat(64);
+        store.add(&stored(&id, "one")).unwrap();
+        // (a file of another pod that cannot be read as a pod)
+        std::fs::write(dir.path().join(format!("{}.json", "b".repeat(64))), "{").unwrap();
+        assert_eq!(store.read(&id).unwrap().unwrap().name, "one");
+        assert!(store.read(&"c".repeat(64)).unwrap().is_none());
+        assert!(store.read("../x").unwrap().is_none());
+        assert!(store.read("").unwrap().is_none());
+    }
+
     fn stored(id: &str, name: &str) -> Pod {
         Pod {
             id: id.into(),
             name: name.into(),
             state: PodState::Created,
             infra_container_id: None,
+            sandbox: None,
             container_ids: Vec::new(),
             spec: PodSpec::default(),
             created_at: String::new(),
             started_at: None,
             exit_code: None,
             removing: false,
+            closing: false,
+            paused: false,
+            close_on_exit: false,
         }
     }
 
@@ -262,6 +319,21 @@ mod tests {
         let back: Pod =
             serde_json::from_slice(&std::fs::read(d.path().join("abc.json")).unwrap()).unwrap();
         assert_eq!(back.name, "one");
+    }
+
+    /// The configuration of a sandbox is read back with its pod.
+    #[test]
+    fn a_pod_keeps_the_configuration_of_its_sandbox() {
+        let d = tempfile::tempdir().unwrap();
+        let mut pod = stored("abc", "one");
+        pod.sandbox = Some(Box::new(crate::container::ContainerConfig {
+            id: "abc".into(),
+            hostname: "h".into(),
+            ..Default::default()
+        }));
+        PodStore::write_pod(d.path(), &pod).unwrap();
+        let back = PodStore::read_all(d.path()).unwrap();
+        assert_eq!(back[0].sandbox.as_ref().unwrap().hostname, "h");
     }
 
     #[test]

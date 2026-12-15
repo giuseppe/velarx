@@ -96,7 +96,7 @@ impl ContainerNetworks {
     /// engine, bridge mode), opened.  The monitor holds the descriptor for
     /// as long as it lives: the namespace then outlives the process that
     /// holds it when that is killed.  None for the other modes.
-    async fn bridge_netns_for(&self, id: &str) -> NetworkResult<Option<std::os::fd::OwnedFd>> {
+    pub async fn bridge_netns_for(&self, id: &str) -> NetworkResult<Option<std::os::fd::OwnedFd>> {
         Self::check_id(id)?;
         if self.drivers.bridge.rootless.is_none() {
             return Ok(None);
@@ -138,17 +138,25 @@ impl ContainerNetworks {
         let NetworkMode::Container(target) = mode else {
             return Ok(None);
         };
-        let c = self
-            .db
-            .get_container(target)
-            .await
-            .map_err(|_| NetworkError::Missing(format!("no such container `{target}`")))?;
-        self.live_netns(&c.id)
-            .await
-            .map(|ns| Some(Shared::Held(ns)))
-            .ok_or_else(|| {
-                NetworkError::InvalidConfig(format!("the container `{target}` is not running"))
-            })
+        // (the sandbox of a pod is no container: its namespace is looked for)
+        let found = self.db.get_container(target).await.ok();
+        // (one that does not run, or stops, may still have its namespace,
+        // held by another: it is not joined)
+        if found.as_ref().is_some_and(|c| !c.state.is_alive()) {
+            return Err(NetworkError::InvalidConfig(format!(
+                "the container `{target}` is not running"
+            )));
+        }
+        let id = found.as_ref().map_or(target.as_str(), |c| c.id.as_str());
+        match self.live_netns(id).await {
+            Some(ns) => Ok(Some(Shared::Held(ns))),
+            None if found.is_none() => Err(NetworkError::Missing(format!(
+                "no such container `{target}`"
+            ))),
+            None => Err(NetworkError::InvalidConfig(format!(
+                "the container `{target}` is not running"
+            ))),
+        }
     }
 
     /// The network namespace of the running container ID, open in this

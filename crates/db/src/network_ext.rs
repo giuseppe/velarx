@@ -571,24 +571,52 @@ impl Database {
 
     /// The network settings of an owner (JSON), kept with it.
     pub async fn net_set_container_spec(&self, owner: &str, spec: &str) -> DbResult<()> {
-        let (c, s) = (owner.to_string(), spec.to_string());
-        self.call(move |conn| {
-            let volatile = volatile::container(conn, &c);
-            volatile::run(conn, volatile, |conn| {
-                let tx = crate::write_tx(conn)?;
-                ensure_owner(&tx, &c)?;
-                let set = tx.execute(
-                    "UPDATE network_owners SET spec = ?2 WHERE id = ?1",
-                    [&c, &s],
-                )?;
-                if set == 0 {
-                    return Err(rusqlite::Error::QueryReturnedNoRows.into());
-                }
-                tx.commit()?;
-                Ok(())
+        self.net_set_container_spec_on(owner, spec, &[]).await
+    }
+
+    /// [`Self::net_set_container_spec`] of a setup on the networks `on`
+    /// (ids), which no attachment row names (their driver gives the
+    /// addresses): refused when one was removed, at once with the write, so
+    /// that a removal of one sees the setup or the setup sees it gone.
+    pub async fn net_set_container_spec_on(
+        &self,
+        owner: &str,
+        spec: &str,
+        on: &[String],
+    ) -> DbResult<()> {
+        let (c, s, on) = (owner.to_string(), spec.to_string(), on.to_vec());
+        self.conn
+            .call(move |conn| {
+                let volatile = volatile::container(conn, &c);
+                volatile::run(conn, volatile, |conn| {
+                    let tx = crate::write_tx(conn)?;
+                    for id in &on {
+                        let there = tx
+                            .query_row("SELECT 1 FROM networks WHERE id = ?1", [id], |_| Ok(()))
+                            .optional()?;
+                        if there.is_none() {
+                            return Err(velarx_types::SqlError::Other(Box::new(
+                                std::io::Error::new(
+                                    std::io::ErrorKind::NotFound,
+                                    format!("network {id} was removed"),
+                                ),
+                            )));
+                        }
+                    }
+                    ensure_owner(&tx, &c)?;
+                    let set = tx.execute(
+                        "UPDATE network_owners SET spec = ?2 WHERE id = ?1",
+                        [&c, &s],
+                    )?;
+                    if set == 0 {
+                        return Err(rusqlite::Error::QueryReturnedNoRows.into());
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })
             })
-        })
-        .await
+            .await
+            .map_err(map_err)
     }
 
     pub async fn net_container_spec(&self, owner: &str) -> DbResult<Option<String>> {
@@ -1212,6 +1240,57 @@ mod tests {
 
     /// A network that is used is not removed, one that is removed takes no
     /// attachment; one that is not a row (the default network) does.
+    /// The setup of a sandbox on a network whose driver gives the addresses
+    /// (no attachment row) and a removal of that network exclude each other:
+    /// the removal sees the setup, or the setup the network gone.
+    #[tokio::test]
+    async fn a_sandbox_setup_and_a_removal_exclude_each_other() {
+        let db = db_with(&[]).await;
+        db.insert_network(&network("n", "net", "10.90.2.0/24"))
+            .await
+            .unwrap();
+        db.net_add_sandbox("pod").await.unwrap();
+        let spec = r#"{"remote": [{"network": "net", "driver": "d"}]}"#;
+        db.net_set_container_spec_on("pod", spec, &["n".into()])
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.delete_network_unused("net", false).await,
+            Err(DbError::AlreadyExists(_))
+        ));
+        db.net_set_container_spec("pod", "{}").await.unwrap();
+        db.delete_network_unused("net", false).await.unwrap();
+        // the other way: the network went first
+        assert!(matches!(
+            db.net_set_container_spec_on("pod", spec, &["n".into()])
+                .await,
+            Err(DbError::NotFound(_))
+        ));
+    }
+
+    /// A setup names a network by the name the plan resolved: a network
+    /// whose id starts with that name is not the one it is on.
+    #[tokio::test]
+    async fn a_sandbox_setup_names_a_network_by_its_name_only() {
+        let db = db_with(&[]).await;
+        db.insert_network(&network("n1", "a", "10.90.3.0/24"))
+            .await
+            .unwrap();
+        db.insert_network(&network("a2", "other", "10.90.4.0/24"))
+            .await
+            .unwrap();
+        db.net_add_sandbox("pod").await.unwrap();
+        let spec = r#"{"remote": [{"network": "a", "driver": "d"}]}"#;
+        db.net_set_container_spec_on("pod", spec, &["n1".into()])
+            .await
+            .unwrap();
+        db.delete_network_unused("other", false).await.unwrap();
+        assert!(matches!(
+            db.delete_network_unused("a", false).await,
+            Err(DbError::AlreadyExists(_))
+        ));
+    }
+
     #[tokio::test]
     async fn an_attachment_and_a_removal_exclude_each_other() {
         let db = db_with(&["a", "b"]).await;

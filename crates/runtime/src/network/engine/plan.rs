@@ -1088,9 +1088,12 @@ impl ContainerNetworks {
         // (the networks of drivers on a socket whose addresses are the
         // engine's: the setup records what it gave)
         let mut remote_ips = Vec::new();
+        // (and those whose driver gives them, which only the setup names)
+        let mut on = Vec::new();
         for (i, r) in planned.remote.iter_mut().enumerate() {
             let row = self.row(&r.network).await?;
             let Some(given) = remote_subnet(&row)? else {
+                on.push(row.id.clone());
                 continue;
             };
             let (ip, ip6) = self
@@ -1111,7 +1114,13 @@ impl ContainerNetworks {
         }
         let spec = serde_json::to_string(&planned)
             .map_err(|e| NetworkError::InvalidConfig(e.to_string()))?;
-        self.db.net_set_container_spec(id, &spec).await?;
+        self.db
+            .net_set_container_spec_on(id, &spec, &on)
+            .await
+            .map_err(|e| match e {
+                velarx_types::DbError::NotFound(m) => NetworkError::NotFound(m),
+                e => e.into(),
+            })?;
         let mut first = Vec::new();
         if p.nets.is_empty() {
             if let Some((_, ip, ip6)) = remote_ips.iter().find(|(i, ..)| *i == 0) {

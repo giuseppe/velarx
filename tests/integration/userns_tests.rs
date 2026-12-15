@@ -451,6 +451,90 @@ async fn auto_with_additional_mappings() {
     assert_eq!(r.gid_mappings.iter().map(|x| x.size).sum::<u32>(), 10);
 }
 
+/// The ids the user maps by hand may be another's: only those the
+/// allocation picks are reserved, and a container recorded with the same
+/// entries, or a reservation of another process that has those ids, does not
+/// keep the next one from being made.
+#[tokio::test]
+async fn auto_with_the_same_additional_mappings_twice() {
+    let f = fixture(rootless_ids(), Default::default()).await;
+    let first = f
+        .manager
+        .resolve(&req("auto:size=10,uidmapping=5:2:1"))
+        .await
+        .unwrap();
+    f.record(
+        "one",
+        first.uid_mappings.clone(),
+        first.gid_mappings.clone(),
+    )
+    .await;
+    drop(first);
+    // (a reservation of a process that lives, here the first one of the
+    // system, of the id the entry maps and nothing else)
+    let start = velarx_nsid::start_time(1).unwrap();
+    f.db.insert_userns_allocation(&velarx_db::UsernsAllocation {
+        id: format!("reserved/1/{start}/0/0"),
+        label: Some("reserved".into()),
+        uid_start: 2,
+        uid_count: 1,
+        gid_start: 0,
+        gid_count: 0,
+        container_id: None,
+        created_at: "2024-01-01T00:00:00Z".into(),
+    })
+    .await
+    .unwrap();
+    let second = f
+        .manager
+        .resolve(&req("auto:size=10,uidmapping=5:2:1"))
+        .await
+        .expect("the entry by hand is not arbitrated");
+    assert!(second.uid_mappings.contains(&m(5, 2, 1)));
+}
+
+/// The ranges of the sandbox of a pod and those of a container being made
+/// are not allocations: not listed, not released.
+#[tokio::test]
+async fn the_ranges_of_a_sandbox_are_not_allocations() {
+    let f = fixture(rootless_ids(), Default::default()).await;
+    let row = |id: String| velarx_db::UsernsAllocation {
+        id,
+        label: Some("pod".into()),
+        uid_start: 100,
+        uid_count: 10,
+        gid_start: 100,
+        gid_count: 10,
+        container_id: None,
+        created_at: "2024-01-01T00:00:00Z".into(),
+    };
+    let sandbox = format!("{}.0", "ab".repeat(32));
+    f.db.insert_userns_allocation(&row(sandbox.clone()))
+        .await
+        .unwrap();
+    // (one of the API: its id is a UUID)
+    let own = "0b7d5e0e-6d2a-4b8e-9a43-2f1c6c1d9e01".to_string();
+    f.db.insert_userns_allocation(&velarx_db::UsernsAllocation {
+        uid_start: 200,
+        gid_start: 200,
+        ..row(own.clone())
+    })
+    .await
+    .unwrap();
+    let listed: Vec<_> = f
+        .manager
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(listed, std::slice::from_ref(&own));
+    assert!(f.manager.release(&sandbox).await.is_err());
+    assert_eq!(f.db.list_userns_allocations().await.unwrap().len(), 2);
+    f.manager.release(&own).await.unwrap();
+}
+
 #[tokio::test]
 async fn container_and_ns_modes_carry_no_mappings() {
     let f = fixture(rootless_ids(), Default::default()).await;
