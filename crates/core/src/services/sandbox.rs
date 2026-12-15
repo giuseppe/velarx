@@ -745,6 +745,39 @@ impl ContainerService {
         Some(held)
     }
 
+    /// Whether [`Self::sandbox`] has one for each of `pods`, off the async
+    /// workers: the records of those this process holds are looked at once
+    /// for all (a list of the pods of a node asks for each).
+    pub async fn sandboxes_up(self: &Arc<Self>, pods: Vec<String>) -> Vec<bool> {
+        let (svc, n) = (Arc::clone(self), pods.len());
+        let up = tokio::task::spawn_blocking(move || {
+            let kept: Vec<_> = (pods.iter())
+                .map(|p| svc.sandboxes.held.locked().get(p).cloned())
+                .collect();
+            let asked: Vec<_> = (pods.iter().zip(&kept))
+                .filter_map(|(p, k)| Some((p.as_str(), k.as_ref()?.ids.clone())))
+                .collect();
+            // (records that cannot be read keep what is held, as one look)
+            let mut same = svc
+                .network
+                .records()
+                .pods_are(&asked)
+                .unwrap_or_default()
+                .into_iter();
+            (pods.iter().zip(kept))
+                .map(|(pod, kept)| match kept {
+                    Some(held) if same.next() == Some(false) => {
+                        svc.sandbox_evict(pod, &held, None);
+                        svc.sandbox(pod).is_some()
+                    }
+                    Some(_) => true,
+                    None => svc.sandbox(pod).is_some(),
+                })
+                .collect()
+        });
+        up.await.unwrap_or_else(|_| vec![false; n])
+    }
+
     /// Let go of `held`, the sandbox of `pod` found stale, unless another
     /// has taken its place since; its published ports too unless the
     /// namespaces `kept` are still recorded for the pod.

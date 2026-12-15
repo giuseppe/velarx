@@ -696,6 +696,12 @@ impl CgroupManager {
             .collect()
     }
 
+    /// The directory of the cgroup `relative` to the hierarchy.
+    pub fn cgroup_dir_of(&self, relative: &str) -> Option<PathBuf> {
+        (!relative.split('/').any(|c| c == ".."))
+            .then(|| self.base_path.join(relative.trim_start_matches('/')))
+    }
+
     /// The directory of the cgroup process `pid` is in.
     pub fn cgroup_dir_of_pid(&self, pid: i32) -> CgroupResult<PathBuf> {
         Ok(self.base_path.join(relative_cgroup_of(pid)?))

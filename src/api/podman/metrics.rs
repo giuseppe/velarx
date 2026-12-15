@@ -9,7 +9,7 @@ use super::error::{ApiError, ApiResult};
 use super::events::now_nanos;
 use super::{lifecycle, pods};
 use crate::api::AppState;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use velarx_core::services::metrics::{self, Filesystem, Identity, Reading};
 use velarx_core::services::Pod;
 use velarx_db::ContainerRecord;
@@ -76,12 +76,11 @@ async fn container_of(
     })
 }
 
-/// What the cgroup of the pod has used, when the pod has a cgroup of its
-/// own (a pod with limits): the pod's directory above the cgroup of its infra
-/// container (`<pod>/<infra>/container` in the server's tree) or its slice
-/// (the scope of the infra container is in it).
-fn pod_usage(state: &AppState, pod: &Pod, infra_pid: i32) -> Option<velarx_proto::pod::PodUsage> {
-    pod.spec.resources.as_ref()?;
+/// The cgroup of the pod, when the pod has one of its own (a pod with
+/// limits): the pod's directory above the cgroup of its infra container
+/// (`<pod>/<infra>/container` in the server's tree) or its slice (the scope
+/// of the infra container is in it).
+fn infra_pod_dir(state: &AppState, pod: &Pod, infra_pid: i32) -> Option<PathBuf> {
     let manager = state.container_service.cgroup_manager.as_ref()?;
     let dir = manager.cgroup_dir_of_pid(infra_pid).ok()?;
     let slice = format!("-velarx_pod_{}.slice", pod.id);
@@ -90,7 +89,12 @@ fn pod_usage(state: &AppState, pod: &Pod, infra_pid: i32) -> Option<velarx_proto
             .and_then(|n| n.to_str())
             .is_some_and(|n| n == pod.id || n.ends_with(&slice))
     })?;
-    let s = velarx_core::services::stats_at(pod_dir).ok()?;
+    Some(pod_dir.to_path_buf())
+}
+
+/// The usage of the cgroup of a pod at `dir`.
+fn usage_at(dir: &Path) -> Option<velarx_proto::pod::PodUsage> {
+    let s = velarx_core::services::stats_at(dir).ok()?;
     Some(velarx_proto::pod::PodUsage {
         cpu_usage_ns: s.cpu_usage_usec.saturating_mul(1000),
         memory_usage: s.memory_usage,
@@ -101,6 +105,22 @@ fn pod_usage(state: &AppState, pod: &Pod, infra_pid: i32) -> Option<velarx_proto
         swap_limit: s.memory_swap_limit.unwrap_or(0),
         pressure: s.pressure,
     })
+}
+
+/// Whether the cgroup of `pod` counts what its members use: not with
+/// `--share-parent=false`, whose members are outside it (theirs are summed).
+fn counted(pod: &Pod) -> bool {
+    !pod.spec.no_share_parent
+}
+
+/// The cgroup of the pod `pod` that has no infra container.
+fn sandbox_dir(state: &AppState, pod: &Pod) -> Option<PathBuf> {
+    let manager = state.container_service.cgroup_manager.as_ref()?;
+    let path = state.pod_service.cgroup_path(pod).ok()?;
+    // (a pod cgroup that is gone has no counters: the members' are used)
+    manager
+        .cgroup_dir_of(&path)
+        .filter(|d| !path.is_empty() && d.exists())
 }
 
 /// The metrics of a pod: its network (the namespace of its infra container)
@@ -114,6 +134,9 @@ pub(crate) async fn pod_metrics_of(state: &AppState, pod: &Pod) -> PodMetrics {
         containers: Vec::new(),
         usage: None,
     };
+    // (the cgroup of the pod, and the processes of the members measured)
+    let mut pod_dir = None;
+    let mut measured = Vec::new();
     for (rec, asked) in pods::records_observed(state, pod).await {
         let st = lifecycle::status_from(state, &rec, asked).await;
         if !st.alive() || st.pid <= 0 {
@@ -136,29 +159,116 @@ pub(crate) async fn pod_metrics_of(state: &AppState, pod: &Pod) -> PodMetrics {
                 }
             };
             if let Some(text) = text {
-                let name = rec.name.clone().unwrap_or_default();
-                match lifecycle::config_of(&rec) {
-                    Ok(cfg) => {
-                        out.samples = metrics::network_samples(
-                            &Identity {
-                                id: &rec.id,
-                                name: &name,
-                                image: &cfg.image,
-                            },
-                            &text,
-                        );
-                    }
-                    Err(e) => tracing::warn!("No network metrics for the pod: {}", e.message),
-                }
+                out.samples = network_of(&rec, &text);
             }
-            out.usage = pod_usage(state, pod, st.pid);
+            pod_dir = counted(pod)
+                .then(|| infra_pod_dir(state, pod, st.pid))
+                .flatten();
             continue;
         }
         if let Some(c) = container_of(state, &rec, st.pid, st.started_ns).await {
             out.containers.push(c);
+            measured.push(st.pid);
         }
     }
+    if pod.sandbox.is_some() {
+        // (the network is that of the sandbox, the cgroup of the pod is
+        // above those of its containers)
+        if let Some(text) = sandbox_net_dev(state, pod).await {
+            let of = Identity {
+                id: &pod.id,
+                name: &pod.name,
+                image: "",
+            };
+            out.samples = metrics::network_samples(&of, &text);
+        }
+        // (the cgroup of the pod is there as long as the pod is, with the
+        // counters of the members that ended)
+        pod_dir = counted(pod).then(|| sandbox_dir(state, pod)).flatten();
+    }
+    // (a member with a cgroup parent of its own is outside it: the members'
+    // are summed then)
+    out.usage = pod_dir
+        .filter(|dir| {
+            let manager = state.container_service.cgroup_manager.as_ref();
+            let of = |pid: &i32| manager.and_then(|m| m.cgroup_dir_of_pid(*pid).ok());
+            all_below(dir, measured.iter().map(of))
+        })
+        .and_then(|dir| usage_at(&dir));
     out
+}
+
+/// Whether every one of `members` (none: not known) is in `dir`, or below.
+fn all_below(dir: &Path, mut members: impl Iterator<Item = Option<PathBuf>>) -> bool {
+    members.all(|m| m.is_some_and(|m| m.starts_with(dir)))
+}
+
+/// The metrics of the interfaces of `text`, a `/proc/net/dev`, as those of
+/// the container `rec`, whose network namespace it is.
+fn network_of(rec: &velarx_db::ContainerRecord, text: &str) -> Vec<velarx_wire::wire::Sample> {
+    let name = rec.name.clone().unwrap_or_default();
+    match lifecycle::config_of(rec) {
+        Ok(cfg) => metrics::network_samples(
+            &Identity {
+                id: &rec.id,
+                name: &name,
+                image: &cfg.image,
+            },
+            text,
+        ),
+        Err(e) => {
+            tracing::warn!("No network metrics for the pod: {}", e.message);
+            Vec::new()
+        }
+    }
+}
+
+/// The `/proc/net/dev` of the network namespace of the sandbox of `pod`:
+/// for one on the network of the host, that of a member that runs (the one
+/// it was started in, which may not be this process's, nor one it may
+/// enter); none without one.
+async fn sandbox_net_dev(state: &AppState, pod: &Pod) -> Option<String> {
+    let sandbox = state.container_service.sandbox(&pod.id)?;
+    let Some(ns) = sandbox.netns() else {
+        return member_net_dev(state, pod).await;
+    };
+    let ns = ns.fd().try_clone_to_owned().ok()?;
+    let text = tokio::task::spawn_blocking(move || {
+        velarx_netkernel::bridge::in_netns(std::os::fd::AsFd::as_fd(&ns), || {
+            std::fs::read_to_string("/proc/thread-self/net/dev")
+        })
+    })
+    .await
+    .ok()?;
+    match text {
+        Ok(text) => Some(text),
+        Err(e) => {
+            tracing::warn!("Cannot read the counters of the network of the pod: {e}");
+            None
+        }
+    }
+}
+
+/// The `/proc/net/dev` of a member of `pod` that runs, read through its
+/// process, which is still it after the read.
+async fn member_net_dev(state: &AppState, pod: &Pod) -> Option<String> {
+    for id in &pod.container_ids {
+        let Ok(rec) = lifecycle::resolve(state, id).await else {
+            continue;
+        };
+        let st = lifecycle::status(state, &rec).await;
+        if !st.has_process() {
+            continue;
+        }
+        let Ok(text) = tokio::fs::read_to_string(format!("/proc/{}/net/dev", st.pid)).await else {
+            continue;
+        };
+        let again = lifecycle::status(state, &rec).await;
+        if again.has_process() && again.pid == st.pid {
+            return Some(text);
+        }
+    }
+    None
 }
 
 /// The pods that run, or the pod `name`.
@@ -179,4 +289,43 @@ pub(crate) async fn pods_metrics(
         out.push(pod_metrics_of(state, pod).await);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The counters of the cgroup of a pod are its members' only when every
+    /// member measured is in it: one with a cgroup parent of its own, or
+    /// whose cgroup is not known, is not counted there.
+    #[test]
+    fn a_pod_counts_its_members_only_when_all_are_in_its_cgroup() {
+        let pod = Path::new("/sys/fs/cgroup/pod");
+        let inside = || Some(PathBuf::from("/sys/fs/cgroup/pod/a/container"));
+        assert!(all_below(pod, [inside(), inside()].into_iter()));
+        assert!(all_below(pod, std::iter::empty()));
+        let own = Some(PathBuf::from("/sys/fs/cgroup/elsewhere/b"));
+        assert!(!all_below(pod, [inside(), own].into_iter()));
+        assert!(!all_below(pod, [inside(), None].into_iter()));
+        // (a path that only starts with the same letters is not below)
+        let next = Some(PathBuf::from("/sys/fs/cgroup/pod2/c"));
+        assert!(!all_below(pod, [next].into_iter()));
+    }
+
+    /// The usage of a pod is read from its cgroup directory, with no process
+    /// of it to find the directory by.
+    #[test]
+    fn the_usage_of_a_pod_is_read_from_its_cgroup() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, text) in [
+            ("memory.current", "4096\n"),
+            ("memory.max", "max\n"),
+            ("cpu.stat", "usage_usec 9\nuser_usec 5\n"),
+        ] {
+            std::fs::write(dir.path().join(file), text).unwrap();
+        }
+        let usage = usage_at(dir.path()).unwrap();
+        assert_eq!(usage.cpu_usage_ns, 9000);
+        assert_eq!(usage.memory_usage, 4096);
+    }
 }

@@ -198,6 +198,16 @@ pub(super) fn run_network_command(
                     anyhow::bail!("no container with name or ID \"{c}\" found: no such container");
                 }
             }
+            // (and the sandboxes of the pods with no infra container that are
+            // up: their networks are the pods')
+            let mut containers = containers;
+            if all {
+                containers.extend(
+                    (client.list_pods(&[])?.into_iter())
+                        .filter(|p| p.spec.held_namespaces && !p.sandbox_down)
+                        .map(|p| p.id),
+                );
+            }
             each_container(&containers, |c| {
                 let id = client.reload_network(c, all)?;
                 if !id.is_empty() {
