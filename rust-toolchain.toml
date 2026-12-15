@@ -2,6 +2,6 @@
 # The toolchain of CI and of a rustup checkout.  Raise it together with the
 # `rust-version` of Cargo.toml and the fixes of the new lints of its clippy.
 [toolchain]
-channel = "1.99.0"
+channel = "1.100.1"
 profile = "minimal"
 components = ["rustfmt", "clippy"]

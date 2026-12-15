@@ -23,7 +23,7 @@ doctest = false
 
 [dependencies]
 velarx-ttrpc-core = { path = "../ttrpc-core" }
-prost = "0.14"
+prost.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "io-util", "macros"] }
 thiserror.workspace = true
 tracing.workspace = true
