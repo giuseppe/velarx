@@ -1,0 +1,333 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The certificates of the nodes of a Kubernetes cluster for velarx-p2p, with
+# no step by hand for a node that joins: `velarx-kube certificate` on each
+# node (velarx-kube(1)) asks the cluster for the certificate of the node,
+# and `velarx-p2p ca signer` (velarx-p2p(8)) signs it with the authority of
+# the swarm.  With velarx-kube-peers.yaml, which tells the nodes where the
+# others are, a node that joins the cluster joins the swarm.
+#
+# On each node a pod of the DaemonSet makes the PKCS#10 request of the
+# identity of the node (the key stays in its file on the node), sends it as
+# a CertificateSigningRequest for the signer velarx.internal/nodes, writes
+# the certificate it is given to /etc/velarx/nodes/node.crt and the
+# certificate of the authority to /etc/velarx/nodes/ca.crt, and asks for the
+# next one after two thirds of the life of the certificate.  The signer
+# signs a request that the service account of the DaemonSet made with the
+# token of a pod, for the node of that pod, by the name the cluster has for
+# the node (`allow_names` of the settings sees that name), and denies every
+# other request for its name.
+#
+# It needs Kubernetes 1.30 or later (the API server says the node of the
+# token of a pod, and has admission policies), a controller manager whose
+# controllers have each their own service account
+# (--use-service-account-credentials, as kubeadm sets it: where they have
+# not, the policy below refuses the pods of the DaemonSet itself, and is not
+# to be opened to the one account of all the controllers, which makes the
+# pods of every workload), and a namespace where pods may be privileged
+# (the pods of the DaemonSet are root, with files of the host).  The two
+# commands do not run on a kernel without Landlock.
+#
+# Before it is applied:
+#   * velarx-p2p on each node has, in the settings of its source,
+#       ca_path = "/etc/velarx/nodes/ca.crt"
+#       certificate_path = "/etc/velarx/nodes/node.crt"
+#     and its identity at /var/lib/velarx/p2p/identity.key (the default;
+#     change the path of the request below, and its volume, for another).
+#     The service does not start without its certificate and is started
+#     again by its unit until the file is there; it reads the files again
+#     when they change;
+#   * IMAGE below is an image with the binaries velarx-kube and velarx-p2p;
+#   * the authority is made where the operator keeps it (`velarx-p2p ca init
+#     DIR`) and given to the signer as the Secret it mounts:
+#       kubectl create namespace velarx
+#       kubectl -n velarx create secret generic velarx-authority \
+#           --from-file=ca.key=DIR/ca.key --from-file=ca.crt=DIR/ca.crt
+#
+# What this trusts, which a swarm with certificates signed by hand does not
+# (docs/THREAT-MODEL.md, "The peer-to-peer swarm"):
+#   * the key of the authority is in the cluster: whoever reads the Secret
+#     velarx-authority, or is root on the node the signer runs on, signs
+#     for the swarm.  The signer runs on a node of the control plane (change
+#     its nodeSelector and its toleration where the cluster shows none).
+#     To keep the key out of the cluster, leave the Deployment out and run
+#     `velarx-p2p ca signer --kubeconfig` where the key is, with a
+#     kubeconfig of the service account velarx-signer;
+#   * a certificate by the name of a node is given to whoever holds a token
+#     of the service account velarx-kube-certificate that is bound to a pod
+#     on that node.  The policy below lets only the controller of the
+#     DaemonSets make a pod with that service account, so the node of such a
+#     pod is not chosen by who makes it.  Whoever may make or change a
+#     DaemonSet in the namespace, run a command in the pods of this one,
+#     make tokens of its service account for them or change the policy
+#     gets a certificate by the name of any node: keep the namespace to
+#     the administrators of the swarm.  A node gets certificates by its
+#     own name for keys of its choosing, so one is revoked by its peer;
+#   * a node that leaves the cluster keeps its certificate until it ends
+#     (--days of the signer, 30) or is revoked: `velarx-p2p ca revoke`
+#     where the key is, by the peer the signer said when it signed, and the
+#     list it writes given to the nodes (`revocation_path` of the
+#     settings), which this manifest does not do.
+#
+# To replace the authority, the nodes are given the new one before it
+# signs: ca.crt of the Secret may hold certificates of other authorities
+# after the one of its key, and a node is given them all.  First the new
+# certificate is added after the old one, and the nodes are left the time
+# to ask again (two thirds of --days); then the Secret gets the new key,
+# with the new certificate first and the old one after it; the old one is
+# taken out when every node has asked again.
+#
+# The pods of the DaemonSet run as root in the user namespace of the host,
+# with no capability: the identity of the node and its certificate are
+# root's.  Their SELinux type is spc_t: a container of the default type is
+# refused the files of the host.  The signer runs as nobody.  Neither needs
+# the host network: each calls the API server and nothing else, and
+# confines itself to its files and to the TCP port of the API server
+# (Landlock, seccomp: a port, not a host).  They have no
+# probe: `velarx-kube certificate` fails, for the kubelet to start it again,
+# when its request is denied or what it is given is not a certificate to
+# keep, and the signer when its authority cannot sign.  An API server that
+# fails ends neither: it is asked again after a wait.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: velarx
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: velarx-kube-certificate
+  namespace: velarx
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: velarx-kube-certificate
+rules:
+  - apiGroups: ["certificates.k8s.io"]
+    resources: ["certificatesigningrequests"]
+    verbs: ["create", "get", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: velarx-kube-certificate
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: velarx-kube-certificate
+subjects:
+  - kind: ServiceAccount
+    name: velarx-kube-certificate
+    namespace: velarx
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: velarx-signer
+  namespace: velarx
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: velarx-signer
+rules:
+  - apiGroups: ["certificates.k8s.io"]
+    resources: ["certificatesigningrequests"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["certificates.k8s.io"]
+    resources: ["certificatesigningrequests/approval", "certificatesigningrequests/status"]
+    verbs: ["update"]
+  - apiGroups: ["certificates.k8s.io"]
+    resources: ["signers"]
+    resourceNames: ["velarx.internal/nodes"]
+    verbs: ["approve", "sign"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: velarx-signer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: velarx-signer
+subjects:
+  - kind: ServiceAccount
+    name: velarx-signer
+    namespace: velarx
+---
+# Only the controller of the DaemonSets makes a pod with the service account
+# whose requests are signed: who makes such a pod would choose its node.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: velarx-kube-certificate
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        object.spec.?serviceAccountName.orValue('') != 'velarx-kube-certificate'
+        || request.userInfo.username == 'system:serviceaccount:kube-system:daemon-set-controller'
+      message: only the controller of the DaemonSets makes a pod with the service account velarx-kube-certificate
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: velarx-kube-certificate
+spec:
+  policyName: velarx-kube-certificate
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: velarx
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: velarx-kube-certificate
+  namespace: velarx
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: velarx-kube-certificate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: velarx-kube-certificate
+    spec:
+      serviceAccountName: velarx-kube-certificate
+      tolerations:
+        - operator: Exists
+      initContainers:
+        # (the identity is made when the node has none yet, as the service
+        # makes it)
+        - name: request
+          image: IMAGE
+          command: ["velarx-p2p", "ca", "request", "--pkcs10"]
+          args:
+            - --identity=/var/lib/velarx/p2p/identity.key
+            - --output=/request/node.csr
+          securityContext:
+            runAsUser: 0
+            seLinuxOptions:
+              type: spc_t
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: identity
+              mountPath: /var/lib/velarx/p2p
+            - name: request
+              mountPath: /request
+      containers:
+        - name: certificate
+          image: IMAGE
+          command: ["velarx-kube", "certificate"]
+          args:
+            - --signer=velarx.internal/nodes
+            - --request=/request/node.csr
+            - --certificate=/etc/velarx/nodes/node.crt
+            - --authorities=/etc/velarx/nodes/ca.crt
+          securityContext:
+            runAsUser: 0
+            # (with SELinux enforcing a container of the default type may not
+            # write a file of the host)
+            seLinuxOptions:
+              type: spc_t
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: request
+              mountPath: /request
+              readOnly: true
+            - name: nodes
+              mountPath: /etc/velarx/nodes
+      volumes:
+        - name: identity
+          hostPath:
+            path: /var/lib/velarx/p2p
+            type: DirectoryOrCreate
+        - name: request
+          emptyDir:
+            medium: Memory
+        - name: nodes
+          hostPath:
+            path: /etc/velarx/nodes
+            type: DirectoryOrCreate
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: velarx-signer
+  namespace: velarx
+spec:
+  # (one: two would each sign a request, and one of the two certificates
+  # would be dropped)
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: velarx-signer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: velarx-signer
+    spec:
+      serviceAccountName: velarx-signer
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: ""
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+      containers:
+        - name: signer
+          image: IMAGE
+          command: ["velarx-p2p", "ca", "signer"]
+          args:
+            - --ca=/authority
+            - --name=velarx.internal/nodes
+            - --service-account=velarx:velarx-kube-certificate
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            # (it holds one answer of a list of requests whole, and who
+            # makes requests chooses their size)
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: authority
+              mountPath: /authority
+              readOnly: true
+      volumes:
+        - name: authority
+          secret:
+            secretName: velarx-authority
+            defaultMode: 0440

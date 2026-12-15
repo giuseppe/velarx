@@ -267,6 +267,36 @@ member:
   * **The key of the authority** is made by `ca init` on the operator's
     machine and stays there: no setting names it, so a compromised node can
     neither sign nor revoke.
+  * **The signer of a Kubernetes cluster** (`velarx-p2p ca signer`,
+    `contrib/velarx-kube-certificate.yaml`) is the one case where the key
+    is not in the operator's hand: it signs the requests of the nodes as
+    they come, so the key is where it runs.  In the cluster that is a
+    Secret and the node of the pod that mounts it: whoever reads that
+    Secret, or is root on that node, is the authority, and so is whoever
+    controls the API server.  It can run outside the cluster instead, with
+    a kubeconfig, where the key is kept.  What it signs is decided by what
+    the API server says of a request, never by the request: a certificate
+    by the name of a node goes to the holder of a token of one service
+    account that is bound to a pod on that node (a token bound to no pod is
+    refused), and every other request for its name is denied.  The node of
+    a pod is not chosen by a node: a kubelet gets tokens for the pods of its
+    own node only, so a compromised node gets the certificate of its own
+    name and no other.  It is chosen by whoever may make a pod with that
+    service account; the manifest keeps that to the controller of the
+    DaemonSets with an admission policy.  Whoever may change that policy
+    or make a DaemonSet in that namespace, or run a command in the pods of
+    this one, gets a certificate by any name, so `allow_names` is no
+    boundary against them.  This holds where the API server restricts the
+    kubelets to their own pods (the node authorizer and `NodeRestriction`,
+    as kubeadm sets them).  The process
+    that holds the key and reads the requests confines itself (it reads
+    the directory of the authority and its token, writes nothing, and
+    its TCP connections are to the port of the API server only; the host is
+    not narrowed, nor the UDP of the resolver, so a signer that is taken
+    over is kept from other hosts by its network alone).  A node that
+    leaves the cluster is not revoked: its certificate lasts until it ends,
+    or until `ca revoke` and the list reaches the nodes (`revocation_path`),
+    which the cluster does not carry.
   * **Revocation** is by peer id: `ca revoke` signs a list of every peer
     revoked so far, with a number that only grows.  A node reads
     `revocation_path` when it changes, and two admitted nodes hand each other
@@ -384,6 +414,7 @@ is an error, not a file reported as linked.
 | `[api] allow_unauthenticated` | an API without authentication on its TCP port (a loopback port unless another address is named) |
 | starting `velarx-p2p`, `mdns` (the settings of the p2p source) | every object of the store is served by digest to the holders of the swarm key, or the nodes with a certificate of the authority, and the pulls tell them the digests they ask for |
 | `ca_path` and `certificate_path` (the settings of the p2p source) | admission by certificates instead of the shared key; `private_key_path` may be left out; the key of the authority (`velarx-p2p ca init`) is the root of trust of the swarm and must stay off the nodes; the revocation list and the sweep decide how fast a node is removed |
+| `velarx-p2p ca signer` in a cluster (`contrib/velarx-kube-certificate.yaml`) | the nodes of the cluster get their certificates with no step by hand; the key of the authority is in a Secret of the cluster and on the node of the signer, and who is given a certificate, and by which name, is what the API server says of the request: the administrators of the cluster and of the namespace are the authority (see "The signer of a Kubernetes cluster") |
 | `allow_names`, `allow_peers`, `revocation_max_age_secs` (the settings of the p2p source) | who of the authority's nodes is admitted at all, and when a stale revocation list stops admissions |
 | `announce_images = true` (the settings of the p2p source) | the node lists all its images with their names, and publishes its layers in the DHT: every member, and anyone with the swarm key, can walk and fetch everything the node holds; off (the default), only the digests a peer already knows can be asked for or tested |
 | `advertise_layers = false` (the settings of the p2p source; on by default) | the node tells no filter of its layers: the peers cannot test them offline, and probe the node instead |

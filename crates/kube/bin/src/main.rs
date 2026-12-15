@@ -25,10 +25,6 @@ use velarx_kube::commands::{self, Access, PlayArgs};
 use velarx_kube::engine::Engine;
 use velarx_kube::{apply, certificate, describe, generate, peers, play, yaml};
 
-/// Where a pod finds its service account: the token, the authorities of the
-/// cluster and its namespace.
-const SERVICE_ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
-
 fn main() -> std::process::ExitCode {
     let startup = velarx_sys::fd::Startup::take().expect("main is the first to take it");
     velarx_base::buildinfo::set(env!("VELARX_GIT_COMMIT"), env!("VELARX_BUILD_TIME"));
@@ -104,33 +100,6 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::from(125)
         }
     }
-}
-
-/// The cluster of `kubeconfig`, or else of the pod this process runs in.
-/// A command that asks for pods finds them in `ns` (default: the namespace
-/// of this pod; with a kubeconfig, `default`).
-fn cluster(kubeconfig: Option<&Path>, ns: Option<&str>) -> anyhow::Result<peers::Cluster> {
-    match kubeconfig {
-        Some(k) => peers::Cluster::of_kubeconfig(&k.to_string_lossy(), ns),
-        None => peers::Cluster::of_pod(
-            Path::new(SERVICE_ACCOUNT),
-            &std::env::var("KUBERNETES_SERVICE_HOST").unwrap_or_default(),
-            &std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_default(),
-            ns,
-        ),
-    }
-    .map_err(|e| anyhow::anyhow!(e))
-}
-
-/// What stays readable of the service account of a pod: the directory of
-/// its token, which the kubelet replaces.
-fn service_account(cluster: &peers::Cluster) -> Vec<PathBuf> {
-    cluster
-        .token_file
-        .iter()
-        .filter_map(|t| t.parent())
-        .map(Path::to_path_buf)
-        .collect()
 }
 
 /// The socket of the engine service.
@@ -276,10 +245,11 @@ async fn run(
         peers_socket: _,
     } = &command
     {
-        let cluster = cluster(kubeconfig.as_deref(), ns.as_deref())?;
+        let cluster = peers::Cluster::of(kubeconfig.as_deref(), ns.as_deref())
+            .map_err(|e| anyhow::anyhow!(e))?;
         let needs = Needs {
             api_port: Some(cluster.server.port),
-            read: service_account(&cluster),
+            read: cluster.service_account(),
             ..Needs::default()
         };
         let options = peers::Options {
@@ -308,13 +278,14 @@ async fn run(
         min_life,
     } = &command
     {
-        let cluster = cluster(kubeconfig.as_deref(), None)?;
+        let cluster =
+            peers::Cluster::of(kubeconfig.as_deref(), None).map_err(|e| anyhow::anyhow!(e))?;
         let request = certificate::Request::read(request).map_err(|e| anyhow::anyhow!(e))?;
         let files = certificate::Files::open(file, authorities.as_deref())
             .map_err(|e| anyhow::anyhow!(e))?;
         let needs = Needs {
             api_port: Some(cluster.server.port),
-            read: service_account(&cluster),
+            read: cluster.service_account(),
             replace: files.directories(),
         };
         let options = certificate::Options {

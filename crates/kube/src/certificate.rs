@@ -65,11 +65,11 @@ const COUNT_AGAIN: Duration = Duration::from_secs(3600);
 const MAX_FILE: u64 = 64 * 1024;
 /// How long one request to the API server may take, answer included (a
 /// watch aside).
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// What the name of a request starts with: the API server ends it.
 const NAME_PREFIX: &str = "velarx-kube-";
 /// What the certificate is for: both ends of a connection between nodes.
-const USAGES: [&str; 3] = ["digital signature", "client auth", "server auth"];
+pub(crate) const USAGES: [&str; 3] = ["digital signature", "client auth", "server auth"];
 
 /// The PKCS#10 request of the node, read once: it is the same for every
 /// certificate of its key.
@@ -93,7 +93,7 @@ fn content(file: std::fs::File, path: &Path) -> Result<Vec<u8>, String> {
 
 /// What the server, or a signer, says in its own words, for a message of
 /// this command: no line of its own, no control of the terminal.
-fn said(text: &str) -> std::str::EscapeDebug<'_> {
+pub(crate) fn said(text: &str) -> std::str::EscapeDebug<'_> {
     text.escape_debug()
 }
 
@@ -640,15 +640,15 @@ enum Failure {
 }
 
 /// The waits before an API server that failed is asked again.
-struct Again {
-    who: u64,
+pub(crate) struct Again {
+    pub(crate) who: u64,
     /// How many times it failed since a certificate was written or a watch
     /// kept
-    failed: u32,
+    pub(crate) failed: u32,
 }
 
 impl Again {
-    async fn pause(&mut self, why: &str) {
+    pub(crate) async fn pause(&mut self, why: &str) {
         let wait = retry_wait(self.who, self.failed);
         self.failed = self.failed.saturating_add(1);
         eprintln!(

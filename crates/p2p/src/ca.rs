@@ -10,6 +10,10 @@
 //!   private key (the key itself does not leave the node), in the form of
 //!   this tool or as a PKCS#10 request (`--pkcs10`).
 //! * `ca sign`: the certificate of a node from its request.
+//! * `ca signer`: the same for the nodes of a Kubernetes cluster, whose
+//!   requests come through its API server ([`sign_for_cluster`]).  It is
+//!   the one command that is given the key and is not the operator's
+//!   hand: where it runs, the key is.
 //! * `ca revoke`: the revocation list (`revoked` in the directory of the
 //!   authority), which holds every peer revoked so far.
 //! * `ca show`: what a certificate or a list says.
@@ -283,12 +287,33 @@ pub fn sign(
 ) -> io::Result<(String, Admitted)> {
     let (peer, raw) = read_request(request)?;
     let (key, _, ca) = authority(dir)?;
+    let who = Admitted {
+        peer_id: peer,
+        name: name.to_string(),
+        zone: zone.map(str::to_string),
+        role,
+    };
+    Ok((issue(&key, ca, &raw, &who, days)?, who))
+}
+
+/// The certificate (PEM) that says `who` of the node whose key is `raw`,
+/// signed by the authority of the key `key`, valid for `days`.
+fn issue(
+    key: &Keypair,
+    ca: CertificateParams,
+    raw: &[u8; 32],
+    who: &Admitted,
+    days: u32,
+) -> io::Result<String> {
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, name);
+    dn.push(DnType::CommonName, &who.name);
     params.distinguished_name = dn;
-    let mut uris = vec![format!("velarx:name:{name}"), format!("velarx:role:{role}")];
-    uris.extend(zone.map(|z| format!("velarx:zone:{z}")));
+    let mut uris = vec![
+        format!("velarx:name:{}", who.name),
+        format!("velarx:role:{}", who.role),
+    ];
+    uris.extend(who.zone.as_ref().map(|z| format!("velarx:zone:{z}")));
     params.subject_alt_names = uris
         .into_iter()
         .map(|u| rcgen::string::Ia5String::try_from(u).map(SanType::URI))
@@ -306,15 +331,72 @@ pub fn sign(
     rustix::rand::getrandom(&mut serial, rustix::rand::GetRandomFlags::empty()).map_err(other)?;
     serial[0] &= 0x7f;
     params.serial_number = Some(SerialNumber::from_slice(&serial));
-    let issuer = rcgen::Issuer::new(ca, signing_key(&key)?);
-    let cert = params.signed_by(&Subject(raw), &issuer).map_err(other)?;
-    let who = Admitted {
-        peer_id: peer,
-        name: name.to_string(),
-        zone: zone.map(str::to_string),
-        role,
+    let issuer = rcgen::Issuer::new(ca, signing_key(key)?);
+    let cert = params.signed_by(&Subject(*raw), &issuer).map_err(other)?;
+    Ok(pem_certificate(cert.der()))
+}
+
+/// Why the signer of a cluster gave no certificate.
+#[derive(Debug)]
+pub enum Unsigned {
+    /// The request is not one to sign
+    Request(io::Error),
+    /// The authority cannot sign: its key, its certificate
+    Authority(io::Error),
+}
+
+/// The certificate of the authority of `dir` (PEM), when its key is there
+/// and the certificate is for that key.  The certificates of other
+/// authorities may follow it in its file (an authority that is being
+/// replaced, or replaces another): they are given with it.
+pub fn certificate(dir: &Path) -> io::Result<String> {
+    let (_, raw, _) = authority(dir)?;
+    certificate_of(dir, &raw)
+}
+
+/// The file of the certificate of the authority of `dir`, whose first
+/// certificate is for the key `raw`.
+fn certificate_of(dir: &Path, raw: &[u8; 32]) -> io::Result<String> {
+    let path = dir.join(CERT);
+    let text = std::fs::read_to_string(&path)?;
+    let of = pem_certificates(&text)
+        .and_then(|certificates| Ok(read_certificate(&certificates[0])?.0))
+        .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+    if of != *raw {
+        return Err(invalid(format!(
+            "{} is not the certificate of the key of the authority",
+            path.display()
+        )));
+    }
+    Ok(text)
+}
+
+/// What the signer of a cluster writes for the PKCS#10 request `request`
+/// of the node the cluster names `name`: its certificate, valid for
+/// `days`, then the file of the certificate of the authority of `dir`
+/// (PEM); and the peer the certificate is for.  The node is admitted to
+/// pull and to serve, in no zone.  The key is read once, and the
+/// certificate that is given with it is for that key: an authority that is
+/// replaced meanwhile gives a whole answer of the one or of the other.
+pub fn sign_for_cluster(
+    dir: &Path,
+    request: &str,
+    name: &str,
+    days: u32,
+) -> Result<(String, PeerId), Unsigned> {
+    let (peer, raw) = read_pkcs10(request).map_err(Unsigned::Request)?;
+    let signed = || {
+        let (key, of_key, ca) = authority(dir)?;
+        let of_authority = certificate_of(dir, &of_key)?;
+        let who = Admitted {
+            peer_id: peer,
+            name: name.to_string(),
+            zone: None,
+            role: Role::Both,
+        };
+        Ok((issue(&key, ca, &raw, &who, days)? + &of_authority, peer))
     };
-    Ok((pem_certificate(cert.der()), who))
+    signed().map_err(Unsigned::Authority)
 }
 
 /// Revoke `peers`: the list of `dir` is made again with them added.
@@ -441,6 +523,90 @@ mod tests {
         // (the other form of the same node gives a certificate of the same peer)
         let (_, other) = sign(dir.path(), &request(&node), "node-a", None, Role::Both, 30).unwrap();
         assert_eq!(other.peer_id, peer);
+    }
+
+    /// The signer of a cluster gives the certificate of the node, by the
+    /// name the cluster has for it, and the certificate of the authority
+    /// after it.
+    #[test]
+    fn the_signer_of_a_cluster_gives_the_certificate_and_the_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let of_authority = init(dir.path(), 30).unwrap();
+        let node = Keypair::generate_ed25519();
+        let text = request_pkcs10(&node).unwrap();
+        let (pem, peer) = sign_for_cluster(dir.path(), &text, "node-a", 30).unwrap();
+        assert_eq!(peer, node.public().to_peer_id());
+        let (first, rest) = pem.split_at(pem.len() - of_authority.len());
+        assert_eq!(rest, of_authority);
+        let mut certificates = pem_certificates(first).unwrap();
+        assert_eq!(certificates.len(), 1);
+        let (raw, admitted) = read_certificate(&certificates.remove(0)).unwrap();
+        assert_eq!(peer_of(&raw).unwrap(), node.public().to_peer_id());
+        let admitted = admitted.unwrap();
+        assert_eq!(
+            (admitted.name.as_str(), admitted.zone, admitted.role),
+            ("node-a", None, Role::Both)
+        );
+    }
+
+    /// The certificates of other authorities that follow the authority's
+    /// own in its file are given with it: that is how an authority is
+    /// replaced.  One that comes first is not the certificate of the key.
+    #[test]
+    fn the_signer_of_a_cluster_gives_the_authorities_that_follow_its_own() {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let own = init(dir.path(), 30).unwrap();
+        let another = init(other.path(), 30).unwrap();
+        let text = request_pkcs10(&Keypair::generate_ed25519()).unwrap();
+        std::fs::write(dir.path().join(CERT), format!("{own}{another}")).unwrap();
+        let (pem, _) = sign_for_cluster(dir.path(), &text, "node-a", 30).unwrap();
+        assert!(pem.ends_with(&format!("{own}{another}")));
+        assert_eq!(pem_certificates(&pem).unwrap().len(), 3);
+        std::fs::write(dir.path().join(CERT), format!("{another}{own}")).unwrap();
+        let e = sign_for_cluster(dir.path(), &text, "node-a", 30).unwrap_err();
+        assert!(matches!(e, Unsigned::Authority(_)), "{e:?}");
+    }
+
+    /// A request that is not one to sign is told apart from an authority
+    /// that cannot sign: the first is the node's, the second the signer's.
+    #[test]
+    fn the_signer_of_a_cluster_tells_a_bad_request_from_a_bad_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path(), 30).unwrap();
+        let node = Keypair::generate_ed25519();
+        // (the other form of a request is not one a cluster carries)
+        for bad in [request(&node), "junk".to_string()] {
+            let e = sign_for_cluster(dir.path(), &bad, "node-a", 30).unwrap_err();
+            assert!(matches!(e, Unsigned::Request(_)), "{e:?}");
+        }
+        let text = request_pkcs10(&node).unwrap();
+
+        // the certificate of another authority next to the key
+        let other = tempfile::tempdir().unwrap();
+        init(other.path(), 30).unwrap();
+        let kept = std::fs::read(dir.path().join(CERT)).unwrap();
+        std::fs::copy(other.path().join(CERT), dir.path().join(CERT)).unwrap();
+        let e = sign_for_cluster(dir.path(), &text, "node-a", 30).unwrap_err();
+        let Unsigned::Authority(why) = e else {
+            panic!("{e:?}")
+        };
+        assert!(
+            why.to_string()
+                .ends_with("is not the certificate of the key of the authority"),
+            "{why}"
+        );
+        assert!(certificate(dir.path()).is_err());
+
+        std::fs::write(dir.path().join(CERT), "junk").unwrap();
+        let e = sign_for_cluster(dir.path(), &text, "node-a", 30).unwrap_err();
+        assert!(matches!(e, Unsigned::Authority(_)), "{e:?}");
+
+        std::fs::write(dir.path().join(CERT), kept).unwrap();
+        sign_for_cluster(dir.path(), &text, "node-a", 30).unwrap();
+        std::fs::remove_file(dir.path().join(KEY)).unwrap();
+        let e = sign_for_cluster(dir.path(), &text, "node-a", 30).unwrap_err();
+        assert!(matches!(e, Unsigned::Authority(_)), "{e:?}");
+        assert!(certificate(dir.path()).is_err());
     }
 
     /// A request another program made (`openssl req -new`, with a subject

@@ -23,9 +23,18 @@ test = false
 name = "security"
 path = "tests/security.rs"
 
+[[test]]
+name = "signer"
+path = "tests/signer.rs"
+
 [dependencies]
 velarx-p2p = { path = ".." }
 velarx-base = { path = "../../base" }
+# the requests of a cluster that `ca signer` answers
+velarx-kube = { path = "../../kube" }
+# (the confinement of `ca signer`)
+velarx-proto = { path = "../../proto", default-features = false, features = ["service"] }
+velarx-sandbox = { path = "../../sandbox" }
 velarx-config = { path = "../../config" }
 velarx-wire = { path = "../../wire" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util"] }
@@ -34,6 +43,8 @@ anyhow.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+# (the cluster of the tests of `ca signer`)
+base64.workspace = true
 tempfile.workspace = true
 rustix = { workspace = true, features = ["process"] }
 

@@ -10,6 +10,8 @@ use velarx_p2p::settings::Settings;
 use velarx_p2p::{control, overlay_helper, overlay_service, sandbox, service, Role};
 use velarx_wire::logging;
 
+mod signer;
+
 /// The settings of the service: those of its source in the configuration
 /// file, whose directory the relative paths in them are relative to.
 fn load_settings(config: &Config, args: &Args) -> anyhow::Result<Settings> {
@@ -58,7 +60,11 @@ fn run_ca(command: &CaCommand, args: &Args) -> anyhow::Result<()> {
             ca::init(dir, *days)?;
             println!("Made the authority in {}", dir.display());
         }
-        CaCommand::Request { identity, pkcs10 } => {
+        CaCommand::Request {
+            identity,
+            pkcs10,
+            output,
+        } => {
             let file = match identity {
                 Some(file) => file.clone(),
                 None => {
@@ -68,10 +74,15 @@ fn run_ca(command: &CaCommand, args: &Args) -> anyhow::Result<()> {
             };
             let key = velarx_p2p::identity::load_or_create(&file)
                 .map_err(|e| anyhow::anyhow!("the identity of the node: {e}"))?;
-            if *pkcs10 {
-                print!("{}", ca::request_pkcs10(&key)?);
+            let request = if *pkcs10 {
+                ca::request_pkcs10(&key)?
             } else {
-                print!("{}", ca::request(&key));
+                ca::request(&key)
+            };
+            match output {
+                Some(file) => std::fs::write(file, &request)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?,
+                None => print!("{request}"),
             }
         }
         CaCommand::Sign {
@@ -103,6 +114,22 @@ fn run_ca(command: &CaCommand, args: &Args) -> anyhow::Result<()> {
                     eprintln!("Signed {} ({}) for {days} days", who.name, who.peer_id);
                 }
             }
+        }
+        CaCommand::Signer {
+            ca: dir,
+            kubeconfig,
+            name,
+            service_account,
+            days,
+        } => {
+            let asked = signer::Asked {
+                dir,
+                kubeconfig: kubeconfig.as_deref(),
+                name,
+                service_account,
+                days: *days,
+            };
+            return signer::run(&asked);
         }
         CaCommand::Revoke { ca: dir, peers } => {
             let peers = peers
