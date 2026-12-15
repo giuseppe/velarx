@@ -533,6 +533,7 @@ impl ContainerService {
             // (set by `create_in_monitor_with`: the descriptors it passes)
             fds: Default::default(),
             preserve_holes: self.supervision.preserve_holes.clone(),
+            pod_ns: Vec::new(),
             notify_label: notify_label(config),
             private_mounts: !mounts_reach_the_host(config),
             seccomp_notifier: None,
@@ -2233,6 +2234,7 @@ impl ContainerService {
             netns.is_some(),
             health_log_dir.is_some(),
             bridge_netns.is_some(),
+            0,
         );
         // (where the monitor has the namespace: after the descriptors
         // for the container and the mounts, from 4)
@@ -2284,6 +2286,7 @@ impl ContainerService {
             env: crate::userns::rootless::marker_env(),
             rootfs_fds,
             netns: netns.map(|n| n.shared()),
+            pod_ns: Vec::new(),
             fs_socket: fs_socket.map(Arc::new),
             health_log_dir,
             bridge_netns,

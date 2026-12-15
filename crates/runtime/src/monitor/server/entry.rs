@@ -151,6 +151,8 @@ pub enum Launch<'a> {
         /// The rootless namespace of the bridge networks
         /// (`InheritedFds::bridge_netns`).
         bridge_netns: Option<OwnedFd>,
+        /// The other namespaces of the pod (`InheritedFds::pod_ns`).
+        pod_ns: Vec<OwnedFd>,
     },
 }
 
@@ -325,6 +327,7 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
     let netns: Option<Arc<OwnedFd>>;
     let health_log_dir: Option<OwnedFd>;
     let bridge_netns: Option<OwnedFd>;
+    let pod_ns: Vec<OwnedFd>;
     let mut serving = Vec::new();
     let (boot, preserved, signal_set) = match launch {
         Launch::Process {
@@ -347,6 +350,7 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
             netns = netns_fd(startup, &cfg)?;
             health_log_dir = health_log_dir_fd(startup, &cfg)?;
             bridge_netns = bridge_netns_fd(startup, &cfg)?;
+            pod_ns = pod_ns_fds(startup, &cfg)?;
             settler.set_netns(netns.clone());
             match &mut served {
                 Some(s) => settler.set_outer_mnt(s.outer_mnt.take()),
@@ -387,7 +391,9 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
             netns: handed_netns,
             health_log_dir: handed_log_dir,
             bridge_netns: handed_bridge,
+            pod_ns: handed_pod,
         } => {
+            pod_ns = handed_pod;
             health_log_dir = handed_log_dir;
             bridge_netns = handed_bridge;
             let _ = CHILD_ENV.set(env);
@@ -527,6 +533,7 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
         health_run: None,
         health_log_dir,
         bridge_netns,
+        pod_ns,
         health_waiters: Vec::new(),
         stop_waiters: Vec::new(),
         wait_waiters: Vec::new(),

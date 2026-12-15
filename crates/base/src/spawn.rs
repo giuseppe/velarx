@@ -60,6 +60,9 @@ pub struct SpawnOptions {
     /// which the monitor holds for as long as it lives
     /// (`InheritedFds::bridge_netns`).
     pub bridge_netns: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
+    /// The namespaces of the pod the container joins besides the network
+    /// one, in the order of `MonitorConfig::pod_ns`.
+    pub pod_ns: Vec<std::sync::Arc<std::os::fd::OwnedFd>>,
     /// After all the others, the socket the engine asks the monitor to serve
     /// FUSE mounts on (`--fs-fd`, `velarx_wire::fsserve`).
     pub fs_socket: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
@@ -98,6 +101,10 @@ pub struct InheritedFds {
     /// that is killed.
     #[serde(default)]
     pub bridge_netns: Option<i32>,
+    /// The IPC, UTS and user namespaces of the pod of the container, which
+    /// the spec joins as it joins the network one and the monitor holds.
+    #[serde(default)]
+    pub pod_ns: Vec<i32>,
 }
 
 impl InheritedFds {
@@ -113,6 +120,7 @@ impl InheritedFds {
         netns: bool,
         health_log_dir: bool,
         bridge_netns: bool,
+        pod_ns: usize,
     ) -> Self {
         let mut next = Self::FIRST;
         let mut take = |n: usize| {
@@ -125,12 +133,14 @@ impl InheritedFds {
         let netns = take(usize::from(netns)).pop();
         let health_log_dir = take(usize::from(health_log_dir)).pop();
         let bridge_netns = take(usize::from(bridge_netns)).pop();
+        let pod_ns = take(pod_ns);
         Self {
             preserved,
             rootfs,
             netns,
             health_log_dir,
             bridge_netns,
+            pod_ns,
         }
     }
 
@@ -142,6 +152,7 @@ impl InheritedFds {
             self.netns.is_some(),
             self.health_log_dir.is_some(),
             self.bridge_netns.is_some(),
+            self.pod_ns.len(),
         )
     }
 }
@@ -196,6 +207,7 @@ fn kept_fds(opts: &SpawnOptions) -> io::Result<Vec<i32>> {
         .chain(&opts.netns)
         .chain(&opts.health_log_dir)
         .chain(&opts.bridge_netns)
+        .chain(&opts.pod_ns)
         .chain(&opts.fs_socket)
         .map(|f| f.as_raw_fd())
         .collect())

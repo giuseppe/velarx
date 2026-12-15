@@ -181,6 +181,26 @@ pub(super) fn bridge_netns_fd(
     Ok(Some(fd))
 }
 
+/// The other namespaces of the pod (`InheritedFds::pod_ns`), each with its
+/// kind in the spec (`MonitorConfig::pod_ns`): held for the life of the
+/// monitor.
+pub(super) fn pod_ns_fds(
+    startup: &velarx_sys::fd::Startup,
+    cfg: &MonitorConfig,
+) -> io::Result<Vec<OwnedFd>> {
+    cfg.fds
+        .pod_ns
+        .iter()
+        .map(|&raw| {
+            let fd = startup.adopt(raw).ok_or_else(|| {
+                io::Error::other(format!("a namespace of the pod is not descriptor {raw}"))
+            })?;
+            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+            Ok(fd)
+        })
+        .collect()
+}
+
 /// The first connection, `--varlink-fd`: a descriptor handed down on
 /// purpose.  Its absence is an error.
 pub(super) fn boot_fd(startup: &velarx_sys::fd::Startup, raw: i32) -> io::Result<OwnedFd> {

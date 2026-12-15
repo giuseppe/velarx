@@ -10,6 +10,36 @@ pub fn set_spec_netns(spec: &Path, netns: &Path) -> io::Result<()> {
     swap_spec_netns(spec, Some(netns)).map(|_| ())
 }
 
+/// Make the OCI spec at SPEC join the namespaces of the kinds and paths of
+/// `joined`; a user namespace that is joined has its mappings already.
+pub fn join_spec_namespaces(spec: &Path, joined: &[(&str, String)]) -> io::Result<()> {
+    let data = std::fs::read(spec)?;
+    let mut v: serde_json::Value = serde_json::from_slice(&data).map_err(io::Error::other)?;
+    let Some(linux) = v.get_mut("linux").and_then(|l| l.as_object_mut()) else {
+        return Err(io::Error::other("the spec has no namespaces"));
+    };
+    for (kind, path) in joined {
+        if *kind == "user" {
+            linux.remove("uidMappings");
+            linux.remove("gidMappings");
+        }
+        let entry = serde_json::json!({"type": kind, "path": path});
+        let nss = linux
+            .entry("namespaces")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| io::Error::other("the namespaces of the spec are not a list"))?;
+        match nss
+            .iter_mut()
+            .find(|n| n.get("type").and_then(|t| t.as_str()) == Some(*kind))
+        {
+            Some(n) => *n = entry,
+            None => nss.push(entry),
+        }
+    }
+    crate::container::spec_file::write(spec, &v)
+}
+
 /// The path of the network namespace the OCI spec at SPEC joins, None when
 /// it makes its own.
 pub fn spec_netns(spec: &Path) -> io::Result<Option<PathBuf>> {
@@ -64,6 +94,32 @@ pub fn swap_spec_netns(spec: &Path, netns: Option<&Path>) -> io::Result<Option<P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spec_joins_the_namespaces_of_a_pod() {
+        let d = tempfile::tempdir().unwrap();
+        let spec = d.path().join("config.json");
+        std::fs::write(
+            &spec,
+            r#"{"linux": {"namespaces": [{"type": "pid"}, {"type": "ipc"}, {"type": "user"}],
+                "uidMappings": [], "gidMappings": []}}"#,
+        )
+        .unwrap();
+        let joined = [
+            ("ipc", "/proc/1/fd/4".into()),
+            ("user", "/proc/1/fd/5".into()),
+        ];
+        join_spec_namespaces(&spec, &joined).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&spec).unwrap()).unwrap();
+        assert_eq!(
+            v["linux"],
+            serde_json::json!({"namespaces": [
+                {"type": "pid"},
+                {"type": "ipc", "path": "/proc/1/fd/4"},
+                {"type": "user", "path": "/proc/1/fd/5"},
+            ]})
+        );
+    }
 
     #[test]
     fn the_network_namespace_of_a_spec_is_swapped_and_put_back() {
