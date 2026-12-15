@@ -266,8 +266,9 @@ Add podman's own annotations of the containers, which Kubernetes does not read.
 .TP
 .BI "\-k, \-\-kubeconfig " FILE
 The kubeconfig of the cluster (default: $KUBECONFIG).  The cluster and the
-user of its \fBcurrent\-context\fR are used, and with none its first cluster and
-user.  A relative path in it is from the directory of the file.
+user of its \fBcurrent\-context\fR are used, and with none its one cluster and
+its one user: a file with more than one of either is refused.  A relative path
+in it is from the directory of the file.
 .TP
 .BI "\-\-ca\-cert\-file " FILE|insecure
 The CA of the API server, or \fBinsecure\fR to skip its verification.

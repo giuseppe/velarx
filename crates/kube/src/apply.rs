@@ -71,8 +71,8 @@ pub struct ApplyOptions {
 }
 
 /// The cluster and the user of a kubeconfig: those of its
-/// `current-context`, as kubectl takes them, and with none the first of
-/// each, as podman takes them.
+/// `current-context`, as kubectl takes them, and with none its one
+/// cluster and its one user.
 #[derive(Default, PartialEq)]
 pub struct Cluster {
     pub server: String,
@@ -140,7 +140,20 @@ pub fn parse_kubeconfig(text: &str) -> Result<Cluster, String> {
             };
             (Some(named(doc, "clusters", cluster)?), user)
         }
-        None => (doc.pointer("/clusters/0"), doc.pointer("/users/0")),
+        None => {
+            // (which of them is meant is not said: none is guessed)
+            let more = |list: &str| {
+                doc.get(list)
+                    .and_then(Value::as_array)
+                    .is_some_and(|entries| entries.len() > 1)
+            };
+            if more("clusters") || more("users") {
+                return Err(
+                    "kubeconfig: no current-context, and more than one cluster or user".into(),
+                );
+            }
+            (doc.pointer("/clusters/0"), doc.pointer("/users/0"))
+        }
     };
     let cluster = cluster.unwrap_or(&Value::Null);
     let user = user.unwrap_or(&Value::Null);
@@ -411,7 +424,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_kubeconfig_with_no_current_context_gives_the_first_cluster_and_user() {
+    fn a_kubeconfig_with_no_current_context_gives_its_one_cluster_and_user() {
         let c = parse_kubeconfig(
             "apiVersion: v1\nclusters:\n- cluster:\n    server: https://k:6443/\n    certificate-authority-data: YWJj\n  name: c\nusers:\n- name: u\n  user:\n    token: t0k\n    client-certificate: /c.pem\n    client-key: /k.pem\n",
         )
@@ -458,10 +471,33 @@ mod tests {
         ] {
             assert_eq!(of(current).unwrap_err(), said);
         }
-        // with no current-context the contexts say nothing
-        let c = two(contexts).unwrap();
+    }
+
+    #[test]
+    fn a_kubeconfig_with_no_current_context_and_a_choice_is_refused() {
+        let said = "kubeconfig: no current-context, and more than one cluster or user";
+        let one_cluster =
+            "apiVersion: v1\nclusters:\n- name: one\n  cluster:\n    server: https://one:6443\n";
+        let two_users = "users:\n- name: first\n  user:\n    token: t-first\n- name: second\n  user:\n    token: t-second\n";
+        let contexts = "contexts:\n- name: b\n  context:\n    cluster: two\n    user: second\n";
+        // two clusters, two users; the contexts say nothing with no
+        // current-context, and an empty one is none
+        for rest in ["", contexts, "current-context: \"\"\n"] {
+            assert_eq!(two(rest).unwrap_err(), said);
+        }
+        // one cluster and two users: whose token goes to it is not said
+        assert_eq!(
+            parse_kubeconfig(&format!("{one_cluster}{two_users}")).unwrap_err(),
+            said
+        );
+        // two clusters and no user
+        let two_clusters =
+            format!("{one_cluster}- name: two\n  cluster:\n    server: https://two:6443\n");
+        assert_eq!(parse_kubeconfig(&two_clusters).unwrap_err(), said);
+        // one cluster and nobody is no choice
+        let c = parse_kubeconfig(one_cluster).unwrap();
         assert_eq!(c.server, "https://one:6443");
-        assert_eq!(c.token.as_deref(), Some("t-first"));
+        assert_eq!(c.token, None);
     }
 
     #[test]
