@@ -113,6 +113,10 @@ pub struct ContainerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_owner: Option<u32>,
     pub hostname: String,
+    /// The names its /etc/hosts has on the address of a sandbox whose
+    /// network gives it as it attaches (on the loopback until then)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts_names: Option<String>,
     /// The OCI runtime of the container when it is not the default one: its
     /// path (resolved when the container was made) and the name it was asked
     /// for with

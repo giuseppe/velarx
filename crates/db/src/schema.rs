@@ -336,6 +336,20 @@ CREATE INDEX IF NOT EXISTS idx_containers_selinux_level ON containers(selinux_le
 -- an engine costs a page)
 CREATE INDEX IF NOT EXISTS idx_containers_removing ON containers(id) WHERE removing = 1;
 
+-- the number of containers ever recorded: an allocation of ids that read
+-- the ranges of the containers knows from it whether one came since
+CREATE TABLE IF NOT EXISTS container_inserts (n INTEGER NOT NULL);
+INSERT INTO container_inserts (n) VALUES (0);
+CREATE TRIGGER IF NOT EXISTS containers_inserted AFTER INSERT ON containers
+    BEGIN UPDATE container_inserts SET n = n + 1; END;
+
+-- The SELinux levels of the sandboxes of pods with no infra container: taken
+-- like those of the containers, whether or not a member has them yet.
+CREATE TABLE IF NOT EXISTS sandbox_levels (
+    pod_id TEXT PRIMARY KEY,
+    level TEXT NOT NULL
+);
+
 -- The containers a container refers to in its config (`--requires`, the
 -- namespaces it joins: `container:TARGET`), as written: the dependents of a
 -- container are found at its removal without reading every config.

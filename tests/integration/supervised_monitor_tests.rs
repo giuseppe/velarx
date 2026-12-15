@@ -758,12 +758,16 @@ fn make_pod(
         name: "pod".into(),
         state: PodState::Running,
         infra_container_id: Some(infra.into()),
+        sandbox: None,
         container_ids: vec![fx.config.id.clone()],
         spec,
         created_at: "2026-01-01T00:00:00Z".into(),
         started_at: None,
         exit_code: None,
         removing: false,
+        closing: false,
+        paused: false,
+        close_on_exit: false,
     })
     .unwrap();
     let mon_root = fx.dir.path().join("pods-mon");

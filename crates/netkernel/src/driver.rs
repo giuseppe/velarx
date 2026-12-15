@@ -109,6 +109,14 @@ pub trait NetDriver: Send {
         a: &Attachment,
         fate: NetnsFate,
     ) -> NetworkResult<Rest>;
+
+    /// In a process that holds the namespace NETNS again (an engine that
+    /// started while the attachment A lived): look after what `attach`
+    /// left to the process before it, the watch of a helper (started again
+    /// when it died meanwhile).  Nothing for most drivers.
+    fn watch_again(&self, _netns: &Path, _a: &Attachment) -> NetworkResult<()> {
+        Ok(())
+    }
 }
 
 /// Both halves of a detach in a row.

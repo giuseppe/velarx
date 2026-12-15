@@ -294,6 +294,19 @@ fn be_monitor(
             // The engine failed before there was a container to monitor.
             _ => return engine_status(engine),
         };
+    // (the engine records them as what the monitor holds)
+    let numbers = (
+        netns.as_ref().map(|fd| fd.as_raw_fd()),
+        pod_ns.iter().map(|fd| fd.as_raw_fd()).collect::<Vec<_>>(),
+    );
+    let at = msg.dir.join(velarx_wire::monitor::proto::HELD_FDS_FILE);
+    if let Err(e) = serde_json::to_vec(&numbers)
+        .map_err(io::Error::other)
+        .and_then(|json| std::fs::write(&at, json))
+    {
+        eprintln!("Error: cannot write {}: {e}", at.display());
+        return 125;
+    }
     let ctl = io::BufReader::new(ctl);
     match monitor(
         msg,

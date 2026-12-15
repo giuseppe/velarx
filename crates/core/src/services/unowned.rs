@@ -76,13 +76,37 @@ impl ContainerService {
             },
             None => None,
         };
-        let known: BTreeSet<String> = self
+        let mut known: BTreeSet<String> = self
             .db
             .list_containers(true)
             .await?
             .into_iter()
             .map(|c| c.id)
             .collect();
+        // (the sandbox of a pod has files and no row; a pod is named by its
+        // file, which may not be readable)
+        let dir = self.root_dir.join("pods");
+        let pods = crate::off_thread(move || match std::fs::read_dir(dir) {
+            Ok(files) => files
+                .map(|f| Ok(f?.file_name().to_string_lossy().into_owned()))
+                .collect::<io::Result<Vec<_>>>(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        })
+        .await?;
+        known.extend(
+            pods.iter()
+                .filter_map(|f| f.strip_suffix(".json").map(str::to_string)),
+        );
+        // (what a sandbox took before its pod was written, whether its
+        // bundle was made or not.  One whose network is not released keeps
+        // it all, its files too, for the next sweep to try again)
+        for pod in self.db.sandbox_reservations().await? {
+            if known.insert(pod.clone()) {
+                info!("Giving back what the sandbox of the pod {pod}, which no record names, took");
+                self.sandbox_remove(&pod).await;
+            }
+        }
         let dirs = [
             (self.bundles_dir(), ""),
             (self.log_dir(""), ""),
@@ -167,6 +191,8 @@ impl ContainerService {
             }
         }
         crate::off_thread(move || settle::remove::files(&plan, &[])).await?;
+        // (what a sandbox whose pod was never written took)
+        self.sandbox_give_back(id).await;
         Ok(true)
     }
 }

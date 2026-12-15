@@ -29,6 +29,7 @@ pub mod procpin;
 pub mod reconcile;
 mod reset;
 mod retry;
+pub mod sandbox;
 pub mod scope;
 mod secrets;
 mod server;

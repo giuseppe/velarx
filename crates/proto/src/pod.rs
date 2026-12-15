@@ -500,6 +500,11 @@ pub struct PodSpec {
     pub ports: Vec<PodPortMapping>,
     pub labels: BTreeMap<String, String>,
     pub annotations: BTreeMap<String, String>,
+    /// The pod needs no infra container: the namespaces its members share are
+    /// held by descriptors (the engine keeps one for a runtime that needs a
+    /// sandbox container)
+    #[serde(default)]
+    pub held_namespaces: bool,
     /// Share PID namespace among containers
     pub share_pid: bool,
     /// Share IPC namespace among containers
@@ -688,6 +693,31 @@ impl PodSpec {
         Ok(spec)
     }
 
+    /// Whether a pod that asks to hold its namespaces has an infra container
+    /// all the same: one that would hold none (the network of the host, no
+    /// IPC, UTS or user namespace of its own) could not be told from one
+    /// whose records are gone, one that does not share its network would
+    /// make a network namespace that no member's monitor keeps, and the
+    /// exit policy `stop` is that of an infra container, which ends with
+    /// the last member.
+    pub fn held_needs_infra(&self) -> bool {
+        let own = |share: bool, host: bool| share && !host;
+        // (any of the forms that make one: the resolver fills in the rest)
+        let user = !self.uid_mappings.is_empty()
+            || !self.gid_mappings.is_empty()
+            || self.subuidname.is_some()
+            || self.subgidname.is_some()
+            || self
+                .userns
+                .as_ref()
+                .is_some_and(|u| *u != UsernsChoice::Host);
+        let nothing = self.networks.iter().any(|n| n == "host")
+            && !own(self.share_ipc, self.host_ipc)
+            && !own(self.share_uts, self.host_uts)
+            && !user;
+        nothing || !self.share_net || self.exit_policy == PodExitPolicy::Stop
+    }
+
     /// The values of the spec are ones a pod can have.
     pub fn check(&self) -> Result<(), String> {
         // (the members take them; a pod without infra container reads
@@ -702,6 +732,30 @@ impl PodSpec {
             ) {
                 return Err(format!("invalid restart policy: \"{}\"", p.name));
             }
+        }
+        let joins = |n: &String| n.starts_with("ns:") || n.starts_with("container:");
+        if self.held_namespaces && self.networks.iter().any(joins) {
+            return Err(
+                "a pod without an infra container that holds its namespaces makes its network namespace: it cannot join one (ns:, container:)"
+                    .into(),
+            );
+        }
+        if self.held_namespaces
+            && matches!(
+                self.userns,
+                Some(UsernsChoice::Ns(_) | UsernsChoice::Container(_))
+            )
+        {
+            return Err(
+                "a pod without an infra container that holds its namespaces makes its user namespace: it cannot join one (ns:, container:)"
+                    .into(),
+            );
+        }
+        if self.held_namespaces && (self.share_pid || self.share_cgroup || self.no_infra) {
+            return Err(
+                "a pod without an infra container that holds its namespaces shares no PID or cgroup namespace, and cannot be NoInfra"
+                    .into(),
+            );
         }
         if self.no_infra {
             let exclusive = |opt: &str| {
@@ -821,6 +875,93 @@ mod tests {
                 Err("invalid device mode: b".to_string())
             );
         }
+    }
+
+    /// A sandbox that is held has no cgroup namespace: a pod that shares
+    /// one has an infra container.
+    #[test]
+    fn a_held_sandbox_shares_no_cgroup_namespace() {
+        let spec = |share_cgroup| PodSpec {
+            held_namespaces: true,
+            share_cgroup,
+            ..Default::default()
+        };
+        assert!(spec(false).check().is_ok());
+        assert!(spec(true).check().is_err());
+    }
+
+    /// A pod that would hold no namespace, and one that stops with its
+    /// last member, have an infra container.
+    #[test]
+    fn a_held_sandbox_with_nothing_to_hold_has_an_infra_container() {
+        let host = |f: fn(&mut PodSpec)| {
+            let mut spec = PodSpec {
+                held_namespaces: true,
+                networks: vec!["host".into()],
+                share_net: true,
+                ..Default::default()
+            };
+            f(&mut spec);
+            spec.held_needs_infra()
+        };
+        assert!(host(|_| {}));
+        assert!(host(|s| {
+            s.share_ipc = true;
+            s.host_ipc = true;
+        }));
+        assert!(!host(|s| s.share_ipc = true));
+        assert!(!host(|s| s.share_uts = true));
+        assert!(!host(|s| s.userns = Some(UsernsChoice::Auto(None))));
+        fn map() -> Vec<IdMapping> {
+            vec![IdMapping {
+                container_id: 0,
+                host_id: 100000,
+                size: 65536,
+            }]
+        }
+        assert!(!host(|s| s.uid_mappings = map()));
+        assert!(!host(|s| s.gid_mappings = map()));
+        assert!(!host(|s| s.subuidname = Some("u".into())));
+        assert!(!host(|s| s.subgidname = Some("u".into())));
+        assert!(!host(|s| s.networks.clear()));
+        // (a network of its own that the members do not join)
+        assert!(host(|s| {
+            s.networks.clear();
+            s.share_ipc = true;
+            s.share_net = false;
+        }));
+        assert!(host(|s| {
+            s.networks.clear();
+            s.exit_policy = PodExitPolicy::Stop;
+        }));
+    }
+
+    /// A held sandbox makes its network namespace: it joins none.
+    #[test]
+    fn a_held_sandbox_joins_no_network_namespace() {
+        let spec = |network: &str| PodSpec {
+            held_namespaces: true,
+            networks: vec![network.into()],
+            ..Default::default()
+        };
+        assert!(spec("host").check().is_ok());
+        assert!(spec("ns:/run/netns/x").check().is_err());
+        assert!(spec("container:abc").check().is_err());
+    }
+
+    /// The same of its user namespace.
+    #[test]
+    fn a_held_sandbox_joins_no_user_namespace() {
+        let spec = |userns| PodSpec {
+            held_namespaces: true,
+            userns: Some(userns),
+            ..Default::default()
+        };
+        assert!(spec(UsernsChoice::KeepId(None)).check().is_ok());
+        assert!(spec(UsernsChoice::Ns("/run/userns/x".into()))
+            .check()
+            .is_err());
+        assert!(spec(UsernsChoice::Container("abc".into())).check().is_err());
     }
 
     #[test]

@@ -1,0 +1,1042 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The sandbox of a pod with no infra container.
+//!
+//! The network, IPC, UTS and user namespaces the members share are made when
+//! the pod starts and kept by descriptors: of this process, and of the monitor
+//! of every member, each recorded as a holder of them (the namespaces tables
+//! of the store).  No process lives in them, nothing is mounted for them, and
+//! the last descriptor closed ends them.  What the pod has configured (the
+//! network, published ports, `/etc` files, `/dev/shm`, the SELinux label, the
+//! user mappings) is owned by the pod (`container::sandbox`).
+
+use crate::container::ContainerConfig;
+use crate::services::container::{config_has_network_mode, ContainerService, SandboxGate};
+use crate::services::etc_files::HostsConfig;
+use crate::services::{ContainerError, ContainerResult, NetworkMode};
+use std::collections::HashMap;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tracing::warn;
+use velarx_base::sync::Locked;
+use velarx_netkernel::netns::Netns;
+use velarx_nsid::{Kind, NamespaceId};
+use velarx_wire::request::IdMapping;
+
+/// Whether the sysctl `key` is one of the IPC namespace.
+pub(in crate::services) fn of_ipc(key: &str) -> bool {
+    let key = key.replace('/', ".");
+    key.starts_with("fs.mqueue.")
+        || ["kernel.shm", "kernel.msg", "kernel.sem"]
+            .iter()
+            .any(|p| key.starts_with(p))
+}
+
+/// Whether the sysctl `key` is of one interface that is not made with the
+/// namespace (`net.ipv4.conf.eth0.rp_filter`): the network of the pod
+/// attaches it later.
+fn of_interface(key: &str) -> bool {
+    let key = key.replace('/', ".");
+    let mut parts = key.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("net"), Some("ipv4" | "ipv6"), Some("conf" | "neigh"), Some(name)) => {
+            !matches!(name, "all" | "default" | "lo")
+        }
+        // (`net.mpls.conf.eth0.input`)
+        (Some("net"), Some("mpls"), Some("conf"), Some(name)) => {
+            !matches!(name, "all" | "default" | "lo")
+        }
+        _ => false,
+    }
+}
+
+fn set_sysctl((key, value): &(String, String)) -> io::Result<()> {
+    let path = if key.contains('/') {
+        format!("/proc/sys/{key}")
+    } else {
+        format!("/proc/sys/{}", key.replace('.', "/"))
+    };
+    std::fs::write(path, value).map_err(|e| io::Error::new(e.kind(), format!("sysctl {key}: {e}")))
+}
+
+/// The value of the sysctl `key` as this process writes it for a pod whose
+/// group ids are `gids` (none: those of this process): the groups of
+/// `net.ipv4.ping_group_range` are read in the user namespace of who writes
+/// them, each end on its own, as the kernel does.
+fn as_written(key: &str, value: &str, gids: &[IdMapping]) -> io::Result<String> {
+    if gids.is_empty() || key.replace('/', ".") != "net.ipv4.ping_group_range" {
+        return Ok(value.to_string());
+    }
+    let ends = value
+        .split_whitespace()
+        .map(|id| {
+            let id: u32 = id.parse().ok()?;
+            let m = gids
+                .iter()
+                .find(|m| (m.container_id..m.container_id.saturating_add(m.size)).contains(&id))?;
+            Some((m.host_id + (id - m.container_id)).to_string())
+        })
+        .collect::<Option<Vec<_>>>();
+    match ends {
+        Some(ends) if ends.len() == 2 => Ok(ends.join(" ")),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sysctl {key}: {value:?} is not a range of the groups of the pod"),
+        )),
+    }
+}
+
+/// Set `sysctls` in the network namespace `net`, from a thread that joins it.
+fn set_late_sysctls(net: &OwnedFd, sysctls: &[(String, String)]) -> io::Result<()> {
+    use rustix::thread::{move_into_link_name_space, LinkNameSpaceType};
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            move_into_link_name_space(net.as_fd(), Some(LinkNameSpaceType::Network))?;
+            sysctls.iter().try_for_each(set_sysctl)
+        })
+        .join()
+        .map_err(|_| io::Error::other("the namespace thread panicked"))?
+    })
+}
+
+/// The namespaces, besides the network and the user ones, that the members
+/// of a pod share.
+#[derive(Clone, Copy)]
+pub struct Share {
+    pub ipc: bool,
+    pub uts: bool,
+}
+
+/// The namespaces of a sandbox, held by this process.
+pub struct Sandbox {
+    net: Option<Netns>,
+    /// The user, IPC and UTS namespaces it has
+    others: Vec<(Kind, Arc<OwnedFd>)>,
+    /// The rootless namespace of the bridge networks
+    _bridge_netns: Option<OwnedFd>,
+    /// The published ports, reserved
+    ports: Mutex<Vec<OwnedFd>>,
+    /// The ids of its namespaces
+    ids: Ids,
+    /// It is the one this process holds for its pod (not a view opened
+    /// through a holder)
+    kept: bool,
+}
+
+/// What it holds is let go when it goes: then (for a test) the point
+/// `sandbox released` of the one this process held, once its namespaces and
+/// ports are closed here.
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        if !self.kept || !velarx_base::trace::enabled() {
+            return;
+        }
+        drop(std::mem::take(&mut *self.ports.locked()));
+        drop((
+            self.net.take(),
+            std::mem::take(&mut self.others),
+            self._bridge_netns.take(),
+        ));
+        velarx_base::trace::point("sandbox released");
+    }
+}
+
+impl Sandbox {
+    /// Its network namespace; none for a pod in that of the host.
+    pub fn netns(&self) -> Option<&Netns> {
+        self.net.as_ref()
+    }
+
+    /// Every namespace of the sandbox but the network one, which the members
+    /// join as they join that of any container.
+    pub fn others(&self) -> &[(Kind, Arc<OwnedFd>)] {
+        &self.others
+    }
+
+    fn new(
+        net: Option<Netns>,
+        others: Vec<(Kind, Arc<OwnedFd>)>,
+        bridge_netns: Option<OwnedFd>,
+        ports: Vec<OwnedFd>,
+    ) -> io::Result<Self> {
+        let ids = {
+            let net = net.iter().map(|n| (Kind::Net, n.fd()));
+            let fds = others.iter().map(|(k, fd)| (*k, fd.as_fd()));
+            net.chain(fds)
+                .map(|(kind, fd)| Ok((kind, velarx_nsid::id_of(fd)?)))
+                .collect::<io::Result<_>>()?
+        };
+        Ok(Self {
+            net,
+            others,
+            _bridge_netns: bridge_netns,
+            ports: Mutex::new(ports),
+            ids,
+            kept: false,
+        })
+    }
+
+    fn numbers(&self) -> Vec<(Kind, i32)> {
+        let net = self.net.iter().map(|n| (Kind::Net, n.fd().as_raw_fd()));
+        let others = self.others.iter().map(|(k, fd)| (*k, fd.as_raw_fd()));
+        net.chain(others).collect()
+    }
+}
+
+/// The sandboxes this process holds, by the id of their pods.
+#[derive(Default)]
+pub(crate) struct Sandboxes {
+    held: Mutex<HashMap<String, Arc<Sandbox>>>,
+    /// The published ports of those let go whose network is not released,
+    /// with the namespaces recorded for their pods: its rules may still
+    /// send what comes to them to the pod's address.  Kept until those
+    /// records go, with the network ([`ContainerService::sandbox_drop`]).
+    stranded: Mutex<Vec<(String, Ids, Vec<OwnedFd>)>>,
+    /// The changes of the records when they were looked at last
+    seen: Mutex<Option<i64>>,
+}
+
+type Ids = Vec<(Kind, NamespaceId)>;
+
+/// The namespaces to make for a sandbox and what is set in them.
+struct Wanted {
+    net: bool,
+    ipc: bool,
+    uts: bool,
+    uid_mappings: Vec<IdMapping>,
+    gid_mappings: Vec<IdMapping>,
+    hostname: Option<String>,
+    domainname: Option<String>,
+    sysctls: Vec<(String, String)>,
+    /// Those of interfaces the network attaches after the namespaces are made
+    late_sysctls: Vec<(String, String)>,
+    /// The interfaces of the host to move into the network namespace, and
+    /// the names they have in it
+    devices: Vec<(String, String)>,
+}
+
+impl Wanted {
+    /// What the specification of the sandbox says a runtime would set.
+    fn set_from_spec(&mut self, spec: &Path) -> io::Result<()> {
+        let spec: serde_json::Value = serde_json::from_slice(&std::fs::read(spec)?)?;
+        let text = |key: &str| spec[key].as_str().map(str::to_string);
+        self.hostname = text("hostname").filter(|_| self.uts);
+        self.domainname = text("domainname").filter(|_| self.uts);
+        if let Some(all) = spec["linux"]["sysctl"].as_object() {
+            (self.late_sysctls, self.sysctls) = all
+                .iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .partition(|(k, _)| of_interface(k));
+        }
+        Ok(())
+    }
+
+    /// Move the interfaces of the host into the network namespace of `made`.
+    fn move_devices(&self, made: &[(Kind, OwnedFd)]) -> io::Result<()> {
+        let Some((_, net)) = made.iter().find(|(kind, _)| *kind == Kind::Net) else {
+            return Ok(());
+        };
+        let mut nl = velarx_netkernel::netlink::Netlink::open()?;
+        for (host, _) in &self.devices {
+            let index = nl.link_index(host)?;
+            if index == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("the interface {host} of a network driver is not there"),
+                ));
+            }
+            nl.link_to_netns(index, net.as_fd())?;
+        }
+        Ok(())
+    }
+
+    fn flags(&self) -> rustix::thread::UnshareFlags {
+        use rustix::thread::UnshareFlags;
+        let mut flags = UnshareFlags::empty();
+        flags.set(UnshareFlags::NEWNET, self.net);
+        flags.set(UnshareFlags::NEWIPC, self.ipc);
+        flags.set(UnshareFlags::NEWUTS, self.uts);
+        flags
+    }
+
+    fn kinds(&self) -> impl Iterator<Item = Kind> + '_ {
+        let user = !self.uid_mappings.is_empty();
+        [
+            (Kind::User, user),
+            (Kind::Net, self.net),
+            (Kind::Ipc, self.ipc),
+            (Kind::Uts, self.uts),
+        ]
+        .into_iter()
+        .filter_map(|(kind, wanted)| wanted.then_some(kind))
+    }
+
+    /// Make the namespaces, those that are not the user one owned by it when
+    /// there is one, and set them up.
+    fn make(&self) -> io::Result<Vec<(Kind, OwnedFd)>> {
+        let made = if self.uid_mappings.is_empty() {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    velarx_sys::ns::unshare(self.flags())?;
+                    self.open_of("thread-self")
+                })
+                .join()
+                .map_err(|_| io::Error::other("the namespace thread panicked"))?
+            })?
+        } else {
+            self.make_in_userns()?
+        };
+        self.move_devices(&made)?;
+        self.set_up(&made)?;
+        Ok(made)
+    }
+
+    fn open_of(&self, pid: &str) -> io::Result<Vec<(Kind, OwnedFd)>> {
+        self.kinds()
+            .map(|kind| Ok((kind, velarx_nsid::open_of(pid, kind)?)))
+            .collect()
+    }
+
+    /// The namespaces of a child born in them, which is gone once they are
+    /// open.
+    fn make_in_userns(&self) -> io::Result<Vec<(Kind, OwnedFd)>> {
+        struct Child(i32);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = velarx_sys::process::kill(self.0, libc::SIGKILL);
+                let _ = velarx_sys::process::wait_exit_code(self.0);
+            }
+        }
+        let child = Child(velarx_sys::ns::start_namespace_holder(self.flags())?);
+        let map = |mappings: &[IdMapping]| -> String {
+            mappings
+                .iter()
+                .map(|m| format!("{} {} {}\n", m.container_id, m.host_id, m.size))
+                .collect()
+        };
+        std::fs::write(
+            format!("/proc/{}/uid_map", child.0),
+            map(&self.uid_mappings),
+        )?;
+        std::fs::write(
+            format!("/proc/{}/gid_map", child.0),
+            map(&self.gid_mappings),
+        )?;
+        self.open_of(&child.0.to_string())
+    }
+
+    /// Make this thread, which ends next, the root of the user namespace:
+    /// the sysctls of an IPC namespace are its owner's alone, not those of
+    /// who has the capability over it.
+    fn become_root_of_userns(&self) -> io::Result<()> {
+        use rustix::process::{Gid, Uid};
+        let root = |mappings: &[IdMapping]| {
+            mappings
+                .iter()
+                .find(|m| m.container_id == 0)
+                .map(|m| m.host_id)
+        };
+        // (the group first, while the thread may still change it)
+        if let Some(gid) = root(&self.gid_mappings) {
+            let gid = Some(Gid::from_raw(gid));
+            rustix::thread::set_thread_res_gid(gid, gid, gid)?;
+        }
+        if let Some(uid) = root(&self.uid_mappings) {
+            let uid = Some(Uid::from_raw(uid));
+            rustix::thread::set_thread_res_uid(uid, uid, uid)?;
+        }
+        Ok(())
+    }
+
+    /// The loopback, the host name and the sysctls, from a thread that joins
+    /// the namespaces and ends.
+    fn set_up(&self, made: &[(Kind, OwnedFd)]) -> io::Result<()> {
+        use rustix::thread::{move_into_link_name_space, LinkNameSpaceType};
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for (kind, fd) in made {
+                    let kind = match kind {
+                        Kind::Net => LinkNameSpaceType::Network,
+                        Kind::Ipc => LinkNameSpaceType::InterProcessCommunication,
+                        Kind::Uts => LinkNameSpaceType::HostNameAndNISDomainName,
+                        _ => continue,
+                    };
+                    move_into_link_name_space(fd.as_fd(), Some(kind))?;
+                }
+                if self.net {
+                    let mut nl = velarx_netkernel::netlink::Netlink::open()?;
+                    let lo = nl.link_index("lo")?;
+                    nl.link_up(lo)?;
+                    // (by their indexes, each first to a name of the engine's
+                    // own: the name one is given may be another's still.
+                    // None that a device has or is given)
+                    let taken = |n: &str| self.devices.iter().any(|(h, c)| h == n || c == n);
+                    let mut free = (0..).map(|i| format!("vx-mv{i}")).filter(|n| !taken(n));
+                    let mut moved = Vec::new();
+                    for (host, name) in &self.devices {
+                        let index = nl.link_index(host)?;
+                        let temporary = free.next().unwrap_or_default();
+                        nl.link_rename(index, &temporary)?;
+                        moved.push((index, name));
+                    }
+                    for (index, name) in moved {
+                        nl.link_rename(index, name)?;
+                    }
+                }
+                if let Some(name) = &self.hostname {
+                    rustix::system::sethostname(name.as_bytes())?;
+                }
+                if let Some(name) = &self.domainname {
+                    rustix::system::setdomainname(name.as_bytes())?;
+                }
+                let (ipc, others): (Vec<_>, Vec<_>) =
+                    self.sysctls.iter().partition(|(k, _)| of_ipc(k));
+                for (key, value) in others {
+                    set_sysctl(&(key.clone(), as_written(key, value, &self.gid_mappings)?))?;
+                }
+                // (without an IPC namespace of its own they are the host's)
+                if !ipc.is_empty() && self.ipc {
+                    self.become_root_of_userns()?;
+                    ipc.into_iter().try_for_each(set_sysctl)?;
+                }
+                Ok(())
+            })
+            .join()
+            .map_err(|_| io::Error::other("the namespace thread panicked"))?
+        })
+    }
+}
+
+fn failed(what: &str, e: impl std::fmt::Display) -> ContainerError {
+    ContainerError::Io(io::Error::other(format!("{what} of the sandbox: {e}")))
+}
+
+impl ContainerService {
+    /// Whether a pod of the OCI runtime `name` (the default one when none)
+    /// has an infra container even when its members share no PID namespace.
+    /// An error when the runtime is not one the engine has.
+    pub(crate) fn runtime_needs_infra(&self, name: Option<&str>) -> ContainerResult<bool> {
+        let name = name.unwrap_or_default();
+        // (a runtime the engine cannot run is an error whatever the table says)
+        let path = self
+            .find_runtime(name)
+            .map_err(ContainerError::InvalidArgument)?;
+        if let Some(said) = self.handler(name).and_then(|t| t.infra_container) {
+            return Ok(said);
+        }
+        Ok(!matches!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("crun" | "runc" | "youki")
+        ))
+    }
+
+    /// Make the namespaces of the sandbox of the pod `pod`, configured as
+    /// `config` says, and set its network up.  Nothing to do for one that is
+    /// held already.
+    pub(in crate::services) async fn sandbox_open(
+        self: &Arc<Self>,
+        gate: &SandboxGate,
+        config: &ContainerConfig,
+        share: Share,
+    ) -> ContainerResult<()> {
+        let pod = gate.pod();
+        // (one that opens and cannot be held is there: its network is
+        // not released for that)
+        if self.sandbox_adopt(gate).await? {
+            return Ok(());
+        }
+        // (what a sandbox that is gone left: a sandbox that was stopped left
+        // nothing, and what a network driver prepared for the first start is
+        // not released)
+        if self.network.records().pod_recorded(pod) {
+            self.sandbox_close(gate).await?;
+        }
+        // (its published ports are its own before the rules that forward
+        // them are made, and until those of a start that failed are gone)
+        let mut ports = self.sandbox_hold_ports(pod).await?;
+        match self.sandbox_make(pod, config, share, &mut ports).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // (its network namespace, which only this process holds yet:
+                // the release drops it, done or not)
+                let net = self.network.held(pod);
+                if let Err(c) = self.sandbox_close(gate).await {
+                    warn!("The sandbox of the pod {pod} was not removed: {c}");
+                    self.sandbox_strand_kept(pod, ports, net.as_ref());
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn sandbox_make(
+        self: &Arc<Self>,
+        pod: &str,
+        config: &ContainerConfig,
+        share: Share,
+        ports: &mut Vec<OwnedFd>,
+    ) -> ContainerResult<()> {
+        // (the members keep the namespaces they join: one none joins would
+        // not outlive the engine)
+        let mut wanted = Wanted {
+            net: !config_has_network_mode(config, &NetworkMode::Host),
+            ipc: share.ipc && config.options.ipc_ns != "host",
+            uts: share.uts && config.options.uts_ns != "host",
+            uid_mappings: config.uid_mappings.clone(),
+            gid_mappings: config.gid_mappings.clone(),
+            hostname: None,
+            domainname: None,
+            sysctls: Vec::new(),
+            late_sysctls: Vec::new(),
+            devices: Vec::new(),
+        };
+        wanted.set_from_spec(&self.bundle_dir(pod).join("config.json"))?;
+        // (the drivers of the networks that are processes of their own make
+        // the interfaces of this start: the ones of the last were released)
+        if let (true, Some(spec)) = (wanted.net, self.network.spec(pod).await?) {
+            // (the names the engine's own networks have, those the create
+            // checked the drivers against)
+            let own = self.network.own_ifnames(pod, &spec).await?;
+            let prepared = self
+                .network
+                .prepare_remote(pod, &spec, own)
+                .await
+                .map_err(|e| failed("the network drivers", e))?;
+            // (the name server of this start, which the members find, or
+            // none: the file of a start before is not kept)
+            self.sandbox_name_server(pod, prepared.dns).await;
+            wanted.devices = prepared
+                .devices
+                .into_iter()
+                .map(|d| (d.host, d.container))
+                .collect();
+        }
+        let ipc = wanted.ipc;
+        let late = std::mem::take(&mut wanted.late_sysctls);
+        let made = tokio::task::spawn_blocking(move || wanted.make())
+            .await
+            .map_err(|e| failed("the namespaces", e))?
+            .map_err(|e| failed("the namespaces", e))?;
+
+        let mut ids = Vec::new();
+        let mut net = None;
+        let mut others = Vec::new();
+        for (kind, fd) in made {
+            ids.push((kind, velarx_nsid::id_of(fd.as_fd())?));
+            match kind {
+                Kind::Net => net = Some(Netns::from(fd)),
+                _ => others.push((kind, Arc::new(fd))),
+            }
+        }
+        self.network.records().record_pod(pod, &ids)?;
+        if ipc && config.options.shm_shareable {
+            self.make_sandbox_shm(pod, config)?;
+        }
+        if let Some(net) = &net {
+            self.network.hold_made(pod, net).await?;
+            let status = self.network.setup(pod, None).await?;
+            // (a network that gives the address as it attaches, CNI's: the
+            // names of the pod are on it, not on the loopback; on the
+            // loopback again when this start gave none, as the file is the
+            // one of the start before)
+            let ip = status.iter().flat_map(|s| &s.interfaces).find_map(|i| i.ip);
+            if let Some(names) = config.hosts_names.clone() {
+                let ip = ip.map_or_else(|| "127.0.0.1".to_string(), |ip| ip.to_string());
+                self.edit_hosts(&self.bundle_dir(pod), move |content| {
+                    HostsConfig::with_names_on(content, &names, &ip)
+                })
+                .await;
+                self.sandbox_hosts_copies(pod).await;
+            }
+            self.network.attach_remote(pod, net.path()).await?;
+            if !late.is_empty() {
+                let fd = net.fd().try_clone_to_owned()?;
+                tokio::task::spawn_blocking(move || set_late_sysctls(&fd, &late))
+                    .await
+                    .map_err(|e| failed("the sysctls", e))?
+                    .map_err(|e| failed("the sysctls", e))?;
+            }
+        }
+        self.sandbox_keep(pod, net, others, ports).await
+    }
+
+    /// The published ports of the sandbox of `pod`, bound.  Only the engine
+    /// reserves them: what a command of its own reserves ends with it, and
+    /// what the engine holds of a sandbox that command closed is let go
+    /// here.
+    async fn sandbox_hold_ports(&self, pod: &str) -> ContainerResult<Vec<OwnedFd>> {
+        if !self.outlives_the_call() {
+            return Ok(Vec::new());
+        }
+        let wanted = self.network.held_ports(pod).await?;
+        // (only a sandbox that holds ports may keep another's)
+        if !wanted.is_empty() {
+            self.sandbox_prune();
+        }
+        wanted
+            .iter()
+            .map(|p| velarx_wire::addr::PortSpec::parse(p).map_err(io::Error::other))
+            .collect::<io::Result<Vec<_>>>()
+            .and_then(|specs| velarx_wire::addr::hold_ports(&specs))
+            .map_err(|e| failed("the published ports", e))
+    }
+
+    /// Hold the namespaces `net` and `others` of the sandbox of `pod` and
+    /// what goes with them, its published ports `ports` among them (taken
+    /// once it is held: the caller keeps them when it is not), and record
+    /// this process as their holder.
+    async fn sandbox_keep(
+        &self,
+        pod: &str,
+        net: Option<Netns>,
+        others: Vec<(Kind, Arc<OwnedFd>)>,
+        ports: &mut Vec<OwnedFd>,
+    ) -> ContainerResult<()> {
+        let extra = self.network.for_monitor(pod).await?;
+        let mut sandbox = Sandbox::new(net, others, extra.bridge_netns, Vec::new())?;
+        sandbox.kept = true;
+        self.network.records().add_pod_holder(
+            pod,
+            std::process::id() as i32,
+            &sandbox.numbers(),
+            "engine",
+        )?;
+        sandbox.ports = Mutex::new(std::mem::take(ports));
+        self.sandboxes
+            .held
+            .locked()
+            .insert(pod.to_string(), Arc::new(sandbox));
+        Ok(())
+    }
+
+    /// Hold the sandbox of `pod` again, if this process does not and a
+    /// holder of its namespaces lives (an engine that restarted).  Whether
+    /// it holds it now: false when no holder lives, an error when the
+    /// namespaces open and cannot be held.
+    pub(in crate::services) async fn sandbox_adopt(
+        &self,
+        gate: &SandboxGate,
+    ) -> ContainerResult<bool> {
+        let pod = gate.pod();
+        if self.sandbox_kept(pod).is_some() {
+            return Ok(true);
+        }
+        let records = self.network.records();
+        let open = match records.open_pod(pod, &[]) {
+            Some(open) => Some(open),
+            // (no holder lives and the kernel has no handles: the members
+            // whose processes are still in them)
+            None => records.open_pod(pod, &self.sandbox_member_pids(pod).await),
+        };
+        let Some(open) = open else {
+            return Ok(false);
+        };
+        let mut net = None;
+        let mut others = Vec::new();
+        for (kind, fd) in open {
+            match kind {
+                Kind::Net => net = Some(Netns::from(fd)),
+                _ => others.push((kind, Arc::new(fd))),
+            }
+        }
+        if let Some(net) = &net {
+            self.network.hold_again(pod, net);
+            // (its pasta was watched by the engine before; only the engine
+            // service watches it: a command of its own that ends would
+            // leave it, and two would restart it both)
+            if self.outlives_the_call() {
+                self.network.watch_again(pod, net).await?;
+            }
+        }
+        let mut ports = self.sandbox_hold_ports(pod).await?;
+        match self.sandbox_keep(pod, net, others, &mut ports).await {
+            Ok(()) => Ok(true),
+            // (the rules of the engine before may send what comes to them
+            // to it: its ports stay reserved until it is closed)
+            Err(e) => {
+                self.sandbox_strand_kept(pod, ports, None);
+                Err(e)
+            }
+        }
+    }
+
+    /// The processes of the containers that join a namespace of the
+    /// sandbox of `pod` themselves, as their records say.
+    async fn sandbox_member_pids(&self, pod: &str) -> Vec<i32> {
+        let Ok(alive) = self.db.list_alive_containers().await else {
+            return Vec::new();
+        };
+        alive
+            .into_iter()
+            .filter(|rec| {
+                serde_json::from_str::<ContainerConfig>(&rec.config).is_ok_and(|c| {
+                    crate::services::container::joined_targets(&c)
+                        .iter()
+                        .any(|(_, t)| *t == Some(pod))
+                })
+            })
+            .filter_map(|rec| rec.pid.filter(|p| *p > 0))
+            .collect()
+    }
+
+    /// Keep `ports`, the published ports of the sandbox of `pod` whose
+    /// network may not be released, until the namespaces recorded for it go
+    /// (none recorded: none were made, nor its rules); and `net`, its
+    /// network namespace, which only this process held: a release tried
+    /// again, by any process, opens it through the copy kept with them.
+    fn sandbox_strand_kept(&self, pod: &str, mut ports: Vec<OwnedFd>, net: Option<&Netns>) {
+        let records = self.network.records();
+        let Some(s) = records.load(pod).ok().filter(|s| !s.namespaces.is_empty()) else {
+            return;
+        };
+        if let Some(net) = net {
+            match records.keep_pod_net(pod, net, "engine") {
+                Ok(kept) => ports.push(kept),
+                Err(e) => warn!("The network namespace of the pod {pod} is not kept: {e}"),
+            }
+        }
+        let stranded = (pod.to_string(), s.namespaces, ports);
+        self.sandboxes.stranded.locked().push(stranded);
+    }
+
+    /// The sandbox of the pod `pod`: the one this process holds, else one
+    /// opened through a holder that lives, for as long as the caller keeps it.
+    pub fn sandbox(&self, pod: &str) -> Option<Arc<Sandbox>> {
+        if let Some(held) = self.sandbox_kept(pod) {
+            return Some(held);
+        }
+        let open = self.network.records().open_pod(pod, &[])?;
+        let mut net = None;
+        let mut others = Vec::new();
+        for (kind, fd) in open {
+            match kind {
+                Kind::Net => net = Some(Netns::from(fd)),
+                _ => others.push((kind, Arc::new(fd))),
+            }
+        }
+        Sandbox::new(net, others, None, Vec::new())
+            .ok()
+            .map(Arc::new)
+    }
+
+    /// A path to the network namespace of the sandbox of `pod`, for another
+    /// program: the descriptor a member's monitor keeps, which outlives an
+    /// engine, else this process's, else the engine service's.  None for the host network and for a
+    /// sandbox that is not up.
+    pub fn sandbox_netns_path(&self, pod: &str) -> Option<PathBuf> {
+        let records = self.network.records();
+        records
+            .held_path(pod, "monitor")
+            .or_else(|| Some(self.sandbox_kept(pod)?.netns()?.path()))
+            // (the engine service that holds it, for a command of its own)
+            .or_else(|| records.held_path(pod, "engine"))
+    }
+
+    /// The sandbox of `pod` this process holds, unless a command of its own
+    /// process has stopped it or made another since: what is recorded is
+    /// what the pod has.
+    fn sandbox_kept(&self, pod: &str) -> Option<Arc<Sandbox>> {
+        let held = Arc::clone(self.sandboxes.held.locked().get(pod)?);
+        if self.sandbox_is_stale(pod, &held) {
+            self.sandbox_evict(pod, &held, None);
+            return None;
+        }
+        Some(held)
+    }
+
+    /// Let go of `held`, the sandbox of `pod` found stale, unless another
+    /// has taken its place since; its published ports too unless the
+    /// namespaces `kept` are still recorded for the pod.
+    fn sandbox_evict(&self, pod: &str, held: &Arc<Sandbox>, kept: Option<Ids>) {
+        let mut all = self.sandboxes.held.locked();
+        if all.get(pod).is_some_and(|c| Arc::ptr_eq(c, held)) {
+            all.remove(pod);
+            self.network.let_go(pod);
+            if let Some(ids) = kept {
+                let ports = std::mem::take(&mut *held.ports.locked());
+                self.sandboxes
+                    .stranded
+                    .locked()
+                    .push((pod.into(), ids, ports));
+            }
+        }
+    }
+
+    fn sandbox_is_stale(&self, pod: &str, held: &Sandbox) -> bool {
+        matches!(self.network.records().pod_is(pod, &held.ids), Ok(false))
+    }
+
+    /// Let go of every sandbox this process holds that a command of its own
+    /// process has stopped or removed, with its published ports: another pod
+    /// or a process of the host may bind them.  The records are looked at
+    /// once for all, and only when they changed since: what else changed
+    /// is the pods removed.
+    fn sandbox_prune(&self) {
+        // (read before the sandboxes are: a change after it is seen by the
+        // next pass, never taken as looked at by this one)
+        let changes = self.network.records().changes().ok();
+        let kept: Vec<_> = (self.sandboxes.held.locked().iter())
+            .map(|(pod, s)| (pod.clone(), Arc::clone(s), s.ids.clone()))
+            .collect();
+        let stranded: Vec<_> = (self.sandboxes.stranded.locked().iter())
+            .map(|(pod, ids, _)| (pod.clone(), ids.clone()))
+            .collect();
+        if kept.is_empty() && stranded.is_empty() {
+            return;
+        }
+        let asked: Vec<_> = (kept.iter().map(|(pod, _, ids)| (pod, ids)))
+            .chain(stranded.iter().map(|(pod, ids)| (pod, ids)))
+            .map(|(pod, ids)| (pod.as_str(), ids.clone()))
+            .collect();
+        let looked = *self.sandboxes.seen.locked();
+        let same = match changes.is_some() && changes == looked {
+            true => vec![true; asked.len()],
+            false => match self.network.records().pods_are(&asked) {
+                Ok(same) => same,
+                Err(_) => return,
+            },
+        };
+        *self.sandboxes.seen.locked() = changes;
+        let (same, gone) = same.split_at(kept.len());
+        let pods = self.root_dir.join("pods");
+        for ((pod, held, ids), same) in kept.into_iter().zip(same) {
+            if !same {
+                self.sandbox_evict(&pod, &held, None);
+            } else if !pods.join(format!("{pod}.json")).exists() {
+                // (its pod was removed while its network was not released:
+                // the records stay for the sweep, the ports with them)
+                self.sandbox_evict(&pod, &held, Some(ids));
+            }
+        }
+        // (those whose records went or changed: their network is released.
+        // By what they are: another prune may have taken some out since)
+        let gone: Vec<_> = (stranded.iter().zip(gone))
+            .filter(|(_, same)| !**same)
+            .map(|(stranded, _)| stranded)
+            .collect();
+        self.sandboxes
+            .stranded
+            .locked()
+            .retain(|(pod, ids, _)| !gone.iter().any(|(p, i)| p == pod && i == ids));
+    }
+
+    /// In the engine service: let go of the published ports of a sandbox
+    /// another process stopped or removed as soon as it has (it tells the
+    /// others by what it changed).
+    pub fn release_ports_of_closed_sandboxes(self: &Arc<Self>) {
+        let Ok(mut watch) = self.db.watch_changes() else {
+            return;
+        };
+        let svc = Arc::clone(self);
+        tokio::spawn(async move {
+            // (one that stopped before the watch was there is let go first)
+            loop {
+                let svc = Arc::clone(&svc);
+                let _ = tokio::task::spawn_blocking(move || svc.sandbox_prune()).await;
+                if watch.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// The monitor of a member of the pod `pod`, process `monitor`, holds
+    /// the namespaces of its sandbox as the descriptors of `fds`.
+    pub(crate) fn sandbox_holds(&self, pod: &str, monitor: i32, fds: &[(Kind, i32)]) {
+        if let Err(e) = self
+            .network
+            .records()
+            .add_pod_holder(pod, monitor, fds, "monitor")
+        {
+            warn!("Cannot record a holder of the sandbox of the pod {pod}: {e}");
+        }
+    }
+
+    /// Whether the sandbox of `pod` publishes host ports that only the engine
+    /// service reserves, and this process is not it.
+    pub async fn sandbox_needs_engine(&self, pod: &str) -> bool {
+        !self.outlives_the_call()
+            && self
+                .network
+                .for_monitor(pod)
+                .await
+                .is_ok_and(|e| !e.hold_ports.is_empty())
+    }
+
+    /// Whether this process is the engine service, which holds what it opens
+    /// for longer than the call that asked for it.
+    pub fn outlives_the_call(&self) -> bool {
+        self.supervision.observe
+    }
+
+    /// Whether only this process keeps the namespaces of the sandbox of
+    /// `pod`, which end with it then.
+    pub fn sandbox_ends_with_us(&self, pod: &str) -> bool {
+        self.sandbox_kept(pod).is_some()
+            && matches!(self.network.records().pod_held_elsewhere(pod), Ok(false))
+    }
+
+    /// Release the network of the sandbox of `pod` and let its namespaces go.
+    pub(in crate::services) async fn sandbox_close(
+        &self,
+        gate: &SandboxGate,
+    ) -> ContainerResult<()> {
+        let pod = gate.pod();
+        // (kept until the network is released in them: when that fails, they
+        // and their records stay for a retry)
+        self.network.teardown(pod).await?;
+        self.sandbox_drop(pod);
+        Ok(())
+    }
+
+    /// Let go of the sandbox of `pod` whatever became of its network: its
+    /// descriptors, its published ports, its records.  A stop that could not
+    /// release the network keeps them to try again.
+    pub(crate) fn sandbox_drop(&self, pod: &str) {
+        if let Err(e) = self.network.records().forget(pod) {
+            warn!("Cannot forget the namespaces of the pod {pod}: {e}");
+        }
+        self.sandbox_let_go(pod);
+        velarx_runtime::settle::mounts::release_shm_dir(&self.mon_dir(pod).join("shm"));
+    }
+
+    /// Let go of the descriptors and the published ports of the sandbox of
+    /// `pod`, in this process and (once its pod is gone, or its records
+    /// changed) in the engine service.
+    pub(crate) fn sandbox_let_go(&self, pod: &str) {
+        self.sandboxes.held.locked().remove(pod);
+        self.network.let_go(pod);
+        // (an engine service holds its published ports until it sees this)
+        self.db.announce_change();
+    }
+
+    /// [`Self::sandbox_let_go`] of the sandbox of `pod`, whose network is
+    /// not released: its published ports stay reserved until it is.
+    pub(crate) fn sandbox_strand(&self, pod: &str) {
+        let held = self.sandboxes.held.locked().get(pod).cloned();
+        match held {
+            Some(held) => self.sandbox_evict(pod, &held, Some(held.ids.clone())),
+            None => self.sandbox_let_go(pod),
+        }
+        self.db.announce_change();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The groups of ping are written as this process sees those of the pod.
+    #[test]
+    fn the_groups_of_ping_are_those_of_the_pod() {
+        let gids = [IdMapping {
+            container_id: 0,
+            host_id: 3000000,
+            size: 65536,
+        }];
+        let key = "net.ipv4.ping_group_range";
+        assert_eq!(as_written(key, "0 0", &gids).unwrap(), "3000000 3000000");
+        assert_eq!(as_written(key, "1 10", &gids).unwrap(), "3000001 3000010");
+        assert_eq!(
+            as_written("net/ipv4/ping_group_range", "0 0", &gids).unwrap(),
+            "3000000 3000000"
+        );
+        assert!(as_written(key, "0 2147483647", &gids).is_err());
+        assert_eq!(as_written(key, "0 0", &[]).unwrap(), "0 0");
+        assert_eq!(as_written("net.ipv4.ip_forward", "1", &gids).unwrap(), "1");
+    }
+
+    /// What is set after the interfaces are attached are those named for one.
+    #[test]
+    fn a_sysctl_of_one_interface_waits_for_it() {
+        for late in [
+            "net.ipv4.conf.eth0.rp_filter",
+            "net/ipv6/conf/eth1/disable_ipv6",
+            "net.ipv4.neigh.eth0.gc_stale_time",
+            "net.mpls.conf.eth0.input",
+        ] {
+            assert!(of_interface(late), "{late}");
+        }
+        for early in [
+            "net.ipv4.conf.all.rp_filter",
+            "net.ipv4.conf.default.rp_filter",
+            "net.ipv4.conf.lo.rp_filter",
+            "net.ipv4.ip_forward",
+            "net.mpls.platform_labels",
+            "kernel.shmmax",
+        ] {
+            assert!(!of_interface(early), "{early}");
+        }
+    }
+
+    /// The interfaces of the host a driver made are moved into
+    /// the network namespace of the sandbox and renamed there, the name of
+    /// one the name another had on the host.  Root in a network namespace
+    /// of its own (`unshare -n`), else it does nothing.
+    #[test]
+    fn the_interfaces_of_a_driver_are_moved_into_the_sandbox() {
+        use std::os::unix::fs::MetadataExt;
+        let ino = |p: &str| std::fs::metadata(p).map(|m| m.ino()).ok();
+        if !rustix::process::geteuid().is_root()
+            || ino("/proc/self/ns/net") == ino("/proc/1/ns/net")
+        {
+            eprintln!("skipped: root in a network namespace of its own");
+            return;
+        }
+        let mut nl = velarx_netkernel::netlink::Netlink::open().unwrap();
+        nl.veth_pair_add("vxt-a", "vxt-b").unwrap();
+        nl.veth_pair_add("vxt-c", "vxt-d").unwrap();
+        nl.veth_pair_add("vx-mv0", "vxt-e").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("config.json");
+        std::fs::write(&spec, r#"{"hostname": "h"}"#).unwrap();
+        let mut wanted = Wanted {
+            net: true,
+            ipc: false,
+            uts: false,
+            uid_mappings: Vec::new(),
+            gid_mappings: Vec::new(),
+            hostname: None,
+            domainname: None,
+            sysctls: Vec::new(),
+            late_sysctls: Vec::new(),
+            devices: vec![
+                ("vxt-a".into(), "vxt-c".into()),
+                ("vxt-c".into(), "vxt-a".into()),
+                // (a name the engine would give one first)
+                ("vx-mv0".into(), "vx-mv1".into()),
+            ],
+        };
+        wanted.set_from_spec(&spec).unwrap();
+        let made = wanted.make().unwrap();
+        assert_eq!(nl.link_index("vxt-a").unwrap(), 0, "it left the host");
+        assert_eq!(nl.link_index("vxt-c").unwrap(), 0, "it left the host");
+        let net = made[0].1.try_clone().unwrap();
+        // (by their peers on the host: vxt-a was the peer of vxt-b)
+        let there = velarx_netkernel::bridge::in_netns(net.as_fd(), || {
+            Ok(velarx_netkernel::netlink::Netlink::open()?
+                .links()?
+                .into_iter()
+                .map(|l| (l.name, l.link))
+                .collect::<Vec<_>>())
+        })
+        .unwrap();
+        let peer_of = |name: &str| there.iter().find(|(n, _)| n == name).map(|(_, p)| *p);
+        assert_eq!(
+            peer_of("vxt-c"),
+            Some(nl.link_index("vxt-b").unwrap()),
+            "{there:?}"
+        );
+        assert_eq!(
+            peer_of("vxt-a"),
+            Some(nl.link_index("vxt-d").unwrap()),
+            "{there:?}"
+        );
+        assert_eq!(
+            peer_of("vx-mv1"),
+            Some(nl.link_index("vxt-e").unwrap()),
+            "{there:?}"
+        );
+    }
+}

@@ -530,3 +530,32 @@ cdi_spec_dirs = [\"$WORKDIR/cdi\"]"
     sh_ container start hm2 > /dev/null
     check "it is back when it starts" "127.0.0.1" "$(sh_ container exec hm1 getent hosts hm2 | awk 'NR == 1 {print $1}')"
 }
+
+# A pod whose namespaces are held by descriptors (what the CRI makes: the
+# engine only, no command line makes one), with `keep-id`: its members run
+# as the user of the host, as those of a pod with an infra container.
+@test "a member of a pod with held namespaces and keep-id runs as the user of the host" {
+    [ "$(id -u)" != 0 ] || skip "keep-id is for rootless containers"
+    python3 -I - "$ESOCK" << 'PY'
+import json, os, socket, sys
+spec = {"name": "keepheld", "held_namespaces": True, "userns": "keep-id", "networks": ["none"],
+        "share_net": True, "share_ipc": True, "share_uts": True}
+fd, w = os.pipe()
+os.write(w, json.dumps(spec).encode())
+os.close(w)
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+socket.send_fds(s, [json.dumps({"method": "org.velarx.Engine.PodCreate", "parameters": {"spec": 0}}).encode() + b"\0"], [fd])
+buf = b""
+while not buf.endswith(b"\0"):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+sys.exit(0 if b"error" not in buf else 1)
+PY
+    check "the pod is made" 0 $?
+    sc pod start keepheld > /dev/null
+    check "a member runs as the user of the host" "$(id -u)" "$(sc container run --rm --pod keepheld "$IMAGE" id -u)"
+    sc pod rm -t 0 -f keepheld > /dev/null 2>&1
+}

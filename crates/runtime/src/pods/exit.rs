@@ -130,7 +130,9 @@ pub fn on_member_exit(a: &impl Access, plan: &PodPlan, me: &str) -> io::Result<(
         Err(StoreError::Io(e)) => return Err(e),
         Err(e) => return Err(io::Error::other(e)),
     };
-    let Some(pod) = pod else {
+    // (a sandbox without an infra container stays as it is when its members
+    // exit: its namespaces are held for the next ones)
+    let Some(pod) = pod.filter(|p| p.sandbox.is_none()) else {
         return Ok(());
     };
     let infra = pod.infra_container_id.clone();

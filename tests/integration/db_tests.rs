@@ -148,7 +148,7 @@ async fn the_dependents_and_the_levels_are_recorded_with_the_containers() {
         .is_empty());
     // (`/NAME` is the name too, found by the index of the names)
     assert_eq!(db.get_container("/c1").await.unwrap().id, id);
-    let mut levels = db.container_selinux_levels().await.unwrap();
+    let mut levels = db.selinux_levels().await.unwrap();
     levels.sort();
     assert_eq!(levels, ["s0:c1,c2", "s0:c3,c4"]);
     // a removed container is nobody's dependent any more

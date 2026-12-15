@@ -35,13 +35,30 @@ fn an_attachment_with_a_namespace_is_not_stale() {
     let records = Records::new(&dir.path().join("db.sqlite"));
     let mine = velarx_nsid::own(velarx_nsid::Kind::Net).unwrap();
     records.record("starting", &mine).unwrap();
+    records.record("removed", &mine).unwrap();
+    records.record("stopped", &mine).unwrap();
+    records.release_failed("stopped").unwrap();
+    records.record("pod", &mine).unwrap();
+    records.release_failed("pod").unwrap();
     let running: std::collections::HashSet<String> = ["up".to_string()].into();
-    assert!(cni_attachment_live(&running, &records, "up"));
+    let containers = ["up", "starting", "stopped"].map(String::from).into();
+    let sandboxes = ["pod".to_string()].into();
+    let live = |id| cni_attachment_live(&running, &containers, &sandboxes, &records, id);
+    assert!(live("up"));
     // (made, its record not running yet: another process's GC leaves it)
-    assert!(cni_attachment_live(&running, &records, "starting"));
-    assert!(!cni_attachment_live(&running, &records, "gone"));
+    assert!(live("starting"));
+    assert!(!live("gone"));
+    // (removed after a release that failed kept its namespace's record)
+    assert!(!live("removed"));
+    // (stopped, its release failed: the GC tries again; until it is set up
+    // again)
+    assert!(!live("stopped"));
+    // (a sandbox's: the start of the engine tries again itself)
+    assert!(live("pod"));
+    records.record("stopped", &mine).unwrap();
+    assert!(live("stopped"));
     records.forget("starting").unwrap();
-    assert!(!cni_attachment_live(&running, &records, "starting"));
+    assert!(!live("starting"));
 }
 
 /// A container disconnected from its only network has none left: it
@@ -1178,6 +1195,43 @@ async fn engine_on(dir: &std::path::Path) -> (Database, ContainerNetworks) {
     )
     .unwrap();
     (db, nets)
+}
+
+/// The names the engine's own networks give the interfaces of a container
+/// are those of its attachments: one renamed is that name alone, not also
+/// the `eth<idx>` it would have had.
+#[tokio::test]
+async fn the_own_interface_names_are_those_of_the_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, nets) = engine_on(dir.path()).await;
+    db.net_add_sandbox("p").await.unwrap();
+    let mut spec = NetSpec {
+        mode: Some(NetworkDriver::Bridge),
+        ..Default::default()
+    };
+    for (i, name) in ["n1", "n2"].into_iter().enumerate() {
+        db.insert_network(&NetworkRecord {
+            id: name.repeat(32),
+            name: name.into(),
+            driver: "bridge".into(),
+            subnet: Some(format!("10.213.6{i}.0/24")),
+            gateway: None,
+            options: None,
+            created_at: "now".into(),
+            subnet6: None,
+            gateway6: None,
+        })
+        .await
+        .unwrap();
+        let def = nets.lookup(name).await.unwrap();
+        db.net_attach("p", &def.id, i as u32, &[], choice(&def, None, None))
+            .await
+            .unwrap();
+        if name == "n1" {
+            spec.ifnames.insert(def.id.clone(), "lan".into());
+        }
+    }
+    assert_eq!(nets.own_ifnames("p", &spec).await.unwrap(), ["lan", "eth1"]);
 }
 
 /// The network namespace a container on the host's network has is that of

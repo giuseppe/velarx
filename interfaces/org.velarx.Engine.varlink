@@ -1259,6 +1259,10 @@ type PodSpec (
 	ports: []PodPortMapping,
 	labels: [string]string,
 	annotations: [string]string,
+	# The pod needs no infra container: the namespaces its members share are
+	# held by descriptors (the engine keeps one for a runtime that needs a
+	# sandbox container)
+	held_namespaces: bool,
 	# Share PID namespace among containers
 	share_pid: bool,
 	# Share IPC namespace among containers

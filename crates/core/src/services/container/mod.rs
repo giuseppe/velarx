@@ -30,6 +30,7 @@ mod create;
 mod mounts;
 mod nri;
 mod options;
+mod sandbox;
 mod stats;
 mod top;
 pub use bundle::*;
@@ -37,6 +38,7 @@ pub use commit::*;
 use mounts::*;
 pub use nri::{draft_of, Previewed};
 use options::*;
+pub(in crate::services) use sandbox::{joined_targets, SandboxGate};
 pub use top::*;
 
 #[derive(Error, Debug)]
@@ -251,6 +253,8 @@ pub struct ContainerService {
     pub(crate) runtime: Arc<OciRuntime>,
     /// The other OCI runtimes in use (`[runtimes]`), by path and name
     other_runtimes: std::sync::Mutex<std::collections::HashMap<RuntimeKey, Arc<OciRuntime>>>,
+    /// The sandboxes of pods with no infra container this process holds
+    pub(crate) sandboxes: crate::services::sandbox::Sandboxes,
     pub(crate) image_service: Arc<ImageService>,
     pub(crate) userns_manager: Arc<UserNamespaceManager>,
     pub(crate) lifecycle: super::lifecycle::Lifecycle,
@@ -388,6 +392,7 @@ impl ContainerService {
             db,
             runtime,
             other_runtimes: Default::default(),
+            sandboxes: Default::default(),
             image_service,
             userns_manager,
             lifecycle: Default::default(),

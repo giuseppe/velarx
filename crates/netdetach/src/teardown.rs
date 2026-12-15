@@ -112,6 +112,7 @@ impl Detach {
             Ok(Some(spec)) => spec,
             Ok(None) => return Ok(begun),
             Err(e @ (NetworkError::InvalidConfig(_) | NetworkError::Unreadable(_))) => {
+                self.forget(id);
                 begun.result = Err(e);
                 return Ok(begun);
             }
@@ -173,7 +174,10 @@ impl Detach {
                 begun.ns = ns;
                 begun.result = begun.result.and(result);
             }
-            Err(e @ NetworkError::InvalidConfig(_)) => begun.result = begun.result.and(Err(e)),
+            Err(e @ NetworkError::InvalidConfig(_)) => {
+                self.forget(id);
+                begun.result = begun.result.and(Err(e));
+            }
             Err(e) => begun.aborted = Some(e),
         }
         Ok(begun)
@@ -202,8 +206,19 @@ impl Detach {
         if pooled {
             return Ok(Detached { pooled: true });
         }
+        // (one that failed keeps the record: the next release tries again
+        // in the namespace it names)
         let result = result.and(finish_all(rests));
-        self.forget(&id);
+        match &result {
+            Ok(()) => self.forget(&id),
+            // (and says so: the GC of the CNI cache does not take it for
+            // one a setup is making)
+            Err(_) => {
+                if let Err(e) = self.records().release_failed(&id) {
+                    debug!("cannot record that the release of {id} failed: {e}");
+                }
+            }
+        }
         result.map(|()| Detached { pooled: false })
     }
 
@@ -287,6 +302,31 @@ pub(crate) mod tests {
         assert_eq!(back.run, d.run);
         assert_eq!(back.drivers.remote, d.drivers.remote);
         assert_eq!(back.cfg.default_bridge, d.cfg.default_bridge);
+    }
+
+    /// A release that failed keeps the record of the namespace, for the
+    /// next one to try again; one that did not forgets it.
+    #[test]
+    fn a_failed_release_keeps_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = detach(dir.path());
+        let me = velarx_nsid::own(velarx_nsid::Kind::Net).unwrap();
+        d.records().record("c1", &me).unwrap();
+        let begun = |result| Begun {
+            id: "c1".into(),
+            result,
+            pooled: false,
+            aborted: None,
+            rests: Vec::new(),
+            ns: None,
+        };
+        let failed = Err(NetworkError::Netlink("no".into()));
+        assert!(d.finish(begun(failed)).is_err());
+        assert!(d.records().exists("c1"));
+        assert!(d.records().release_failed_at("c1"));
+        assert!(d.finish(begun(Ok(()))).is_ok());
+        assert!(!d.records().exists("c1"));
+        assert!(!d.records().release_failed_at("c1"));
     }
 
     #[test]

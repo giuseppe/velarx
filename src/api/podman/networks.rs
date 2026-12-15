@@ -773,7 +773,36 @@ pub(crate) async fn reload_of(
     container: &str,
     if_configured: bool,
 ) -> ApiResult<String> {
-    let c = state.container_service.inspect(container).await?;
+    let c = match state.container_service.inspect(container).await {
+        Ok(c) => c,
+        // (the sandbox of a pod with no infra container: the network is the
+        // pod's)
+        Err(e) => match super::pods::get(state, container).await {
+            Ok(p) if p.sandbox.is_some() => {
+                // (one the engine that starts has yet to hold again: whether
+                // it is up is known once it did)
+                (state.pod_service)
+                    .sandbox_adopted([p.id.as_str()])
+                    .await
+                    .map_err(super::pods::pod_error)?;
+                let done = (state.pod_service)
+                    .with_ready_sandbox(&p.id, state.network_service.reload(&p.id))
+                    .await
+                    .map_err(super::pods::pod_error)?
+                    .transpose()?
+                    .unwrap_or(false);
+                return match (done, if_configured) {
+                    (true, _) => Ok(p.id),
+                    (false, true) => Ok(String::new()),
+                    (false, false) => Err(ApiError::invalid_state(format!(
+                        "pod {} network is not configured, refusing to reload: pod state improper",
+                        p.id
+                    ))),
+                };
+            }
+            _ => return Err(e.into()),
+        },
+    };
     if c.state != RecordState::Running {
         if if_configured {
             return Ok(String::new());
