@@ -2359,10 +2359,21 @@ pub(crate) async fn amend_of(
         });
     }
     // The bundle keeps them for the next start; a running container gets
-    // them when it has a cgroup to put them in.  The runtime first: what it
+    // them when it has a cgroup to put them in, an initialized one too (its
+    // start does not read the bundle again).  The runtime first: what it
     // refuses changes nothing.
-    let alive = lifecycle::status(state, &rec).await.alive();
-    let running = alive && cfg.cgroups_path.is_some();
+    let st = lifecycle::status(state, &rec).await;
+    // (an initialized one whose monitor is gone, as the record does not
+    // say yet, has nothing to change: the next initialization reads the
+    // bundle; one whose monitor cannot be looked at is asked)
+    let initialized = st.state == RunState::Initialized && {
+        let dir = state.container_service.mon_dir(&rec.id);
+        crate::api::off_thread(move || Ok(velarx_runtime::monitor::live_monitor(&dir).is_some()))
+            .await
+            .unwrap_or(true)
+    };
+    let made = st.alive() || initialized;
+    let running = made && cfg.cgroups_path.is_some();
     lifecycle::update_resources(
         state,
         &rec.id,
@@ -2453,7 +2464,7 @@ pub(crate) async fn amend_of(
         record::save(state, &rec.id, &api).await?;
     }
     drop(lock);
-    if alive {
+    if made {
         state
             .container_service
             .update_monitor(&rec.id, &cfg, u.restart.is_some(), health.is_some())

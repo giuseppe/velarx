@@ -3,7 +3,6 @@
 
 use super::convert::*;
 use super::{once, status, Cri, Stream, CRI_API_VERSION, KUBE_RUNTIME_API};
-use crate::api::runtime_service_server::RuntimeService;
 use crate::api::*;
 use crate::engine::{Engine, EngineError};
 use crate::meta;
@@ -233,7 +232,242 @@ fn check_restored_config(
     Ok(())
 }
 
+/// What a create does with the container it made, in its task: a container
+/// that the call does not get to answer is removed.
+enum Then {
+    /// Initialize it (in a sandbox with no infra container)
+    Init,
+    /// Stage the restore of the archive of the directory, file (it is
+    /// made at its start)
+    Stage(String, String),
+}
+
+/// Remove the container `id`, made for a caller that does not get it: the
+/// plugins that saw it made are told it goes.  One that is not removed is
+/// told of by the removal that follows, not twice.
+async fn discard<E: Engine>(engine: &E, nri: &Option<std::sync::Arc<crate::nri::Nri>>, id: &str) {
+    let _held = hold(nri).await;
+    let seen = match nri {
+        Some(n) => n.view_container(engine, id).await,
+        None => None,
+    };
+    match engine.container_remove(id).await {
+        Ok(()) => {
+            if let Some(n) = nri {
+                n.container_removed(engine, id, seen).await;
+            }
+        }
+        Err(r) => tracing::warn!("The container {id} is not removed: {r}"),
+    }
+}
+
+/// Stop and remove the sandbox `id` that was made for a request that ended
+/// before it was told of it, and tell the plugins of NRI as
+/// `StopPodSandbox` and `RemovePodSandbox` do.
+async fn discard_sandbox<E: Engine>(
+    engine: &E,
+    nri: &Option<std::sync::Arc<crate::nri::Nri>>,
+    id: &str,
+) {
+    let _held = hold(nri).await;
+    match engine.pod_stop(id, STOP_POD_TIMEOUT).await {
+        Ok(()) => {
+            if let Some(n) = nri {
+                n.pod_stopped(engine, id).await;
+            }
+        }
+        Err(e) => tracing::warn!("The sandbox {id} is not stopped: {e}"),
+    }
+    let seen = match nri {
+        Some(n) => n.view_pod(engine, id).await,
+        None => None,
+    };
+    match engine.pod_remove(id).await {
+        Ok(()) => {
+            if let Some(n) = nri {
+                n.pod_removed(id, seen).await;
+            }
+        }
+        Err(e) => tracing::warn!("The sandbox {id} is not removed: {e}"),
+    }
+}
+
 impl<E: Engine> Cri<E> {
+    /// Create the container of `r`; with `initialize`, and in a sandbox with
+    /// no infra container, it is made in the OCI runtime too.
+    async fn create_in_sandbox(
+        &self,
+        r: &CreateContainerRequest,
+        then: Then,
+    ) -> Result<Response<CreateContainerResponse>, Status> {
+        let cfg = r
+            .config
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("no container config"))?;
+        // (an image that is the path of an archive: a checkpoint to restore)
+        if let Some(archive) = cfg.image.as_ref().and_then(archive_of) {
+            return Box::pin(self.create_from_archive(r, cfg, &archive)).await;
+        }
+        let (pod, sm) = self.sandbox_meta(&r.pod_sandbox_id).await?;
+        // (a sandbox that was stopped is never used again)
+        if !sandbox_ready(&pod) {
+            return Err(Status::failed_precondition(format!(
+                "the sandbox {} is not ready",
+                pod.id
+            )));
+        }
+        let log_dir = r
+            .sandbox_config
+            .as_ref()
+            .map(|s| s.log_directory.clone())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| sm.log_directory.clone());
+        check_namespaces_of_member(cfg, &pod)?;
+        let huge = cfg
+            .linux
+            .as_ref()
+            .and_then(|l| l.resources.as_ref())
+            .is_some_and(|r| !r.hugepage_limits.is_empty());
+        let hugetlb = huge && self.has_controller("hugetlb").await?;
+        let (mut spec, _) = container_create_of(&pod.id, cfg, &log_dir, &sm.name, &sm, hugetlb)?;
+        // (a restore is of an image that is all there, as before)
+        if matches!(then, Then::Init) {
+            spec.lazy = self.lazy;
+        }
+        keep_labels_of_spc(&mut spec, cfg, r.sandbox_config.as_ref());
+        // (the annotation of the container, else of its pod)
+        let class_of = |key: &str| {
+            cfg.annotations
+                .get(key)
+                .or_else(|| sm.annotations.get(key))
+                .filter(|c| !c.is_empty())
+        };
+        if let Some(class) = class_of(crate::blockio::ANNOTATION) {
+            let limits = spec.resources.get_or_insert_with(Default::default);
+            self.blockio_classes
+                .apply(class, limits)
+                .map_err(|why| {
+                    if self.blockio_classes.is_empty() {
+                        Status::unimplemented(format!(
+                            "velarx: the annotation {}: {why} (the node has no block IO classes: --blockio-config)",
+                            crate::blockio::ANNOTATION
+                        ))
+                    } else {
+                        Status::invalid_argument(why)
+                    }
+                })?;
+        }
+        let allowed = self.allowed_annotations_of(&sm.runtime_handler).await?;
+        // (only a class the node names: the name is written in the path of a
+        // group of resctrl, so no request makes it)
+        spec.rdt_class = class_of(RDT_ANNOTATION).cloned();
+        if let Some(class) = &spec.rdt_class {
+            if !self.rdt_classes.contains(class) {
+                return Err(Status::permission_denied(format!(
+                    "velarx: the RDT class {class:?} is not one the node allows (--rdt-class, which names the groups of resctrl pods may join; {})",
+                    if self.rdt_classes.is_empty() {
+                        "there are none".to_string()
+                    } else {
+                        self.rdt_classes.join(", ")
+                    }
+                )));
+            }
+        }
+        // (the notifier: CRI-O's annotation, of the container or its pod;
+        // empty is the value that only logs.  As in CRI-O, a pod gets it only
+        // when its runtime handler allows the annotation)
+        let sm_annotations: std::collections::HashMap<String, String> =
+            sm.annotations.clone().into_iter().collect();
+        if let Some((key, action)) =
+            notifier_in(&cfg.annotations).or_else(|| notifier_in(&sm_annotations))
+        {
+            if !allowed.iter().any(|p| velarx_wire::parse::fnmatch(p, key)) {
+                return Err(Status::permission_denied(format!(
+                    "velarx: the annotation {key} is not allowed: the runtime handler's allowed_annotations in [runtimes], or --allowed-annotation, must list it"
+                )));
+            }
+            spec.annotations.insert(
+                velarx_proto::request::SECCOMP_NOTIFIER_ACTION.to_string(),
+                action.clone(),
+            );
+        }
+        if pod.host_network && self.hostnetwork_disable_selinux {
+            spec.security_opts.retain(|o| !o.starts_with("label="));
+            spec.security_opts.push("label=disable".into());
+        }
+        for m in &mut spec.bind_mounts {
+            let source = m.source.trim_end_matches('/');
+            m.create_absent = !self
+                .absent_mount_sources_to_reject
+                .iter()
+                .any(|r| r == source);
+        }
+        for (k, v) in allowed_pod_annotations(&sm.annotations, &allowed) {
+            spec.annotations.entry(k).or_insert(v);
+        }
+        // The container is made and initialized in a task of its own: a
+        // kubelet that gives up drops this handler, and a container made so
+        // far would be left, in the way of the retry (its name is taken).
+        // The task removes it then.
+        let engine = self.engine.clone();
+        let nri = self.nri.clone();
+        let pod_id = pod.id.clone();
+        let init = pod.infra_id.is_empty() && matches!(then, Then::Init);
+        let (answer, asked) = tokio::sync::oneshot::channel();
+        // (the handler says it has the id: until then a container made is
+        // the task's to remove)
+        let (taken, took) = tokio::sync::oneshot::channel::<()>();
+        // (the plugins are not synchronized while they are told of it, but
+        // may be while it is made in the runtime)
+        tokio::spawn(async move {
+            let made = async {
+                let mut held = hold(&nri).await;
+                let id = match &nri {
+                    None => engine.container_create(&spec).await.map_err(status)?,
+                    Some(nri) => nri
+                        .create(engine.as_ref(), &pod_id, &sm.annotations, &spec)
+                        .await
+                        .map_err(create_status)?,
+                };
+                // (with no infra container the monitors of the members keep
+                // the namespaces of the sandbox: each has one from its
+                // creation)
+                if init {
+                    drop(held.take());
+                    if let Err(e) = engine.container_init(&id).await {
+                        discard(engine.as_ref(), &nri, &id).await;
+                        return Err(status(e));
+                    }
+                }
+                if let Some(nri) = &nri {
+                    let _held = match held.take() {
+                        Some(held) => held,
+                        None => nri.adaptation.hold().await,
+                    };
+                    nri.container_created(engine.as_ref(), &id).await;
+                }
+                if let Then::Stage(dir, archive) = &then {
+                    if let Err(e) = engine.container_restore_staged(&id, dir, archive).await {
+                        discard(engine.as_ref(), &nri, &id).await;
+                        return Err(status(e));
+                    }
+                }
+                Ok(id)
+            }
+            .await;
+            let id = made.as_ref().ok().cloned();
+            let handed = answer.send(made).is_ok() && took.await.is_ok();
+            if let Some(id) = id.filter(|_| !handed) {
+                discard(engine.as_ref(), &nri, &id).await;
+            }
+        });
+        let id = asked
+            .await
+            .map_err(|e| Status::internal(format!("velarx: the container was not made: {e}")))??;
+        let _ = taken.send(());
+        Ok(Response::new(CreateContainerResponse { container_id: id }))
+    }
+
     /// A container restored from the checkpoint archive `archive`, the
     /// image of the request: the container the archive holds names its
     /// image and what it runs; the request has the same name, command,
@@ -305,30 +539,14 @@ impl<E: Engine> Cri<E> {
             clean.parent().and_then(|d| d.to_str()).unwrap_or("/"),
             clean.file_name().and_then(|f| f.to_str()).unwrap_or(""),
         );
-        let created = Box::pin(self.create_container(Request::new(CreateContainerRequest {
+        // (a restored container is made at its start)
+        let restoring = CreateContainerRequest {
             config: Some(restoring),
             ..r.clone()
-        })))
-        .await?
-        .into_inner();
-        if let Err(e) = self
-            .engine
-            .container_restore_staged(
-                &created.container_id,
-                if dir.is_empty() { "/" } else { dir },
-                file,
-            )
-            .await
-        {
-            if let Err(gone) = self.engine.container_remove(&created.container_id).await {
-                tracing::warn!(
-                    "cannot remove the container {} that could not stage {archive}: {gone}",
-                    created.container_id
-                );
-            }
-            return Err(status(e));
-        }
-        Ok(Response::new(created))
+        };
+        let dir = if dir.is_empty() { "/" } else { dir };
+        let stage = Then::Stage(dir.to_string(), file.to_string());
+        Box::pin(self.create_in_sandbox(&restoring, stage)).await
     }
 
     /// The network was ready less than `--cni-status-grace-period` ago: a
@@ -708,21 +926,6 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             .ok_or_else(|| Status::invalid_argument("no sandbox config"))?;
         let (mut spec, sm) = pod_create_of(cfg, &r.runtime_handler)?;
         spec.infra_image = self.sandbox_image.clone();
-        // (the engine pulls a missing infra image with its own credentials: with
-        // those of --sandbox-image-auth-file the image is pulled first)
-        if let (Some(access), false) = (&self.sandbox_image_access, self.sandbox_image.is_empty()) {
-            if self
-                .engine
-                .image_inspect(&self.sandbox_image)
-                .await
-                .is_err()
-            {
-                self.engine
-                    .image_pull(&self.sandbox_image, None, Some(access), Default::default())
-                    .await
-                    .map_err(status)?;
-            }
-        }
         spec.infra_annotations = allowed_pod_annotations(
             &sm.annotations,
             &self.allowed_annotations_of(&r.runtime_handler).await?,
@@ -764,28 +967,84 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         // of the retry.  The plugins of NRI are told while it is not shown.
         let engine = self.engine.clone();
         let nri = self.nri.clone();
-        let id = tokio::spawn(async move {
-            let _held = hold(&nri).await;
-            let id = engine.pod_create(&spec).await.map_err(status)?;
-            let _pending = nri.as_ref().map(|n| n.begin(&id));
-            if let Err(e) = engine.pod_start(&id).await {
-                if let Err(re) = engine.pod_remove(&id).await {
-                    tracing::warn!("Cannot remove the sandbox {id} that did not start: {re}");
-                }
-                return Err(status(e));
-            }
-            if let Some(n) = &nri {
-                if let Err(failure) = n.pod_runs(engine.as_ref(), &id).await {
+        let image = self.sandbox_image.clone();
+        let access = self
+            .sandbox_image_access
+            .clone()
+            .filter(|_| !image.is_empty());
+        spec.infra_image_no_pull = access.is_some();
+        // (the handler says it has the id: until then a sandbox made is the
+        // task's to remove; one whose handler ended is not made after a
+        // pull)
+        let (answer, asked) = tokio::sync::oneshot::channel();
+        let (taken, took) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let ended = &answer;
+            let made = async {
+                let mut held = hold(&nri).await;
+                let id = match engine.pod_create(&spec).await {
+                    // (with --sandbox-image-auth-file the engine does not pull a
+                    // missing infra image: it is pulled with those credentials,
+                    // unless another call pulled it meanwhile, and the sandbox
+                    // made again.  One that needs none never pulls it, nor does
+                    // any other failure, of the store too.  Nothing was made:
+                    // the plugins may be synchronized while it is pulled)
+                    Err(e) => match access {
+                        Some(access)
+                            if e.to_string()
+                                .contains(&velarx_proto::pod::infra_image_missing(&image)) =>
+                        {
+                            drop(held.take());
+                            if engine.image_inspect(&image).await.is_err() {
+                                engine
+                                    .image_pull(&image, None, Some(&access), Default::default())
+                                    .await
+                                    .map_err(status)?;
+                            }
+                            held = hold(&nri).await;
+                            if ended.is_closed() {
+                                return Err(Status::cancelled(
+                                    "the request ended while the sandbox image was pulled",
+                                ));
+                            }
+                            engine.pod_create(&spec).await.map_err(status)?
+                        }
+                        _ => return Err(status(e)),
+                    },
+                    Ok(id) => id,
+                };
+                // (held until the plugins were told)
+                let _held = held;
+                let _pending = nri.as_ref().map(|n| n.begin(&id));
+                if let Err(e) = engine.pod_start(&id).await {
                     if let Err(re) = engine.pod_remove(&id).await {
-                        tracing::warn!("Cannot remove the sandbox {id} the plugins refused: {re}");
+                        tracing::warn!("Cannot remove the sandbox {id} that did not start: {re}");
                     }
-                    return Err(Status::internal(failure.to_string()));
+                    return Err(status(e));
                 }
+                if let Some(n) = &nri {
+                    if let Err(failure) = n.pod_runs(engine.as_ref(), &id).await {
+                        if let Err(re) = engine.pod_remove(&id).await {
+                            tracing::warn!(
+                                "Cannot remove the sandbox {id} the plugins refused: {re}"
+                            );
+                        }
+                        return Err(Status::internal(failure.to_string()));
+                    }
+                }
+                Ok(id)
             }
-            Ok(id)
-        })
-        .await
-        .map_err(|e| Status::internal(format!("the sandbox was not made: {e}")))??;
+            .await;
+            let id = made.as_ref().ok().cloned();
+            let handed = answer.send(made).is_ok() && took.await.is_ok();
+            if let Some(id) = id.filter(|_| !handed) {
+                discard_sandbox(engine.as_ref(), &nri, &id).await;
+            }
+        });
+        let id = asked
+            .await
+            .map_err(|e| Status::internal(format!("the sandbox was not made: {e}")))??;
+        let _ = taken.send(());
         Ok(Response::new(RunPodSandboxResponse { pod_sandbox_id: id }))
     }
 
@@ -903,122 +1162,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         &self,
         req: Request<CreateContainerRequest>,
     ) -> Result<Response<CreateContainerResponse>, Status> {
-        let r = req.get_ref();
-        let cfg = r
-            .config
-            .as_ref()
-            .ok_or_else(|| Status::invalid_argument("no container config"))?;
-        // (an image that is the path of an archive: a checkpoint to restore)
-        if let Some(archive) = cfg.image.as_ref().and_then(archive_of) {
-            return self.create_from_archive(r, cfg, &archive).await;
-        }
-        let (pod, sm) = self.sandbox_meta(&r.pod_sandbox_id).await?;
-        // (a sandbox that was stopped is never used again)
-        if !sandbox_ready(&pod) {
-            return Err(Status::failed_precondition(format!(
-                "the sandbox {} is not ready",
-                pod.id
-            )));
-        }
-        let log_dir = r
-            .sandbox_config
-            .as_ref()
-            .map(|s| s.log_directory.clone())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| sm.log_directory.clone());
-        check_namespaces_of_member(cfg, &pod)?;
-        let huge = cfg
-            .linux
-            .as_ref()
-            .and_then(|l| l.resources.as_ref())
-            .is_some_and(|r| !r.hugepage_limits.is_empty());
-        let hugetlb = huge && self.has_controller("hugetlb").await?;
-        let (mut spec, _) = container_create_of(&pod.id, cfg, &log_dir, &sm.name, &sm, hugetlb)?;
-        spec.lazy = self.lazy;
-        keep_labels_of_spc(&mut spec, cfg, r.sandbox_config.as_ref());
-        // (the annotation of the container, else of its pod)
-        let class_of = |key: &str| {
-            cfg.annotations
-                .get(key)
-                .or_else(|| sm.annotations.get(key))
-                .filter(|c| !c.is_empty())
-        };
-        if let Some(class) = class_of(crate::blockio::ANNOTATION) {
-            let limits = spec.resources.get_or_insert_with(Default::default);
-            self.blockio_classes
-                .apply(class, limits)
-                .map_err(|why| {
-                    if self.blockio_classes.is_empty() {
-                        Status::unimplemented(format!(
-                            "velarx: the annotation {}: {why} (the node has no block IO classes: --blockio-config)",
-                            crate::blockio::ANNOTATION
-                        ))
-                    } else {
-                        Status::invalid_argument(why)
-                    }
-                })?;
-        }
-        let allowed = self.allowed_annotations_of(&sm.runtime_handler).await?;
-        // (only a class the node names: the name is written in the path of a
-        // group of resctrl, so no request makes it)
-        spec.rdt_class = class_of(RDT_ANNOTATION).cloned();
-        if let Some(class) = &spec.rdt_class {
-            if !self.rdt_classes.contains(class) {
-                return Err(Status::permission_denied(format!(
-                    "velarx: the RDT class {class:?} is not one the node allows (--rdt-class, which names the groups of resctrl pods may join; {})",
-                    if self.rdt_classes.is_empty() {
-                        "there are none".to_string()
-                    } else {
-                        self.rdt_classes.join(", ")
-                    }
-                )));
-            }
-        }
-        // (the notifier: CRI-O's annotation, of the container or its pod;
-        // empty is the value that only logs.  As in CRI-O, a pod gets it only
-        // when its runtime handler allows the annotation)
-        let sm_annotations: std::collections::HashMap<String, String> =
-            sm.annotations.clone().into_iter().collect();
-        if let Some((key, action)) =
-            notifier_in(&cfg.annotations).or_else(|| notifier_in(&sm_annotations))
-        {
-            if !allowed.iter().any(|p| velarx_wire::parse::fnmatch(p, key)) {
-                return Err(Status::permission_denied(format!(
-                    "velarx: the annotation {key} is not allowed: the runtime handler's allowed_annotations in [runtimes], or --allowed-annotation, must list it"
-                )));
-            }
-            spec.annotations.insert(
-                velarx_proto::request::SECCOMP_NOTIFIER_ACTION.to_string(),
-                action.clone(),
-            );
-        }
-        if pod.host_network && self.hostnetwork_disable_selinux {
-            spec.security_opts.retain(|o| !o.starts_with("label="));
-            spec.security_opts.push("label=disable".into());
-        }
-        for m in &mut spec.bind_mounts {
-            let source = m.source.trim_end_matches('/');
-            m.create_absent = !self
-                .absent_mount_sources_to_reject
-                .iter()
-                .any(|r| r == source);
-        }
-        for (k, v) in allowed_pod_annotations(&sm.annotations, &allowed) {
-            spec.annotations.entry(k).or_insert(v);
-        }
-        let id = match &self.nri {
-            None => self.engine.container_create(&spec).await.map_err(status)?,
-            Some(nri) => {
-                let _held = nri.adaptation.hold().await;
-                let id = nri
-                    .create(self.engine.as_ref(), &pod.id, &sm.annotations, &spec)
-                    .await
-                    .map_err(create_status)?;
-                nri.container_created(self.engine.as_ref(), &id).await;
-                id
-            }
-        };
-        Ok(Response::new(CreateContainerResponse { container_id: id }))
+        self.create_in_sandbox(req.get_ref(), Then::Init).await
     }
 
     async fn start_container(
@@ -1746,23 +1890,22 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let restored = async {
             let mut restored = Vec::new();
             for (name, cc, was) in plan {
+                let request = CreateContainerRequest {
+                    pod_sandbox_id: pod.clone(),
+                    config: Some(cc.clone()),
+                    sandbox_config: Some(config.clone()),
+                };
+                // (a restored container is made at its start)
+                let stage = Then::Stage(r.checkpoint_path.clone(), was.archive.clone());
                 let id = self
-                    .create_container(Request::new(CreateContainerRequest {
-                        pod_sandbox_id: pod.clone(),
-                        config: Some(cc.clone()),
-                        sandbox_config: Some(config.clone()),
-                    }))
+                    .create_in_sandbox(&request, stage)
                     .await?
                     .into_inner()
                     .container_id;
                 restored.push(RestoredContainer {
                     name: name.to_string(),
-                    container_id: id.clone(),
+                    container_id: id,
                 });
-                self.engine
-                    .container_restore_staged(&id, &r.checkpoint_path, &was.archive)
-                    .await
-                    .map_err(status)?;
             }
             Ok::<_, Status>(restored)
         }

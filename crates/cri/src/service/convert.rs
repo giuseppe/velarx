@@ -1159,10 +1159,18 @@ pub fn container_user_of(
     })
 }
 
-/// Whether the sandbox is ready: the pod runs and, when it has an infra
-/// container, which holds its network, that one is alive too.
+/// Whether the sandbox is ready: the pod runs and what holds its network is
+/// there, its infra container alive or else its sandbox up (also while its
+/// members are paused: its namespaces are there).
 pub fn sandbox_ready(p: &PodRecord) -> bool {
-    p.status.is_running()
+    // (one the engine that starts has yet to hold again is as its
+    // namespaces are: the kubelet does not make another for a live one)
+    if p.sandbox_pending {
+        return p.infra_id.is_empty() && !p.sandbox_down;
+    }
+    let paused = p.status == velarx_proto::workload::PodStatus::Paused;
+    (p.status.is_running() || (paused && p.infra_id.is_empty()))
+        && !p.sandbox_down
         && (p.infra_id.is_empty()
             || p.members.iter().any(|m| {
                 m.id == p.infra_id
@@ -1738,6 +1746,44 @@ pub fn artifact_images_of(artifacts: &[ArtifactRecord]) -> Vec<cri::Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sandbox that is down is not ready, whatever of the pod runs.
+    #[test]
+    fn a_sandbox_that_is_down_is_not_ready() {
+        let mut p = PodRecord {
+            status: velarx_proto::workload::PodStatus::Degraded,
+            ..Default::default()
+        };
+        assert!(sandbox_ready(&p));
+        p.sandbox_down = true;
+        assert!(!sandbox_ready(&p));
+    }
+
+    /// A sandbox the engine that starts has yet to hold again is as its
+    /// namespaces are, whatever its status says until then.
+    #[test]
+    fn a_sandbox_still_to_be_held_again_is_as_its_namespaces() {
+        let mut p = PodRecord {
+            status: velarx_proto::workload::PodStatus::Degraded,
+            sandbox_pending: true,
+            ..Default::default()
+        };
+        assert!(sandbox_ready(&p));
+        p.sandbox_down = true;
+        assert!(!sandbox_ready(&p));
+    }
+
+    /// A sandbox the engine holds is ready while the members are paused.
+    #[test]
+    fn a_held_sandbox_of_paused_members_is_ready() {
+        let mut p = PodRecord {
+            status: velarx_proto::workload::PodStatus::Paused,
+            ..Default::default()
+        };
+        assert!(sandbox_ready(&p));
+        p.sandbox_down = true;
+        assert!(!sandbox_ready(&p));
+    }
 
     #[test]
     fn a_pull_is_named_by_its_id_its_names_and_its_digests() {

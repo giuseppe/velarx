@@ -7,6 +7,8 @@ load helpers
 load run_lib
 
 setup_file () {
+    # (the tests wait for the trace points of the engine)
+    export E2E_TRACE=1
     run_setup_file
 }
 
@@ -15,6 +17,12 @@ teardown_file () {
 }
 
 teardown () {
+    e2e_release_lock
+    # (those that join a container go first: they keep it, and it its pod)
+    if [ -z "${BATS_TEST_COMPLETED:-}${BATS_TEST_SKIPPED:-}" ]; then
+        sh_ container rm -f -t 0 chain2 kept2 ipckept2 mix2 > /dev/null 2>&1
+        sh_ container rm -f -t 0 chain1 kept1 ipckept1 > /dev/null 2>&1
+    fi
     sh_ pod rm -t 0 -af > /dev/null 2>&1
     run_test_teardown
 }
@@ -531,31 +539,559 @@ cdi_spec_dirs = [\"$WORKDIR/cdi\"]"
     check "it is back when it starts" "127.0.0.1" "$(sh_ container exec hm1 getent hosts hm2 | awk 'NR == 1 {print $1}')"
 }
 
-# A pod whose namespaces are held by descriptors (what the CRI makes: the
-# engine only, no command line makes one), with `keep-id`: its members run
-# as the user of the host, as those of a pod with an infra container.
+# With `keep-id`: its members run as the user of the host, as those of a
+# pod with an infra container.
 @test "a member of a pod with held namespaces and keep-id runs as the user of the host" {
     [ "$(id -u)" != 0 ] || skip "keep-id is for rootless containers"
-    python3 -I - "$ESOCK" << 'PY'
-import json, os, socket, sys
-spec = {"name": "keepheld", "held_namespaces": True, "userns": "keep-id", "networks": ["none"],
-        "share_net": True, "share_ipc": True, "share_uts": True}
-fd, w = os.pipe()
-os.write(w, json.dumps(spec).encode())
-os.close(w)
-s = socket.socket(socket.AF_UNIX)
-s.connect(sys.argv[1])
-socket.send_fds(s, [json.dumps({"method": "org.velarx.Engine.PodCreate", "parameters": {"spec": 0}}).encode() + b"\0"], [fd])
-buf = b""
-while not buf.endswith(b"\0"):
-    chunk = s.recv(65536)
-    if not chunk:
-        break
-    buf += chunk
-sys.exit(0 if b"error" not in buf else 1)
-PY
+    held_pod keepheld '"userns": "keep-id"'
     check "the pod is made" 0 $?
     sc pod start keepheld > /dev/null
     check "a member runs as the user of the host" "$(id -u)" "$(sc container run --rm --pod keepheld "$IMAGE" id -u)"
     sc pod rm -t 0 -f keepheld > /dev/null 2>&1
+}
+
+# The ranges the pod asks for are taken for as long as it is there, as those
+# `auto` gives are: no other pod or container of `auto` gets them.
+@test "a pod with held namespaces and ranges of its own takes them" {
+    [ "$(id -u)" = 0 ] || skip "the ranges are the root's"
+    held_pod ranged '"uid_mappings": [{"container_id": 0, "host_id": 3000000, "size": 65536}]' '"gid_mappings": [{"container_id": 0, "host_id": 3000000, "size": 65536}]'
+    check "the pod is made" 0 $?
+    check "its range is taken" 1 "$(python3 -I -c 'import sqlite3, sys; print(sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True).execute("SELECT count(*) FROM userns_allocations WHERE label = ? AND uid_start = 3000000", ("pod",)).fetchone()[0])' "$XDG_DATA_HOME/velarx/db.sqlite")"
+    sc pod start ranged > /dev/null
+    check "it starts" 0 $?
+    # (a member is in the user namespace of the pod, with its ranges)
+    check "a member has the ranges of the pod" "0 3000000 65536" \
+        "$(sc container run --rm --pod ranged "$IMAGE" cat /proc/self/uid_map | awk '{print $1, $2, $3}')"
+    # (the groups that may ping are the pod's group 0, as a member sees it)
+    check "a member reads the groups of ping as its own" "0	0" \
+        "$(sc container run --rm --pod ranged "$IMAGE" cat /proc/sys/net/ipv4/ping_group_range)"
+    sc pod rm -t 0 -f ranged > /dev/null 2>&1
+    check "and given back with it" 0 "$(python3 -I -c 'import sqlite3, sys; print(sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True).execute("SELECT count(*) FROM userns_allocations WHERE uid_start = 3000000").fetchone()[0])' "$XDG_DATA_HOME/velarx/db.sqlite")"
+}
+
+# Its members keep the namespaces they join, and those only: a sandbox does
+# not make one none of them joins.
+@test "a pod with held namespaces that shares its network alone makes no IPC or UTS namespace" {
+    held_pod netonly '"share_ipc": false' '"share_uts": false'
+    check "the pod is made" 0 $?
+    sc pod start netonly > /dev/null
+    check "start" 0 $?
+    id=$(sc pod inspect netonly --format '{{.Id}}')
+    check "it has a network namespace and no more" "net" "$(python3 -I -c 'import sqlite3, sys; print(",".join(sorted(r[0] for r in sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True).execute("SELECT kind FROM namespaces WHERE scope = ?", ("container/" + sys.argv[2],)))))' "$XDG_DATA_HOME/velarx/db.sqlite" "$id")"
+    sc pod rm -t 0 -f netonly > /dev/null 2>&1
+}
+
+# The sandbox of such a pod has the user, IPC, UTS and network namespaces: a
+# container joins those of one pod, and no PID namespace of it.
+@test "a container joins the namespaces of one held sandbox, and no PID namespace of it" {
+    held_pod donora
+    check "the pod is made" 0 $?
+    held_pod donorb
+    sc pod start donora donorb > /dev/null
+    a=$(sc pod inspect donora --format '{{.Id}}')
+    b=$(sc pod inspect donorb --format '{{.Id}}')
+    out=$(sc container run --rm --pid container:$a "$IMAGE" true 2>&1)
+    check "a sandbox has no PID namespace to join" 125 $?
+    check_match "the refusal names it" "no pid namespace" "$out"
+    out=$(sc container run --rm --ipc container:$a --uts container:$b "$IMAGE" true 2>&1)
+    check "the namespaces of two sandboxes" 125 $?
+    check_match "the refusal says one pod" "one pod" "$out"
+    # (one of them through a container in the other)
+    sc container run -d --name viab --network container:$b "$IMAGE" sleep 300 > /dev/null
+    out=$(sc container run --rm --ipc container:$a --network container:viab "$IMAGE" true 2>&1)
+    check "the namespaces of two sandboxes, one through a container" 125 $?
+    check_match "the refusal says one pod" "one pod" "$out"
+    out=$(sc container create --ipc container:$a --network container:viab "$IMAGE" true 2>&1)
+    check "its create is refused" 125 $?
+    check_match "and says one pod" "one pod" "$out"
+    sc container rm -f -t 0 viab > /dev/null
+    sc container run --rm --ipc container:$a --uts container:$a "$IMAGE" true > /dev/null
+    check "the namespaces of one sandbox" 0 $?
+    sc pod rm -t 0 -f donora donorb > /dev/null 2>&1
+}
+
+# A container of its own that joined the namespaces of a sandbox lives in
+# them: the pod is not removed under it.
+@test "a pod with held namespaces is not removed while a container of its own joins them" {
+    held_pod joined
+    check "the pod is made" 0 $?
+    sc pod start joined > /dev/null
+    a=$(sc pod inspect joined --format '{{.Id}}')
+    sc container run -d --name joiner --ipc container:$a "$IMAGE" sleep 300 > /dev/null
+    check "a container joins the IPC namespace" 0 $?
+    sc container run -d --pod joined --name joinedmember "$IMAGE" sleep 300 > /dev/null
+    check "a member runs" 0 $?
+    out=$(sc pod rm -t 0 -f joined 2>&1)
+    check "the removal is refused" 125 $?
+    check_match "and names the container" "joiner|share" "$out"
+    check "before it touches a member" true "$(sc container inspect joinedmember --format '{{.State.Running}}')"
+    sc container rm -f -t 0 joinedmember joiner > /dev/null
+    sc pod rm -t 0 -f joined > /dev/null
+    check "it goes once none is left" 0 $?
+}
+
+# A container that joins a container in the network of a held sandbox is in
+# it too: the sandbox stays while it runs, whatever became of the one between.
+@test "a held sandbox stays while a container that joins one of its joiners runs" {
+    held_pod chain
+    check "the pod is made" 0 $?
+    sc pod start chain > /dev/null
+    id=$(sc pod inspect chain --format '{{.Id}}')
+    sc container run -d --name chain1 --network "container:$id" "$IMAGE" sleep 300 > /dev/null
+    check "a container joins the sandbox" 0 $?
+    sc container run -d --name chain2 --network container:chain1 "$IMAGE" sleep 300 > /dev/null
+    check "another joins that one" 0 $?
+    c2=$(sc container inspect chain2 --format '{{.Id}}')
+    sc container stop -t 0 chain1 > /dev/null
+    out=$(sc pod stop chain 2>&1)
+    check_match "the stop leaves the sandbox to the second" "$c2 depends on" "$out"
+    check "the second runs on" true "$(sc container inspect chain2 --format '{{.State.Running}}')"
+    sc container rm -f -t 0 chain2 > /dev/null
+    sc container rm -f -t 0 chain1 > /dev/null
+    sc pod stop chain > /dev/null
+    check "the sandbox stops once none is left" 0 $?
+    out=$(sc pod rm -t 0 -f chain 2>&1)
+    check "the pod goes" 0 $? "$out"
+}
+
+# A container that joins the sandbox through another keeps its namespaces
+# once that one ended: an engine that starts holds them again through it.
+@test "a held sandbox kept by a container that joins one of its joiners is held again by the next engine" {
+    [ -z "${E2E_NO_DAEMON:-}" ] || skip "an engine service"
+    # (its network alone: the namespaces the container keeps are all of it)
+    held_pod kept '"share_ipc": false' '"share_uts": false'
+    check "the pod is made" 0 $?
+    sc pod start kept > /dev/null
+    id=$(sc pod inspect kept --format '{{.Id}}')
+    sc container run -d --name kept1 --network "container:$id" "$IMAGE" sleep 300 > /dev/null
+    sc container run -d --name kept2 --network container:kept1 "$IMAGE" sleep 300 > /dev/null
+    check "a container joins one that joins the sandbox" 0 $?
+    sc container stop -t 0 kept1 > /dev/null
+    stop_daemon
+    check "a command of its own finds it up" Running "$(pod_state kept)"
+    start_daemon
+    e2e_wait_line "$VELARX_TRACE_FILE" " sandbox adopted $id\$" 30
+    check "the engine held it again" 0 $?
+    check "it runs" Running "$(sc pod inspect kept --format '{{.State}}')"
+    sc container rm -f -t 0 kept2 > /dev/null
+    sc container rm -f -t 0 kept1 > /dev/null
+    sc pod rm -t 0 -f kept > /dev/null 2>&1
+}
+
+# The same for one that shares its IPC and UTS namespaces too: a container
+# that joins them through a member keeps them all.
+@test "a held sandbox whose IPC namespace a joiner of a member keeps is held again by the next engine" {
+    [ -z "${E2E_NO_DAEMON:-}" ] || skip "an engine service"
+    held_pod ipckept
+    check "the pod is made" 0 $?
+    sc pod start ipckept > /dev/null
+    id=$(sc pod inspect ipckept --format '{{.Id}}')
+    sc container run -d --name ipckept1 --network "container:$id" --ipc "container:$id" \
+        --uts "container:$id" "$IMAGE" sleep 300 > /dev/null
+    sc container run -d --name ipckept2 --network container:ipckept1 --ipc container:ipckept1 \
+        --uts container:ipckept1 "$IMAGE" sleep 300 > /dev/null
+    check "a container joins the namespaces of a member" 0 $?
+    sc container stop -t 0 ipckept1 > /dev/null
+    stop_daemon
+    check "a command of its own finds it up" Running "$(pod_state ipckept)"
+    start_daemon
+    e2e_wait_line "$VELARX_TRACE_FILE" " sandbox adopted $id\$" 30
+    check "the engine held it again" 0 $?
+    check "it runs" Running "$(sc pod inspect ipckept --format '{{.State}}')"
+    sc container rm -f -t 0 ipckept2 > /dev/null
+    sc container rm -f -t 0 ipckept1 > /dev/null
+    sc pod rm -t 0 -f ipckept > /dev/null 2>&1
+}
+
+# One that joins the network of the sandbox itself and the other namespaces,
+# its user namespace too, through a member: its monitor holds them all.
+@test "a held sandbox joined directly and through a member is held again by the next engine" {
+    [ -z "${E2E_NO_DAEMON:-}" ] || skip "an engine service"
+    [ "$(id -u)" = 0 ] || skip "the ranges are the root's"
+    held_pod mixkept '"uid_mappings": [{"container_id": 0, "host_id": 3100000, "size": 65536}]' '"gid_mappings": [{"container_id": 0, "host_id": 3100000, "size": 65536}]'
+    check "the pod is made" 0 $?
+    sc pod start mixkept > /dev/null
+    id=$(sc pod inspect mixkept --format '{{.Id}}')
+    sc container run -d --name mix1 --pod mixkept "$IMAGE" sleep 300 > /dev/null
+    sc container run -d --name mix2 --network "container:$id" --ipc container:mix1 \
+        --uts container:mix1 --userns container:mix1 "$IMAGE" sleep 300 > /dev/null
+    check "a container joins the sandbox and the namespaces of a member" 0 $?
+    sc container stop -t 0 mix1 > /dev/null
+    stop_daemon
+    # (its sandbox up and its member stopped: degraded; one whose sandbox is
+    # down with no member that runs has exited)
+    check "a command of its own finds it up" Degraded "$(pod_state mixkept)"
+    start_daemon
+    e2e_wait_line "$VELARX_TRACE_FILE" " sandbox adopted $id\$" 30
+    check "the engine held it again" 0 $?
+    check "it is up" Degraded "$(sc pod inspect mixkept --format '{{.State}}')"
+    sc container rm -f -t 0 mix2 > /dev/null
+    sc pod rm -t 0 -f mixkept > /dev/null 2>&1
+}
+
+# The start of a member and the stop of the sandbox it joins wait for each
+# other (the lock of the sandbox, held here from outside): a member never
+# runs in namespaces whose network was released.
+@test "the start of a member and the stop of a held sandbox are one after the other" {
+    held_pod gated
+    check "the pod is made" 0 $?
+    sc pod start gated > /dev/null
+    id=$(sc pod inspect gated --format '{{.Id}}')
+    sc container create --pod gated --name gatedm "$IMAGE" sleep 300 > /dev/null
+    local lock=$XDG_DATA_HOME/velarx/pods/.$id.sandbox.lock
+    e2e_hold_lock "$lock"
+    waits=$(lock_waits "$lock")
+    sc container start gatedm > /dev/null &
+    local starter=$!
+    wait_lock_waiter "$lock" "$waits"
+    check "the start reaches the lock" 0 $?
+    check "the member waits" false "$(sc container inspect gatedm --format '{{.State.Running}}')"
+    e2e_release_lock
+    wait "$starter"
+    check "and runs once the sandbox is free" true "$(sc container inspect gatedm --format '{{.State.Running}}')"
+    sc container stop -t 0 gatedm > /dev/null
+    e2e_hold_lock "$lock"
+    waits=$(lock_waits "$lock")
+    sc pod stop -t 0 gated > /dev/null &
+    local stopper=$!
+    wait_lock_waiter "$lock" "$waits"
+    check "the stop reaches the lock" 0 $?
+    check "the stop waits" 0 "$([ "$(sc pod inspect gated --format '{{.State}}')" != Exited ]; echo $?)"
+    e2e_release_lock
+    wait "$stopper"
+    check "and stops it once it is free" 0 $?
+    sc pod rm -t 0 -f gated > /dev/null 2>&1
+}
+
+# An engine that starts while a command of its own keeps a pod with held
+# namespaces busy (its init containers may run for long), or the sandbox
+# of one (the start of a member that makes its monitor), serves at once,
+# and looks at that pod once the command is done.
+@test "an engine starts while a pod with held namespaces is busy" {
+    [ -z "${E2E_NO_DAEMON:-}" ] || skip "an engine service"
+    held_pod busy
+    check "the pod is made" 0 $?
+    id=$(sc pod inspect busy --format '{{.Id}}')
+    local lock
+    for lock in op sandbox; do
+        stop_daemon
+        e2e_hold_lock "$XDG_DATA_HOME/velarx/pods/.$id.$lock.lock"
+        local before=$SECONDS
+        start_daemon
+        check "it serves without waiting for the $lock lock of the pod" 1 $(( SECONDS - before < 15 ))
+        check "and answers" busy "$(sc pod ls --format '{{.Name}}')"
+        e2e_release_lock
+    done
+    sc pod rm -t 0 -f busy > /dev/null
+    check "the pod is there to remove once it is free" 0 $?
+}
+
+# The start lock of a member whose namespaces a monitor of a restore keeps
+# (`hold/`), taken by a command of its own, does not keep an engine that
+# starts from serving: the monitor is looked at in the background.
+@test "an engine starts while the start of a member that keeps a held sandbox is locked" {
+    [ -z "${E2E_NO_DAEMON:-}" ] || skip "an engine service"
+    held_pod startbusy
+    check "the pod is made" 0 $?
+    sc pod start startbusy > /dev/null
+    sc container run -d --pod startbusy --name startbusym "$IMAGE" sleep 300 > /dev/null
+    check "a member runs" 0 $?
+    id=$(sc container inspect --format '{{.Id}}' startbusym)
+    stop_daemon
+    mkdir -p "$XDG_RUNTIME_DIR/velarx/mon/${id:0:12}/hold"
+    e2e_hold_lock "$XDG_RUNTIME_DIR/velarx/mon/${id:0:12}.lock"
+    local before=$SECONDS
+    start_daemon
+    check "it serves without waiting for the start lock" 1 $(( SECONDS - before < 15 ))
+    check "and answers" startbusy "$(sc pod ls --format '{{.Name}}' | grep startbusy)"
+    e2e_release_lock
+    sc container rm -f -t 0 startbusym > /dev/null
+    sc pod rm -t 0 -f startbusy > /dev/null
+}
+
+# The cgroup of a pod whose sandbox the engine holds stays when its last
+# member ends: what the pod used is counted on while the sandbox is up.
+@test "the cgroup of a held sandbox stays when its last member ends" {
+    [ "$(id -u)" = 0 ] || [ -d "$XDG_RUNTIME_DIR/systemd" ] || skip "no cgroups of the engine"
+    held_pod cgkept
+    check "the pod is made" 0 $?
+    sc pod start cgkept > /dev/null
+    sc container run -d --pod cgkept --name cgkeptm "$IMAGE" sleep 300 > /dev/null
+    cg=$(sc pod inspect --format '{{.CgroupPath}}' cgkept)
+    check_match "the pod has a cgroup" "^/." "$cg"
+    check "it is there while its member runs" 0 "$(test -d "/sys/fs/cgroup$cg"; echo $?)"
+    # (the removal waits for the monitor, whose end removes the cgroups)
+    sc container rm -f -t 0 cgkeptm > /dev/null
+    check "it stays with the sandbox" 0 "$(test -d "/sys/fs/cgroup$cg"; echo $?)"
+    sc pod rm -t 0 -f cgkept > /dev/null
+}
+
+# A pod whose published ports the engine that starts has yet to hold again
+# (its lock is taken, here from outside) is not up until it did; the others
+# are listed meanwhile, and the list does not wait for it.
+@test "a list answers while a held pod with published ports waits to be held again" {
+    [ -z "${E2E_NO_DAEMON:-}" ] || skip "an engine service"
+    [ "$(id -u)" = 0 ] || skip "the engine holds the published ports of a rootful bridge"
+    local hp id names
+    hp=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    sc network create pendbr > /dev/null
+    held_pod pending '"networks": ["pendbr"]' "\"ports\": [{\"container_port\": 80, \"host_port\": $hp, \"protocol\": \"tcp\"}]"
+    check "the pod is made" 0 $?
+    held_pod other
+    sc pod start pending other > /dev/null
+    check "they start" 0 $?
+    # (a member each: the sandbox of one with none ends with the engine)
+    sc container run -d --pod pending --name pendingm "$IMAGE" sleep 300 > /dev/null
+    sc container run -d --pod other --name otherm "$IMAGE" sleep 300 > /dev/null
+    check "their members run" 0 $?
+    id=$(sc pod inspect pending --format '{{.Id}}')
+    stop_daemon
+    e2e_hold_lock "$XDG_DATA_HOME/velarx/pods/.$id.op.lock"
+    start_daemon
+    names=$(timeout 5 "$SH" --socket "$ESOCK" pod ls --format '{{.Name}}' | sort | tr '\n' ' ')
+    check "the list answers at once, with both" "other pending " "$names"
+    local status
+    status=$(sc pod ls --filter name=pending --format '{{.Status}}')
+    [ -n "$status" ] && [ "$status" != Running ]
+    check "it is not up until it is held again ($status)" 0 $?
+    e2e_release_lock
+    check "the pod is there once it is free" pending "$(sc pod inspect pending --format '{{.Name}}')"
+    check "and runs, held again" Running "$(sc pod inspect pending --format '{{.State}}')"
+    sc pod rm -t 0 -f pending other > /dev/null 2>&1
+    sc network rm pendbr > /dev/null 2>&1
+}
+
+# A member initialized in the namespaces of a sandbox that was stopped since
+# is made again in those of now when it starts: its monitor keeps the old
+# ones, whose network was released.  (Here the records of the pod name the
+# namespaces of another sandbox, held by its own holders, as a sandbox made
+# after the member was initialized; its monitor is not among them.)
+@test "a member initialized before its held sandbox stopped runs in the namespaces of now" {
+    local id cid monitor now old new
+    held_pod reinit
+    check "the pod is made" 0 $?
+    held_pod reinit2
+    sc pod start reinit reinit2 > /dev/null
+    sc container create --pod reinit --name reinitm "$IMAGE" sleep 300 > /dev/null
+    sc container init reinitm > /dev/null
+    check "it is initialized" 0 $?
+    old=$(sc container run --rm --pod reinit "$IMAGE" readlink /proc/self/ns/net)
+    new=$(sc container run --rm --pod reinit2 "$IMAGE" readlink /proc/self/ns/net)
+    [ -n "$old" ] && [ -n "$new" ] && [ "$new" != "$old" ]
+    check "two sandboxes ($old, $new)" 0 $?
+    id=$(sc pod inspect reinit --format '{{.Id}}')
+    cid=$(sc container inspect reinitm --format '{{.Id}}')
+    monitor=$(pgrep -f "^velarx-monitor: ${cid:0:12} ")
+    python3 -I - "$XDG_DATA_HOME/velarx/db.sqlite" "container/$id" \
+        "container/$(sc pod inspect reinit2 --format '{{.Id}}')" << 'EOT'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], timeout=30)
+for t in ("namespaces", "holders", "holder_fds"):
+    c.execute("delete from %s where scope = ?" % t, (sys.argv[2],))
+    rows = c.execute("select * from %s where scope = ?" % t, (sys.argv[3],))
+    names = [d[0] for d in rows.description]
+    for r in rows.fetchall():
+        r = [sys.argv[2] if n == "scope" else v for n, v in zip(names, r)]
+        c.execute("insert into %s (%s) values (%s)" % (t, ",".join(names), ",".join("?" * len(r))), r)
+c.commit()
+EOT
+    check "it is still initialized" initialized "$(sc container inspect reinitm --format '{{.State.Status}}')"
+    sc container start reinitm > /dev/null
+    check "start" 0 $?
+    check "it runs" true "$(sc container inspect reinitm --format '{{.State.Running}}')"
+    now=$(pgrep -f "^velarx-monitor: ${cid:0:12} ")
+    [ -n "$now" ] && [ "$now" != "$monitor" ]
+    check "under a monitor made again" 0 $?
+    check "in the network namespace of the sandbox of now, not of the one before" "$new" \
+        "$(sc container exec reinitm readlink /proc/self/ns/net)"
+    sc pod rm -t 0 -f reinit reinit2 > /dev/null 2>&1
+}
+
+# The create of a container that joins the namespaces of a held sandbox and
+# the removal of its pod wait for each other: the removal finds it, or it is
+# refused (the lock of the sandbox, held here from outside).
+@test "the create of a container that joins a held sandbox waits for its lock" {
+    held_pod joinwait
+    check "the pod is made" 0 $?
+    sc pod start joinwait > /dev/null
+    id=$(sc pod inspect joinwait --format '{{.Id}}')
+    local lock=$XDG_DATA_HOME/velarx/pods/.$id.sandbox.lock
+    e2e_hold_lock "$lock"
+    waits=$(lock_waits "$lock")
+    sc container create --name joinwaiter --ipc "container:$id" "$IMAGE" true > /dev/null &
+    local creator=$!
+    wait_lock_waiter "$lock" "$waits"
+    check "the create reaches the lock" 0 $?
+    check "the create waits" "" "$(sc container inspect joinwaiter > /dev/null 2>&1 && echo made)"
+    e2e_release_lock
+    wait "$creator"
+    check "and is done once it is free" 0 $?
+    sc container rm -f joinwaiter > /dev/null
+    sc pod rm -t 0 -f joinwait > /dev/null 2>&1
+}
+
+# The init of a member and the start of a held sandbox take its lock as
+# the start of a member does (held here from outside): an init does not
+# open namespaces a stop releases meanwhile, and a member does not find a
+# sandbox whose network is not set up yet.
+@test "the init of a member waits for the lock of its held sandbox" {
+    held_pod initwait
+    check "the pod is made" 0 $?
+    sc pod start initwait > /dev/null
+    id=$(sc pod inspect initwait --format '{{.Id}}')
+    sc container create --pod initwait --name initwaitm "$IMAGE" sleep 300 > /dev/null
+    local lock=$XDG_DATA_HOME/velarx/pods/.$id.sandbox.lock
+    e2e_hold_lock "$lock"
+    waits=$(lock_waits "$lock")
+    sc container init initwaitm > /dev/null &
+    local initer=$!
+    wait_lock_waiter "$lock" "$waits"
+    check "the init reaches the lock" 0 $?
+    check "the init waits" created "$(sc container inspect initwaitm --format '{{.State.Status}}')"
+    e2e_release_lock
+    wait "$initer"
+    check "and is done once it is free" initialized "$(sc container inspect initwaitm --format '{{.State.Status}}')"
+    sc pod rm -t 0 -f initwait > /dev/null 2>&1
+}
+
+@test "the start of a held sandbox waits for its lock" {
+    held_pod openwait
+    check "the pod is made" 0 $?
+    id=$(sc pod inspect openwait --format '{{.Id}}')
+    sc container create --pod openwait --name openwaitm "$IMAGE" sleep 300 > /dev/null
+    local lock=$XDG_DATA_HOME/velarx/pods/.$id.sandbox.lock
+    e2e_hold_lock "$lock"
+    waits=$(lock_waits "$lock")
+    sc pod start openwait > /dev/null &
+    local starter=$!
+    wait_lock_waiter "$lock" "$waits"
+    check "the start reaches the lock" 0 $?
+    local st
+    st=$(sc pod inspect openwait --format '{{.State}}')
+    check "the start waits" no "$(case $st in Running|Degraded) echo yes;; *) echo no;; esac)"
+    e2e_release_lock
+    wait "$starter"
+    check "and starts it once it is free" Running "$(sc pod inspect openwait --format '{{.State}}')"
+    sc pod rm -t 0 -f openwait > /dev/null 2>&1
+}
+
+# A member initialized before its pod was being removed does not start then:
+# the removal looked for those that run.
+@test "an initialized member does not start in a pod that is being removed" {
+    held_pod initgoing
+    check "the pod is made" 0 $?
+    sc pod start initgoing > /dev/null
+    id=$(sc pod inspect initgoing --format '{{.Id}}')
+    sc container create --pod initgoing --name initgoingm "$IMAGE" sleep 300 > /dev/null
+    sc container init initgoingm > /dev/null
+    check "it is initialized" 0 $?
+    flag () { python3 -I -c 'import json, sys; f = sys.argv[1]; p = json.load(open(f)); p["removing"] = sys.argv[2] == "true"; json.dump(p, open(f, "w"))' "$XDG_DATA_HOME/velarx/pods/$id.json" "$1"; }
+    flag true
+    out=$(sc container start initgoingm 2>&1)
+    check "the start is refused" 125 $?
+    check_match "and says why" "being removed" "$out"
+    check "it does not run" false "$(sc container inspect initgoingm --format '{{.State.Running}}')"
+    flag false
+    sc pod rm -t 0 -f initgoing > /dev/null 2>&1
+}
+
+# A member in the network of a held sandbox on a bridge holds the namespace
+# of the bridges, as an infra container does: it outlives a killed holder.
+@test "a member in the network of a held sandbox on a bridge holds the namespace of the bridges" {
+    [ "$(id -u)" != 0 ] || skip "the namespace of the bridges is a rootless engine's"
+    sc network create heldbr > /dev/null
+    held_pod onbr '"networks": ["heldbr"]'
+    check "the pod is made" 0 $?
+    sc pod start onbr > /dev/null
+    check "it starts" 0 $?
+    local id mon
+    id=$(sc container run -d --pod onbr "$IMAGE" sleep 300)
+    check "a member runs" 0 $?
+    mon=$(pgrep -f "^velarx-monitor: ${id:0:12} " | head -1)
+    check "its monitor is a holder of the namespace of the bridges" 1 "$(python3 -I -c 'import sqlite3, sys; print(sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True).execute("SELECT count(*) FROM holders WHERE scope = ? AND role = ? AND pid = ?", ("rootless-netns", "monitor", int(sys.argv[2]))).fetchone()[0])' "$XDG_DATA_HOME/velarx/db.sqlite" "${mon:-0}")"
+    sc pod rm -t 0 -f onbr > /dev/null 2>&1
+    sc network rm heldbr > /dev/null 2>&1
+}
+
+# A held sandbox whose namespaces are lost is not made again while a
+# container of its own runs in its network: that would release the network
+# it is in.
+@test "a held sandbox is not made again under a container of its own that runs in it" {
+    [ -z "${E2E_NO_DAEMON:-}" ] || skip "an engine service"
+    held_pod under
+    check "the pod is made" 0 $?
+    sc pod start under > /dev/null
+    id=$(sc pod inspect under --format '{{.Id}}')
+    sc container run -d --name underc --network "container:$id" "$IMAGE" sleep 300 > /dev/null
+    check "a container of its own runs in its network" 0 $?
+    # (its IPC and UTS namespaces end with the engine)
+    stop_daemon
+    start_daemon
+    out=$(sc pod start under 2>&1)
+    check "the start is refused" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "and says why" "depends on them" "$out"
+    check "the container runs on" true "$(sc container inspect underc --format '{{.State.Running}}')"
+    sc container rm -f -t 0 underc > /dev/null 2>&1
+    sc pod rm -t 0 -f under > /dev/null 2>&1
+}
+
+# A pod that is being removed has none join its namespaces from then on.
+@test "a container is not made to join the namespaces of a pod that is being removed" {
+    held_pod going
+    check "the pod is made" 0 $?
+    sc pod start going > /dev/null
+    id=$(sc pod inspect going --format '{{.Id}}')
+    flag () { python3 -I -c 'import json, sys; f = sys.argv[1]; p = json.load(open(f)); p["removing"] = sys.argv[2] == "true"; json.dump(p, open(f, "w"))' "$XDG_DATA_HOME/velarx/pods/$id.json" "$1"; }
+    flag true
+    out=$(sc container create --name late --network container:$id "$IMAGE" true 2>&1)
+    check "the create is refused" 125 $?
+    check_match "and says why" "being removed" "$out"
+    flag false
+    sc container create --name late --network container:$id "$IMAGE" true > /dev/null
+    check "it is made once the flag is gone" 0 $?
+    sc container rm -f -t 0 late > /dev/null 2>&1
+    sc pod rm -t 0 -f going > /dev/null 2>&1
+}
+
+# A runtime the engine does not have is refused before the pod is made, whatever
+# its name ends with.
+@test "a pod with held namespaces on a runtime the engine does not have is refused" {
+    held_pod norun '"runtime": "/nonexistent/runc"'
+    check "the pod is refused" 1 $?
+    sc pod exists norun
+    check "and not made" 1 $?
+}
+
+# A held sandbox makes its network namespace.
+@test "a pod with held namespaces joins no network namespace" {
+    held_pod joiner '"networks": ["ns:/run/netns/none"]'
+    check "a path is refused" 1 $?
+    held_pod joiner '"networks": ["container:abc"]'
+    check "a container is refused" 1 $?
+    check_match "and said" "network namespace" "$HELD_ANSWER"
+}
+
+# A container that joins the network of a held pod on the host's network is
+# in the host's, as the members are.
+@test "a container joins the network of a held pod on the host network" {
+    held_pod onhost '"networks": ["host"]'
+    check "the pod is made" 0 $?
+    sc pod start onhost > /dev/null
+    check "it starts" 0 $?
+    local id
+    id=$(sc pod inspect onhost --format '{{.Id}}')
+    check "the container is in the network of the host" "$(readlink /proc/self/ns/net)" \
+        "$(sc container run --rm --network "container:$id" "$IMAGE" readlink /proc/self/ns/net)"
+    sc pod rm -t 0 -f onhost > /dev/null 2>&1
+}
+
+# The network a sandbox is on is in use, as one a container is on.
+@test "network ls --filter dangling=true leaves out a network only a held sandbox is on" {
+    sc network create heldnet > /dev/null
+    held_pod onnet '"networks": ["heldnet"]'
+    check "the pod is made" 0 $?
+    check "the network is in use" "" "$(sc network ls --filter dangling=true --filter name=heldnet --format '{{.Name}}')"
+    sc pod rm -t 0 -f onnet > /dev/null 2>&1
+    check "and dangling after the pod went" "heldnet" "$(sc network ls --filter dangling=true --filter name=heldnet --format '{{.Name}}')"
+    sc network rm heldnet > /dev/null 2>&1
 }

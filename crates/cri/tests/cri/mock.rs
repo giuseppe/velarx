@@ -116,6 +116,12 @@ pub struct State {
     pub infra_image: String,
     /// `pod_start` waits for this to be notified, when set
     pub start_gate: Option<Arc<tokio::sync::Notify>>,
+    /// The initialization of a container waits for this
+    pub init_gate: Option<Arc<tokio::sync::Notify>>,
+    /// The staging of a restore waits for this
+    pub stage_gate: Option<Arc<tokio::sync::Notify>>,
+    /// A pull waits for this
+    pub pull_gate: Option<Arc<tokio::sync::Notify>>,
     /// `events` keeps its stream open: its sender is kept here
     pub events_held: Option<tokio::sync::mpsc::Sender<EngineEvent>>,
     pub hold_events: bool,
@@ -126,6 +132,16 @@ pub struct State {
     /// The next creates that are refused as made differently from the preview
     pub changed: u32,
     /// `container_create` fails with this
+    pub init_fails: Option<Fail>,
+    /// `container_remove` fails with this
+    pub remove_fails: Option<Fail>,
+    /// A sandbox needs its infra image, which `pod_create` pulls when it is
+    /// not there
+    pub infra_needs_image: bool,
+    /// Reading the store for the infra image fails
+    pub store_unreadable: bool,
+    /// `pod_create` fails with this
+    pub pod_create_fails: Option<Fail>,
     pub create_fails: Option<Fail>,
 }
 
@@ -134,6 +150,18 @@ pub struct Mock {
     pub st: Mutex<State>,
     /// Notified when a `pod_start` ended
     pub started: tokio::sync::Notify,
+    /// Notified when a `pod_start` reached its gate
+    pub start_reached: tokio::sync::Notify,
+    /// Notified when a pod was removed
+    pub pod_removed: tokio::sync::Notify,
+    /// Notified when the initialization of a container reached its gate
+    pub init_reached: tokio::sync::Notify,
+    /// Notified when a pull reached its gate
+    pub pull_reached: tokio::sync::Notify,
+    /// Notified when a container was removed
+    pub removed: tokio::sync::Notify,
+    /// Notified when a staging of a restore reached its gate
+    pub stage_reached: tokio::sync::Notify,
 }
 
 impl Mock {
@@ -236,6 +264,36 @@ impl Engine for Mock {
 
     async fn pod_create(&self, spec: &PodCreate) -> Result<String> {
         let mut s = self.st.lock().unwrap();
+        // (the engine pulls a missing infra image with its own credentials,
+        // unless it is told not to)
+        if s.infra_needs_image
+            && spec.share_pid
+            && !s
+                .images
+                .iter()
+                .any(|i| i.names.iter().any(|n| n.contains(&spec.infra_image)))
+        {
+            if s.store_unreadable {
+                return Err(EngineError::Other(format!(
+                    "{} {}: the store cannot be read",
+                    velarx_proto::pod::INFRA_IMAGE_ERROR,
+                    spec.infra_image
+                )));
+            }
+            if spec.infra_image_no_pull {
+                return Err(EngineError::Other(velarx_proto::pod::infra_image_missing(
+                    &spec.infra_image,
+                )));
+            }
+            s.pulls.push((spec.infra_image.clone(), None));
+            s.images.push(ImageRecord {
+                names: vec![spec.infra_image.clone()],
+                ..Default::default()
+            });
+        }
+        if let Some(f) = &s.pod_create_fails {
+            return Err(f.error());
+        }
         s.next += 1;
         let id = format!("pod{}", s.next);
         s.pod_creates.push(spec.clone());
@@ -253,7 +311,16 @@ impl Engine for Mock {
                 ..Default::default()
             },
             ips: vec!["10.0.0.2".into()],
-            infra_id: format!("{id}-infra"),
+            infra_id: if spec.share_pid {
+                format!("{id}-infra")
+            } else {
+                String::new()
+            },
+            members: if spec.share_pid {
+                vec![infra_member(&id, RunState::Created)]
+            } else {
+                Vec::new()
+            },
             infra_pid: 4242,
             oci_runtime: "crun".into(),
             netns_path: "/proc/4242/ns/net".into(),
@@ -265,7 +332,11 @@ impl Engine for Mock {
     async fn pod_start(&self, id: &str) -> Result<()> {
         let gate = self.st.lock().unwrap().start_gate.clone();
         if let Some(gate) = gate {
-            gate.notified().await;
+            let opened = gate.notified();
+            tokio::pin!(opened);
+            opened.as_mut().enable();
+            self.start_reached.notify_one();
+            opened.await;
         }
         let mut s = self.st.lock().unwrap();
         s.calls.push(format!("pod_start {id}"));
@@ -307,6 +378,7 @@ impl Engine for Mock {
             return nf("pod", id);
         }
         s.containers.retain(|c| c.pod_id != id);
+        self.pod_removed.notify_one();
         Ok(())
     }
 
@@ -383,6 +455,26 @@ impl Engine for Mock {
         })
     }
 
+    async fn container_init(&self, id: &str) -> Result<()> {
+        let gate = self.st.lock().unwrap().init_gate.clone();
+        if let Some(gate) = gate {
+            self.init_reached.notify_one();
+            gate.notified().await;
+        }
+        let mut s = self.st.lock().unwrap();
+        s.calls.push(format!("container_init {id}"));
+        if let Some(f) = &s.init_fails {
+            return Err(f.error());
+        }
+        match s.containers.iter_mut().find(|c| c.id == id) {
+            Some(c) => {
+                c.state = RunState::Initialized;
+                Ok(())
+            }
+            None => nf("container", id),
+        }
+    }
+
     async fn container_start(&self, id: &str) -> Result<()> {
         let mut s = self.st.lock().unwrap();
         match s.containers.iter_mut().find(|c| c.id == id) {
@@ -411,11 +503,15 @@ impl Engine for Mock {
 
     async fn container_remove(&self, id: &str) -> Result<()> {
         let mut s = self.st.lock().unwrap();
+        if let Some(f) = &s.remove_fails {
+            return Err(f.error());
+        }
         let before = s.containers.len();
         s.containers.retain(|c| c.id != id);
         if s.containers.len() == before {
             return nf("container", id);
         }
+        self.removed.notify_one();
         Ok(())
     }
 
@@ -546,6 +642,11 @@ impl Engine for Mock {
     }
 
     async fn container_restore_staged(&self, id: &str, path: &str, archive: &str) -> Result<()> {
+        let gate = self.st.lock().unwrap().stage_gate.clone();
+        if let Some(gate) = gate {
+            self.stage_reached.notify_one();
+            gate.notified().await;
+        }
         let mut s = self.st.lock().unwrap();
         if s.stage_fails.as_deref() == Some(id) {
             return Err(EngineError::Other("the staging fails".into()));
@@ -689,6 +790,11 @@ impl Engine for Mock {
         access: Option<&velarx_registry::auth::RegistryAccess>,
         lazy: velarx_proto::lazy::LazyPolicy,
     ) -> Result<String> {
+        let gate = self.st.lock().unwrap().pull_gate.clone();
+        if let Some(gate) = gate {
+            self.pull_reached.notify_one();
+            gate.notified().await;
+        }
         let mut s = self.st.lock().unwrap();
         s.pulls.push((reference.into(), access.cloned()));
         s.pull_namespaces.push(namespace.map(str::to_string));

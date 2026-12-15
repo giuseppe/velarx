@@ -280,6 +280,16 @@ pub struct PodResources {
     pub unified: std::collections::BTreeMap<String, String>,
 }
 
+/// What the engine's errors about the image of an infra container say first,
+/// for a frontend that pulls it with credentials of its own.
+pub const INFRA_IMAGE_ERROR: &str = "the infra image";
+
+/// The error of the engine for the infra image `image` that is not in the
+/// store, when it was told not to pull it: the one a frontend pulls it for.
+pub fn infra_image_missing(image: &str) -> String {
+    format!("{INFRA_IMAGE_ERROR} {image} is not in the store")
+}
+
 /// The `unified` files of a pod and what each has when it is not set.
 pub const POD_UNIFIED: [(&str, &str); 3] = [
     ("memory.high", "max"),
@@ -534,6 +544,10 @@ pub struct PodSpec {
     pub gid_mappings: Vec<IdMapping>,
     /// Infra container image
     pub infra_image: Option<String>,
+    /// A missing infra image is an error, not pulled: the caller pulls it
+    /// with credentials of its own and asks again
+    #[serde(default)]
+    pub infra_image_no_pull: bool,
     /// Infra container command
     pub infra_command: Option<Vec<String>>,
     /// Name of the infra container (default `<first 12 characters of the pod id>-infra`)

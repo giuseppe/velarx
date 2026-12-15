@@ -1295,6 +1295,9 @@ type PodSpec (
 	gid_mappings: []IdMapping,
 	# Infra container image
 	infra_image: ?string,
+	# A missing infra image is an error, not pulled: the caller pulls it
+	# with credentials of its own and asks again
+	infra_image_no_pull: bool,
 	# Infra container command
 	infra_command: ?[]string,
 	# Name of the infra container (default `<first 12 characters of the pod id>-infra`)
