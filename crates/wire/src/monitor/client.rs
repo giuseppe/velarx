@@ -107,15 +107,6 @@ fn connect_socket(dir: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(proto::socket_path(&dirfd, proto::SOCKET))
 }
 
-/// The process of the monitor that serves the socket of `dir` (the kernel
-/// says who listens on it), whatever its version.  A pid: the monitor may
-/// end and its pid be taken by another process before it is used; see
-/// [`monitor_pidfd`].
-pub fn monitor_pid(dir: &Path) -> io::Result<i32> {
-    let cred = rustix::net::sockopt::socket_peercred(&connect_socket(dir)?)?;
-    Ok(cred.pid.as_raw_nonzero().get())
-}
-
 /// A pidfd of the monitor that serves the socket of `dir`, whatever its
 /// version: that monitor even once it has ended (a monitor of another
 /// version holds no lock that would tell it, see `live_monitor`).
@@ -128,7 +119,7 @@ pub fn monitor_pidfd(dir: &Path) -> io::Result<OwnedFd> {
 /// calls need), and it runs as this user or as root.
 fn connect_for(dir: &Path, core: bool, digest: &str) -> io::Result<Conn> {
     let stream = connect_socket(dir)?;
-    let peer = rustix::net::sockopt::socket_peercred(&stream)?.uid.as_raw();
+    let peer = velarx_sys::peer::cred(&stream)?.uid;
     let ours = rustix::process::getuid().as_raw();
     if peer != ours && peer != 0 {
         return Err(io::Error::new(

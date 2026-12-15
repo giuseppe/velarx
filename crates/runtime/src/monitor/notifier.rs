@@ -315,7 +315,7 @@ impl Shared {
         let me = rustix::process::geteuid().as_raw();
         // (the runtime of the container runs as the engine's user or as
         // root: no other process sends a descriptor to answer)
-        let peer = rustix::net::sockopt::socket_peercred(stream).map(|c| c.uid.as_raw());
+        let peer = velarx_sys::peer::cred(stream).map(|c| c.uid);
         if !matches!(peer, Ok(uid) if uid == 0 || uid == me) {
             super::server::diag(&format!(
                 "seccomp notifier of {}: a client of another user",

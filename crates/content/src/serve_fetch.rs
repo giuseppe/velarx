@@ -567,16 +567,16 @@ pub async fn serve(
         activity,
         "fetcher",
         move |stream, busy| {
-            let pid = rustix::net::sockopt::socket_peercred(&stream)
-                .map_or(0, |c| c.pid.as_raw_nonzero().get());
             // (a connection accepted has a scope of its own; those it gives
             // with Connect share it)
             let endpoint = FetchEndpoint {
                 state: Arc::default(),
-                peer: Some(Arc::new(Peer {
-                    activity: served.clone(),
-                    client: activation::Client::Process(pid),
-                })),
+                peer: busy.client().map(|client| {
+                    Arc::new(Peer {
+                        activity: served.clone(),
+                        client,
+                    })
+                }),
                 ..endpoint.clone()
             };
             activation::admit_varlink(stream, busy, endpoint, first, "fetcher");

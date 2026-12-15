@@ -176,7 +176,7 @@ pub struct Empty {}
 
 /// The peer of `stream` is served by a trusted user.
 pub fn check_peer(stream: &UnixStream) -> std::io::Result<()> {
-    let uid = rustix::net::sockopt::socket_peercred(stream)?.uid.as_raw();
+    let uid = velarx_sys::peer::cred(stream)?.uid;
     if velarx_base::ipc::trusted_uid(uid) {
         Ok(())
     } else {

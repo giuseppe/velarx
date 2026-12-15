@@ -332,7 +332,7 @@ fn remove_stale(path: &Path) -> io::Result<()> {
 /// Check the process at the other end of a connection we accepted: its user
 /// must be one `trusted` accepts (`trusted_uid`, except in tests).
 pub fn check_client(stream: &impl std::os::fd::AsFd, trusted: fn(u32) -> bool) -> io::Result<()> {
-    let uid = rustix::net::sockopt::socket_peercred(stream)?.uid.as_raw();
+    let uid = velarx_sys::peer::cred(stream)?.uid;
     if trusted(uid) {
         Ok(())
     } else {

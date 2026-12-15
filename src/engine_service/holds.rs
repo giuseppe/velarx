@@ -257,7 +257,7 @@ pub(super) fn is_hold_socket(fd: std::os::fd::BorrowedFd<'_>) -> bool {
         Ok(rustix::net::SocketType::STREAM)
     ) && matches!(sockopt::socket_domain(fd), Ok(d) if d == rustix::net::AddressFamily::UNIX)
         && matches!(sockopt::socket_acceptconn(fd), Ok(false))
-        && sockopt::socket_peercred(fd).is_ok_and(|c| velarx_base::ipc::trusted_uid(c.uid.as_raw()))
+        && velarx_sys::peer::cred(fd).is_ok_and(|c| velarx_base::ipc::trusted_uid(c.uid))
 }
 
 // (last in the file: the lint of `testing.rs` takes what follows the first

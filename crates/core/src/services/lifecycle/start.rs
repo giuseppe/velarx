@@ -1289,9 +1289,7 @@ impl ContainerService {
         let at = dir.clone();
         let monitor = tokio::task::spawn_blocking(move || match monitor_alive(&at) {
             Some(m) => Ok((m.pidfd, true)),
-            None => client::monitor_pid(&at)
-                .and_then(velarx_sys::pidfd::open)
-                .map(|pidfd| (pidfd, false)),
+            None => client::monitor_pidfd(&at).map(|pidfd| (pidfd, false)),
         })
         .await
         .map_err(|e| io_error(io::Error::other(e)))?;
