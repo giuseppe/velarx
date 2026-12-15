@@ -221,6 +221,14 @@ fn read(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(Path::new(path)).map_err(|e| format!("{path}: {e}"))
 }
 
+/// A file that the kubeconfig file `kubeconfig` names: a relative path
+/// is from the directory of the kubeconfig, as kubectl reads it.
+fn beside(kubeconfig: &str, file: &str) -> Result<Vec<u8>, String> {
+    let dir = Path::new(kubeconfig).parent().unwrap_or(Path::new(""));
+    let path = dir.join(file);
+    std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn text(pem: Vec<u8>) -> String {
     String::from_utf8_lossy(&pem).into_owned()
 }
@@ -257,7 +265,7 @@ pub fn server(kubeconfig: &str, ca_cert_file: &str) -> Result<Server, String> {
     let insecure = ca_cert_file.eq_ignore_ascii_case("insecure");
     let ca = match (insecure, ca_cert_file, &cluster.ca_file, &cluster.ca_data) {
         (true, ..) => None,
-        (_, "", Some(f), _) => Some(read(f)?),
+        (_, "", Some(f), _) => Some(beside(kubeconfig, f)?),
         (_, "", None, Some(d)) => Some(d.clone()),
         (_, "", None, None) => None,
         (_, f, _, _) => Some(read(f)?),
@@ -268,7 +276,7 @@ pub fn server(kubeconfig: &str, ca_cert_file: &str) -> Result<Server, String> {
         &cluster.cert_data,
         &cluster.key_data,
     ) {
-        (Some(c), Some(k), _, _) => Some((read(c)?, read(k)?)),
+        (Some(c), Some(k), _, _) => Some((beside(kubeconfig, c)?, beside(kubeconfig, k)?)),
         (_, _, Some(c), Some(k)) => Some((c.clone(), k.clone())),
         _ => None,
     };
@@ -454,6 +462,43 @@ mod tests {
         let c = two(contexts).unwrap();
         assert_eq!(c.server, "https://one:6443");
         assert_eq!(c.token.as_deref(), Some("t-first"));
+    }
+
+    #[test]
+    fn the_files_of_a_kubeconfig_are_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let far = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("pki")).unwrap();
+        std::fs::write(dir.path().join("pki/ca.pem"), "the ca").unwrap();
+        std::fs::write(dir.path().join("client.pem"), "the certificate").unwrap();
+        std::fs::write(far.path().join("client.key"), "the key").unwrap();
+        let kubeconfig = dir.path().join("config");
+        let write = |ca: &str| {
+            std::fs::write(
+                &kubeconfig,
+                format!(
+                    "apiVersion: v1\nclusters:\n- name: c\n  cluster:\n    server: https://k:6443\n    certificate-authority: {ca}\nusers:\n- name: u\n  user:\n    client-certificate: client.pem\n    client-key: {}\n",
+                    far.path().join("client.key").display()
+                ),
+            )
+            .unwrap();
+        };
+        // (the working directory of the tests is not the directory of the
+        // kubeconfig)
+        write("pki/ca.pem");
+        let got = server(kubeconfig.to_str().unwrap(), "").unwrap();
+        assert_eq!(got.secrets.ca.as_deref(), Some("the ca"));
+        assert_eq!(got.secrets.cert.as_deref(), Some("the certificate"));
+        // an absolute path is the file it says
+        assert_eq!(got.secrets.key.as_deref(), Some("the key"));
+        // a file that is not there is named by where it was looked for
+        write("pki/other.pem");
+        let refused = server(kubeconfig.to_str().unwrap(), "").unwrap_err();
+        let looked = dir.path().join("pki/other.pem");
+        assert!(
+            refused.starts_with(&format!("{}: ", looked.display())),
+            "{refused}"
+        );
     }
 
     #[test]
