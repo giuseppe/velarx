@@ -152,6 +152,21 @@ pub fn open_file(path: &str) -> io::Result<OwnedFd> {
     })
 }
 
+/// The namespace a process keeps as `/proc/PID/fd/N`.  The number may be
+/// another file by now: nothing is waited for when it is opened (a FIFO, a
+/// terminal), and only a namespace is returned.
+pub fn open_held(path: &str) -> io::Result<OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    // (the magic of nsfs, linux/magic.h)
+    const NSFS_MAGIC: u64 = 0x6e73_6673;
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(path, flags, Mode::empty())?;
+    if rustix::fs::fstatfs(&fd)?.f_type as u64 != NSFS_MAGIC {
+        return Err(io::Error::other(format!("{path} is no namespace")));
+    }
+    Ok(fd)
+}
+
 /// The namespace of `kind` of process `pid` (`self` for this one).
 pub fn open_of(pid: &str, kind: Kind) -> io::Result<OwnedFd> {
     open_file(&kind.file(pid))

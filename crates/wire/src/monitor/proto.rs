@@ -29,6 +29,9 @@ pub const NOTIFY_DIR: &str = "notify.d";
 pub const NOTIFY_SOCKET: &str = "notify.sock";
 /// Name of the file the PID of the container's init is written to.
 pub const PID_FILE: &str = "pid";
+/// The number of the descriptor of the monitor that holds a network
+/// namespace the runtime made.
+pub const NETNS_FD_FILE: &str = "netns-fd";
 
 /// What an attach client wants.
 #[derive(Debug, Clone, Serialize, Deserialize)]

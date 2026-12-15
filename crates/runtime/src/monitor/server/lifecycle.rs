@@ -551,6 +551,11 @@ impl Monitor {
         match velarx_nsid::open_of(&pid.to_string(), velarx_nsid::Kind::Net) {
             Ok(fd) => {
                 let fd = Arc::new(fd);
+                // (the engine records it with the monitor as its holder)
+                let at = self.dir_path.join(proto::NETNS_FD_FILE);
+                if let Err(e) = std::fs::write(at, fd.as_raw_fd().to_string()) {
+                    diag(&format!("cannot say which descriptor the network is: {e}"));
+                }
                 self.settler.set_netns(Some(fd.clone()));
                 self.netns = Some(fd);
             }

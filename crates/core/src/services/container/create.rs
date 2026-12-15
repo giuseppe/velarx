@@ -1965,7 +1965,7 @@ impl ContainerService {
         // (the networks of drivers that are processes of their own, after
         // the others)
         self.network
-            .attach_remote(container_id, pid)
+            .attach_remote(container_id, format!("/proc/{pid}/ns/net").into())
             .await
             .map_err(|e| ContainerError::Io(std::io::Error::other(e.to_string())))?;
 

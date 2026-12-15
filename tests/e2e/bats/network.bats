@@ -560,6 +560,40 @@ from-hot1" "$out"
     sh_ container rm -t 0 -f dep tgt > /dev/null
 }
 
+@test "network container: of a target that joined a namespace whose path is gone" {
+    # (the namespace the target joined is the one it is pinned to, not the
+    # file it was named by)
+    path=$WORKDIR/pinned-ns
+    touch "$path"
+    unshare --net="$path" true
+    sh_ container run -d --name onpath --network "ns:$path" "$IMG" sleep 600 > /dev/null
+    check "it runs" 0 $?
+    joined=$(sh_ container exec onpath readlink /proc/self/ns/net)
+    umount "$path"
+    rm -f "$path"
+    check "the namespace is joined by a container of the target" "$joined" \
+        "$(run_ctr --network container:onpath "$IMG" readlink /proc/self/ns/net)"
+    sh_ container rm -f -t 0 onpath > /dev/null
+}
+
+@test "network container: of a target on the host network or on none" {
+    # (no setup made a namespace for these targets)
+    sh_ container run -d --name onhost --network host "$IMG" sleep 600 > /dev/null
+    sh_ container run -d --name onnone --network none "$IMG" sleep 600 > /dev/null
+    host=$(nse readlink /proc/self/ns/net)
+    check "of a target on the host network" "$host" \
+        "$(run_ctr --network container:onhost "$IMG" readlink /proc/self/ns/net)"
+    none=$(sh_ container exec onnone readlink /proc/self/ns/net)
+    check "of a target with no network" "$none" \
+        "$(run_ctr --network container:onnone "$IMG" readlink /proc/self/ns/net)"
+    check "which is not that of the host" 1 $(( $([ "$none" != "$host" ] && echo 1) ))
+    stop_daemon
+    start_daemon net
+    check "of a target with no network, after a restart of the daemon" "$none" \
+        "$(run_ctr --network container:onnone "$IMG" readlink /proc/self/ns/net)"
+    sh_ container rm -t 0 -f onhost onnone > /dev/null
+}
+
 @test "a container stopped and started again by the same daemon has its network" {
     # (the exit is recorded, and the network released, by the command the
     # monitor runs: the daemon sets the network up again at the next start)
