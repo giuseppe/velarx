@@ -149,7 +149,7 @@ impl ContainerNetworks {
     /// gone from their setup, and its attachments with it.
     pub async fn remote_network_removed(&self, n: &NetworkRecord) -> NetworkResult<()> {
         for member in self.db.net_attachments_of_network(&n.id).await? {
-            let id = member.container_id;
+            let id = member.owner;
             let Some(mut spec) = self.spec(&id).await? else {
                 continue;
             };

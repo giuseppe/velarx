@@ -962,7 +962,7 @@ fn a_live_attachment_is_named_by_the_engine_with_a_free_name() {
     let rows = |idx: &[u32]| -> Vec<AttachmentRow> {
         idx.iter()
             .map(|i| AttachmentRow {
-                container_id: "c".into(),
+                owner: "c".into(),
                 network_id: format!("n{i}"),
                 idx: *i,
                 ip: None,

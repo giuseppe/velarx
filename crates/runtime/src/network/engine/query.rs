@@ -360,7 +360,7 @@ impl ContainerNetworks {
             .net_attachments_of_network(network_id)
             .await?
             .into_iter()
-            .map(|r| (r.container_id, r.ip))
+            .map(|r| (r.owner, r.ip))
             .collect())
     }
 }

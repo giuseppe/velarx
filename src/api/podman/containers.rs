@@ -2546,7 +2546,7 @@ mod tests {
         assert_eq!(list_of(&state, query()).await.unwrap().len(), 2);
         test_store::alter(
             &state,
-            "INSERT INTO network_containers (container_id, spec) VALUES ('c2', 'not json')",
+            "INSERT INTO network_owners (id, spec) VALUES ('c2', 'not json')",
         );
         let Err(e) = list_of(&state, query()).await else {
             panic!("a container that cannot be read must not leave the list");
@@ -2610,7 +2610,7 @@ mod tests {
         assert!(listed(&["gone"]).await.is_empty());
         test_store::alter(
             &state,
-            "INSERT INTO network_containers (container_id, spec) VALUES ('c2', 'not json')",
+            "INSERT INTO network_owners (id, spec) VALUES ('c2', 'not json')",
         );
         let Err(e) = list_of(&state, query(&["dead"])).await else {
             panic!("a member that cannot be read must not leave the list");
