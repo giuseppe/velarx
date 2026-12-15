@@ -34,6 +34,12 @@ impl Status {
         )
     }
 
+    /// Alive with a process to reach (not one whose monitor is starting
+    /// it again: no pid then).
+    pub fn has_process(&self) -> bool {
+        self.alive() && self.pid > 0
+    }
+
     /// A start has nothing to do with it: it runs, or is stopping.  Not a
     /// paused one, which a start refuses.
     pub fn started(&self) -> bool {
@@ -1055,6 +1061,22 @@ pub(crate) async fn gone_exit(state: &AppState, id: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A container that runs while its monitor starts it again has no
+    /// process to reach.
+    #[test]
+    fn a_running_container_without_a_pid_has_no_process() {
+        let st = |state, pid| Status {
+            state,
+            pid,
+            exit_code: 0,
+            started_ns: 0,
+            finished_ns: 0,
+        };
+        assert!(st(typed::RunState::Running, 42).has_process());
+        assert!(!st(typed::RunState::Running, 0).has_process());
+        assert!(!st(typed::RunState::Exited, 42).has_process());
+    }
 
     #[test]
     fn a_corrupt_configuration_is_an_error() {

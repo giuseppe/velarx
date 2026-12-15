@@ -1213,6 +1213,13 @@ type PodRecord (
 	name: string,
 	created_ns: int,
 	status: PodStatus,
+	# It has no infra container and its sandbox is not up: its namespaces
+	# cannot be joined, whatever of it still runs
+	sandbox_down: bool,
+	# The engine that starts has yet to hold its sandbox again: it is not
+	# up until then, though its namespaces may be there (`sandbox_down`
+	# says)
+	sandbox_pending: bool,
 	infra_id: string,
 	# Its containers, the infra container first
 	members: []PodMember,
