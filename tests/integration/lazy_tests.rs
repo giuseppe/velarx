@@ -7,6 +7,7 @@
 use crate::common::*;
 use std::io::Read;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use velarx_content::layer::reproduce::StoredLayer;
 use velarx_fuse::LazyFileFetcher;
@@ -1065,6 +1066,8 @@ async fn test_a_layer_pulled_with_creds_needs_them_again() {
     );
     let before = lazy_requests(&e);
 
+    // (a service that did not make the pull: it has not been given them)
+    let service = strict_service(&e);
     let err = service.complete_image(&reference).await.unwrap_err();
     // (a refusal of the access: the completer of the pull waits for the
     // credentials, `needs-credentials`, it does not fail the pull)
@@ -1084,6 +1087,239 @@ async fn test_a_layer_pulled_with_creds_needs_them_again() {
         .unwrap();
     assert!(service.get(&pulled.id).await.is_ok());
     assert!(!(database_text(&e).await + &staging_text(&e)).contains(secret));
+}
+
+/// What a [`password_front`] was sent: the repository of each request that
+/// had an `Authorization`, and the user and password of it.
+type Sent = Arc<Mutex<Vec<(String, String)>>>;
+
+/// A registry whose repositories each ask for basic credentials of their own,
+/// `(repository, user:password)`; what has them is passed to the repository
+/// `test` of `backend`, so that all of them have the same image.
+async fn password_front(backend: &str, repositories: &[(&str, &str)]) -> (String, Sent) {
+    use axum::http::{header, HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    use base64::Engine as _;
+    let sent = Sent::default();
+    let wanted: Vec<(String, String)> = repositories
+        .iter()
+        .map(|(r, c)| (r.to_string(), c.to_string()))
+        .collect();
+    let (backend, log) = (format!("http://{backend}"), sent.clone());
+    let app = axum::Router::new().fallback(move |mut req: axum::extract::Request| {
+        let (backend, wanted, log) = (backend.clone(), wanted.clone(), log.clone());
+        async move {
+            let path = (req.uri().path_and_query())
+                .map(|p| p.as_str().to_string())
+                .unwrap_or_default();
+            let repository = path.split('/').nth(2).unwrap_or_default().to_string();
+            let given = req.headers_mut().remove(header::AUTHORIZATION);
+            let given = given.and_then(|v| {
+                let text = v.to_str().ok()?.strip_prefix("Basic ")?.to_string();
+                let text = base64::engine::general_purpose::STANDARD.decode(text);
+                String::from_utf8(text.ok()?).ok()
+            });
+            if let Some(given) = &given {
+                log.lock()
+                    .unwrap()
+                    .push((repository.clone(), given.clone()));
+            }
+            // (`/v2/`, of no repository, takes any of them)
+            let allowed = wanted.iter().any(|(r, c)| {
+                (repository.is_empty() || *r == repository) && given == Some(c.clone())
+            });
+            if !allowed {
+                let challenge = HeaderValue::from_static("Basic realm=\"test\"");
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, challenge)],
+                )
+                    .into_response();
+            }
+            let path = path.replacen(&format!("/v2/{repository}/"), "/v2/test/", 1);
+            let mut headers = req.headers().clone();
+            headers.remove(header::HOST);
+            let reply = reqwest::Client::new()
+                .request(req.method().clone(), format!("{backend}{path}"))
+                .headers(headers)
+                .send()
+                .await
+                .unwrap();
+            let (status, mut headers) = (reply.status(), reply.headers().clone());
+            // (the body below is whole: the framing is this server's)
+            headers.remove(header::TRANSFER_ENCODING);
+            let body = reply.bytes().await.unwrap();
+            let mut answer = axum::body::Body::from(body).into_response();
+            *answer.status_mut() = status;
+            answer.headers_mut().extend(headers);
+            answer
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (host, sent)
+}
+
+/// The requests of `repository` were sent `creds` and nothing else, and there
+/// were some.
+fn assert_sent(sent: &Sent, repository: &str, creds: &str) {
+    let sent = sent.lock().unwrap();
+    let mut of_it = sent.iter().filter(|(r, _)| r == repository).peekable();
+    assert!(of_it.peek().is_some(), "{repository}: {sent:?}");
+    assert!(of_it.all(|(_, c)| c == creds), "{repository}: {sent:?}");
+}
+
+fn options_with(access: RegistryAccess) -> PullOptions {
+    PullOptions {
+        tls_verify: false,
+        access,
+        ..Default::default()
+    }
+}
+
+fn creds(creds: &str) -> RegistryAccess {
+    RegistryAccess {
+        creds: Some(velarx_registry::Credentials::parse_creds(creds).unwrap()),
+        ..Default::default()
+    }
+}
+
+/// What `--authfile` sends: one entry, for `key`.
+fn auth_entry(key: &str, user_password: &str) -> RegistryAccess {
+    let creds = velarx_registry::Credentials::parse_creds(user_password).unwrap();
+    RegistryAccess {
+        auths: [(key.to_string(), creds)].into(),
+        ..Default::default()
+    }
+}
+
+async fn pull_full_with(
+    service: &ImageService,
+    reference: &str,
+    options: &PullOptions,
+) -> velarx_types::ImageResult<velarx_core::services::PullResult> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    service
+        .pull_with(reference, velarx_proto::lazy::LazyPolicy::Full, options, tx)
+        .await
+}
+
+/// The credentials of a command are for its registry only: after pulls from
+/// two registries with different passwords, the layers of one are fetched
+/// with its own, and a pull that joins the lazy one from a third registry
+/// (the same image) does not send its password to the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_the_creds_of_a_registry_never_reach_another() {
+    let (a, layer_a, _) = lazy_env().await;
+    let b = env_with(velarx_config::PullConfig::default()).await;
+    let other = build_chunked(&[Item::File {
+        name: "only-in-b",
+        data: b"the second registry\n".to_vec(),
+        chunk: 4096,
+    }]);
+    b.publish(&[&other], &[ZSTD]);
+    let (front_a, sent_a) = password_front(&a.host, &[("test", "alice:secret-of-a")]).await;
+    let (front_b, sent_b) = password_front(&b.host, &[("test", "bob:secret-of-b")]).await;
+    let (front_c, sent_c) = password_front(&a.host, &[("test", "carol:secret-of-c")]).await;
+    let service = strict_service(&a);
+    let image_a = format!("{front_a}/test:latest");
+    let image_b = format!("{front_b}/test:latest");
+    let alice = options_with(creds("alice:secret-of-a"));
+    let bob = options_with(creds("bob:secret-of-b"));
+    pull_lazy_with(&service, &image_a, &alice).await.unwrap();
+    pull_lazy_with(&service, &image_b, &bob).await.unwrap();
+    service
+        .complete_image_with(&image_b, bob.access.clone())
+        .await
+        .unwrap();
+
+    let file = service
+        .fetch_lazy_file(&vid(b"hello\n"), &layer_a)
+        .await
+        .unwrap();
+    assert_eq!(read_file(file), b"hello\n");
+
+    // (an eager pull of the same image from C waits for the pull from A,
+    // whose layers are fetched with what was given for A)
+    let carol = options_with(creds("carol:secret-of-c"));
+    pull_full_with(&service, &format!("{front_c}/test:latest"), &carol)
+        .await
+        .unwrap();
+    assert_sent(&sent_a, "test", "alice:secret-of-a");
+    assert_sent(&sent_b, "test", "bob:secret-of-b");
+    assert_sent(&sent_c, "test", "carol:secret-of-c");
+}
+
+/// The repositories of one registry are not one trust domain: a pull of the
+/// same image from another one, which joins the lazy pull, does not have its
+/// password sent for the layers of the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_the_creds_of_a_repository_never_reach_another() {
+    let (e, layer, _) = lazy_env().await;
+    let passwords = [("test", "alice:of-test"), ("other", "bob:of-other")];
+    let (front, sent) = password_front(&e.host, &passwords).await;
+    let service = strict_service(&e);
+    let test = format!("{front}/test:latest");
+    let other = format!("{front}/other:latest");
+    let bob = options_with(creds("bob:of-other"));
+    pull_lazy_with(&service, &test, &options_with(creds("alice:of-test")))
+        .await
+        .unwrap();
+    pull_lazy_with(&service, &other, &bob).await.unwrap();
+    service
+        .fetch_lazy_file(&vid(b"hello\n"), &layer)
+        .await
+        .unwrap();
+    pull_full_with(&service, &other, &bob).await.unwrap();
+    assert_sent(&sent, "test", "alice:of-test");
+    assert_sent(&sent, "other", "bob:of-other");
+}
+
+/// A service that has only what the second repository was given asks for
+/// what the layers of the first need: by name, by id (which says no
+/// repository for `--creds`), and not after an auth file says it has some.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_layer_of_another_repository_gets_only_what_an_auth_file_names() {
+    let (e, _, _) = lazy_env().await;
+    let passwords = [("test", "alice:of-test"), ("other", "bob:of-other")];
+    let (front, sent) = password_front(&e.host, &passwords).await;
+    let test = format!("{front}/test:latest");
+    let other = format!("{front}/other:latest");
+    let bob = options_with(creds("bob:of-other"));
+    let first = strict_service(&e);
+    let pulled = pull_lazy_with(&first, &test, &options_with(creds("alice:of-test")))
+        .await
+        .unwrap();
+
+    // (a service that was not given alice's)
+    let service = strict_service(&e);
+    pull_lazy_with(&service, &other, &bob).await.unwrap();
+    service
+        .complete_image_with(&other, bob.access.clone())
+        .await
+        .unwrap_err();
+    let err = service
+        .complete_image_with(&pulled.id, bob.access.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!("{front}/other")) && err.contains(&format!("{front}/test")),
+        "{err}"
+    );
+    assert_sent(&sent, "test", "alice:of-test");
+
+    // (an entry of an auth file names the repository it is for)
+    let entry = auth_entry(&format!("{front}/test"), "alice:of-test");
+    service
+        .complete_image_with(&pulled.id, entry)
+        .await
+        .unwrap();
+    assert!(service.get(&pulled.id).await.is_ok());
+    assert_sent(&sent, "test", "alice:of-test");
+    assert_sent(&sent, "other", "bob:of-other");
 }
 
 /// `--cert-dir` at the pull: the registry is verified with the certificate
@@ -1114,6 +1350,8 @@ async fn test_a_layer_pulled_with_a_cert_dir_needs_it_again() {
         "a certificate is stored"
     );
 
+    // (a service that did not make the pull: it has not been given them)
+    let service = strict_service(&e);
     let err = service.complete_image(&reference).await.unwrap_err();
     let text = err.to_string();
     assert!(

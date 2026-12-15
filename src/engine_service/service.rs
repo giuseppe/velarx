@@ -1376,10 +1376,11 @@ impl Engine {
     async fn image_complete(
         &self,
         name: String,
+        repository: Option<String>,
         access: Option<u32>,
         #[zlink(fds)] fds: Vec<OwnedFd>,
     ) -> Result<ImageCompleted, EngineError> {
-        images::complete(self, name, access, fds).await
+        images::complete(self, name, repository, access, fds).await
     }
 
     /// The digest of the manifest the registry has for `reference` now.

@@ -561,13 +561,14 @@ pub(super) async fn pulling(engine: &Engine, name: String) -> Result<PullingAnsw
 pub(super) async fn complete(
     engine: &Engine,
     name: String,
+    repository: Option<String>,
     access: Option<u32>,
     fds: Vec<OwnedFd>,
 ) -> Result<ImageCompleted, EngineError> {
     let access = registry_access_of(fds, access)?;
     engine
         .api_cancelled(ErrorKind::Image, |state| async move {
-            podman::images::pull::complete_of(&state, &name, access)
+            podman::images::pull::complete_of(&state, &name, repository.as_deref(), access)
                 .await
                 .map(|stats| ImageCompleted { stats })
         })

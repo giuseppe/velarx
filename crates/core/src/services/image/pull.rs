@@ -1114,7 +1114,11 @@ impl ImageService {
         id: &str,
         names: PullNames<'_>,
         signed: &[(String, Vec<u8>)],
-        (policy, access): (LazyPolicy, &velarx_registry::auth::RegistryAccess),
+        (policy, image_ref, access): (
+            LazyPolicy,
+            &ImageReference,
+            &velarx_registry::auth::RegistryAccess,
+        ),
         start: std::time::Instant,
     ) -> ImageResult<Option<PullResult>> {
         use velarx_content::pull::staged as st;
@@ -1153,12 +1157,14 @@ impl ImageService {
             ..there
         };
         area.publish_pull_as(&again, policy)?;
+        let reference = pulled_as(image_ref, again.manifest_digest);
         let mut stats = if policy.is_lazy() {
-            self.set_lazy_access(access.clone());
-            self.ensure_completer(id, access);
+            self.set_lazy_access(id, &reference, access)?;
+            self.ensure_completer(id);
             TransferStats::default()
         } else {
-            self.complete_waiting(id, access.clone()).await?
+            self.complete_waiting_for(id, &reference, access.clone())
+                .await?
         };
         stats.duration_ms = start.elapsed().as_millis() as u64;
         Ok(Some(PullResult {
@@ -1345,7 +1351,13 @@ impl ImageService {
         // The pull of this image is in progress: this one joins it, and an
         // eager one waits for it.
         if let Some(done) = self
-            .join_staged(&image_id, names, &signed, (policy, &access), start)
+            .join_staged(
+                &image_id,
+                names,
+                &signed,
+                (policy, &image_ref, &access),
+                start,
+            )
             .await?
         {
             self.keep_indexes(&indexes).await?;
@@ -1382,6 +1394,7 @@ impl ImageService {
             access: Some(access.clone()),
             recorded: Vec::new(),
         };
+        let reference = pulled_as(&image_ref, manifest_digest);
         let result = self.install(net, incoming, progress_tx, start).await?;
         // a lazy pull goes on in the background, after the command that made
         // it (the pull is staged unless every layer was pulled whole)
@@ -1390,15 +1403,15 @@ impl ImageService {
             // nothing to fetch: it is completed at once; an on-demand one
             // is not completed, it was published as one nothing completes)
             if self.holds_objects(&result.id).await? {
+                // (for the completion, or for the reads of the containers of
+                // a pull that nothing completes)
+                self.set_lazy_access(&result.id, &reference, &access)?;
                 if policy.may_fetch(Reason::Completion) {
-                    self.ensure_completer(&result.id, &access);
-                } else {
-                    // (no completer takes the credentials of the pull: the
-                    // fetches of the reads of its containers do)
-                    self.set_lazy_access(access.clone());
+                    self.ensure_completer(&result.id);
                 }
             } else {
-                self.complete_waiting(&result.id, access).await?;
+                self.complete_waiting_for(&result.id, &reference, access)
+                    .await?;
             }
         }
         Ok(result)
@@ -2225,6 +2238,16 @@ impl ImageService {
             })
         })
     }
+}
+
+/// The name the staged pull of `image_ref`, whose manifest is `manifest`, is
+/// found by: in the repository of the command, for its credentials.
+fn pulled_as(image_ref: &ImageReference, manifest: Digest) -> String {
+    let digest = match image_ref.tag {
+        Some(_) => manifest,
+        None => image_ref.digest.unwrap_or(manifest),
+    };
+    format!("{}@{digest}", image_ref.name())
 }
 
 /// The repository the blobs of a manifest were fetched from.

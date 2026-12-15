@@ -84,14 +84,23 @@ pub(crate) fn registry_scopes_of(
 pub(crate) async fn complete_of(
     state: &AppState,
     name: &str,
+    repository: Option<&str>,
     access: velarx_registry::auth::RegistryAccess,
 ) -> ApiResult<velarx_proto::workload::TransferStats> {
-    // (the pull in progress that has the name, else the image of the store)
-    let id = match state.image_service.pulling(name) {
-        Some(entry) => entry.pull.id,
-        None => resolve_image(state, name).await?.id,
+    // (the pull in progress that has the name, kept by its id, else the
+    // image of the store; the name says what repository the credentials
+    // are for, unless `repository` does)
+    let (reference, named) = match state.image_service.pinned_pull(name, repository, &access)? {
+        Some((id, named)) => (id, named),
+        None => (
+            resolve_image(state, name).await?.id,
+            repository.map(String::from),
+        ),
     };
-    let stats = state.image_service.complete_image_with(&id, access).await?;
+    let stats = state
+        .image_service
+        .complete_image_in(&reference, named.as_deref(), access)
+        .await?;
     Ok(stats_of(&stats))
 }
 

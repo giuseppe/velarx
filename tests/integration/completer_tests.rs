@@ -63,8 +63,17 @@ impl PullHandOff for Recorder {
             stats: TransferStats::default(),
         })
     }
-    async fn complete(&self, id: &str, _: &RegistryAccess) -> ImageResult<TransferStats> {
-        self.calls.lock().unwrap().push(format!("complete {id}"));
+    async fn complete(
+        &self,
+        id: &str,
+        repository: Option<&str>,
+        _: &RegistryAccess,
+    ) -> ImageResult<TransferStats> {
+        let call = match repository {
+            Some(r) => format!("complete {id} in {r}"),
+            None => format!("complete {id}"),
+        };
+        self.calls.lock().unwrap().push(call);
         Ok(TransferStats::default())
     }
     async fn cancel(&self, id: &str, _: bool) -> ImageResult<()> {
@@ -369,7 +378,7 @@ async fn the_service_leaves_an_on_demand_pull_alone() {
     assert!(!area.lease_held(&pulled.id), "a task completes the pull");
     assert_eq!(service.pull_policy(&pulled.id), LazyPolicy::OnDemand);
     service.resume_pulls();
-    service.ensure_completer(&pulled.id, &RegistryAccess::default());
+    service.ensure_completer(&pulled.id);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert!(!area.lease_held(&pulled.id));
     assert_eq!(
@@ -692,4 +701,213 @@ async fn cancelling_a_pull_stops_its_completion() {
         .unwrap();
     assert!(service.pulls().await.unwrap().is_empty());
     assert!(area.pulls().is_empty());
+}
+
+/// What a command's engine hands the service with credentials is the pull it
+/// selected, and the repository they are for: not the tag, which another
+/// pull may move before the service resolves it.
+#[tokio::test]
+async fn the_engine_of_a_command_hands_the_pull_it_selected_with_credentials() {
+    let e = lazy_env_published().await;
+    let caller = std::mem::ManuallyDrop::new(service_of(&e, Default::default()));
+    let first = pull_lazily(&caller, &e).await;
+    let other = build_chunked(&[Item::File {
+        name: "other",
+        data: b"another image\n".to_vec(),
+        chunk: 4096,
+    }]);
+    publish_arch(&e.reg, &[&other], &[ZSTD], "amd64", "latest");
+    let moved = pull_lazily(&caller, &e).await;
+    assert_ne!(first.id, moved.id);
+    let recorder = Arc::new(Recorder::default());
+    let command = command_engine(&e, &recorder);
+    command
+        .complete_image_with(&first.id, alice())
+        .await
+        .unwrap();
+    assert_eq!(
+        recorder.take(),
+        [format!("complete {} in {}/test", first.id, e.host)]
+    );
+}
+
+/// The pull a command selected stays the one it completes when another pull
+/// takes the tag between the selection and the completion.
+#[tokio::test]
+async fn a_pull_selected_by_its_tag_is_completed_when_the_tag_moves() {
+    let e = lazy_env_published().await;
+    let caller = std::mem::ManuallyDrop::new(service_of(&e, Default::default()));
+    let first = pull_lazily(&caller, &e).await;
+    let name = format!("{}/test:latest", e.host);
+    let (id, repository) = caller.pinned_pull(&name, None, &alice()).unwrap().unwrap();
+    assert_eq!(id, first.id);
+    assert_eq!(
+        repository.as_deref(),
+        Some(format!("{}/test", e.host).as_str())
+    );
+    let other = build_chunked(&[Item::File {
+        name: "other",
+        data: b"another image\n".to_vec(),
+        chunk: 4096,
+    }]);
+    publish_arch(&e.reg, &[&other], &[ZSTD], "amd64", "latest");
+    let moved = pull_lazily(&caller, &e).await;
+    assert_ne!(first.id, moved.id);
+    caller
+        .complete_image_in(&id, repository.as_deref(), alice())
+        .await
+        .unwrap();
+    assert!(caller.get(&first.id).await.is_ok());
+    assert!(caller.pulling(&moved.id).is_some());
+}
+
+/// What the service does with an id and the repository a command sent, for a
+/// pull known under two repositories and with credentials: the repository
+/// is the command's, the id names none.
+#[tokio::test]
+async fn a_command_that_names_the_repository_completes_a_pull_of_two() {
+    let e = lazy_env_published().await;
+    let caller = std::mem::ManuallyDrop::new(service_of(&e, Default::default()));
+    let first = pull_lazily(&caller, &e).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let second = caller
+        .pull_lazy_with_client(
+            &e.client(),
+            &format!("{}/test2:latest", e.host),
+            LazyPolicy::Progressive,
+            tx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.id, second.id);
+    // (no repository: an id names none of the two)
+    let err = caller.pinned_pull(&first.id, None, &alice()).unwrap_err();
+    assert!(matches!(err, velarx_types::ImageError::Invalid(_)), "{err}");
+    let repository = format!("{}/test", e.host);
+    let (id, named) = caller
+        .pinned_pull(&first.id, Some(&repository), &alice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(id, first.id);
+    assert_eq!(named.as_deref(), Some(repository.as_str()));
+    caller
+        .complete_image_in(&id, named.as_deref(), alice())
+        .await
+        .unwrap();
+    assert!(caller.get(&first.id).await.is_ok());
+}
+
+/// An index of `e` that has an image of each of `archs`: its digest.
+fn publish_index(e: &Env, archs: &[&str]) -> velarx_types::digest::Digest {
+    let layer = build_chunked(&sample());
+    let manifests: Vec<_> = archs
+        .iter()
+        .map(|arch| {
+            let manifest = publish_arch(&e.reg, &[&layer], &[ZSTD], arch, "*");
+            serde_json::json!({
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": manifest, "size": 1,
+                "platform": {"os": "linux", "architecture": arch},
+            })
+        })
+        .collect();
+    let index = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": manifests,
+    })
+    .to_string();
+    let digest = sha(index.as_bytes());
+    e.reg
+        .blobs
+        .lock()
+        .unwrap()
+        .insert(format!("manifest:{digest}"), index.into_bytes());
+    digest
+}
+
+async fn pull_platform(service: &ImageService, name: &str, platform: &str) -> PullResult {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let options = PullOptions {
+        platform: Some(platform.into()),
+        ..Default::default()
+    };
+    service
+        .pull_with(name, LazyPolicy::Progressive, &options, tx)
+        .await
+        .unwrap()
+}
+
+fn alice() -> RegistryAccess {
+    RegistryAccess {
+        creds: Some(velarx_registry::Credentials::parse_creds("alice:secret").unwrap()),
+        ..Default::default()
+    }
+}
+
+/// A pull by the digest of an index is known by that digest, not by the one
+/// of its manifest: the credentials are for that repository.
+#[tokio::test]
+async fn the_engine_of_a_command_hands_a_pull_by_an_index_digest_with_its_repository() {
+    let e = env().await;
+    let digest = publish_index(&e, &["amd64"]);
+    let caller = std::mem::ManuallyDrop::new(service_of(&e, Default::default()));
+    let name = format!("{}/test@{digest}", e.host);
+    let pulled = pull_platform(&caller, &name, "linux/amd64").await;
+    let recorder = Arc::new(Recorder::default());
+    let command = command_engine(&e, &recorder);
+    command.complete_image_with(&name, alice()).await.unwrap();
+    assert_eq!(
+        recorder.take(),
+        [format!("complete {} in {}/test", pulled.id, e.host)]
+    );
+}
+
+/// Two platforms of one index, pulled by its digest, are two pulls of one
+/// name: a command that completes the older by its id has that one
+/// completed, not the newer.
+#[tokio::test]
+async fn the_engine_of_a_command_hands_the_older_platform_of_an_index_by_its_id() {
+    let e = env().await;
+    let digest = publish_index(&e, &["amd64", "arm64"]);
+    let caller = std::mem::ManuallyDrop::new(service_of(&e, Default::default()));
+    let name = format!("{}/test@{digest}", e.host);
+    let older = pull_platform(&caller, &name, "linux/amd64").await;
+    let newer = pull_platform(&caller, &name, "linux/arm64").await;
+    assert_ne!(older.id, newer.id);
+    let recorder = Arc::new(Recorder::default());
+    let command = command_engine(&e, &recorder);
+    command
+        .complete_image_with(&older.id, alice())
+        .await
+        .unwrap();
+    assert_eq!(
+        recorder.take(),
+        [format!("complete {} in {}/test", older.id, e.host)]
+    );
+    // (what the service does with it)
+    let repository = format!("{}/test", e.host);
+    caller
+        .complete_image_in(&older.id, Some(&repository), alice())
+        .await
+        .unwrap();
+    assert!(caller.get(&older.id).await.is_ok());
+    assert!(caller.pulling(&newer.id).is_some());
+}
+
+/// The repository the credentials are for is one the pull is known under:
+/// not another, which would have them kept for the one it has.
+#[tokio::test]
+async fn the_credentials_are_for_a_repository_of_the_pull() {
+    let e = lazy_env_published().await;
+    let caller = std::mem::ManuallyDrop::new(service_of(&e, Default::default()));
+    let pulled = pull_lazily(&caller, &e).await;
+    let err = caller
+        .complete_image_in(&pulled.id, Some("example.com/other"), alice())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, velarx_types::ImageError::Invalid(_)), "{err}");
+    assert!(caller.pulling(&pulled.id).is_some());
 }

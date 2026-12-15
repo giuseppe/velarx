@@ -4069,7 +4069,7 @@ method ImagePulling(name: string) -> (pulling: bool)
 
 # Fetch what a lazily pulled image lacks and prove its layers.
 # The credentials are one descriptor, the sealed memory file `access` names.
-method ImageComplete(name: string, access: ?int) -> (stats: TransferStats)
+method ImageComplete(name: string, repository: ?string, access: ?int) -> (stats: TransferStats)
 
 # The digest of the manifest the registry has for `reference` now.
 # The credentials are one descriptor, the sealed memory file `access` names.
