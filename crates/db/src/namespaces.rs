@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The namespaces of a boot in the store's database.
 //!
-//! `namespaces` and `holders` are keyed by the boot (`boot_id`): the rows of
+//! `namespaces`, `holders` and `holder_fds` are keyed by the boot (`boot_id`): the rows of
 //! another boot describe namespaces that are gone, are never read and are
 //! forgotten by the first write of the next boot.  The SQL on them is in
 //! `velarx_nsid::store`; what is here is the schema.  The processes that join
@@ -28,5 +28,15 @@ CREATE TABLE IF NOT EXISTS holders (
     start INTEGER NOT NULL,
     role TEXT NOT NULL,
     PRIMARY KEY (boot_id, scope, pid, start)
+);
+
+CREATE TABLE IF NOT EXISTS holder_fds (
+    boot_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    start INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('user', 'mnt', 'net', 'pid', 'ipc', 'uts', 'cgroup', 'time')),
+    fd INTEGER NOT NULL,
+    PRIMARY KEY (boot_id, scope, pid, start, kind)
 );
 ";

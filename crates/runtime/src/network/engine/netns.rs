@@ -3,6 +3,8 @@
 //! set up, joined (`container:`, `ns:`), recorded with their holders.
 
 use super::*;
+use crate::container::ContainerConfig;
+use std::os::fd::AsFd;
 use velarx_base::sync::Locked;
 
 /// What a container joins, from the database: its own file, or the namespace
@@ -29,8 +31,6 @@ impl Shared {
 pub struct BeforeCreate {
     /// The namespace the monitor inherits and the runtime joins
     pub netns: Option<Netns>,
-    /// The file of `ns:PATH`, which the spec joins
-    pub path: Option<PathBuf>,
     /// The address of the container on its first network, set up already
     pub address: Option<Ipv4Addr>,
 }
@@ -66,18 +66,20 @@ impl ContainerNetworks {
             .as_ref()
             .and_then(|s| s.interfaces.first())
             .and_then(|i| i.ip);
-        let (netns, path) = match self.shared_netns(mode).await? {
-            Some(Shared::Path(path)) => (None, Some(path)),
-            Some(Shared::Held(ns)) => (Some(ns), None),
-            None if prepared.is_some() => (self.held(id), None),
-            None if own => (self.prepare_netns(id).await?, None),
-            None => (None, None),
+        let netns = match self.shared_netns(mode).await? {
+            // (the monitor keeps what the runtime joins, as it keeps that of
+            // `--network none`: the file may be gone or another's by then)
+            Some(Shared::Path(path)) => {
+                let ns = velarx_nsid::open_held(&path.to_string_lossy())
+                    .map_err(|e| NetworkError::Missing(format!("{}: {e}", path.display())))?;
+                Some(Netns::from(ns))
+            }
+            Some(Shared::Held(ns)) => Some(ns),
+            None if prepared.is_some() => self.held(id),
+            None if own => self.prepare_netns(id).await?,
+            None => None,
         };
-        Ok(BeforeCreate {
-            netns,
-            path,
-            address,
-        })
+        Ok(BeforeCreate { netns, address })
     }
 
     /// Before the monitor of the container ID is started: what it holds of
@@ -151,24 +153,84 @@ impl ContainerNetworks {
 
     /// The network namespace of the running container ID, open in this
     /// process: the one this process holds for it, else the one its record
-    /// names, opened through a process that lives in it (every process of the
-    /// user lives in one user-namespace tree and may open
-    /// `/proc/PID/ns/net`) or, for root, from its handle, and checked to be
-    /// the recorded one.  A namespace that is held by nothing has none.
+    /// names, opened through a descriptor a holder keeps, for root from its
+    /// handle, else through its first process (its monitor died, it lives),
+    /// and checked to be the recorded one.  A namespace that is
+    /// held by nothing has none.  A container no namespace was recorded for
+    /// is in that of the host, of a path or of another container, as it was
+    /// made.
     pub async fn live_netns(&self, id: &str) -> Option<Netns> {
-        if let Some(ns) = self.held(id) {
-            return Some(ns);
-        }
-        let c = self.db.get_container(id).await.ok()?;
-        let pid = c.pid.filter(|_| c.state.is_alive());
-        let pids: Vec<i32> = pid.into_iter().collect();
-        let records = self.records.clone();
-        let who = id.to_string();
-        let found = tokio::task::spawn_blocking(move || records.open(&who, &pids))
+        let mut id = id.to_string();
+        // (a chain of `--network container:` is short)
+        for _ in 0..16 {
+            if let Some(ns) = self.held(&id) {
+                return Some(ns);
+            }
+            // (none for the sandbox of a pod, which has a record of its
+            // namespace and nothing else here)
+            let c = self.db.get_container(&id).await.ok();
+            let records = self.records.clone();
+            let who = c.as_ref().map_or_else(|| id.clone(), |c| c.id.clone());
+            let pids: Vec<i32> = (c.as_ref())
+                .filter(|c| c.state.is_alive())
+                .and_then(|c| c.pid)
+                .into_iter()
+                .collect();
+            let (found, recorded) = tokio::task::spawn_blocking(move || {
+                (records.open(&who, &pids), records.exists(&who))
+            })
             .await
             .ok()?;
-        // (no record: a container the engine set no network up for)
-        found.or_else(|| pid.and_then(|p| Netns::of_process(p).ok()))
+            if found.is_some() {
+                return found;
+            }
+            let c = c.filter(|c| c.state.is_alive())?;
+            let config: ContainerConfig = serde_json::from_str(&c.config).ok()?;
+            // (that of the host it was made in, which its process is in: the
+            // engine that asks may be in another)
+            if NetworkMode::has(&config.networks, &config.network_mode, &NetworkMode::Host) {
+                return c.pid.and_then(|pid| Netns::of_process(pid).ok());
+            }
+            match config.network_mode {
+                NetworkMode::Container(target) => id = target,
+                // (none recorded: that of its process, as it was made)
+                _ if !recorded => return c.pid.and_then(|pid| Netns::of_process(pid).ok()),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The records of the namespaces.
+    pub fn records(&self) -> &Records {
+        &self.records
+    }
+
+    /// Hold NS, a namespace made for the record ID, which is set up next
+    /// (`setup`).
+    pub async fn hold_made(&self, id: &str, ns: &Netns) -> NetworkResult<()> {
+        Self::check_id(id)?;
+        self.unwatch(id).await?;
+        self.hold(id, ns);
+        Ok(())
+    }
+
+    /// Hold NS again, the recorded namespace of the record ID, which this
+    /// process did not make.
+    pub fn hold_again(&self, id: &str, ns: &Netns) {
+        self.held.locked().insert(id.to_string(), ns.clone());
+        self.add_holder(
+            id,
+            std::process::id() as i32,
+            std::os::fd::AsRawFd::as_raw_fd(&ns.fd()),
+            "engine",
+        );
+    }
+
+    /// Hold the namespace of the container ID no more: another process has
+    /// stopped or remade it.
+    pub fn let_go(&self, id: &str) {
+        self.held.locked().remove(id);
     }
 
     /// The namespace this process holds for the container ID.
@@ -190,36 +252,61 @@ impl ContainerNetworks {
             Err(e) => warn!("cannot tell which network namespace {id} has: {e}"),
         }
         self.held.locked().insert(id.to_string(), ns.clone());
-        if let Some(monitor) = self.monitor_of(id) {
-            self.add_holder(id, monitor, "monitor");
+        self.add_holder(
+            id,
+            std::process::id() as i32,
+            std::os::fd::AsRawFd::as_raw_fd(&ns.fd()),
+            "engine",
+        );
+        if let Some((monitor, Some(fd))) = self.monitor_of(id) {
+            self.add_holder(id, monitor, fd, "monitor");
         }
     }
 
     /// The monitor of the container ID is process MONITOR (its pid for
-    /// good: after it left its parent, see `MonitorConfig::leave_parent`).
-    /// It holds the namespace of the container for as long as it lives: it
-    /// is recorded as its holder, now if this process holds the namespace
-    /// (the monitor inherited it), else when the namespace is recorded
-    /// (`hold`, once the runtime made it).  PASTA: the descriptor of the
-    /// namespace in the monitor, where the pasta of the container starts
-    /// now (`start_pasta`).
+    /// good: after it left its parent, see `MonitorConfig::leave_parent`),
+    /// and NETNS the descriptor it has the namespace of the container as
+    /// (`None`: it has none yet).  It holds it for as long as it lives: it is
+    /// recorded as its holder, now if this process holds the namespace, else
+    /// when the namespace is recorded (`hold`).  PASTA: the pasta of the
+    /// container starts now, on that descriptor (`start_pasta`).
     pub async fn monitor_started(
         &self,
         id: &str,
         monitor: i32,
-        pasta: Option<i32>,
+        netns: Option<i32>,
+        pasta: bool,
     ) -> NetworkResult<()> {
-        self.monitors.locked().insert(id.to_string(), monitor);
-        if self.held(id).is_some() {
-            self.add_holder(id, monitor, "monitor");
+        self.monitors
+            .locked()
+            .insert(id.to_string(), (monitor, netns));
+        if let Some(fd) = netns {
+            match self.held(id) {
+                Some(_) => self.add_holder(id, monitor, fd, "monitor"),
+                None => self.record_made(id, monitor, fd),
+            }
         }
-        match pasta {
-            Some(fd) => self.start_pasta(id, monitor, fd).await,
-            None => Ok(()),
+        match netns {
+            Some(fd) if pasta => self.start_pasta(id, monitor, fd).await,
+            _ => Ok(()),
         }
     }
 
-    fn monitor_of(&self, id: &str) -> Option<i32> {
+    /// Record the namespace this process holds none of, which the monitor
+    /// keeps as its descriptor `fd`: the one the runtime made (`--network
+    /// none`), or that of the container it joins.
+    fn record_made(&self, id: &str, monitor: i32, fd: i32) {
+        let path = velarx_nsid::path_in(monitor as u32, fd);
+        let recorded = velarx_nsid::open_held(&path)
+            .and_then(|ns| velarx_nsid::id_of(ns.as_fd()))
+            .and_then(|who| self.records.record(id, &who));
+        match recorded {
+            Ok(()) => self.add_holder(id, monitor, fd, "monitor"),
+            Err(e) => warn!("cannot record the network namespace of {id}: {e}"),
+        }
+    }
+
+    fn monitor_of(&self, id: &str) -> Option<(i32, Option<i32>)> {
         self.monitors.locked().get(id).copied()
     }
 
@@ -243,10 +330,10 @@ impl ContainerNetworks {
         self.monitors.locked().remove(id);
     }
 
-    /// The process `pid` is in the namespace of the container ID, and keeps
-    /// it, as `role`.
-    pub fn add_holder(&self, id: &str, pid: i32, role: &str) {
-        if let Err(e) = self.records.add_holder(id, pid, role) {
+    /// The process `pid` keeps the namespace of the container ID as its
+    /// descriptor `fd`, as `role`.
+    pub fn add_holder(&self, id: &str, pid: i32, fd: i32, role: &str) {
+        if let Err(e) = self.records.add_holder(id, pid, fd, role) {
             warn!("cannot record the holder of the network namespace of {id}: {e}");
         }
     }

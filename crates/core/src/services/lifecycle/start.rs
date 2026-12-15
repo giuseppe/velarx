@@ -1999,12 +1999,6 @@ impl ContainerService {
                 self.update_hosts_address(&bundle_path, &config.hostname, &ip.to_string())
                     .await;
             }
-            if let Some(path) = made.path {
-                velarx_runtime::network::spec_netns::set_spec_netns(
-                    &bundle_path.join("config.json"),
-                    &path,
-                )?;
-            }
             Ok(made.netns)
         }
         .await;
@@ -2055,6 +2049,9 @@ impl ContainerService {
                 early: None,
             };
             let rootfs_fds = self.fresh_mounts(&mut start, &judged, &mut mc).await?;
+            // (the monitor of an earlier run said which descriptor of its own
+            // it kept the network namespace as)
+            let _ = std::fs::remove_file(dir.join(velarx_wire::monitor::proto::NETNS_FD_FILE));
             let launched = match start.early.take() {
                 Some(early) => self.hand_over(&start, &mc, early, &rootfs_fds).await?,
                 None => {
@@ -2071,6 +2068,7 @@ impl ContainerService {
                 scope_dirs,
                 chain_from,
             } = launched;
+            let netns_number = netns.as_ref().map(|_| netns_number);
 
             // The monitor holds the namespace of the container: it is a
             // holder of it, and a pasta starts on the monitor's descriptor
@@ -2078,9 +2076,8 @@ impl ContainerService {
             // leaves its parent (a unit's) has its pid for good only once
             // it created the container: it is known after that.
             if let (Some(monitor), false) = (monitor_pid, mc.leave_parent) {
-                let pasta = (own_monitor && netns.is_some()).then_some(netns_number);
                 self.network
-                    .monitor_started(&container.id, monitor as i32, pasta)
+                    .monitor_started(&container.id, monitor as i32, netns_number, own_monitor)
                     .await
                     .map_err(|e| ContainerError::Io(io::Error::other(e.to_string())))?;
             }
@@ -2132,14 +2129,20 @@ impl ContainerService {
             };
             let pid = status.as_ref().and_then(|s| s.pid).unwrap_or(0);
             // (the monitor that left its parent wrote its own pid before it
-            // answered)
-            if mc.leave_parent {
-                if let Some(monitor) = std::fs::read_to_string(dir.join(MONITOR_PID_FILE))
+            // answered; one whose runtime made the network namespace says
+            // which descriptor it keeps it as)
+            let made_fd =
+                std::fs::read_to_string(dir.join(velarx_wire::monitor::proto::NETNS_FD_FILE))
                     .ok()
-                    .and_then(|p| p.trim().parse().ok())
-                {
+                    .and_then(|n| n.trim().parse::<i32>().ok());
+            if mc.leave_parent || made_fd.is_some() {
+                let written = std::fs::read_to_string(dir.join(MONITOR_PID_FILE))
+                    .ok()
+                    .and_then(|p| p.trim().parse().ok());
+                let spawned = monitor_pid.filter(|_| !mc.leave_parent).map(|p| p as i32);
+                if let Some(monitor) = spawned.or(written) {
                     self.network
-                        .monitor_started(&container.id, monitor, None)
+                        .monitor_started(&container.id, monitor, netns_number.or(made_fd), false)
                         .await
                         .map_err(|e| ContainerError::Io(io::Error::other(e.to_string())))?;
                 }

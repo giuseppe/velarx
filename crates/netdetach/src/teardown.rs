@@ -87,19 +87,10 @@ impl Detach {
     }
 
     /// The namespace of the container: the one the caller holds, else the
-    /// one its record names (opened through a process of the container).
-    fn namespace(&self, a: &impl Access, id: &str, held: Option<Netns>) -> Option<Netns> {
-        if held.is_some() {
-            return held;
-        }
-        let owned = id.to_string();
-        let c = a.call(move |c| velarx_db::get_container(c, &owned)).ok()?;
-        let pid = c.pid.filter(|_| c.state.is_alive());
-        let pids: Vec<i32> = pid.into_iter().collect();
+    /// one its record names.
+    fn namespace(&self, id: &str, held: Option<Netns>) -> Option<Netns> {
         // (no record: a container no network was set up for)
-        self.records()
-            .open(id, &pids)
-            .or_else(|| pid.and_then(|p| Netns::of_process(p).ok()))
+        held.or_else(|| self.records().open(id, &[]))
     }
 
     /// The first half of the release: what a confined thread may not do.
@@ -129,7 +120,7 @@ impl Detach {
                 return Ok(begun);
             }
         };
-        let ns = self.namespace(a, id, held);
+        let ns = self.namespace(id, held);
         let pin = ns.as_ref().map(Netns::path);
         // (the drivers that are processes of their own are told whatever
         // became of the namespace: a container of theirs alone has no

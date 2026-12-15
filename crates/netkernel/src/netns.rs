@@ -11,12 +11,12 @@
 //! namespaces tables of the store, one scope per container,
 //! [`velarx_nsid::store::container_scope`]) and which processes hold it.
 //!
-//! A process that holds none opens it again through a holder that lives: the
-//! process of the container (`/proc/PID/ns/net`, for any process of the
-//! user's tree) or, for root, the handle of the namespace
-//! (`open_by_handle_at`: the kernel answers `ESTALE` to everyone else, a
-//! rootless process included).  What it opens is compared with the recorded
-//! identity.
+//! A process that holds none opens it again through a holder that lives, as
+//! the descriptor recorded for it (`/proc/PID/fd/N`), or, for root, by the
+//! handle of the namespace (`open_by_handle_at`: the kernel answers `ESTALE`
+//! to everyone else, a rootless process included).  What it opens is compared
+//! with the recorded identity.  The namespace of the process of a container is
+//! not looked at: the container may have left it (`unshare`).
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
@@ -78,18 +78,6 @@ impl Netns {
         PathBuf::from(velarx_nsid::path_in(std::process::id(), self.0.as_raw_fd()))
     }
 
-    /// The number of the descriptor of process `pid` that is this namespace,
-    /// if it holds one: `/proc/PID/fd/N` names the namespace for as long as
-    /// that process lives.
-    pub fn fd_in(&self, pid: u32) -> Option<i32> {
-        let ours = std::fs::read_link(self.path()).ok()?;
-        std::fs::read_dir(format!("/proc/{pid}/fd"))
-            .ok()?
-            .flatten()
-            .find(|e| std::fs::read_link(e.path()).is_ok_and(|l| l == ours))
-            .and_then(|e| e.file_name().to_str()?.parse().ok())
-    }
-
     /// Another descriptor of the same namespace.
     pub fn duplicate(&self) -> io::Result<OwnedFd> {
         self.0.try_clone()
@@ -102,12 +90,15 @@ impl From<OwnedFd> for Netns {
     }
 }
 
-/// The records of the namespaces of the containers: the namespaces tables
-/// of the store.
-#[derive(Clone, Debug)]
+/// The records of the namespaces of the containers and of the pods: the
+/// namespaces tables of the store.
+#[derive(Clone)]
 pub struct Records {
     db: PathBuf,
     boot_id: Option<String>,
+    /// The connection, opened by the first call: a list of pods asks for
+    /// each of them
+    conn: Arc<std::sync::Mutex<Option<store::Opened>>>,
 }
 
 impl Records {
@@ -116,6 +107,7 @@ impl Records {
         Self {
             db: db.to_path_buf(),
             boot_id: velarx_nsid::store::boot_id().ok(),
+            conn: Arc::default(),
         }
     }
 
@@ -127,8 +119,12 @@ impl Records {
             .boot_id
             .as_deref()
             .ok_or_else(|| io::Error::other("the boot id is not known"))?;
-        let conn = store::open(&self.db)?;
-        f(&conn, boot).map_err(io::Error::other)
+        let mut open = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if open.is_none() {
+            *open = Some(store::open(&self.db)?);
+        }
+        let conn = open.as_ref().expect("opened above");
+        f(conn, boot).map_err(io::Error::other)
     }
 
     /// The namespace of container `id` is `ns`; the holders it had are
@@ -143,8 +139,9 @@ impl Records {
         })
     }
 
-    /// Process `pid` lives in (holds) the namespace of container `id`.
-    pub fn add_holder(&self, id: &str, pid: i32, role: &str) -> io::Result<()> {
+    /// Process `pid` keeps the namespace of container `id` as its descriptor
+    /// `fd`.
+    pub fn add_holder(&self, id: &str, pid: i32, fd: i32, role: &str) -> io::Result<()> {
         let scope = store::container_scope(id);
         let Some(start) = velarx_nsid::start_time(pid) else {
             return Ok(());
@@ -154,7 +151,7 @@ impl Records {
             start,
             role: role.to_string(),
         };
-        self.with(|c, boot| store::add_holder(c, boot, &scope, &holder))
+        self.with(|c, boot| store::add_held(c, boot, &scope, &holder, Kind::Net, fd))
     }
 
     /// What is recorded of the namespace of container `id`.
@@ -176,31 +173,60 @@ impl Records {
             .is_ok_and(|s| s.namespace(Kind::Net).is_some())
     }
 
-    /// The namespace of container `id`, opened again: through a holder
-    /// that lives (a process of the container, or the monitor, which
-    /// holds a descriptor for root), else by its handle (root).  `None`
-    /// when nothing the record names is there any more.
-    pub fn open(&self, id: &str, pids: &[i32]) -> Option<Netns> {
-        let stored = self.load(id).ok()?;
+    /// The descriptor of the holder of the namespace of container `id`, as
+    /// the path that opens it for as long as that holder lives: one that
+    /// opens the recorded namespace now.
+    pub fn held_path(&self, id: &str, role: &str) -> Option<PathBuf> {
+        let scope = store::container_scope(id);
+        let (stored, held) = self
+            .with(|c, boot| {
+                Ok((
+                    store::load(c, boot, &scope)?,
+                    store::held(c, boot, &scope, Kind::Net)?,
+                ))
+            })
+            .ok()?;
         let recorded = stored.namespace(Kind::Net)?;
-        let live = |h: &Holder| velarx_nsid::start_time(h.pid) == Some(h.start);
-        let is_it = |fd: OwnedFd| {
-            velarx_nsid::id_of(fd.as_fd())
-                .ok()
-                .filter(|got| got.is_same(recorded))
-                .map(|_| Netns::from(fd))
-        };
-        // (the holders first: a process that lives in it is not asked of the
-        // kernel's rules, which say no to a rootless process)
-        let holders = stored.holders.iter().filter(|h| live(h)).map(|h| h.pid);
-        holders
-            .chain(pids.iter().copied())
-            .find_map(|pid| {
+        held.into_iter()
+            .filter(|(pid, _)| {
+                stored
+                    .holders
+                    .iter()
+                    .any(|h| h.pid == *pid && h.role == role)
+            })
+            .map(|(pid, fd)| velarx_nsid::path_in(pid as u32, fd))
+            .find(|path| {
+                velarx_nsid::open_held(path)
+                    .and_then(|fd| velarx_nsid::id_of(fd.as_fd()))
+                    .is_ok_and(|got| got.is_same(recorded))
+            })
+            .map(PathBuf::from)
+    }
+
+    /// The namespace of container `id`, opened again: as the descriptor a
+    /// holder keeps it as, else by its handle (root), else through one of
+    /// `pids` that lives in it (the first process of a container whose
+    /// monitor died: a rootless process opens no handle).  Only the recorded
+    /// namespace: a pid used again since is in another.  `None` when nothing
+    /// the record names is there any more.
+    pub fn open(&self, id: &str, pids: &[i32]) -> Option<Netns> {
+        let scope = store::container_scope(id);
+        self.with(|c, boot| {
+            if let Some(fd) = store::reopen(c, boot, &scope, Kind::Net)? {
+                return Ok(Some(fd));
+            }
+            let Some(recorded) = store::load(c, boot, &scope)?.namespace(Kind::Net).cloned() else {
+                return Ok(None);
+            };
+            Ok(pids.iter().find_map(|pid| {
                 velarx_nsid::open_of(&pid.to_string(), Kind::Net)
                     .ok()
-                    .and_then(is_it)
-            })
-            .or_else(|| velarx_nsid::open(recorded).ok().and_then(is_it))
+                    .filter(|fd| velarx_nsid::id_of(fd.as_fd()).is_ok_and(|o| o.is_same(&recorded)))
+            }))
+        })
+        .ok()
+        .flatten()
+        .map(Netns::from)
     }
 }
 
@@ -256,9 +282,9 @@ mod tests {
         records.record("a", &mine()).unwrap();
         records.record("b", &mine()).unwrap();
         let me = std::process::id() as i32;
-        records.add_holder("a", me, "monitor").unwrap();
+        records.add_holder("a", me, 0, "monitor").unwrap();
         // (no such process: no holder)
-        records.add_holder("a", i32::MAX, "monitor").unwrap();
+        records.add_holder("a", i32::MAX, 0, "monitor").unwrap();
         let a = records.load("a").unwrap();
         assert!(a.namespace(Kind::Net).unwrap().is_same(&mine()));
         assert_eq!(a.holders.len(), 1);
@@ -281,7 +307,7 @@ mod tests {
         let records = Records::new(&db);
         let me = std::process::id() as i32;
         records.record("a", &mine()).unwrap();
-        records.add_holder("a", me, "monitor").unwrap();
+        records.add_holder("a", me, 0, "monitor").unwrap();
         let c = velarx_nsid::store::open(&db).unwrap();
         c.execute_batch(
             "CREATE TRIGGER fails BEFORE INSERT ON namespaces BEGIN SELECT RAISE(ABORT, 'no'); END",
@@ -293,26 +319,117 @@ mod tests {
         assert_eq!(a.holders.len(), 1);
     }
 
-    /// The namespace of a container is opened again through a process in it,
-    /// and only when it is the recorded one.
+    /// The records are read through one connection, not one for each call.
+    #[test]
+    fn the_records_keep_their_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(&dir.path().join("db.sqlite"));
+        records
+            .with(|c, _| c.execute_batch("CREATE TEMP TABLE kept (x)"))
+            .unwrap();
+        records
+            .with(|c, _| c.execute_batch("INSERT INTO kept VALUES (1)"))
+            .unwrap();
+    }
+
+    /// One whose holders are gone opens through a process of the container
+    /// that lives in it, and only when that is in the recorded one.
     #[test]
     fn a_recorded_namespace_opens_through_a_process_in_it() {
         let dir = tempfile::tempdir().unwrap();
         let records = Records::new(&dir.path().join("db.sqlite"));
+        // (the first process of a container, in a namespace of its own: it
+        // says so once it is there, or ends, which closes its output)
+        let mut init = std::process::Command::new("unshare")
+            .args(["-rn", "sh", "-c", "echo in && exec sleep 60"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        let read = std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(init.stdout.take().unwrap()),
+            &mut said,
+        );
+        if !matches!(read, Ok(n) if n > 0) {
+            // (no user and network namespaces for this user here)
+            let ended = init.wait();
+            eprintln!("skipped: unshare -rn is not available: {read:?} {ended:?}");
+            return;
+        }
+        let pid = init.id() as i32;
+        let recorded = velarx_nsid::open_file(&format!("/proc/{pid}/ns/net"))
+            .and_then(|f| velarx_nsid::id_of(f.as_fd()))
+            .unwrap();
+        assert!(!recorded.is_same(&mine()), "a namespace of its own");
+        records.record("c", &recorded).unwrap();
+        // (root opens it by its handle)
+        if !rustix::process::geteuid().is_root() {
+            assert!(records.open("c", &[]).is_none(), "no holder lives");
+        }
+        let opened = records.open("c", &[pid]).unwrap();
+        assert!(opened.id().unwrap().is_same(&recorded));
+        // (a process in another namespace is not the container's)
         let me = std::process::id() as i32;
-        assert!(records.open("c", &[me]).is_none(), "nothing recorded");
+        if !rustix::process::geteuid().is_root() {
+            assert!(records.open("c", &[me]).is_none());
+        }
+        init.kill().unwrap();
+        init.wait().unwrap();
+    }
+
+    /// The namespace of a container is opened again through the descriptor
+    /// its holder keeps, and only when it is the recorded one.
+    #[test]
+    fn a_recorded_namespace_opens_through_its_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(&dir.path().join("db.sqlite"));
+        let me = std::process::id() as i32;
+        assert!(records.open("c", &[]).is_none(), "nothing recorded");
+        let held = Netns::of_process(me).unwrap();
         records.record("c", &mine()).unwrap();
-        let ns = records.open("c", &[i32::MAX, me]).unwrap();
-        assert!(ns.id().unwrap().is_same(&mine()));
-        // a process in another namespace is not it
+        records
+            .add_holder("c", me, held.fd().as_raw_fd(), "monitor")
+            .unwrap();
+        assert!(records
+            .open("c", &[])
+            .unwrap()
+            .id()
+            .unwrap()
+            .is_same(&mine()));
+        assert_eq!(
+            records.held_path("c", "monitor").unwrap(),
+            held.path(),
+            "the descriptor of the holder"
+        );
+        assert!(records.held_path("c", "pasta").is_none());
+        // a newer holder whose descriptor opens no namespace is passed over
+        let mut idle = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        records
+            .add_holder("c", idle.id() as i32, 0, "monitor")
+            .unwrap();
+        let found = records.held_path("c", "monitor");
+        idle.kill().unwrap();
+        idle.wait().unwrap();
+        assert_eq!(found.unwrap(), held.path(), "the one that opens it");
+        // a descriptor of another namespace is not it
         let mut other = mine();
         other.ino += 1;
         if let Some(h) = other.handle.as_mut() {
             h.bytes[0] ^= 1;
         }
         records.record("d", &other).unwrap();
-        assert!(records.open("d", &[me]).is_none());
-        // (the handle of a namespace this process is in opens for any user)
-        assert!(records.open("c", &[]).is_some() || mine().handle.is_none());
+        records
+            .add_holder("d", me, held.fd().as_raw_fd(), "monitor")
+            .unwrap();
+        assert!(records.open("d", &[]).is_none());
+        assert!(
+            records.held_path("d", "monitor").is_none(),
+            "no path to a namespace that is not the recorded one"
+        );
     }
 }

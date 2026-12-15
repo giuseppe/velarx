@@ -118,7 +118,7 @@ impl ContainerNetworks {
                 .await
                 .map_err(|e| NetworkError::Netlink(e.to_string()))??;
             self.hold(id, &ns);
-            self.setup_in(id, &spec, &ns, None)
+            self.setup_in(id, &spec, &ns)
                 .await?
                 .ok_or_else(|| NetworkError::InvalidConfig("no network to set up".into()))?
         };

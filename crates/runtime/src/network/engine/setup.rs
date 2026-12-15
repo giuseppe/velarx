@@ -60,7 +60,7 @@ impl ContainerNetworks {
         let Some(ns) = self.prepare_netns(id).await? else {
             return Ok(None);
         };
-        let status = self.setup_in(id, &spec, &ns, None).await?;
+        let status = self.setup_in(id, &spec, &ns).await?;
         self.mark_prepared(id);
         Ok(status)
     }
@@ -91,9 +91,6 @@ impl ContainerNetworks {
         // runtime created the container in it.
         let was_prepared = self.prepared.locked().remove(id);
         if was_prepared {
-            if let Some(pid) = pid {
-                self.add_holder(id, pid, "container");
-            }
             return Ok(Some(NetworkStatus {
                 interfaces: self.interfaces(id).await?,
             }));
@@ -109,10 +106,7 @@ impl ContainerNetworks {
                 ns
             }
         };
-        if let Some(pid) = pid {
-            self.add_holder(id, pid, "container");
-        }
-        self.setup_in(id, &spec, &ns, pid).await
+        self.setup_in(id, &spec, &ns).await
     }
 
     /// `setup` in the namespace NS of the container ID, whose process is
@@ -122,11 +116,10 @@ impl ContainerNetworks {
         id: &str,
         spec: &NetSpec,
         ns: &Netns,
-        pid: Option<i32>,
     ) -> NetworkResult<Option<NetworkStatus>> {
         let path = match spec.mode {
             Some(NetworkDriver::Bridge | NetworkDriver::Cni) => ns.path(),
-            Some(NetworkDriver::Pasta) => self.lasting_path(id, ns, pid)?,
+            Some(NetworkDriver::Pasta) => self.lasting_path(id, ns),
             _ => return Ok(None),
         };
         if spec.mode == Some(NetworkDriver::Bridge) {
@@ -154,27 +147,12 @@ impl ContainerNetworks {
     /// The path of the namespace NS of the container ID that lasts as long
     /// as the container, for a pasta not started before the runtime (the
     /// container has a user namespace of its own, and its namespace is the
-    /// process's): its monitor's descriptor, else, a pasta ending with the
-    /// process of its path, the one of its init PID.
-    fn lasting_path(&self, id: &str, ns: &Netns, pid: Option<i32>) -> NetworkResult<PathBuf> {
-        let path = self.records.load(id).ok().and_then(|stored| {
-            stored
-                .holders
-                .iter()
-                .filter(|h| h.role == "monitor")
-                .filter(|h| velarx_nsid::start_time(h.pid) == Some(h.start))
-                .find_map(|h| {
-                    let at = ns.fd_in(h.pid as u32)?;
-                    Some(PathBuf::from(velarx_nsid::path_in(h.pid as u32, at)))
-                })
-        });
-        match (path, pid) {
-            (Some(path), _) => Ok(path),
-            (None, Some(pid)) => Ok(PathBuf::from(format!("/proc/{pid}/ns/net"))),
-            (None, None) => Err(NetworkError::InvalidConfig(format!(
-                "no process for the network of {id}"
-            ))),
-        }
+    /// process's): its monitor's descriptor, else the one of this process
+    /// (pasta does not end with the path of its namespace).
+    fn lasting_path(&self, id: &str, ns: &Netns) -> PathBuf {
+        self.records
+            .held_path(id, "monitor")
+            .unwrap_or_else(|| ns.path())
     }
 
     /// DEL of the CNI attachments the cache has for containers that do not
@@ -351,7 +329,7 @@ impl ContainerNetworks {
     /// Once the container ID runs as PID: attach it to its networks of
     /// drivers that are processes of their own, after the others, in the
     /// network namespace of its process.
-    pub async fn attach_remote(&self, id: &str, pid: i32) -> NetworkResult<()> {
+    pub async fn attach_remote(&self, id: &str, netns: PathBuf) -> NetworkResult<()> {
         Self::check_id(id)?;
         let Some(spec) = self.spec(id).await? else {
             return Ok(());
@@ -367,7 +345,6 @@ impl ContainerNetworks {
         if all.is_empty() {
             return Ok(());
         }
-        let netns = PathBuf::from(format!("/proc/{pid}/ns/net"));
         tokio::task::spawn_blocking(move || attach_all(&netns, &all))
             .await
             .map_err(|e| NetworkError::Netlink(e.to_string()))?
