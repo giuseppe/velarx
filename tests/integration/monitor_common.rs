@@ -577,6 +577,7 @@ impl Fixture {
             leave_parent: false,
             fds: Default::default(),
             preserve_holes: Vec::new(),
+            pod_ns: Vec::new(),
             notify_label: None,
             pid_file: None,
             monitor_pid_file: None,

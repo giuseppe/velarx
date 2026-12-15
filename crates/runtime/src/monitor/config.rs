@@ -350,6 +350,10 @@ pub struct MonitorConfig {
     /// (`--varlink-fd`), by their numbers: computed once by the engine.
     #[serde(default)]
     pub fds: velarx_base::spawn::InheritedFds,
+    /// The kinds, as the spec names them, of the namespaces of the pod in
+    /// `fds.pod_ns`.
+    #[serde(default)]
+    pub pod_ns: Vec<String>,
     /// Which of them (0 is the container's 3) the container does not get:
     /// the gaps of `run --preserve-fd`.
     #[serde(default)]

@@ -745,7 +745,7 @@ fn the_spec_joins_the_network_namespace_by_the_descriptor_of_the_monitor() {
     )
     .unwrap();
     let netns = std::fs::File::open("/proc/self/ns/net").unwrap();
-    fx.config.fds = velarx_base::spawn::InheritedFds::layout(0, 0, true, false, false);
+    fx.config.fds = velarx_base::spawn::InheritedFds::layout(0, 0, true, false, false, 0);
     let m = fx.start_monitor_with(&[netns.as_fd()]);
     assert!(m.first.ok, "{:?}", m.first.error);
     let spec = std::fs::read(fx.root.join("abcdef123456.spec")).unwrap();

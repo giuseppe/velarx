@@ -388,6 +388,9 @@ pub struct Monitor {
     /// The rootless namespace of the bridge networks, held for life: the
     /// monitor is one of its holders.
     bridge_netns: Option<OwnedFd>,
+    /// The other namespaces of the pod, held for life: their kinds are
+    /// `MonitorConfig::pod_ns`.
+    pod_ns: Vec<OwnedFd>,
     /// The spec of the runs after the first: the bundle's, with the pinned
     /// namespaces.
     restart_spec: Option<PathBuf>,

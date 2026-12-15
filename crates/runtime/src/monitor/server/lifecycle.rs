@@ -131,6 +131,18 @@ impl Monitor {
             let path = velarx_nsid::path_in(std::process::id(), netns.as_raw_fd());
             crate::network::spec_netns::set_spec_netns(&spec, Path::new(&path))?;
         }
+        if self.restart_spec.is_none() && !self.pod_ns.is_empty() {
+            let paths: Vec<(&str, String)> = cfg
+                .pod_ns
+                .iter()
+                .zip(&self.pod_ns)
+                .map(|(kind, fd)| {
+                    let path = velarx_nsid::path_in(std::process::id(), fd.as_raw_fd());
+                    (kind.as_str(), path)
+                })
+                .collect();
+            crate::network::spec_netns::join_spec_namespaces(&spec, &paths)?;
+        }
         cmd.arg("--bundle")
             .arg(&bundle)
             .arg("--pid-file")
