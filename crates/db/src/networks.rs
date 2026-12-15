@@ -74,10 +74,10 @@ impl Database {
                 if !force {
                     let users: i64 = tx.query_row(
                         "SELECT COUNT(*) FROM network_attachments a
-                         JOIN containers c ON c.id = a.container_id
+                         LEFT JOIN containers c ON c.id = a.owner
                          WHERE a.network_id = ?1
                            AND NOT (COALESCE(json_extract(c.config, '$.auto_remove'), 0)
-                                    AND c.state IN ('stopped', 'exited'))",
+                                    AND COALESCE(c.state, '') IN ('stopped', 'exited'))",
                         [&id],
                         |r| r.get(0),
                     )?;

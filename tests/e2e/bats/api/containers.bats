@@ -762,13 +762,13 @@ stream_live () {
     pm create --name brokenspec "$IMG" true > /dev/null
     id=$(pm inspect --format '{{.Id}}' brokenspec)
     db=$XDG_DATA_HOME/velarx/db.sqlite
-    spec=$(sqlite3 "$db" ".timeout 5000" "SELECT spec FROM network_containers WHERE container_id = '$id'")
+    spec=$(sqlite3 "$db" ".timeout 5000" "SELECT spec FROM network_owners WHERE id = '$id'")
     test -n "$spec" || e2e_die "the container has no network setup row"
-    sqlite3 "$db" ".timeout 5000" "UPDATE network_containers SET spec = '{not json' WHERE container_id = '$id'"
+    sqlite3 "$db" ".timeout 5000" "UPDATE network_owners SET spec = '{not json' WHERE id = '$id'"
     code=$(api -o "$WORKDIR/brokenspec.inspect" -w '%{http_code}' "http://d/v5.0.0/libpod/containers/brokenspec/json")
     check "inspect is an error" 500 "$code"
     check_match "and it says why" "network setup of container $id cannot be read" "$(cat "$WORKDIR/brokenspec.inspect")"
-    sqlite3 "$db" ".timeout 5000" "UPDATE network_containers SET spec = '$spec' WHERE container_id = '$id'"
+    sqlite3 "$db" ".timeout 5000" "UPDATE network_owners SET spec = '$spec' WHERE id = '$id'"
     pm rm -f brokenspec > /dev/null
 }
 
