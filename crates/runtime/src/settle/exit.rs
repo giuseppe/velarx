@@ -8,7 +8,7 @@
 //! [`begin`] does what a confined thread may not (mounts, the pool's bind
 //! mount, the exec of the CNI plugins); [`finish`] the rest.
 
-use super::record::{announce_exit, row, update_ext};
+use super::record::{announce_exit, row, update_ext, write_later};
 use super::{mounts, rfc3339, SettlePlan, SettleResult};
 use velarx_db::sync::Access;
 use velarx_db::ContainerRecord;
@@ -124,7 +124,7 @@ pub fn finish(a: &impl Access, plan: &SettlePlan, exiting: Exiting) -> SettleRes
             pod_failure: None,
         });
     };
-    let announce = announce_exit(&plan.events, &container, &info, !info.remove);
+    let (announce, rest) = announce_exit(&plan.events, &container, &info, !info.remove);
     let (id, finished, code) = (plan.id.clone(), rfc3339(info.finished_ns), info.code);
     let started = info.started_ns.map(rfc3339);
     let recorded = a.call(move |c| {
@@ -138,6 +138,7 @@ pub fn finish(a: &impl Access, plan: &SettlePlan, exiting: Exiting) -> SettleRes
             announce,
         )
     })?;
+    write_later(&plan.events, rest);
     tracing::info!("Container {} exited with code {}", plan.id, info.code);
     if info.timed_out {
         tracing::info!(
