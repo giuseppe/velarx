@@ -1187,7 +1187,9 @@ impl Staging {
     }
 
     /// The pull that `repository:tag`, `repository@digest` or an id (or an
-    /// unambiguous prefix of one) names, the newest of those that do.
+    /// unambiguous prefix of one) names, the newest of those that do.  An id
+    /// is the pull's or the one its image has in the lists, the digest of
+    /// its configuration.
     pub fn find(&self, reference: &str) -> Option<PullEntry> {
         let pulls = self.pulls();
         let by_id = |bare: &str| {
@@ -1203,6 +1205,9 @@ impl Staging {
             .unwrap_or(reference);
         if bare.chars().all(|c| c.is_ascii_hexdigit()) {
             if let Some(p) = by_id(bare) {
+                return Some(p);
+            }
+            if let Some(p) = by_image_id(&pulls, bare) {
                 return Some(p);
             }
         }
@@ -1308,6 +1313,24 @@ impl Staging {
 
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339()
+}
+
+/// The newest of `pulls` whose image has the id `bare` (the digest of its
+/// configuration, or a prefix that is of one configuration alone).  A
+/// pull that was cancelled or that failed is not an image: an image of the
+/// store may have that id, and a container is made on it.
+fn by_image_id(pulls: &[PullEntry], bare: &str) -> Option<PullEntry> {
+    let mut hits = pulls.iter().filter(|p| {
+        !bare.is_empty()
+            && !matches!(
+                p.state.state,
+                PullState::Cancelled | PullState::Failed { .. }
+            )
+            && p.pull.config_digest.hex().starts_with(bare)
+    });
+    let newest = hits.next_back()?;
+    hits.all(|p| p.pull.config_digest == newest.pull.config_digest)
+        .then(|| newest.clone())
 }
 
 #[cfg(test)]
@@ -1655,6 +1678,26 @@ mod tests {
         }
         assert_eq!(area.find(&old.id[..12]).unwrap().pull.id, old.id);
         assert!(area.find("alpine").is_none());
+        // the id its image has in the lists, whole or a prefix of it
+        let image = old.config_digest.hex().to_string();
+        for id in [&image[..], &image[..12], &format!("sha256:{image}")[..]] {
+            assert_eq!(area.find(id).unwrap().pull.id, old.id, "{id}");
+        }
+        // two pulls of one configuration: the newest
+        let mut again = pull(4, "again");
+        again.config_digest = old.config_digest;
+        again.started_at = "2026-04-01T00:00:00+00:00".into();
+        area.publish_pull(&again).unwrap();
+        assert_eq!(area.find(&image).unwrap().pull.id, again.id);
+        // one that failed is not the image of that id, and is found by its own
+        let failed = PullState::Failed {
+            reason: "gone".into(),
+            contradicted: false,
+        };
+        area.set_state(&again.id, failed, None).unwrap();
+        assert_eq!(area.find(&image).unwrap().pull.id, old.id);
+        assert_eq!(area.find(&again.id).unwrap().pull.id, again.id);
+        area.remove_pull(&again.id).unwrap();
         // a pull by digest, found by that digest with or without a tag
         let mut by_digest = pull(3, "latest");
         by_digest.tags.clear();

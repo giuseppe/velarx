@@ -33,6 +33,9 @@ pub enum EngineError {
     Unsupported(String),
     #[error("{0}")]
     Precondition(String),
+    /// A lazy pull of an image that has a layer that cannot be lazy
+    #[error("{0}")]
+    NotLazy(String),
     #[error("{0}")]
     Denied(String),
     #[error("{0}")]
@@ -327,6 +330,7 @@ pub trait Engine: Send + Sync + 'static {
         reference: &str,
         namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
+        lazy: velarx_proto::lazy::LazyPolicy,
     ) -> impl Future<Output = Result<String>> + Send;
     fn image_remove(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
 

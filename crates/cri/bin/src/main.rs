@@ -55,6 +55,10 @@ struct Args {
     /// (repeat for more); the sandbox image is always pinned
     #[arg(long = "pinned-image", value_name = "PATTERN")]
     pinned_images: Vec<String>,
+    /// How the images of the pods are pulled, as `--lazy` of `velarx image
+    /// pull`
+    #[arg(long, value_name = "POLICY", num_args = 0..=1, require_equals = true, default_value = "full", default_missing_value = "progressive")]
+    lazy: velarx_proto::lazy::LazyPolicy,
     /// The address of the streaming server (exec, attach, port-forward) the
     /// kubelet connects to
     #[arg(long, default_value = "127.0.0.1:0")]
@@ -383,6 +387,7 @@ fn main() -> anyhow::Result<()> {
     let pod_network = args.pod_network;
     let sandbox_image = args.sandbox_image;
     let pinned_images = args.pinned_images;
+    let lazy = args.lazy;
     let cni_grace = std::time::Duration::from_secs(args.cni_status_grace_period);
     let allowed_annotations = args.allowed_annotations;
     let hostnetwork_disable_selinux = args.hostnetwork_disable_selinux;
@@ -429,6 +434,7 @@ fn main() -> anyhow::Result<()> {
                 .with_pod_network(&pod_network)
                 .with_sandbox_image(&sandbox_image)
                 .with_pinned_images(pinned_images)
+                .with_lazy(lazy)
                 .with_included_pod_metrics(included_pod_metrics)
                 .with_allowed_annotations(allowed_annotations)
                 .with_absent_mount_sources_to_reject(absent_mount_sources_to_reject)

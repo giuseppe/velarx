@@ -644,6 +644,7 @@ impl Engine for Mock {
         reference: &str,
         namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
+        _lazy: velarx_proto::lazy::LazyPolicy,
     ) -> Result<String> {
         let mut s = self.st.lock().unwrap();
         s.pulls.push((reference.into(), access.cloned()));

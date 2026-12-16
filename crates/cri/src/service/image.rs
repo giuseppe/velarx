@@ -4,7 +4,7 @@
 use super::convert::*;
 use super::{once, status, Cri, Stream};
 use crate::api::*;
-use crate::engine::{found, Engine};
+use crate::engine::{found, Engine, EngineError};
 use tonic::{Request, Response, Status};
 
 impl<E: Engine> Cri<E> {
@@ -192,11 +192,15 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
             .and_then(|s| s.metadata.as_ref())
             .map(|m| m.namespace.as_str())
             .filter(|n| !n.is_empty());
-        let id = self
-            .engine
-            .image_pull(&reference, namespace, access.as_ref())
-            .await
-            .map_err(status)?;
+        let pull = |lazy| self.engine.image_pull(&reference, namespace, access.as_ref(), lazy);
+        let id = match pull(self.lazy).await {
+            Err(EngineError::NotLazy(why)) => {
+                tracing::info!("{reference} is pulled whole: {why}");
+                pull(Default::default()).await
+            }
+            pulled => pulled,
+        }
+        .map_err(status)?;
         // (an artifact is answered by its digest: its id is the hex of it)
         Ok(Response::new(PullImageResponse {
             image_ref: artifact_id(&id).to_string(),

@@ -718,7 +718,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 .is_err()
             {
                 self.engine
-                    .image_pull(&self.sandbox_image, None, Some(access))
+                    .image_pull(&self.sandbox_image, None, Some(access), Default::default())
                     .await
                     .map_err(status)?;
             }
@@ -934,6 +934,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             .is_some_and(|r| !r.hugepage_limits.is_empty());
         let hugetlb = huge && self.has_controller("hugetlb").await?;
         let (mut spec, _) = container_create_of(&pod.id, cfg, &log_dir, &sm.name, &sm, hugetlb)?;
+        spec.lazy = self.lazy;
         keep_labels_of_spc(&mut spec, cfg, r.sandbox_config.as_ref());
         // (the annotation of the container, else of its pod)
         let class_of = |key: &str| {
