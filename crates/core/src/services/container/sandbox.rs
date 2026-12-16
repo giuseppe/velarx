@@ -613,6 +613,23 @@ impl ContainerService {
         Ok(found)
     }
 
+    /// The members of the pod `pod` and the containers of their own that
+    /// join its sandbox, as [`Self::sandbox_dependent`] counts them: those
+    /// whose monitors may hold what the sandbox has (its `/dev/shm`).
+    /// An error when they cannot be listed.
+    pub(in crate::services) async fn sandbox_joiners(
+        &self,
+        pod: &str,
+    ) -> ContainerResult<Vec<String>> {
+        let mut ids = (self.sandbox_pod_read(pod).await?)
+            .map(|p| p.container_ids)
+            .unwrap_or_default();
+        ids.extend(self.sandbox_dependents(pod).await?);
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
     /// Give back what the sandbox of the pod `pod` took in the database: its
     /// ids, its SELinux level, its addresses and ports.
     pub(in crate::services) async fn sandbox_give_back(&self, pod: &str) {
@@ -695,6 +712,22 @@ impl ContainerService {
             .await
             .ok()??;
         pod.sandbox.is_some().then_some(pod)
+    }
+
+    /// The pod `id`, if it has a sandbox; an error when its record cannot be
+    /// read (what it says is not known).
+    pub(in crate::services) async fn sandbox_pod_read(
+        &self,
+        id: &str,
+    ) -> ContainerResult<Option<velarx_runtime::pods::store::Pod>> {
+        let store = velarx_runtime::pods::store::PodStore {
+            dir: self.root_dir.join("pods"),
+        };
+        let id = id.to_string();
+        let pod = crate::off_thread(move || store.read(&id).map_err(std::io::Error::other))
+            .await
+            .map_err(ContainerError::Io)?;
+        Ok(pod.filter(|p| p.sandbox.is_some()))
     }
 
     /// The configuration of the sandbox of the pod `id`, if it has one.

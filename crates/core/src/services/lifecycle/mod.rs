@@ -42,7 +42,7 @@ mod settle;
 mod start;
 mod stop;
 pub use attach::*;
-pub(in crate::services) use start::mount_label;
+pub(in crate::services) use start::{held_shm, make_shm, mount_label};
 pub use start::{pod_digests_refusal, verify_image_digests, MemberImage, StartCheck};
 pub use stop::Stop;
 

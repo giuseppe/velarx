@@ -323,6 +323,76 @@ pub fn open_init(dir: &Path) -> io::Result<OwnedFd> {
         .ok_or_else(|| io::Error::other(MonitorError::Protocol("no pidfd in the reply".into())))
 }
 
+/// A copy of the descriptor of `role` (`iface::HELD_SHM`) the monitor in
+/// `dir` holds for the containers that join its container.
+pub fn held_fd(dir: &Path, role: &str) -> io::Result<OwnedFd> {
+    let mut conn = connect(dir)?;
+    conn.set_deadline(Instant::now() + INFO_TIMEOUT);
+    let (r, fds) = conn
+        .call_method(&iface::HeldFdParams { role: role.into() }, &[])
+        .map_err(io_error)?;
+    fds.into_iter().nth(r.fd as usize).ok_or_else(|| {
+        io::Error::other(MonitorError::Protocol("no descriptor in the reply".into()))
+    })
+}
+
+/// Serve the descriptor `fd` of `role` on the connection `stream` as the
+/// monitor of `id` serves the ones it holds (`GetInfo`, `HeldFd`), for a
+/// process that holds one without a monitor (the engine, the `/dev/shm` of a
+/// sandbox), until the client ends the connection.  A client that is not of
+/// this user nor root, or that sends no call, is let go.
+pub fn serve_held(stream: UnixStream, id: &str, role: &str, fd: BorrowedFd<'_>) -> io::Result<()> {
+    use crate::varlink::{encode_error, encode_reply};
+    use iface::{error, Reason, Request};
+    let peer = velarx_sys::peer::cred(&stream)?.uid;
+    let ours = rustix::process::getuid().as_raw();
+    if peer != ours && peer != 0 {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    let mut conn = Conn::from_stream(stream);
+    loop {
+        conn.set_deadline(Instant::now() + INFO_TIMEOUT);
+        let message = match conn.message() {
+            Ok(m) => m,
+            Err(_) => return Ok(()),
+        };
+        let refuse = |name: &str, reason: String| encode_error(name, &Reason { reason });
+        let (reply, fds) = match iface::parse_request(&message)
+            .map_err(io::Error::other)?
+            .request
+        {
+            Ok(Request::GetInfo) => (
+                encode_reply(
+                    &iface::Info {
+                        version: env!("CARGO_PKG_VERSION").into(),
+                        commit: velarx_base::buildinfo::commit().into(),
+                        core: iface::CORE,
+                        digest: iface::interface_digest(),
+                        id: id.into(),
+                    },
+                    false,
+                ),
+                vec![],
+            ),
+            Ok(Request::HeldFd(p)) if p.role == role => {
+                (encode_reply(&iface::HeldFdReply { fd: 0 }, false), vec![fd])
+            }
+            Ok(Request::HeldFd(p)) => (
+                refuse(
+                    error::INVALID_ARGUMENT,
+                    format!("no descriptor of the role {:?}", p.role),
+                ),
+                vec![],
+            ),
+            _ => (
+                refuse(error::METHOD_NOT_FOUND, "only GetInfo and HeldFd".into()),
+                vec![],
+            ),
+        };
+        conn.send(&reply, &fds)?;
+    }
+}
+
 /// Subscribe to the events of a monitor: the connection, whose replies are
 /// the events, and the status.
 pub fn subscribe(dir: &Path) -> io::Result<(Conn, Status)> {
@@ -570,6 +640,28 @@ mod tests {
         assert_eq!(monitor, "velarx 0.0.9 (abc1234)");
         assert_eq!(*ours, this_version());
         assert!(e.to_string().contains("their interfaces differ"), "{e}");
+    }
+
+    /// What a process serves with `serve_held` is what `held_fd` of a
+    /// monitor gets: a copy of its descriptor, for its role only.
+    #[test]
+    fn a_held_descriptor_is_served_as_a_monitor_serves_it() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let listener =
+            std::os::unix::net::UnixListener::bind(dir.path().join(proto::SOCKET)).unwrap();
+        let held = std::fs::File::open(dir.path()).unwrap();
+        let t = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (s, _) = listener.accept().unwrap();
+                serve_held(s, "pod", iface::HELD_SHM, held.as_fd()).unwrap();
+            }
+        });
+        let copy = held_fd(dir.path(), iface::HELD_SHM).unwrap();
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", copy.as_raw_fd())).unwrap();
+        assert_eq!(path, dir.path());
+        assert!(held_fd(dir.path(), "other").is_err());
+        t.join().unwrap();
     }
 
     #[test]

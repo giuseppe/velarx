@@ -108,7 +108,24 @@ pub struct Share {
     pub uts: bool,
 }
 
-/// The namespaces of a sandbox, held by this process.
+/// The namespaces of a sandbox (and its `/dev/shm`), held by this process.
+///
+/// The `/dev/shm` of a sandbox that shares its IPC namespace (and is
+/// `shareable`) is a tmpfs in no mount table, which lives as long as one of
+/// its holders, as the namespaces do: the engine that made it or held the
+/// sandbox again, and the monitors of the members that join its IPC
+/// namespace (members or not), or that keep the namespaces for a restore
+/// (`hold/`).  Each gives a copy of it to who asks (`HeldFd`): the monitors
+/// on their sockets, the engine service on one in the run directory of the
+/// sandbox (`sandbox_serve_shm`), so it is found from any process.  An
+/// engine that starts again takes a copy from one of those monitors as it
+/// holds the sandbox again (`sandbox_adopt`) and keeps it until the sandbox
+/// is closed: a member that joins after the last one ended gets the same.
+/// When no holder of the namespaces is left, the sandbox is not ready, and
+/// the next start makes both again; when only containers that do not join
+/// its IPC namespace are left, the engine service that holds it again makes
+/// another `/dev/shm`.  Any other process that finds no holder of it is
+/// refused the join (`sandbox_shm`): never a `/dev/shm` of its own.
 pub struct Sandbox {
     net: Option<Netns>,
     /// The user, IPC and UTS namespaces it has
@@ -122,11 +139,49 @@ pub struct Sandbox {
     /// It is the one this process holds for its pod (not a view opened
     /// through a holder)
     kept: bool,
+    /// Its `/dev/shm`, which the monitors of its members get copies of
+    shm: Option<Arc<OwnedFd>>,
+    /// The socket the engine service serves it on
+    _served: Option<Served>,
+}
+
+/// The socket an engine service serves the `/dev/shm` of a sandbox on,
+/// ended and removed with the sandbox (unless another took its place), and
+/// the connections it serves, shut down with it (none is taken after).
+struct Served {
+    task: tokio::task::AbortHandle,
+    conns: Conns,
+    path: PathBuf,
+    file: (u64, u64),
+}
+
+/// The connections being served, by a number of their own; none once the
+/// socket is let go of.
+type Conns = Arc<Mutex<Option<HashMap<u64, std::os::unix::net::UnixStream>>>>;
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        self.task.abort();
+        for conn in self
+            .conns
+            .locked()
+            .take()
+            .into_iter()
+            .flat_map(|c| c.into_values())
+        {
+            let _ = conn.shutdown(std::net::Shutdown::Both);
+        }
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.file) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = self.path.parent().map(std::fs::remove_dir);
+        }
+    }
 }
 
 /// What it holds is let go when it goes: then (for a test) the point
-/// `sandbox released` of the one this process held, once its namespaces and
-/// ports are closed here.
+/// `sandbox released` of the one this process held, once its namespaces,
+/// ports and `/dev/shm` (with the socket that serves it) are closed here.
 impl Drop for Sandbox {
     fn drop(&mut self) {
         if !self.kept || !velarx_base::trace::enabled() {
@@ -137,6 +192,8 @@ impl Drop for Sandbox {
             self.net.take(),
             std::mem::take(&mut self.others),
             self._bridge_netns.take(),
+            self.shm.take(),
+            self._served.take(),
         ));
         velarx_base::trace::point("sandbox released");
     }
@@ -174,6 +231,8 @@ impl Sandbox {
             ports: Mutex::new(ports),
             ids,
             kept: false,
+            shm: None,
+            _served: None,
         })
     }
 
@@ -530,9 +589,10 @@ impl ContainerService {
             }
         }
         self.network.records().record_pod(pod, &ids)?;
-        if ipc && config.options.shm_shareable {
-            self.make_sandbox_shm(pod, config)?;
-        }
+        let shm = match ipc && config.options.shm_shareable {
+            true => super::lifecycle::make_shm(config)?.map(Arc::new),
+            false => None,
+        };
         if let Some(net) = &net {
             self.network.hold_made(pod, net).await?;
             let status = self.network.setup(pod, None).await?;
@@ -558,7 +618,7 @@ impl ContainerService {
                     .map_err(|e| failed("the sysctls", e))?;
             }
         }
-        self.sandbox_keep(pod, net, others, ports).await
+        self.sandbox_keep(pod, net, others, ports, shm).await
     }
 
     /// The published ports of the sandbox of `pod`, bound.  Only the engine
@@ -592,10 +652,20 @@ impl ContainerService {
         net: Option<Netns>,
         others: Vec<(Kind, Arc<OwnedFd>)>,
         ports: &mut Vec<OwnedFd>,
+        shm: Option<Arc<OwnedFd>>,
     ) -> ContainerResult<()> {
         let extra = self.network.for_monitor(pod).await?;
         let mut sandbox = Sandbox::new(net, others, extra.bridge_netns, Vec::new())?;
         sandbox.kept = true;
+        // (only the engine service: what a command of its own served would
+        // end with it)
+        if let (true, Some(shm)) = (self.outlives_the_call(), &shm) {
+            match self.sandbox_serve_shm(pod, shm) {
+                Ok(served) => sandbox._served = Some(served),
+                Err(e) => warn!("Cannot serve the /dev/shm of the sandbox of the pod {pod}: {e}"),
+            }
+        }
+        sandbox.shm = shm;
         self.network.records().add_pod_holder(
             pod,
             std::process::id() as i32,
@@ -640,6 +710,19 @@ impl ContainerService {
                 _ => others.push((kind, Arc::new(fd))),
             }
         }
+        // (before its network is held again: a process that may not hold
+        // it leaves it)
+        let shm = match self.sandbox_shm_config(pod, &others).await? {
+            Some(config) => match self.donors_shm(pod).await? {
+                Some(fd) => Some(fd),
+                // (no holder of it is left: only containers that do not join
+                // its IPC namespace; the one it had ended with the engine
+                // that held it)
+                None if self.outlives_the_call() => super::lifecycle::make_shm(&config)?,
+                None => return Err(self.shm_elsewhere(pod)),
+            },
+            None => None,
+        };
         if let Some(net) = &net {
             self.network.hold_again(pod, net);
             // (its pasta was watched by the engine before; only the engine
@@ -650,7 +733,10 @@ impl ContainerService {
             }
         }
         let mut ports = self.sandbox_hold_ports(pod).await?;
-        match self.sandbox_keep(pod, net, others, &mut ports).await {
+        match self
+            .sandbox_keep(pod, net, others, &mut ports, shm.map(Arc::new))
+            .await
+        {
             Ok(()) => Ok(true),
             // (the rules of the engine before may send what comes to them
             // to it: its ports stay reserved until it is closed)
@@ -698,6 +784,114 @@ impl ContainerService {
         }
         let stranded = (pod.to_string(), s.namespaces, ports);
         self.sandboxes.stranded.locked().push(stranded);
+    }
+
+    /// The configuration of the sandbox of `pod`, whose namespaces besides
+    /// the network one are `others`, if it has a `/dev/shm` (`sandbox_make`);
+    /// an error when that cannot be known.
+    async fn sandbox_shm_config(
+        &self,
+        pod: &str,
+        others: &[(Kind, Arc<OwnedFd>)],
+    ) -> ContainerResult<Option<ContainerConfig>> {
+        if !others.iter().any(|(k, _)| *k == Kind::Ipc) {
+            return Ok(None);
+        }
+        let config = self.sandbox_pod_read(pod).await?.and_then(|p| p.sandbox);
+        Ok(config.map(|c| *c).filter(|c| c.options.shm_shareable))
+    }
+
+    /// A copy of the `/dev/shm` of the sandbox of `pod` from another
+    /// process that holds it: the monitor of a container that joins its IPC
+    /// namespace (`monitor_shm`): a member, a container of its own, or one
+    /// that joins the IPC namespace of one of those, at any depth (as
+    /// `share_shm` follows `container:`); else the engine service.  None
+    /// only once none of them may hold it; an error when one that may does
+    /// not answer.
+    async fn donors_shm(&self, pod: &str) -> ContainerResult<Option<OwnedFd>> {
+        let unanswered = |e: &dyn std::fmt::Display| {
+            ContainerError::NotRunning(format!(
+                "a holder of the /dev/shm of the sandbox of the pod {pod} does not answer: {e}"
+            ))
+        };
+        // (each with the one whose IPC namespace it must join to have it)
+        let mut next: Vec<(String, String)> = (self.sandbox_joiners(pod).await)
+            .map_err(|e| unanswered(&e))?
+            .into_iter()
+            .map(|id| (id, pod.to_string()))
+            .collect();
+        // (a container is a dependent of each it joins a namespace of: it is
+        // seen once for each, as its IPC namespace is of only one of them)
+        let mut seen = std::collections::HashSet::new();
+        while let Some((id, target)) = next.pop() {
+            if !seen.insert((id.clone(), target.clone())) {
+                continue;
+            }
+            let rec = match self.db.get_container(&id).await {
+                Ok(rec) => rec,
+                Err(velarx_types::DbError::NotFound(_)) => continue,
+                Err(e) => return Err(unanswered(&e)),
+            };
+            let config = super::container::stored_config(&rec).map_err(|e| unanswered(&e))?;
+            if config.options.ipc_ns != format!("container:{target}") {
+                continue;
+            }
+            if let Some(fd) = self.monitor_shm(&id).await.map_err(|e| unanswered(&e))? {
+                return Ok(Some(fd));
+            }
+            let dependents =
+                (self.db.container_dependents(&id, "").await).map_err(|e| unanswered(&e))?;
+            next.extend(dependents.into_iter().map(|d| (d, id.clone())));
+        }
+        let dir = self.sandbox_run_dir(pod);
+        tokio::task::spawn_blocking(move || super::lifecycle::held_shm(&dir))
+            .await
+            .map_err(|e| unanswered(&e))?
+            .map_err(|e| unanswered(&e))
+    }
+
+    /// The `/dev/shm` of the sandbox of `pod`: the one this process holds
+    /// with it, else a copy from another process that holds it.  None for a
+    /// pod with no sandbox up or one without a `/dev/shm`; an error when no
+    /// process that holds it answers.
+    pub(in crate::services) async fn sandbox_shm(
+        &self,
+        pod: &str,
+    ) -> ContainerResult<Option<OwnedFd>> {
+        if let Some(held) = self.sandbox_kept(pod) {
+            return Ok(held.shm.as_deref().map(OwnedFd::try_clone).transpose()?);
+        }
+        if let Some(fd) = self.donors_shm(pod).await? {
+            return Ok(Some(fd));
+        }
+        let Some(s) = self.sandbox(pod) else {
+            return Ok(None);
+        };
+        match self.sandbox_shm_config(pod, s.others()).await? {
+            Some(_) => Err(self.shm_elsewhere(pod)),
+            None => Ok(None),
+        }
+    }
+
+    fn shm_elsewhere(&self, pod: &str) -> ContainerError {
+        ContainerError::NotRunning(format!(
+            "the /dev/shm of the sandbox of the pod {pod}: no process that holds it answers"
+        ))
+    }
+
+    /// The run directory of the sandbox of `pod`: the socket its
+    /// `/dev/shm` is served on.
+    fn sandbox_run_dir(&self, pod: &str) -> PathBuf {
+        self.state_dir
+            .join("sandbox")
+            .join(&pod[..pod.len().min(12)])
+    }
+
+    /// Serve the `/dev/shm` of the sandbox of `pod` to other processes, as
+    /// a monitor serves its own (`HeldFd`), while the sandbox is held.  A
+    /// socket an engine that ended left is replaced.
+    fn sandbox_serve_shm(&self, pod: &str, shm: &Arc<OwnedFd>) -> io::Result<Served> {
+        serve_shm(&self.sandbox_run_dir(pod), pod, shm)
     }
 
     /// The sandbox of the pod `pod`: the one this process holds, else one
@@ -931,7 +1125,6 @@ impl ContainerService {
             warn!("Cannot forget the namespaces of the pod {pod}: {e}");
         }
         self.sandbox_let_go(pod);
-        velarx_runtime::settle::mounts::release_shm_dir(&self.mon_dir(pod).join("shm"));
     }
 
     /// Let go of the descriptors and the published ports of the sandbox of
@@ -956,9 +1149,120 @@ impl ContainerService {
     }
 }
 
+/// Serve `shm`, the `/dev/shm` of the sandbox `id`, on the socket of `dir` as
+/// a monitor serves its own ([`Served`]).
+fn serve_shm(dir: &Path, id: &str, shm: &Arc<OwnedFd>) -> io::Result<Served> {
+    use std::os::unix::fs::MetadataExt;
+    use velarx_wire::monitor::{client, iface::HELD_SHM, proto};
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(proto::SOCKET);
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    // (through a descriptor of the directory: its path may be longer
+    // than a socket address allows)
+    let dirfd = rustix::fs::open(
+        dir,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    let listener =
+        std::os::unix::net::UnixListener::bind(proto::socket_path(&dirfd, proto::SOCKET))?;
+    let meta = std::fs::symlink_metadata(&path)?;
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::UnixListener::from_std(listener)?;
+    let (id, shm) = (id.to_string(), Arc::clone(shm));
+    let conns: Conns = Arc::new(Mutex::new(Some(HashMap::new())));
+    let served = Arc::clone(&conns);
+    let task = tokio::spawn(async move {
+        let mut n = 0u64;
+        while let Ok((stream, _)) = listener.accept().await {
+            let Ok(stream) = stream.into_std() else {
+                continue;
+            };
+            n += 1;
+            {
+                let mut all = served.locked();
+                // (let go of meanwhile: it is closed)
+                let Some(all) = all.as_mut() else {
+                    break;
+                };
+                let Ok(kept) = stream.try_clone() else {
+                    continue;
+                };
+                all.insert(n, kept);
+            }
+            let (id, shm, served) = (id.clone(), Arc::clone(&shm), Arc::clone(&served));
+            tokio::task::spawn_blocking(move || {
+                let _ = stream.set_nonblocking(false);
+                let _ = client::serve_held(stream, &id, HELD_SHM, shm.as_fd());
+                if let Some(all) = served.locked().as_mut() {
+                    all.remove(&n);
+                }
+            });
+        }
+    });
+    Ok(Served {
+        task: task.abort_handle(),
+        conns,
+        path,
+        file: (meta.dev(), meta.ino()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the engine serves the `/dev/shm` of a sandbox on gives it as a
+    /// monitor does; once let go of, the socket is gone and a client still
+    /// connected is cut off (nothing keeps the descriptor).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_served_dev_shm_goes_with_its_sandbox_and_its_clients() {
+        use velarx_wire::monitor::{client, iface};
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("sb");
+        let shm = Arc::new(OwnedFd::from(std::fs::File::open(dir.path()).unwrap()));
+        let served = serve_shm(&at, "pod", &shm).unwrap();
+        let dir2 = at.clone();
+        let got = tokio::task::spawn_blocking(move || {
+            let held = super::super::lifecycle::held_shm(&dir2).unwrap().unwrap();
+            // (a client that stays)
+            (held, client::connect(&dir2).unwrap())
+        })
+        .await
+        .unwrap();
+        let (held, mut conn) = got;
+        assert_eq!(
+            rustix::fs::fstat(&held).unwrap().st_ino,
+            rustix::fs::fstat(&*shm).unwrap().st_ino
+        );
+        drop(served);
+        assert!(!at.exists(), "the socket stays");
+        let cut =
+            tokio::task::spawn_blocking(move || conn.call_method(&iface::GetInfo {}, &[]).is_err());
+        assert!(cut.await.unwrap(), "a client is still served");
+        assert!(super::super::lifecycle::held_shm(&at).unwrap().is_none());
+    }
+
+    /// No holder: nothing serves, or a socket nobody listens on any more;
+    /// a holder that does not answer is an error, never "none".
+    #[test]
+    fn a_holder_that_does_not_answer_is_not_taken_for_none() {
+        use super::super::lifecycle::held_shm;
+        use velarx_wire::monitor::proto;
+        let dir = tempfile::tempdir().unwrap();
+        assert!(held_shm(&dir.path().join("none")).unwrap().is_none());
+        let sock = dir.path().join(proto::SOCKET);
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        assert!(held_shm(dir.path()).unwrap().is_none(), "a stale socket");
+        std::fs::remove_file(&sock).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let t = std::thread::spawn(move || drop(listener.accept().unwrap()));
+        assert!(held_shm(dir.path()).is_err(), "a holder that hung up");
+        t.join().unwrap();
+    }
 
     /// The groups of ping are written as this process sees those of the pod.
     #[test]

@@ -667,6 +667,14 @@ method OpenInit() -> (
 	pidfd: int
 )
 
+# A copy of a descriptor the monitor holds for the containers that join its
+# container (`NotRunning` once it exited for good): `shm`, its `/dev/shm`,
+# a tmpfs in no mount table, which the copy keeps.
+method HeldFd(role: string) -> (
+	# Its position among the descriptors of the reply.
+	fd: int
+)
+
 # `oneway` on the connection of an `Exec`: its output is dropped from now
 # on (the command goes on, as when the connection closes).
 method Detach() -> ()

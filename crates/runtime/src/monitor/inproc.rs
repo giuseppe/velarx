@@ -65,6 +65,9 @@ struct MonitorMsg {
     /// This many more after that: the other namespaces of the pod.
     #[serde(default)]
     pod_ns: usize,
+    /// One more after those: the `/dev/shm` of the container.
+    #[serde(default)]
+    shm: bool,
 }
 
 /// What the engine keeps of the split: its ends of the first connection
@@ -110,6 +113,7 @@ impl Handoff {
             health_log_dir: opts.health_log_dir.is_some(),
             bridge_netns: opts.bridge_netns.is_some(),
             pod_ns: opts.pod_ns.len(),
+            shm: opts.shm.is_some(),
         };
         let mut line = serde_json::to_vec(&msg).map_err(io::Error::other)?;
         line.push(b'\n');
@@ -124,6 +128,7 @@ impl Handoff {
             .chain(&opts.health_log_dir)
             .chain(&opts.bridge_netns)
             .chain(&opts.pod_ns)
+            .chain(&opts.shm)
             .map(|f| f.as_fd())
             .collect();
         let sent = send_with_fds(stream, &line, &fds)?;
@@ -254,6 +259,7 @@ struct Handed {
     health_log_dir: Option<OwnedFd>,
     bridge_netns: Option<OwnedFd>,
     pod_ns: Vec<OwnedFd>,
+    shm: Option<OwnedFd>,
 }
 
 fn be_monitor(
@@ -263,7 +269,7 @@ fn be_monitor(
     spec: AttachSpec,
     held: &[BorrowedFd<'_>],
 ) -> i32 {
-    let (msg, rootfs_fds, netns, health_log_dir, bridge_netns, pod_ns) =
+    let (msg, rootfs_fds, netns, health_log_dir, bridge_netns, pod_ns, shm) =
         match read_line_with_fds(&ctl) {
             Ok((line, mut fds)) if !line.is_empty() => {
                 match serde_json::from_str::<MonitorMsg>(line.trim_end()) {
@@ -273,13 +279,15 @@ fn be_monitor(
                             + usize::from(msg.health_log_dir)
                             + usize::from(msg.bridge_netns)
                             + msg.pod_ns
+                            + usize::from(msg.shm)
                             == fds.len() =>
                     {
+                        let shm = if msg.shm { fds.pop() } else { None };
                         let pod_ns = fds.split_off(fds.len() - msg.pod_ns);
                         let bridge_netns = if msg.bridge_netns { fds.pop() } else { None };
                         let health_log_dir = if msg.health_log_dir { fds.pop() } else { None };
                         let netns = if msg.netns { fds.pop() } else { None };
-                        (msg, fds, netns, health_log_dir, bridge_netns, pod_ns)
+                        (msg, fds, netns, health_log_dir, bridge_netns, pod_ns, shm)
                     }
                     Ok(_) => {
                         eprintln!("Error: the engine sent the mounts without their descriptors");
@@ -316,6 +324,7 @@ fn be_monitor(
             health_log_dir,
             bridge_netns,
             pod_ns,
+            shm,
         },
         held,
         monitor_end,
@@ -413,6 +422,7 @@ fn monitor(
             health_log_dir: handed.health_log_dir,
             bridge_netns: handed.bridge_netns,
             pod_ns: handed.pod_ns,
+            shm: handed.shm,
         },
     );
     let attached = attach.join().ok().flatten();
@@ -488,6 +498,7 @@ mod tests {
             health_log_dir: true,
             bridge_netns: true,
             pod_ns: 2,
+            shm: true,
         };
         let text = serde_json::to_string(&msg).unwrap();
         assert!(!text.contains('\n'));

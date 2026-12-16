@@ -489,6 +489,35 @@ cdi_spec_dirs = [\"$WORKDIR/cdi\"]"
     sh_ container rm -t 0 -f shc shd > /dev/null 2>&1
 }
 
+@test "the /dev/shm of a pod is in no mount table, and no monitor has another's" {
+    local i c pid infra
+    for i in 1 2 3 4; do
+        sh_ pod create --network none --name sm$i > /dev/null || e2e_die "pod create"
+        sh_ container run -d --pod sm$i --name sm$i-c "$IMAGE" sleep 300 > /dev/null || e2e_die "run"
+    done
+    # (a /dev/shm the engine mounted would be on mon/ID/shm: field 5)
+    shm_mounts () { awk '$5 ~ "/mon/[0-9a-f]+/shm$"' "$1" | wc -l; }
+    if [ "$(id -u)" = 0 ]; then
+        check "the engine's table has none" 0 "$(shm_mounts /proc/self/mountinfo)"
+    else
+        check "the engine's table has none" 0 "$(sh_ unshare cat /proc/self/mountinfo | shm_mounts /dev/stdin)"
+    fi
+    for i in 1 2 3 4; do
+        infra=$(sh_ pod inspect --format '{{.InfraContainerID}}' sm$i)
+        for c in "$infra" sm$i-c; do
+            pid=$(sh_ container inspect --format '{{.State.ConmonPid}}' "$c")
+            check "the monitor of $c has none" 0 "$(shm_mounts "/proc/$pid/mountinfo")"
+        done
+    done
+    sh_ container exec sm1-c sh -c 'echo hi > /dev/shm/f' || e2e_die "exec"
+    check "a member of the pod has it" hi "$(sh_ container run --rm --pod sm1 "$IMAGE" cat /dev/shm/f 2>&1)"
+    check "a member of another has its own" "" "$(sh_ container exec sm2-c ls /dev/shm 2>&1)"
+    check "it is a tmpfs" tmpfs "$(sh_ container exec sm1-c stat -f -c %T /dev/shm 2>&1)"
+    # (the descriptor the runtime binds it by does not reach the container)
+    check "the init has no other descriptor" "0 1 2" "$(sh_ container exec sm1-c ls /proc/1/fd | xargs)"
+    sh_ pod rm -f -t 0 sm1 sm2 sm3 sm4 > /dev/null 2>&1
+}
+
 @test "pod create --blkio-weight: the inspect, the refusals of the device limits" {
     out=$(sh_ pod create --blkio-weight 50 --name bw1 2>&1) || e2e_die "pod create: $out"
     check "the weight is in the inspect" 50 "$(sh_ pod inspect --format '{{.BlkioWeight}}' bw1 2>&1 | head -1)"

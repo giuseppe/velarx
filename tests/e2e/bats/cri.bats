@@ -1470,6 +1470,109 @@ pod_state () { cc inspectp "$pod" | python3 -I -c 'import json, sys; print(json.
 member_links () { cc exec -s "$ctr" ip -o -4 addr | grep -c " eth0 "; }
 cmds_end () { cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null; }
 
+@test "the containers of a sandbox share its /dev/shm, in no mount table, with an infra container and without" {
+    local pid pod c1 c2 m out
+    cc pull "$IMAGE" > /dev/null
+    # (a /dev/shm the engine mounted would be on mon/ID/shm: field 5)
+    shm_mounts () { awk '$5 ~ "/mon/[0-9a-f]+/shm$"' "$1" | wc -l; }
+    # pid 1: the pod shares no PID namespace, it has no infra container
+    for pid in 1 0; do
+        echo "{\"metadata\": {\"name\": \"shm$pid\", \"namespace\": \"default\", \"uid\": \"u-shm$pid\", \"attempt\": 0}, \"log_directory\": \"$WORKDIR/logs\", \"linux\": {\"security_context\": {\"namespace_options\": {\"pid\": $pid}}}}" > "$WORKDIR/shm$pid.json"
+        for c in a b; do
+            echo "{\"metadata\": {\"name\": \"$c\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"log_path\": \"shm$pid-$c.log\"}" > "$WORKDIR/shm$pid-$c.json"
+        done
+        pod=$(cc runp "$WORKDIR/shm$pid.json")
+        check "runp ($pid)" 0 $?
+        c1=$(cc create "$pod" "$WORKDIR/shm$pid-a.json" "$WORKDIR/shm$pid.json")
+        cc start "$c1" > /dev/null
+        cc exec -s "$c1" sh -c 'echo hi > /dev/shm/f'
+        c2=$(cc create "$pod" "$WORKDIR/shm$pid-b.json" "$WORKDIR/shm$pid.json")
+        cc start "$c2" > /dev/null
+        check "the second container has the /dev/shm of the first ($pid)" hi "$(cc exec -s "$c2" cat /dev/shm/f)"
+        check "a tmpfs ($pid)" tmpfs "$(cc exec -s "$c2" stat -f -c %T /dev/shm)"
+        check "in no mount table of the host ($pid)" 0 "$(shm_mounts /proc/self/mountinfo)"
+        for c in "$c1" "$c2"; do
+            m=$($SH inspect "$c" --format '{{.State.ConmonPid}}')
+            check "nor of a monitor ($pid)" 0 "$(shm_mounts "/proc/$m/mountinfo")"
+        done
+        if [ "$pid" = 1 ]; then
+            # (a command of its own gets it from the monitor of a member)
+            out=$($SH run --rm --pod "$($SH pod ps --filter "id=$pod" --format '{{.Name}}')" "$IMAGE" cat /dev/shm/f 2>&1)
+            check "a run of a command of its own has it" hi "$out"
+        fi
+        cc stopp "$pod" > /dev/null
+        cc rmp "$pod" > /dev/null
+    done
+}
+
+@test "a sandbox without infra keeps its /dev/shm past an engine killed and its last member, and gives it to a command of its own" {
+    local pod c1 c2 name engine
+    cc pull "$IMAGE" > /dev/null
+    echo "{\"metadata\": {\"name\": \"shmk\", \"namespace\": \"default\", \"uid\": \"u-shmk\", \"attempt\": 0}, \"log_directory\": \"$WORKDIR/logs\", \"linux\": {\"security_context\": {\"namespace_options\": {\"pid\": 1}}}}" > "$WORKDIR/shmk.json"
+    for c in a b; do
+        echo "{\"metadata\": {\"name\": \"$c\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"log_path\": \"shmk-$c.log\"}" > "$WORKDIR/shmk-$c.json"
+    done
+    pod=$(cc runp "$WORKDIR/shmk.json")
+    check "runp" 0 $?
+    name=$($SH pod ps --filter "id=$pod" --format '{{.Name}}')
+    # (only the engine has it: it gives it, no /dev/shm of its own)
+    $SH run --rm --pod "$name" "$IMAGE" sh -c 'echo hi > /dev/shm/f'
+    check "a command of its own in the empty sandbox" 0 $?
+    c1=$(cc create "$pod" "$WORKDIR/shmk-a.json" "$WORKDIR/shmk.json")
+    cc start "$c1" > /dev/null
+    check "a member has the /dev/shm the command wrote to" hi "$(cc exec -s "$c1" cat /dev/shm/f)"
+    engine=$(cat "$WORKDIR/daemon.pid")
+    kill -KILL "$engine"
+    gone_with_frontend "$engine"
+    e2e_start_daemon
+    start_frontend
+    e2e_wait_path_of "$CRISOCK" "$CRI_PID" 60
+    check "it is ready" SANDBOX_READY "$(pod_state)"
+    cc stop -t 0 "$c1" > /dev/null
+    cc rm "$c1" > /dev/null
+    c2=$(cc create "$pod" "$WORKDIR/shmk-b.json" "$WORKDIR/shmk.json")
+    cc start "$c2" > /dev/null
+    check "a member after the last one has its /dev/shm" hi "$(cc exec -s "$c2" cat /dev/shm/f)"
+    cmds_end
+}
+
+@test "a sandbox without infra keeps the /dev/shm a container that joins a member's IPC namespace has, past an engine killed" {
+    local pod c0 c1 c2 engine
+    cc pull "$IMAGE" > /dev/null
+    echo "{\"metadata\": {\"name\": \"shmj\", \"namespace\": \"default\", \"uid\": \"u-shmj\", \"attempt\": 0}, \"log_directory\": \"$WORKDIR/logs\", \"linux\": {\"security_context\": {\"namespace_options\": {\"pid\": 1}}}}" > "$WORKDIR/shmj.json"
+    for c in a b; do
+        echo "{\"metadata\": {\"name\": \"$c\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"log_path\": \"shmj-$c.log\"}" > "$WORKDIR/shmj-$c.json"
+    done
+    # (a member with a /dev/shm of its own: it keeps the sandbox, and has
+    # no /dev/shm of the sandbox to give)
+    mkdir -p "$WORKDIR/shmj-own"
+    echo "{\"metadata\": {\"name\": \"o\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"log_path\": \"shmj-o.log\", \"mounts\": [{\"container_path\": \"/dev/shm\", \"host_path\": \"$WORKDIR/shmj-own\"}]}" > "$WORKDIR/shmj-o.json"
+    pod=$(cc runp "$WORKDIR/shmj.json")
+    check "runp" 0 $?
+    c0=$(cc create "$pod" "$WORKDIR/shmj-o.json" "$WORKDIR/shmj.json")
+    cc start "$c0" > /dev/null
+    c1=$(cc create "$pod" "$WORKDIR/shmj-a.json" "$WORKDIR/shmj.json")
+    cc start "$c1" > /dev/null
+    cc exec -s "$c1" sh -c 'echo hi > /dev/shm/f'
+    # (one of its own that joins the IPC namespace of the member: the
+    # /dev/shm of the sandbox, through the member)
+    $SH run -d --name shmj-ind --ipc "container:$c1" "$IMAGE" sleep 300 > /dev/null
+    check "a container in the IPC namespace of a member has its /dev/shm" hi "$($SH exec shmj-ind cat /dev/shm/f)"
+    cc stop -t 0 "$c1" > /dev/null
+    engine=$(cat "$WORKDIR/daemon.pid")
+    kill -KILL "$engine"
+    gone_with_frontend "$engine"
+    e2e_start_daemon
+    start_frontend
+    e2e_wait_path_of "$CRISOCK" "$CRI_PID" 60
+    check "it is ready" SANDBOX_READY "$(pod_state)"
+    c2=$(cc create "$pod" "$WORKDIR/shmj-b.json" "$WORKDIR/shmj.json")
+    cc start "$c2" > /dev/null
+    check "a member after the engine has the /dev/shm that container has" hi "$(cc exec -s "$c2" cat /dev/shm/f)"
+    $SH rm -f -t 0 shmj-ind > /dev/null
+    cmds_end
+}
+
 @test "a sandbox without infra: a signal its members outlive leaves it, the kill that ends them ends it" {
     local hp pod ctr name rec
     cmds_pod sig

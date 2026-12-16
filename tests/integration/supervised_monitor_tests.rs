@@ -216,7 +216,7 @@ fn under_a_service_manager_the_monitor_leaves_its_parent() {
 fn the_sockets_of_a_socket_activation_reach_the_runtime_as_descriptor_3() {
     use std::os::fd::AsFd;
     let mut fx = Fixture::new("sleep 30");
-    fx.config.fds = velarx_base::spawn::InheritedFds::layout(1, 0, false, false, false, 0);
+    fx.config.fds = velarx_base::spawn::InheritedFds::layout(1, 0, false, false, false, 0, false);
     fx.config.write(&fx.run_dir).unwrap();
     // A listening socket, as systemd passes it.
     let sock = std::os::unix::net::UnixListener::bind(fx.dir.path().join("l.sock")).unwrap();

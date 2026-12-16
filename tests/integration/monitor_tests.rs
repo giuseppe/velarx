@@ -775,7 +775,7 @@ fn the_spec_joins_the_network_namespace_by_the_descriptor_of_the_monitor() {
     )
     .unwrap();
     let netns = std::fs::File::open("/proc/self/ns/net").unwrap();
-    fx.config.fds = velarx_base::spawn::InheritedFds::layout(0, 0, true, false, false, 0);
+    fx.config.fds = velarx_base::spawn::InheritedFds::layout(0, 0, true, false, false, 0, false);
     let m = fx.start_monitor_with(&[netns.as_fd()]);
     assert!(m.first.ok, "{:?}", m.first.error);
     let spec = std::fs::read(fx.root.join("abcdef123456.spec")).unwrap();
@@ -2313,6 +2313,28 @@ fn a_monitor_that_holds_namespaces_ends_on_sigterm() {
     );
     m.child.wait().unwrap();
     assert!(!fx.root.join("deleted").exists());
+}
+
+/// A monitor that keeps the namespaces of a pod for a restore keeps its
+/// `/dev/shm` too, and gives a copy to who asks (the monitor of the restore),
+/// until it quits.
+#[test]
+fn a_monitor_that_holds_namespaces_gives_the_dev_shm_it_holds() {
+    use velarx_wire::monitor::{client, iface::HELD_SHM};
+    let mut fx = Fixture::new("sleep 30");
+    fx.config.hold = true;
+    fx.config.fds = velarx_base::spawn::InheritedFds::layout(0, 0, false, false, false, 0, true);
+    let shm = tempfile::tempdir().unwrap();
+    let shm_fd = std::fs::File::open(shm.path()).unwrap();
+    let mut m = fx.start_monitor_with(&[shm_fd.as_fd()]);
+    drop(shm_fd);
+    assert!(m.first.ok, "{:?}", m.first.error);
+    let copy = client::held_fd(&fx.run_dir, HELD_SHM).unwrap();
+    let path = std::fs::read_link(format!("/proc/self/fd/{}", copy.as_raw_fd())).unwrap();
+    assert_eq!(path, shm.path());
+    assert!(ctl(&fx.run_dir, &Ctl::Quit).ok);
+    m.child.wait().unwrap();
+    assert!(client::held_fd(&fx.run_dir, HELD_SHM).is_err());
 }
 
 #[test]

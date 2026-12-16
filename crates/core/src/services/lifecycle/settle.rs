@@ -182,11 +182,7 @@ impl ContainerService {
         let container = match self.db.get_container(id).await {
             Ok(c) => c,
             Err(velarx_types::DbError::NotFound(_)) => {
-                // Removed already (its /dev/shm goes all the same: the remover
-                // may be in another mount namespace, or of another store).
-                if id.len() >= 12 {
-                    velarx_runtime::settle::mounts::release_shm_dir(&self.mon_dir(id).join("shm"));
-                }
+                // Removed already.
                 self.lifecycle.exited.notify_waiters();
                 return Ok(false);
             }

@@ -201,6 +201,22 @@ pub(super) fn pod_ns_fds(
         .collect()
 }
 
+/// The `/dev/shm` of the container (`InheritedFds::shm`): held for the life
+/// of the monitor.
+pub(super) fn shm_fd(
+    startup: &velarx_sys::fd::Startup,
+    cfg: &MonitorConfig,
+) -> io::Result<Option<OwnedFd>> {
+    let Some(raw) = cfg.fds.shm else {
+        return Ok(None);
+    };
+    let fd = startup
+        .adopt(raw)
+        .ok_or_else(|| io::Error::other(format!("the /dev/shm is not descriptor {raw}")))?;
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+    Ok(Some(fd))
+}
+
 /// The first connection, `--varlink-fd`: a descriptor handed down on
 /// purpose.  Its absence is an error.
 pub(super) fn boot_fd(startup: &velarx_sys::fd::Startup, raw: i32) -> io::Result<OwnedFd> {

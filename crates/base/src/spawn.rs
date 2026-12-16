@@ -63,6 +63,9 @@ pub struct SpawnOptions {
     /// The namespaces of the pod the container joins besides the network
     /// one, in the order of `MonitorConfig::pod_ns`.
     pub pod_ns: Vec<std::sync::Arc<std::os::fd::OwnedFd>>,
+    /// The one after those: the detached tmpfs of the container's
+    /// `/dev/shm` (`InheritedFds::shm`).
+    pub shm: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
     /// After all the others, the socket the engine asks the monitor to serve
     /// FUSE mounts on (`--fs-fd`, `velarx_wire::fsserve`).
     pub fs_socket: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
@@ -105,6 +108,11 @@ pub struct InheritedFds {
     /// the spec joins as it joins the network one and the monitor holds.
     #[serde(default)]
     pub pod_ns: Vec<i32>,
+    /// The `/dev/shm` of the container, a detached tmpfs (in no mount
+    /// table) the monitor holds and mounts for the runtime only, in a mount
+    /// namespace of the runtime's own.
+    #[serde(default)]
+    pub shm: Option<i32>,
 }
 
 impl InheritedFds {
@@ -121,6 +129,7 @@ impl InheritedFds {
         health_log_dir: bool,
         bridge_netns: bool,
         pod_ns: usize,
+        shm: bool,
     ) -> Self {
         let mut next = Self::FIRST;
         let mut take = |n: usize| {
@@ -134,6 +143,7 @@ impl InheritedFds {
         let health_log_dir = take(usize::from(health_log_dir)).pop();
         let bridge_netns = take(usize::from(bridge_netns)).pop();
         let pod_ns = take(pod_ns);
+        let shm = take(usize::from(shm)).pop();
         Self {
             preserved,
             rootfs,
@@ -141,6 +151,7 @@ impl InheritedFds {
             health_log_dir,
             bridge_netns,
             pod_ns,
+            shm,
         }
     }
 
@@ -153,6 +164,7 @@ impl InheritedFds {
             self.health_log_dir.is_some(),
             self.bridge_netns.is_some(),
             self.pod_ns.len(),
+            self.shm.is_some(),
         )
     }
 }
@@ -208,6 +220,7 @@ fn kept_fds(opts: &SpawnOptions) -> io::Result<Vec<i32>> {
         .chain(&opts.health_log_dir)
         .chain(&opts.bridge_netns)
         .chain(&opts.pod_ns)
+        .chain(&opts.shm)
         .chain(&opts.fs_socket)
         .map(|f| f.as_raw_fd())
         .collect())

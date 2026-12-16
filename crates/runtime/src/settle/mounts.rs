@@ -133,19 +133,6 @@ pub fn detach_mounts_below(dir: &Path) -> bool {
     }
 }
 
-/// Release the `/dev/shm` of a container that exited: the mount of its IPC
-/// namespace's tmpfs and, with the directory, the mount of the namespace
-/// where it was made (a monitor runs in a mount namespace of its own: an
-/// unmount there does not reach the engine's).  The containers that joined
-/// it keep theirs.
-pub fn release_shm_dir(dir: &Path) {
-    if detach_mounts_below(dir) {
-        // (a mount point of other namespaces only is removed, and its mounts
-        // are detached there)
-        let _ = fs::remove_dir(dir);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

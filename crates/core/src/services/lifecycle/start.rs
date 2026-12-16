@@ -95,6 +95,8 @@ struct MonitorStart<'a> {
     /// The namespaces of the pod's sandbox the container joins, besides
     /// the network one
     pod_ns: &'a [(Kind, Arc<OwnedFd>)],
+    /// The /dev/shm of the container, which the monitor holds
+    shm: Option<&'a Arc<OwnedFd>>,
     restore: Option<&'a velarx_wire::monitor::client::Restore>,
     /// The monitor that serves the mounts, started before the overlays.
     early: Option<EarlyMonitor>,
@@ -174,31 +176,6 @@ fn set_namespace_paths(spec_path: &Path, paths: &[(&str, String)]) -> io::Result
             }
         }
     }
-    crate::container::spec_file::write(spec_path, &spec)
-}
-
-/// Whether `dir` is a directory a tmpfs is mounted on: not one in a tmpfs
-/// mounted above it, as a plain directory left where one was is.
-fn is_tmpfs_mount(dir: &Path) -> bool {
-    const TMPFS_MAGIC: u64 = 0x0102_1994;
-    dir.is_dir()
-        && velarx_sys::statmount::is_mount_point(dir).unwrap_or(false)
-        && rustix::fs::statfs(dir).is_ok_and(|s| s.f_type as u64 == TMPFS_MAGIC)
-}
-
-/// Make the tmpfs on /dev/shm of the spec at SPEC_PATH a bind of DIR (the
-/// spec stays as it is without one).
-fn bind_shm(spec_path: &Path, dir: &Path) -> io::Result<()> {
-    let mut spec: serde_json::Value = serde_json::from_slice(&std::fs::read(spec_path)?)?;
-    let Some(mount) = spec["mounts"]
-        .as_array_mut()
-        .and_then(|m| m.iter_mut().find(|m| m["destination"] == "/dev/shm"))
-        .filter(|m| m["type"] == "tmpfs")
-    else {
-        return Ok(());
-    };
-    *mount = serde_json::json!({"destination": "/dev/shm", "type": "bind",
-        "source": dir, "options": ["rbind", "nosuid", "noexec", "nodev"]});
     crate::container::spec_file::write(spec_path, &spec)
 }
 
@@ -1626,20 +1603,22 @@ impl ContainerService {
     /// namespace (`--ipc container:ID`, the members of the pod, and the
     /// containers that join those) bind the same; those that join a container
     /// with the IPC namespace of the host bind the host's.  A target without
-    /// one (`--ipc none`, or where the engine could not mount it) leaves the
-    /// member its own tmpfs.
+    /// one (`--ipc none`, or where the engine could not make it, or whose
+    /// monitor is gone) leaves the member its own tmpfs.  The tmpfs is in no
+    /// mount table: its monitor gets it as a descriptor (the spec binds it
+    /// through that), and each monitor that binds it has a copy of its own.
     pub(super) async fn share_shm(
         &self,
         bundle: &Path,
-        container: &ContainerRecord,
         config: &ContainerConfig,
-    ) -> ContainerResult<ShmMount> {
+    ) -> ContainerResult<Option<OwnedFd>> {
+        use velarx_runtime::container::spec_file::{bind_shm, unbind_shm};
         let o = &config.options;
-        let mut mounted = ShmMount(None);
         if user_has_dev_shm(config) {
-            return Ok(mounted);
+            return Ok(None);
         }
-        let dir = match o.ipc_ns.strip_prefix("container:") {
+        let spec = bundle.join("config.json");
+        let shm = match o.ipc_ns.strip_prefix("container:") {
             Some(target) => {
                 // (the container whose /dev/shm the target has)
                 let mut owner = target.to_string();
@@ -1659,42 +1638,39 @@ impl ContainerService {
                         },
                     }
                 }
-                let dir = if owner.is_empty() {
-                    PathBuf::from("/dev/shm")
-                } else {
-                    self.mon_dir(&owner).join("shm")
-                };
-                // (a directory that is no tmpfs is not that /dev/shm: one an
-                // engine in another mount namespace left, its tmpfs not
-                // there, is never shared as it)
-                if !is_tmpfs_mount(&dir) {
-                    return Ok(mounted);
+                if owner.is_empty() {
+                    bind_shm(&spec, "/dev/shm")?;
+                    return Ok(None);
                 }
-                dir
-            }
-            None if o.shm_shareable && o.ipc_ns.is_empty() => {
-                let dir = self.mon_dir(&container.id).join("shm");
-                mounted = make_shm_dir(&dir, config)?;
-                if mounted.0.is_none() {
-                    return Ok(mounted);
+                match self.monitor_shm(&owner).await? {
+                    Some(fd) => Some(fd),
+                    None => self.sandbox_shm(&owner).await?,
                 }
-                dir
             }
-            None => return Ok(mounted),
+            None if o.shm_shareable && o.ipc_ns.is_empty() => make_shm(config)?,
+            None => None,
         };
-        bind_shm(&bundle.join("config.json"), &dir)?;
-        Ok(mounted)
+        match &shm {
+            Some(_) => bind_shm(&spec, velarx_nsid::HELD)?,
+            // (not the descriptor of an earlier run)
+            None => unbind_shm(&spec, o.shm_size.unwrap_or(64 << 20))?,
+        }
+        Ok(shm)
     }
 
-    /// The /dev/shm of the sandbox whose record is `id`, which its members
-    /// share.
-    pub(in crate::services) fn make_sandbox_shm(
-        &self,
-        id: &str,
-        config: &ContainerConfig,
-    ) -> ContainerResult<()> {
-        make_shm_dir(&self.mon_dir(id).join("shm"), config)?.keep();
-        Ok(())
+    /// A copy of the /dev/shm the monitor of the container `id` holds
+    /// (`HeldFd`), while it runs; else of the one that keeps the namespaces
+    /// of its pod for its restore (`hold_in_monitor`), while that one lives.
+    /// None when neither holds one; an error when one that serves does not
+    /// answer.
+    pub(in crate::services) async fn monitor_shm(&self, id: &str) -> io::Result<Option<OwnedFd>> {
+        let dir = self.mon_dir(id);
+        tokio::task::spawn_blocking(move || match held_shm(&dir)? {
+            Some(fd) => Ok(Some(fd)),
+            None => held_shm(&dir.join(HOLD_DIR)),
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     /// Start a monitor for the container, which creates it with the
@@ -2185,6 +2161,13 @@ impl ContainerService {
                 return Ok(Some(gate));
             }
         }
+        // (the /dev/shm of the sandbox too, which a member that joins its
+        // IPC namespace has: the monitor of the restore takes it from this
+        // one, `monitor_shm`)
+        let shm = match config.options.ipc_ns == format!("container:{}", sandbox.pod) {
+            true => self.sandbox_shm(&sandbox.pod).await?.map(Arc::new),
+            false => None,
+        };
         self.end_holding_monitor(id).await;
         // (what it made is ended when it did not come up)
         let made = async {
@@ -2211,6 +2194,7 @@ impl ContainerService {
                 dir: &dir,
                 netns: netns.as_ref(),
                 pod_ns: &sandbox.others,
+                shm: shm.as_ref(),
                 restore: None,
                 early: None,
             };
@@ -2514,8 +2498,7 @@ impl ContainerService {
             Some(g) => self.sandbox_through_others(g.pod(), config).await?,
             None => None,
         };
-        // (released when the container is not made: no exit says so)
-        let shm = self.share_shm(&bundle_path, container, config).await?;
+        let shm = self.share_shm(&bundle_path, config).await?.map(Arc::new);
 
         // The network namespace of a container the engine sets the network
         // up for is made (a shareable one from the pool or new, or the one of
@@ -2589,6 +2572,7 @@ impl ContainerService {
                 dir,
                 netns: netns.as_ref(),
                 pod_ns: sandbox.as_ref().map_or(&[], |s| &s.others),
+                shm: shm.as_ref(),
                 restore: restore.as_ref(),
                 early: None,
             };
@@ -2769,7 +2753,6 @@ impl ContainerService {
         })
         .await?;
 
-        shm.keep();
         Ok((events, pid))
     }
 
@@ -2818,6 +2801,7 @@ impl ContainerService {
             health_log_dir.is_some(),
             bridge_netns.is_some(),
             start.pod_ns.len(),
+            start.shm.is_some(),
         );
         // (where the monitor has the namespace: after the descriptors
         // for the container and the mounts, from 4)
@@ -2884,6 +2868,7 @@ impl ContainerService {
             rootfs_fds,
             netns: netns.map(|n| n.shared()),
             pod_ns: start.pod_ns.iter().map(|(_, fd)| fd.clone()).collect(),
+            shm: start.shm.cloned(),
             fs_socket: fs_socket.map(Arc::new),
             health_log_dir,
             bridge_netns,
@@ -3525,65 +3510,64 @@ fn user_has_dev_shm(config: &ContainerConfig) -> bool {
         .any(|m| matches!(velarx_path::clean(&m.target).as_str(), "/dev" | "/dev/shm"))
 }
 
-/// The directory of the /dev/shm of a shareable container: a tmpfs of the
-/// size of the container's `--shm-size`, with the label of the container's
-/// files (it goes with [`release_shm_dir`] when the container exits, and
-/// when this or the rest of the start fails).  None where the engine cannot
-/// mount one: the container keeps the tmpfs the runtime mounts, and nobody
-/// shares it.
-fn make_shm_dir(dir: &Path, config: &ContainerConfig) -> ContainerResult<ShmMount> {
-    use crate::container::selinux;
-    use std::os::unix::fs::PermissionsExt;
-    velarx_runtime::settle::mounts::detach_mounts_below(dir);
-    let _ = velarx_base::tree::remove_dir_all_confined(dir);
-    std::fs::create_dir_all(dir)?;
-    let size = config.options.shm_size.unwrap_or(64 << 20);
-    let mounted = rustix::mount::mount(
-        "shm",
-        dir,
-        "tmpfs",
-        rustix::mount::MountFlags::NOSUID
-            | rustix::mount::MountFlags::NODEV
-            | rustix::mount::MountFlags::NOEXEC,
-        std::ffi::CString::new(format!("mode=1777,size={}k", size.div_ceil(1024)))
-            .ok()
-            .as_deref(),
-    );
-    if let Err(e) = mounted {
-        tracing::debug!("cannot mount the /dev/shm of the container at {dir:?}: {e}");
-        let _ = std::fs::remove_dir(dir);
-        return Ok(ShmMount(None));
+/// A copy of the /dev/shm the process that serves `dir` holds (a monitor's
+/// run directory, a sandbox's): None when nothing serves there or it holds
+/// none, an error when one serves and does not give it (it may hold one).
+pub(in crate::services) fn held_shm(dir: &Path) -> io::Result<Option<OwnedFd>> {
+    use velarx_wire::monitor::{client, iface};
+    match client::held_fd(dir, iface::HELD_SHM) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) if client::is_error(&e, iface::error::NOT_RUNNING) => Ok(None),
+        Err(e) => Err(e),
     }
-    let mounted = ShmMount(Some(dir.to_path_buf()));
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777))?;
+}
+
+/// The /dev/shm of a shareable container: a tmpfs of the size of the
+/// container's `--shm-size`, with the label of the container's files, made
+/// detached (in no mount table): it goes when the last monitor that holds
+/// it does.  None where the engine cannot make one: the container keeps the
+/// tmpfs the runtime mounts, and nobody shares it.
+pub(in crate::services) fn make_shm(config: &ContainerConfig) -> ContainerResult<Option<OwnedFd>> {
+    use crate::container::selinux;
+    use rustix::mount::{fsconfig_create, fsconfig_set_string, fsmount, fsopen};
+    use rustix::mount::{FsMountFlags, FsOpenFlags, MountAttrFlags};
+    let size = config.options.shm_size.unwrap_or(64 << 20);
+    let made = fsopen("tmpfs", FsOpenFlags::FSOPEN_CLOEXEC).and_then(|fs| {
+        fsconfig_set_string(&fs, "mode", "1777")?;
+        fsconfig_set_string(&fs, "size", format!("{}k", size.div_ceil(1024)))?;
+        fsconfig_create(&fs)?;
+        fsmount(
+            &fs,
+            FsMountFlags::FSMOUNT_CLOEXEC,
+            MountAttrFlags::MOUNT_ATTR_NOSUID
+                | MountAttrFlags::MOUNT_ATTR_NODEV
+                | MountAttrFlags::MOUNT_ATTR_NOEXEC,
+        )
+    });
+    let shm = match made {
+        Ok(fd) => fd,
+        Err(e) => {
+            tracing::debug!("cannot make the /dev/shm of the container: {e}");
+            return Ok(None);
+        }
+    };
     let Some(s) = config.selinux.as_ref().filter(|_| selinux::enabled()) else {
-        return Ok(mounted);
+        return Ok(Some(shm));
     };
     if let (_, Some(label)) = selinux::labels(s, config.privileged, selinux::Contexts::host()) {
-        selinux::relabel_path(dir, &label, &[]).map_err(|e| {
-            ContainerError::InvalidArgument(format!("cannot relabel {}: {e}", dir.display()))
+        selinux::relabel_root(&shm, &label).map_err(|e| {
+            ContainerError::InvalidArgument(format!("cannot relabel the /dev/shm: {e}"))
         })?;
     }
-    Ok(mounted)
-}
-
-/// The /dev/shm a start mounted for its container: it goes when the start
-/// fails before the container is made (then no exit is recorded).
-pub(super) struct ShmMount(Option<PathBuf>);
-
-impl ShmMount {
-    /// The container was made: its exit releases it.
-    fn keep(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for ShmMount {
-    fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            velarx_runtime::settle::mounts::release_shm_dir(&dir);
-        }
-    }
+    Ok(Some(shm))
 }
 
 /// What every mount of a container's start is asked with.
@@ -3638,35 +3622,18 @@ pub(in crate::services) fn mount_label(config: &ContainerConfig) -> Option<Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{bind_shm, is_tmpfs_mount, set_namespace_paths, StartCheck};
+    use super::{set_namespace_paths, StartCheck};
+    use velarx_runtime::container::spec_file::{bind_shm, unbind_shm};
     use velarx_types::digest::Digest;
 
-    /// The /dev/shm of a container is shared only while its tmpfs is
-    /// there: a plain directory at its place is not it, also in a tmpfs
-    /// (a state directory on one).
+    /// The /dev/shm of a shareable container is a tmpfs of its size and
+    /// mode in no mount table, which the monitor clones for the runtime;
+    /// one whose label cannot be set is refused.
     #[test]
-    fn only_a_tmpfs_is_a_dev_shm_to_share() {
-        let plain = tempfile::tempdir_in("/var/tmp").unwrap();
-        assert!(!is_tmpfs_mount(plain.path()));
-        assert!(!is_tmpfs_mount(&plain.path().join("missing")));
-        let shm = std::path::Path::new("/dev/shm");
-        if is_tmpfs_mount(shm) {
-            let in_tmpfs = tempfile::tempdir_in(shm).unwrap();
-            assert!(!is_tmpfs_mount(in_tmpfs.path()));
-        }
-    }
-
-    /// A /dev/shm whose making fails once it is mounted (here its label,
-    /// which no file can have) is not left behind: the container's
-    /// directory can be removed.
-    #[test]
-    fn a_shm_that_fails_once_mounted_is_unmounted() {
+    fn the_shm_is_a_tmpfs_in_no_mount_table() {
         use crate::container::selinux;
-        if !selinux::enabled() {
-            return;
-        }
+        use rustix::mount::{open_tree, OpenTreeFlags};
         velarx_base::testing::in_child(|| {
-            use rustix::mount::{mount_change, MountPropagationFlags};
             // (without user namespaces there is nothing this process may mount)
             if velarx_sys::namespace::unshare_user_mapped_to_root(
                 rustix::thread::UnshareFlags::NEWNS,
@@ -3675,25 +3642,33 @@ mod tests {
             {
                 return;
             }
-            mount_change(
-                "/",
-                MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
-            )
-            .unwrap();
-            let d = tempfile::tempdir().unwrap();
-            let dir = d.path().join("shm");
-            let config = crate::container::ContainerConfig {
-                selinux: Some(selinux::SelinuxConfig {
+            let table = || std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+            let before = table();
+            let mut config = crate::container::ContainerConfig::default();
+            config.options.shm_size = Some(1 << 20);
+            let shm = super::make_shm(&config).unwrap().expect("a tmpfs");
+            assert_eq!(table(), before, "the /dev/shm is in the mount table");
+            let fs = rustix::fs::fstatfs(&shm).unwrap();
+            assert_eq!(fs.f_type as u64, 0x0102_1994, "not a tmpfs");
+            assert_eq!(fs.f_blocks as u64 * fs.f_bsize as u64, 1 << 20);
+            let st = rustix::fs::fstat(&shm).unwrap();
+            assert_eq!(st.st_mode & 0o7777, 0o1777);
+            // (what the monitor does for the runtime)
+            let flags = OpenTreeFlags::OPEN_TREE_CLONE
+                | OpenTreeFlags::OPEN_TREE_CLOEXEC
+                | OpenTreeFlags::AT_EMPTY_PATH;
+            let copy = open_tree(&shm, "", flags).unwrap();
+            assert_eq!(rustix::fs::fstatfs(&copy).unwrap().f_type, fs.f_type);
+            if selinux::enabled() {
+                config.selinux = Some(selinux::SelinuxConfig {
                     filetype: Some("no\nlabel".into()),
                     ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let Err(e) = super::make_shm_dir(&dir, &config) else {
-                panic!("a label with a newline is refused");
-            };
-            assert!(e.to_string().contains("cannot relabel"), "{e}");
-            assert!(!dir.exists(), "the /dev/shm is left at {dir:?}");
+                });
+                let Err(e) = super::make_shm(&config) else {
+                    panic!("a label with a newline is refused");
+                };
+                assert!(e.to_string().contains("cannot relabel"), "{e}");
+            }
         });
     }
 
@@ -3902,15 +3877,42 @@ mod tests {
     fn the_shared_shm_keeps_the_process_first() {
         let dir = tempfile::tempdir().unwrap();
         let path = sorted_spec(dir.path());
-        bind_shm(&path, std::path::Path::new("/run/x/shm")).unwrap();
+        bind_shm(&path, velarx_nsid::HELD).unwrap();
         first_args_is_the_command(&path);
-        let spec: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(spec["mounts"][0]["type"], "bind");
-        assert_eq!(spec["mounts"][0]["source"], "/run/x/shm");
-        // (a bind already: the spec is not written again)
+        let mount = |path: &std::path::Path| {
+            let spec: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            spec["mounts"][0].clone()
+        };
+        assert_eq!(mount(&path)["type"], "bind");
+        assert_eq!(mount(&path)["source"], velarx_nsid::HELD);
+        // (the monitor names its directory, and a later run the same)
+        let held = format!(
+            "/run/mon/x/{}",
+            velarx_runtime::container::spec_file::HELD_SHM
+        );
+        bind_shm(&path, &held).unwrap();
+        assert_eq!(mount(&path)["source"], held.as_str());
+        bind_shm(&path, &held).unwrap();
+        assert_eq!(mount(&path)["source"], held.as_str());
+        first_args_is_the_command(&path);
+        // (a bind of the host's: the spec is not written again)
+        bind_shm(&path, "/dev/shm").unwrap();
         let before = std::fs::read(&path).unwrap();
-        bind_shm(&path, std::path::Path::new("/run/y/shm")).unwrap();
+        assert_eq!(mount(&path)["source"], "/dev/shm");
+        bind_shm(&path, &held).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        unbind_shm(&path, 1 << 20).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // (a run without the /dev/shm of an earlier one: the runtime's tmpfs)
+        let path = sorted_spec(dir.path());
+        bind_shm(&path, &held).unwrap();
+        unbind_shm(&path, 1 << 20).unwrap();
+        assert_eq!(mount(&path)["type"], "tmpfs");
+        assert_eq!(mount(&path)["options"][4], "size=1024k");
+        first_args_is_the_command(&path);
+        let before = std::fs::read(&path).unwrap();
+        unbind_shm(&path, 2 << 20).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

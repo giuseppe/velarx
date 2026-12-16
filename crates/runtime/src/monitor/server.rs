@@ -391,6 +391,10 @@ pub struct Monitor {
     /// The other namespaces of the pod, held for life: their kinds are
     /// `MonitorConfig::pod_ns`.
     pod_ns: Vec<OwnedFd>,
+    /// The `/dev/shm` of the container, a detached tmpfs held until it
+    /// exits for good: a clone of it is mounted for the runtime only
+    /// (`HeldShm`), which the spec binds.
+    shm: Option<OwnedFd>,
     /// The spec of the runs after the first: the bundle's, with the pinned
     /// namespaces.
     restart_spec: Option<PathBuf>,

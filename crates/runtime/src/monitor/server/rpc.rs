@@ -526,6 +526,37 @@ impl Monitor {
                     Err(e) => Some(error_reply(error::FAILED, format!("pidfd: {e}"))),
                 }
             }
+            Request::HeldFd(p) => {
+                let held = match p.role.as_str() {
+                    iface::HELD_SHM => self.shm.as_ref(),
+                    _ => {
+                        return Some(error_reply(
+                            error::INVALID_ARGUMENT,
+                            format!("no descriptor of the role {:?}", p.role),
+                        ))
+                    }
+                };
+                let Some(held) = held else {
+                    return Some(error_reply(
+                        error::NOT_RUNNING,
+                        format!("the monitor holds no {}", p.role),
+                    ));
+                };
+                match held.try_clone() {
+                    Ok(fd) => {
+                        let t = now();
+                        if let Some(c) = self.client(id) {
+                            c.reply_with(
+                                encode_reply(&iface::HeldFdReply { fd: 0 }, false),
+                                vec![fd],
+                                t,
+                            );
+                        }
+                        None
+                    }
+                    Err(e) => Some(error_reply(error::FAILED, format!("{}: {e}", p.role))),
+                }
+            }
             Request::Detach => {
                 match self.exec_of(id) {
                     // (its output, with no one to take it, is dropped)
