@@ -128,14 +128,6 @@ async fn finish_create(
             return Err(e.into());
         }
     };
-    if !secrets.is_empty() {
-        let store = super::secrets::store(state).await?;
-        for s in &secrets {
-            if let Err(e) = store.mark_use(s, &id).await {
-                tracing::warn!("cannot record the use of secret {s}: {e}");
-            }
-        }
-    }
     if let Some(pod) = pod {
         if let Err(e) = state.pod_service.add_container(pod.id(), &id).await {
             if let Err(d) = state.container_service.delete(&id, true).await {

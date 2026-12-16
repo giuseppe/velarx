@@ -101,7 +101,10 @@ CREATE TABLE IF NOT EXISTS secrets (
     labels TEXT,
     driver_opts TEXT,
     created INTEGER NOT NULL,
-    updated INTEGER NOT NULL
+    updated INTEGER NOT NULL,
+    -- a secret rm took it (no container may use it any more) and has not
+    -- removed its data yet: a secret rm again does
+    deleting INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS secret_users (
     secret_id TEXT NOT NULL REFERENCES secrets(id) ON DELETE CASCADE,

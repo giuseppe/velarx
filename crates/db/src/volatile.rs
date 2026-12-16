@@ -41,6 +41,13 @@
 //! then: a process that commits later makes it at its own close, after its
 //! commits.
 //!
+//! The create of a container that stays (not `--rm`, not a build step) syncs
+//! the log at its end ([`crate::Database::sync_log`]): its row, with its
+//! dependencies, anonymous volumes, network addresses and the users of its
+//! secrets, survives a crash of the machine, so the sweep of what no row
+//! names keeps its files (whose file systems it syncs first: bundle,
+//! secrets, volumes).  A container thrown away does not pay for it.
+//!
 //! A scope is one call on a connection (one function of the crate): [`run`].
 //! What a function of the crate does outside of a [`run`] is durable.
 //!
@@ -158,8 +165,9 @@ fn writes_durably(changed: i64, scoped: i64) -> bool {
     changed > scoped
 }
 
-/// The log of the database of `conn`, none in memory.
-fn log_path(conn: &Sqlite) -> Option<std::path::PathBuf> {
+/// The log of the database of `conn`, none in memory: the name SQLite gives
+/// it (after the links of the path the database was opened by).
+pub(crate) fn log_path(conn: &Sqlite) -> Option<std::path::PathBuf> {
     side(conn, "-wal")
 }
 
@@ -199,6 +207,26 @@ fn mark(conn: &Sqlite) -> std::io::Result<()> {
         .write(true)
         .open(mark)
         .map(drop)
+}
+
+/// Sync the log `wal` and the directory that names it: every commit of its
+/// database so far (of any process) is on disk when this returns.  The
+/// directory is synced too: a log made since the last sync has no name on
+/// disk until then (SQLite syncs it only with a sync of its own).  (a log
+/// that is not there is an error: an open connection keeps it)
+pub(crate) fn sync_log(wal: &Path) -> DbResult<()> {
+    let dir = wal.parent().filter(|d| !d.as_os_str().is_empty());
+    let dir = dir.unwrap_or(Path::new("."));
+    let sync = |p: &Path, data: bool| {
+        let f = std::fs::File::open(p)?;
+        if data {
+            f.sync_data()
+        } else {
+            f.sync_all()
+        }
+    };
+    sync(wal, true).map_err(|e| crate::io_error(wal, e))?;
+    sync(dir, false).map_err(|e| crate::io_error(dir, e))
 }
 
 /// What a process does before it closes `conn` (see the module).

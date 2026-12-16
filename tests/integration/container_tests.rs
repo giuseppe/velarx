@@ -620,6 +620,108 @@ async fn test_a_create_holds_its_volumes_and_a_rename_is_refused() {
     assert!(matches!(err, VolumeError::InUse(_)), "{err:?}");
 }
 
+/// A create syncs the file system of the bundle and then the log of the
+/// store when its container stays, so that the row and the files it names
+/// survive a crash of the machine, and not when the container is thrown
+/// away (`--rm`, a build step).
+#[tokio::test]
+async fn test_a_create_syncs_its_bundle_and_the_log_only_for_a_container_that_stays() {
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    // (the directory of the volumes is a link: its target is synced)
+    let volumes = tmp.path().join("real-volumes");
+    std::fs::create_dir(&volumes).unwrap();
+    std::os::unix::fs::symlink(&volumes, tmp.path().join("volumes")).unwrap();
+    let volumes = volumes.canonicalize().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir(&rootfs).unwrap();
+    let syncs = || velarx_db::testing::LOG_SYNCS.with(|s| s.take());
+    let id = |n: u8| format!("{n:02x}").repeat(32);
+    let throw_aways: [fn(&mut velarx_wire::request::CreateContainerRequest); 3] = [
+        |r| r.auto_remove = true,
+        |r| r.volatile = true,
+        |r| r.build_owner = Some(1),
+    ];
+    for (n, throw_away) in throw_aways.into_iter().enumerate() {
+        let mut req = create_with_id(&rootfs, &id(n as u8 + 1));
+        throw_away(&mut req);
+        with.containers.create(req).await.unwrap();
+        assert_eq!(syncs(), [], "throw-away {n}");
+    }
+    let plain = with
+        .containers
+        .create(create_with_id(&rootfs, &id(8)))
+        .await
+        .unwrap();
+    let bundle = with.containers.bundle_dir(&plain);
+    assert_eq!(syncs(), [(vec![bundle, volumes.clone()], None)]);
+    // (a writable layer over the directory, a sub path of a volume)
+    let mut req = create_with_id(&rootfs, &id(9));
+    req.image.push_str(":O");
+    let mut mount = volume_mount(&with).await;
+    let data = with.volumes.get("v").await.unwrap().mountpoint;
+    std::fs::create_dir(data.join("sub")).unwrap();
+    mount.subpath = Some("sub".into());
+    req.mounts = vec![mount];
+    let id = with.containers.create(req).await.unwrap();
+    // (the directories of its files and of its volumes' data, each file
+    // system synced once; a store in memory has no log)
+    let w = with.containers.writable_paths(&id).unwrap();
+    let mut files = vec![
+        with.containers.bundle_dir(&id),
+        with.containers.secrets_dir_of(&id),
+        volumes,
+        w.upper,
+    ];
+    files.extend(w.work);
+    files.extend([data.clone(), data.join("sub")]);
+    // (those not there are not opened: a container with no secrets)
+    files.retain(|f| f.exists());
+    assert_eq!(syncs(), [(files, None)]);
+}
+
+/// A create records the users of its secrets with its row, in one step: a
+/// `secret rm` of another secret (which drops the users of no container)
+/// keeps them, a create that fails (its name or its id in use) records
+/// none, and one of a secret removed since is refused.
+#[tokio::test]
+async fn test_a_create_records_the_users_of_its_secrets_with_its_row() {
+    use velarx_core::services::{CreateSecretOptions, SecretError, SecretStore};
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir(&rootfs).unwrap();
+    let secrets = SecretStore::new(e.db.clone(), tmp.path().join("secrets"))
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for name in ["used", "other", "free"] {
+        let opts = CreateSecretOptions::default();
+        ids.push(secrets.create(name, opts, b"x").await.unwrap());
+    }
+    let create = |n: u8, name: &str, secret: &str| {
+        let mut req = create_with_id(&rootfs, &format!("{n:02x}").repeat(32));
+        req.name = Some(name.into());
+        req.secret_ids = vec![secret.into()];
+        with.containers.create(req)
+    };
+    create(1, "c", &ids[0]).await.unwrap();
+    secrets.remove("other").await.unwrap();
+    let refused = secrets.remove("used").await;
+    assert!(
+        matches!(refused, Err(SecretError::InUse { .. })),
+        "{refused:?}"
+    );
+    create(2, "c", &ids[2]).await.unwrap_err();
+    create(1, "d", &ids[2]).await.unwrap_err();
+    secrets.remove("free").await.unwrap();
+    // (removed since the request resolved it)
+    let err = create(3, "e", &ids[2]).await.unwrap_err();
+    assert!(err.to_string().contains("no such secret"), "{err}");
+}
+
 /// What a create does with the id and the name it is asked for follows the
 /// program of the claim of `velarx-lock-core` (the one the Lean proofs are
 /// about): the record of its steps is replayed through `step`.  (The refusal

@@ -2,7 +2,18 @@
 //! Records for the tests of the crates that use the database.
 
 use crate::{ContainerRecord, Database, ImageRecord, RecordState};
+use std::path::PathBuf;
 use velarx_types::digest::{Algorithm, Digest};
+
+thread_local! {
+    /// The syncs the thread asked for ([`Database::sync_log`]): the
+    /// directories whose file systems it synced and the log it synced (none
+    /// in memory).
+    /// A test reads it around the call it checks and awaits that call on
+    /// its own thread (a current-thread runtime).
+    pub static LOG_SYNCS: std::cell::RefCell<Vec<(Vec<PathBuf>, Option<PathBuf>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 const CREATED: &str = "2026-01-01T00:00:00Z";
 

@@ -130,7 +130,8 @@ pub(crate) async fn remove_of(state: &AppState, name: &str) -> ApiResult<()> {
 
 pub(crate) async fn remove_all_of(state: &AppState) -> ApiResult<()> {
     let store = store(state).await?;
-    for s in store.list().await? {
+    // (also those a secret rm took and did not finish: this one does)
+    for s in store.list_all().await? {
         let removed = store.remove(&s.id).await?;
         emit_remove(state, &removed);
     }

@@ -136,7 +136,6 @@ pub(crate) async fn create(state: &AppState, mut req: CreateContainerRequest) ->
     let kept = req.with_secrets_by_name(secrets_dir.as_deref());
     match state.container_service.create(req).await {
         Ok(id) => {
-            crate::api::podman::mark_secrets_used(state, &used, &id).await;
             crate::api::podman::keep_native_request(state, &id, kept, asked).await;
             if let Some(pod) = pod {
                 if let Err(e) = state.pod_service.add_container(pod.id(), &id).await {

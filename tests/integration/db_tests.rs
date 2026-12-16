@@ -1056,6 +1056,7 @@ async fn a_new_container_has_its_layers_and_needs_its_image() {
         &named_record("a", "a", &image),
         layers.clone(),
         vec![image.clone()],
+        vec![],
         None,
     )
     .await
@@ -1070,6 +1071,7 @@ async fn a_new_container_has_its_layers_and_needs_its_image() {
             &named_record("b", "b", &image),
             layers.clone(),
             vec![image.clone()],
+            vec![],
             None,
         )
         .await
@@ -1078,9 +1080,15 @@ async fn a_new_container_has_its_layers_and_needs_its_image() {
     assert!(db.get_container("b").await.is_err(), "the row is there");
     assert!(db.container_layers("b").await.unwrap().is_empty());
     // (an image that is being pulled is not a row)
-    db.insert_new_container(&named_record("c", "c", &image), layers, vec![], None)
-        .await
-        .unwrap();
+    db.insert_new_container(
+        &named_record("c", "c", &image),
+        layers,
+        vec![],
+        vec![],
+        None,
+    )
+    .await
+    .unwrap();
 }
 
 /// The images of the image mounts of a new container are checked like its
@@ -1097,6 +1105,7 @@ async fn a_new_container_needs_the_images_of_its_mounts() {
             &named_record("a", "a", &image),
             layers.clone(),
             vec![image.clone(), gone.clone()],
+            vec![],
             None,
         )
         .await
@@ -1111,6 +1120,7 @@ async fn a_new_container_needs_the_images_of_its_mounts() {
         &named_record("a", "a", &image),
         layers,
         vec![image.clone()],
+        vec![],
         None,
     )
     .await
