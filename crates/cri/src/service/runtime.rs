@@ -1126,8 +1126,15 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let c = self.cri_container(&req.get_ref().container_id).await?;
         let mut cs = container_status_of(&c)?;
         cs.user = container_user_of(c.process.resolved_user.as_ref());
-        // (an image removed since keeps the names of the record)
-        if let Ok(image) = self.engine.image_inspect(&c.image_id).await {
+        // (an image removed since keeps the names of the record; the image
+        // is the one of the manifest the container was made on: another may
+        // have its id, the same configuration)
+        let made_on = if c.image_digest.is_empty() {
+            &c.image_id
+        } else {
+            &c.image_digest
+        };
+        if let Ok(Some(image)) = self.find_image(made_on).await {
             name_the_image(&mut cs, &c, &image);
         }
         let mut info = HashMap::new();

@@ -323,6 +323,12 @@ pub trait Engine: Send + Sync + 'static {
 
     fn image_list(&self) -> impl Future<Output = Result<Vec<ImageRecord>>> + Send;
     fn image_inspect(&self, id: &str) -> impl Future<Output = Result<ImageRecord>> + Send;
+    /// The images that are pulls in progress (lazy pulls whose files are
+    /// not all there): containers run on them, and they are not images of
+    /// the store, so `image_list` and `image_inspect` do not have them.
+    /// With `failed`, the pulls that failed too: no container is made on
+    /// one, and it is removed as an image is.
+    fn image_pulls(&self, failed: bool) -> impl Future<Output = Result<Vec<ImageRecord>>> + Send;
     /// Pull `reference` for a pod of the Kubernetes namespace `namespace`,
     /// whose signature policy judges the pull when it has one.
     fn image_pull(

@@ -429,6 +429,264 @@ async fn a_pull_answers_the_id_of_the_engine() {
     assert_eq!(r.image_ref, "sha256img");
 }
 
+/// A pull in progress (a lazy pull whose files are not all there) is an
+/// image of the node for the kubelet: it is in the list, and it is found by
+/// the name the pod gave, by the id the pull answered and by its digest,
+/// with the user of its configuration.  The engine lists and inspects it
+/// apart from the images of the store.
+#[tokio::test]
+async fn a_pull_in_progress_is_an_image_of_the_node() {
+    let (mock, cri) = Mock::cri();
+    mock.st.lock().unwrap().image_pulls = vec![velarx_proto::workload::ImageRecord {
+        id: "c0ffee".repeat(8),
+        names: vec!["registry.example/app:1".into()],
+        digests: vec!["registry.example/app@sha256:abc".into()],
+        digest: "sha256:abc".into(),
+        size: 7,
+        lazy: true,
+        config: velarx_proto::workload::ImageConfigRecord {
+            user: "1001".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }];
+    let listed = cri
+        .list_images(Request::new(ListImagesRequest { filter: None }))
+        .await
+        .unwrap()
+        .into_inner()
+        .images;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].repo_tags, ["registry.example/app:1"]);
+    let id = "c0ffee".repeat(8);
+    for want in [
+        "registry.example/app:1",
+        id.as_str(),
+        "registry.example/app@sha256:abc",
+    ] {
+        let image = cri
+            .image_status(Request::new(ImageStatusRequest {
+                image: Some(ImageSpec {
+                    image: want.into(),
+                    ..Default::default()
+                }),
+                verbose: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .image
+            .unwrap_or_else(|| panic!("{want} is not found"));
+        assert_eq!(image.id, id);
+        assert_eq!(image.uid.map(|u| u.value), Some(1001));
+    }
+    let other = cri
+        .image_status(Request::new(ImageStatusRequest {
+            image: Some(ImageSpec {
+                image: "registry.example/app:2".into(),
+                ..Default::default()
+            }),
+            verbose: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(other.image.is_none());
+    // it is removed by the digest of its manifest: an image of the store
+    // may have its id, and a newer pull its tag
+    mock.st
+        .lock()
+        .unwrap()
+        .images
+        .push(velarx_proto::workload::ImageRecord {
+            id: id.clone(),
+            names: vec!["registry.example/app:gzip".into()],
+            ..Default::default()
+        });
+    cri.remove_image(Request::new(RemoveImageRequest {
+        image: Some(ImageSpec {
+            image: "registry.example/app:1".into(),
+            ..Default::default()
+        }),
+    }))
+    .await
+    .unwrap();
+    let s = mock.st.lock().unwrap();
+    assert_eq!(s.image_removes, ["sha256:abc"]);
+    assert!(s.image_pulls.is_empty());
+    assert_eq!(s.images.len(), 1);
+}
+
+/// A pull that failed is no image of the node, and RemoveImage removes it
+/// by the id the kubelet has of it.
+#[tokio::test]
+async fn a_pull_that_failed_is_no_image_and_is_removed() {
+    let (mock, cri) = Mock::cri();
+    let id = "c0ffee".repeat(8);
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.images.clear();
+        s.failed_pulls = vec![velarx_proto::workload::ImageRecord {
+            id: id.clone(),
+            names: vec!["registry.example/app:1".into()],
+            digest: "sha256:abc".into(),
+            lazy: true,
+            ..Default::default()
+        }];
+    }
+    let spec = || {
+        Some(ImageSpec {
+            image: id.clone(),
+            ..Default::default()
+        })
+    };
+    let found = cri
+        .image_status(Request::new(ImageStatusRequest {
+            image: spec(),
+            verbose: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(found.image.is_none());
+    cri.remove_image(Request::new(RemoveImageRequest { image: spec() }))
+        .await
+        .unwrap();
+    let s = mock.st.lock().unwrap();
+    assert_eq!(s.image_removes, ["sha256:abc"]);
+    assert!(s.failed_pulls.is_empty());
+}
+
+/// A tag that an image of the store has and a pull started since has too
+/// names the pull, as the engine makes a container of that tag on the pull;
+/// an older pull does not take the name from the image of the store.
+#[tokio::test]
+async fn a_tag_names_the_newer_of_the_image_of_the_store_and_the_pull() {
+    let (mock, cri) = Mock::cri();
+    let image = |id: &str, stored_ns, lazy| velarx_proto::workload::ImageRecord {
+        id: id.into(),
+        names: vec!["registry.example/app:1".into()],
+        stored_ns,
+        lazy,
+        ..Default::default()
+    };
+    let asked = || {
+        Request::new(ImageStatusRequest {
+            image: Some(ImageSpec {
+                image: "registry.example/app:1".into(),
+                ..Default::default()
+            }),
+            verbose: false,
+        })
+    };
+    mock.st.lock().unwrap().images = vec![image("aaa", 5, false)];
+    for (started, id) in [(9, "bbb"), (2, "aaa")] {
+        mock.st.lock().unwrap().image_pulls = vec![image("bbb", started, true)];
+        let found = cri.image_status(asked()).await.unwrap().into_inner();
+        assert_eq!(found.image.unwrap().id, id, "a pull started at {started}");
+    }
+}
+
+/// The status of a container that runs on a pull in progress names its
+/// image: the name and the reference by digest of the pull, which the
+/// engine does not inspect.
+#[tokio::test]
+async fn the_status_of_a_container_on_a_pull_in_progress_names_its_image() {
+    let (mock, cri) = Mock::cri();
+    let id = started(&cri).await;
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.images.clear();
+        s.containers[0].image_id = "c0ffee".repeat(8);
+        s.image_pulls = vec![velarx_proto::workload::ImageRecord {
+            id: "c0ffee".repeat(8),
+            names: vec!["registry.example/app:1".into()],
+            digests: vec!["registry.example/app@sha256:abc".into()],
+            lazy: true,
+            ..Default::default()
+        }];
+    }
+    let cs = cri
+        .container_status(status(&id))
+        .await
+        .unwrap()
+        .into_inner()
+        .status
+        .unwrap();
+    assert_eq!(cs.image.unwrap().image, "registry.example/app:1");
+    assert_eq!(cs.image_ref, "registry.example/app@sha256:abc");
+}
+
+/// The status of a container names the image of the manifest it was made
+/// on, not a pull started since that has the same configuration.
+#[tokio::test]
+async fn the_status_of_a_container_names_the_image_of_its_manifest() {
+    let (mock, cri) = Mock::cri();
+    let id = started(&cri).await;
+    {
+        let image =
+            |tag: &str, digest: &str, stored_ns, lazy| velarx_proto::workload::ImageRecord {
+                id: "c0ffee".repeat(8),
+                names: vec![format!("registry.example/app:{tag}")],
+                digests: vec![format!("registry.example/app@{digest}")],
+                digest: digest.into(),
+                stored_ns,
+                lazy,
+                ..Default::default()
+            };
+        let mut s = mock.st.lock().unwrap();
+        s.containers[0].image_id = "c0ffee".repeat(8);
+        s.containers[0].image_digest = "sha256:abc".into();
+        s.images = vec![image("gzip", "sha256:abc", 5, false)];
+        s.image_pulls = vec![image("chunked", "sha256:def", 9, true)];
+    }
+    let cs = cri
+        .container_status(status(&id))
+        .await
+        .unwrap()
+        .into_inner()
+        .status
+        .unwrap();
+    assert_eq!(cs.image.unwrap().image, "registry.example/app:gzip");
+    assert_eq!(cs.image_ref, "registry.example/app@sha256:abc");
+}
+
+/// A pull in progress whose id an image of the store has too (the same
+/// configuration under another manifest) is listed with its own names.
+#[tokio::test]
+async fn a_pull_in_progress_is_listed_beside_an_image_of_its_id() {
+    let (mock, cri) = Mock::cri();
+    let image = |name: &str, lazy| velarx_proto::workload::ImageRecord {
+        id: "c0ffee".repeat(8),
+        names: vec![name.into()],
+        lazy,
+        ..Default::default()
+    };
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.images = vec![image("registry.example/app:gzip", false)];
+        s.image_pulls = vec![
+            image("registry.example/app:1", true),
+            // (completed between the two lists)
+            image("registry.example/app:gzip", true),
+        ];
+    }
+    let mut tags: Vec<String> = cri
+        .list_images(Request::new(ListImagesRequest { filter: None }))
+        .await
+        .unwrap()
+        .into_inner()
+        .images
+        .into_iter()
+        .flat_map(|i| i.repo_tags)
+        .collect();
+    tags.sort();
+    assert_eq!(
+        tags,
+        ["registry.example/app:1", "registry.example/app:gzip"]
+    );
+}
+
 fn status(id: &str) -> Request<ContainerStatusRequest> {
     Request::new(ContainerStatusRequest {
         container_id: id.into(),

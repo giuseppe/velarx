@@ -51,6 +51,12 @@ pub struct State {
     pub pods: Vec<PodRecord>,
     pub containers: Vec<ContainerRecord>,
     pub images: Vec<ImageRecord>,
+    /// The pulls in progress (`image_pulls`), the oldest first
+    pub image_pulls: Vec<ImageRecord>,
+    /// The pulls that failed, which `image_pulls` lists when asked
+    pub failed_pulls: Vec<ImageRecord>,
+    /// What each `image_remove` named
+    pub image_removes: Vec<String>,
     pub artifacts: Vec<velarx_proto::workload::ArtifactRecord>,
     /// `artifact_list` answers nothing (a pull finishes after it)
     pub artifact_list_misses: bool,
@@ -625,12 +631,19 @@ impl Engine for Mock {
         Ok(self.st.lock().unwrap().images.clone())
     }
 
+    async fn image_pulls(&self, failed: bool) -> Result<Vec<ImageRecord>> {
+        let s = self.st.lock().unwrap();
+        let failed = s.failed_pulls.iter().filter(|_| failed);
+        Ok(s.image_pulls.iter().chain(failed).cloned().collect())
+    }
+
     async fn image_inspect(&self, id: &str) -> Result<ImageRecord> {
         let s = self.st.lock().unwrap();
         s.images
             .iter()
             .find(|i| {
                 i.id.starts_with(id)
+                    || (!id.is_empty() && i.digest == id)
                     || i.names
                         .iter()
                         .any(|n| n == id || n.ends_with(&format!("/{id}:latest")))
@@ -671,6 +684,9 @@ impl Engine for Mock {
     async fn image_remove(&self, id: &str) -> Result<()> {
         let mut s = self.st.lock().unwrap();
         s.images.retain(|i| i.id != id);
+        s.image_removes.push(id.to_string());
+        s.image_pulls.retain(|i| i.digest != id);
+        s.failed_pulls.retain(|i| i.digest != id);
         match &s.image_remove_fails {
             Some(f) => Err(f.error()),
             None => Ok(()),

@@ -1569,6 +1569,59 @@ pub enum Lookup {
     Ambiguous,
 }
 
+/// Whether `want` is a name of `image` as a list of the engine shows it:
+/// one of its names (`:latest` when `want` has no tag), its repository with
+/// the digest of its manifest (a tag before the digest says nothing), or
+/// that digest alone.
+fn has_name(image: &ImageRecord, want: &str) -> bool {
+    let parts = velarx_base::reference::split(want);
+    match (parts.tag, parts.digest) {
+        (_, Some(digest)) => {
+            let name = format!("{}@{digest}", parts.repository);
+            (image.digest_names.iter().chain(&image.digests)).any(|n| *n == name)
+        }
+        (Some(_), None) => image.names.iter().any(|n| n == want) || image.digest == want,
+        (None, None) => image.names.contains(&format!("{want}:latest")),
+    }
+}
+
+/// The hexadecimal digits of `want` when it is an id or the start of one
+/// (without `sha256:` or `sha512:`).
+fn id_digits(want: &str) -> Option<&str> {
+    let hex = (want.strip_prefix("sha256:"))
+        .or_else(|| want.strip_prefix("sha512:"))
+        .unwrap_or(want);
+    (hex.len() >= 3 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
+/// The pull in progress that `want` names among `pulls`, which the engine
+/// lists the oldest first: the newest that has the name, as a container is
+/// made on it; else the newest whose id `want` is or starts (or the digest
+/// of whose manifest it is), none when it starts the ids of several images.
+pub fn pull_named<'a>(pulls: &'a [ImageRecord], want: &str) -> Option<&'a ImageRecord> {
+    if let Some(named) = pulls.iter().rfind(|p| has_name(p, want)) {
+        return Some(named);
+    }
+    let hex = id_digits(want)?;
+    let mut hits = pulls.iter().filter(|p| {
+        p.id.starts_with(hex) || p.digest.split_once(':').is_some_and(|(_, d)| d == hex)
+    });
+    let newest = hits.next_back()?;
+    hits.all(|p| p.id == newest.id).then_some(newest)
+}
+
+/// Whether the image `stored` of the store is the pull `pull`, completed
+/// between the two lists: the same id with every name of the pull.  An image
+/// of that id without them is another image (the same configuration under
+/// another manifest).
+pub fn completed(stored: &ImageRecord, pull: &ImageRecord) -> bool {
+    let has = |all: &[String], of: &[String]| of.iter().all(|n| all.contains(n));
+    stored.id == pull.id
+        && has(&stored.names, &pull.names)
+        && has(&stored.digest_names, &pull.digest_names)
+        && has(&stored.digests, &pull.digests)
+}
+
 /// Look up `want` (a name, a digest, or `repository@digest`, as `repoDigests`
 /// says it) among `all` the artifacts of the store.  The names of one
 /// manifest are that manifest; with a repository, one of its names must be
@@ -1643,6 +1696,100 @@ pub fn artifact_images_of(artifacts: &[ArtifactRecord]) -> Vec<cri::Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pull_is_named_by_its_id_its_names_and_its_digests() {
+        let pull = |id: &str, manifest: &str, tag: &str| ImageRecord {
+            id: id.into(),
+            digest: format!("sha256:{manifest}"),
+            names: vec![format!("registry.example/app:{tag}")],
+            digests: vec![format!("registry.example/app@sha256:{manifest}")],
+            ..Default::default()
+        };
+        let one = [pull("0123456789abcdef", "aa11", "1")];
+        for want in [
+            "0123456789abcdef",
+            "0123456",
+            "sha256:0123456789abcdef",
+            "sha512:0123456789abcdef",
+            "registry.example/app:1",
+            "registry.example/app@sha256:aa11",
+            "registry.example/app:1@sha256:aa11",
+            "registry.example/app:other@sha256:aa11",
+            "sha256:aa11",
+            "aa11",
+        ] {
+            assert!(pull_named(&one, want).is_some(), "{want}");
+        }
+        for want in [
+            "01",
+            "1234",
+            "aa1",
+            "registry.example/app",
+            "registry.example/app:2",
+            "registry.example/app@sha256:bb22",
+            "registry.example/other@sha256:aa11",
+            "app:1",
+        ] {
+            assert!(pull_named(&one, want).is_none(), "{want}");
+        }
+        let latest = [pull("0123456789abcdef", "aa11", "latest")];
+        assert!(pull_named(&latest, "registry.example/app").is_some());
+    }
+
+    #[test]
+    fn of_several_pulls_a_name_is_the_newest_and_an_id_is_of_one_image() {
+        let pull = |id: &str, manifest: &str| ImageRecord {
+            id: id.into(),
+            digest: format!("sha256:{manifest}"),
+            names: vec!["registry.example/app:1".into()],
+            digests: vec![format!("registry.example/app@sha256:{manifest}")],
+            ..Default::default()
+        };
+        // (the oldest first, as the engine lists them)
+        let pulls = [
+            pull("abc111", "aa11"),
+            pull("abc222", "bb22"),
+            pull("abc222", "cc33"),
+        ];
+        let found = |want: &str| pull_named(&pulls, want).map(|p| p.digest.as_str());
+        assert_eq!(found("registry.example/app:1"), Some("sha256:cc33"));
+        assert_eq!(
+            found("registry.example/app@sha256:aa11"),
+            Some("sha256:aa11")
+        );
+        // the start of the ids of two images names none; of two manifests
+        // of one configuration, the newest
+        assert_eq!(found("abc"), None);
+        assert_eq!(found("abc2"), Some("sha256:cc33"));
+        assert_eq!(found("abc111"), Some("sha256:aa11"));
+    }
+
+    #[test]
+    fn a_completed_pull_is_the_image_of_the_store_with_its_names() {
+        let image = |names: &[&str], digests: &[&str]| ImageRecord {
+            id: "abc".into(),
+            names: names.iter().map(|n| n.to_string()).collect(),
+            digests: digests.iter().map(|n| n.to_string()).collect(),
+            ..Default::default()
+        };
+        let stored = image(&["r/app:gzip", "r/app:1"], &["r/app@sha256:aa"]);
+        assert!(completed(
+            &stored,
+            &image(&["r/app:1"], &["r/app@sha256:aa"])
+        ));
+        // another name, or a pull by digest of another manifest
+        assert!(!completed(
+            &stored,
+            &image(&["r/app:2"], &["r/app@sha256:aa"])
+        ));
+        assert!(!completed(&stored, &image(&[], &["r/app@sha256:bb"])));
+        let other = ImageRecord {
+            id: "def".into(),
+            ..image(&["r/app:1"], &["r/app@sha256:aa"])
+        };
+        assert!(!completed(&stored, &other));
+    }
 
     #[test]
     fn an_artifact_is_an_image_of_its_digest_and_name() {
