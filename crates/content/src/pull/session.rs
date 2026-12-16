@@ -97,6 +97,9 @@ pub struct Session {
     by_content: Mutex<HashMap<String, Option<String>>>,
     /// The file systems of the files taken in that have no fs-verity
     no_verity: super::commit::NoVerity,
+    /// The files of the store the hold pins that were seen there after the
+    /// pin ([`Session::count_on`]): counted on while the hold lives
+    counted: Mutex<std::collections::HashSet<String>>,
 }
 
 /// Copy what `from` knows of `key` to `to`.
@@ -172,7 +175,55 @@ impl Session {
             by_verity: Mutex::new(HashMap::new()),
             by_content: Mutex::new(HashMap::new()),
             no_verity: Default::default(),
+            counted: Mutex::default(),
         }))
+    }
+
+    /// The session whose hold this one is live by: itself, or its parent's.
+    fn holder(&self) -> &Session {
+        match (&self.hold, self.parent.get()) {
+            (None, Some(parent)) => parent.holder(),
+            _ => self,
+        }
+    }
+
+    /// Whether the store has the file `key` whole, `size` bytes long, for
+    /// the pull to count on ([`Session::count_on`]).
+    fn stored(&self, key: &str, size: u64) -> io::Result<bool> {
+        self.count_on(key, || self.held.holds(key, size))
+    }
+
+    /// Whether the file `key` of the store is there (`has` looks), for the
+    /// pull to count on until it ends: a file that is there is pinned in the
+    /// hold first, so that no collection takes it while the pull lives, and
+    /// is looked at again once no collection runs.  A collection reads the
+    /// pins with the store held exclusive until it is done: if the lock is
+    /// free now, a collection that missed the pin is over (the second look
+    /// sees what it left) and one after it reads the pin.  One that holds
+    /// the store now may have missed it: the file is not counted on, the
+    /// pull fetches it.  Never waits for a collection (it may be this
+    /// process's).  A file counted on once is only looked at while the hold
+    /// lives, a collection or not: the collections keep it.
+    fn count_on(&self, key: &str, has: impl Fn() -> io::Result<bool>) -> io::Result<bool> {
+        let holder = self.holder();
+        if holder.counted.locked().contains(key) {
+            return has();
+        }
+        let Some(hold) = &holder.hold else {
+            return Ok(false);
+        };
+        if !has()? {
+            return Ok(false);
+        }
+        hold.pin(holds::FILE, [key])?;
+        let staging = hold.path().parent().unwrap_or(hold.path());
+        let lock = velarx_storage::StorageLock::path_of_staging(staging);
+        let free = velarx_storage::StorageLock::try_take(&lock, velarx_lock_core::Mode::Shared)?;
+        if free.is_none() || !has()? {
+            return Ok(false);
+        }
+        holder.counted.locked().insert(key.to_string());
+        Ok(true)
     }
 
     /// The file systems that answered that they have no fs-verity.
@@ -324,7 +375,7 @@ impl Session {
     pub fn holds(&self, digest: &str, size: u64) -> io::Result<bool> {
         match self.staged_size(digest) {
             Some(staged) => Ok(staged == size),
-            None => Ok(self.held.holds(digest, size)? || self.stage_held(digest)),
+            None => Ok(self.stored(digest, size)? || self.stage_held(digest)),
         }
     }
 
@@ -385,9 +436,15 @@ impl Session {
             .ok_or_else(|| io::Error::other(format!("{digest} is not in the store any more")))
     }
 
-    /// Which of the objects `keys` the store has whole, in the order asked.
+    /// Which of the objects `keys` the store has whole, in the order asked,
+    /// counted on until the pull ends (`Session::count_on`).
     pub fn held(&self, keys: &[String]) -> Vec<bool> {
-        keys.iter().map(|k| self.open_stored(k).is_some()).collect()
+        keys.iter()
+            .map(|k| {
+                self.count_on(k, || Ok(self.open_stored(k).is_some()))
+                    .unwrap_or(false)
+            })
+            .collect()
     }
 
     /// The name `digest` waits under, if this session staged it.
@@ -438,7 +495,7 @@ impl Session {
 
     /// [`Session::adopt_as`] of a file that `own`s its inode or not.
     fn adopt_path(&self, temp: &Path, digest: &str, size: u64, own: bool) -> io::Result<bool> {
-        if self.staged.locked().contains_key(digest) || self.held.holds(digest, size)? {
+        if self.staged.locked().contains_key(digest) || self.stored(digest, size)? {
             fs::remove_file(temp)?;
             return Ok(false);
         }
@@ -476,7 +533,7 @@ impl Session {
     pub(super) fn holds_object(&self, verity: &str, size: u64) -> io::Result<bool> {
         Ok(self.has_staged(verity)
             || self.parent.get().is_some_and(|p| p.has_staged(verity))
-            || self.held.holds(verity, size)?)
+            || self.stored(verity, size)?)
     }
 
     /// [`Session::adopt_as`] for a file whose content was measured in both
@@ -531,7 +588,7 @@ impl Session {
         verity_keyed: Option<&str>,
     ) -> io::Result<bool> {
         let size = file.metadata()?.len();
-        if self.staged.locked().contains_key(digest) || self.held.holds(digest, size)? {
+        if self.staged.locked().contains_key(digest) || self.stored(digest, size)? {
             return Ok(false);
         }
         let to = self.link_temp(file)?;
@@ -597,7 +654,7 @@ impl Session {
         // (what the store has is asked before the lock of the staged files
         // is taken: a look at the disk that the threads would wait for in
         // turn; it only becomes true)
-        if self.staged.locked().contains_key(digest) || self.held.holds(digest, size)? {
+        if self.staged.locked().contains_key(digest) || self.stored(digest, size)? {
             return Ok(false);
         }
         let mut staged = self.staged.locked();
@@ -1026,6 +1083,55 @@ mod tests {
         let store = Arc::new(FileStore::new(tmp.path().join("files")).unwrap());
         let s = Session::create(&tmp.path().join("staging"), store).unwrap();
         (tmp, s)
+    }
+
+    /// A file of the store a pull counts on is pinned in its hold first (no
+    /// collection takes it while the pull lives), a scratch session's in the
+    /// hold of its parent; one that a collection that holds the store now
+    /// may take is not counted on: the pull stages its own, while what it
+    /// counted on before stays so.  What the store does not have is not
+    /// pinned.
+    #[test]
+    fn a_file_of_the_store_counted_on_is_pinned() {
+        let (tmp, s) = session();
+        let alg = velarx_types::digest::Algorithm::Sha256;
+        let store = FileStore::new(tmp.path().join("files")).unwrap();
+        let staging = tmp.path().join("staging");
+        let pinned = || holds::pinned(&staging).unwrap().files;
+        let (one, two) = (
+            store.put(alg, b"one").unwrap(),
+            store.put(alg, b"two").unwrap(),
+        );
+        assert!(s.holds(&one, 3).unwrap());
+        assert_eq!(pinned(), [one.clone()].into());
+        assert_eq!(
+            s.scratch().unwrap().held(std::slice::from_ref(&two)),
+            [true]
+        );
+        assert!(pinned().contains(&two));
+
+        let other = store.put(alg, b"other").unwrap();
+        let lock = velarx_storage::StorageLock::path_of_staging(&staging);
+        let collecting = velarx_storage::StorageLock::try_exclusive(&lock)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !s.holds(&other, 5).unwrap(),
+            "counted on under a collection"
+        );
+        // (what was counted on before stays so: the collection keeps it)
+        assert!(s.holds(&one, 3).unwrap(), "no longer counted on");
+        assert_eq!(
+            s.scratch().unwrap().held(std::slice::from_ref(&two)),
+            [true]
+        );
+        assert!(s.put_as(&other, b"other").unwrap(), "not staged");
+        assert!(pinned().contains(&other));
+        drop(collecting);
+
+        let absent = velarx_storage::fsverity_digest_of(alg, b"absent");
+        assert!(!s.holds(&absent, 6).unwrap());
+        assert!(!pinned().contains(&absent));
     }
 
     /// Threads that stage the same content at once: one keeps its file,

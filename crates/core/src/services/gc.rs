@@ -4,8 +4,9 @@
 //! holds it shared.  In order: the staging directories of pulls and builds
 //! that died (nothing holds them), the
 //! expired chunks, the layers no image uses and no pull pins, the files no
-//! layer references (with their chunk locations), the files on disk the
-//! database does not know, and the kept indexes that list no image.
+//! layer references and no pull pins (with their chunk locations), the
+//! files on disk the database does not know, and the kept indexes that list
+//! no image.
 
 use crate::storage_driver::{Keep, StorageDriver};
 use serde::Serialize;
@@ -322,24 +323,8 @@ impl GcService {
         digests: Vec<String>,
         report: &mut GcReport,
     ) -> GcResult<()> {
-        // A pull in progress (it holds a live hold, not the lock) may use
-        // a file of the store that no layer of its image has, one it found
-        // there for a file of its own: the files stay until no pull runs,
-        // the next collection removes them.
-        // (the files a pulling image's staged layers name stay: the store
-        // may be where they are)
-        let wanted = self.staging().wanted_files();
-        let digests: Vec<String> = digests
-            .into_iter()
-            .filter(|d| !wanted.contains_key(d))
-            .collect();
-        if !digests.is_empty() && self.pull_in_progress()? {
-            debug!(
-                "{} unreferenced files kept: a pull is in progress",
-                digests.len()
-            );
-            return Ok(());
-        }
+        let kept = self.kept_files()?;
+        let digests: Vec<String> = digests.into_iter().filter(|d| !kept.contains(d)).collect();
         let mut forgotten = Vec::new();
         for batch in digests.chunks(BATCH) {
             let digests: Vec<String> = batch.to_vec();
@@ -461,6 +446,18 @@ impl GcService {
         let n = self.db.forget_unlisted_indexes(staged).await?;
         debug!("Forgot {n} indexes that list no image");
         Ok(())
+    }
+
+    /// The files no layer may reference that stay: those a pull in
+    /// progress counts on (it holds a live hold, not the lock), which it
+    /// found in the store for a file of its own and pinned
+    /// (`Session::count_on`), and those the staged layers of a pulling
+    /// image name (the store may be where they are).  The others go while
+    /// pulls run.
+    fn kept_files(&self) -> GcResult<HashSet<String>> {
+        let mut kept = holds::pinned(&self.staging_dir)?.files;
+        kept.extend(self.staging().wanted_files().into_keys());
+        Ok(kept)
     }
 
     /// Whether a pull or a build is in progress: a process holds its hold.
@@ -648,10 +645,8 @@ impl GcService {
         Ok(would_go)
     }
 
-    /// The files the layers reference, and those the staged layers of the
-    /// pulls in progress name: the store may have them already (a layer
-    /// that shares them was committed), and the completion links the ones
-    /// it has not.
+    /// The files the layers reference, and those the pulls in progress
+    /// keep ([`Self::kept_files`]).
     /// (without those of the layers `leaving`, which a dry run did not
     /// remove)
     async fn referenced_files(&self, leaving: &HashSet<String>) -> GcResult<HashSet<String>> {
@@ -673,7 +668,7 @@ impl GcService {
                 Ok(digests)
             })
             .await?;
-        digests.extend(self.staging().wanted_files().into_keys());
+        digests.extend(self.kept_files()?);
         Ok(digests)
     }
 
@@ -702,25 +697,19 @@ impl GcService {
     ) -> GcResult<()> {
         debug!("Collecting unreferenced files");
         let mut live = self.referenced_files(leaving).await?;
-        let unreferenced: Vec<(String, i64)> = self
-            .file_rows()
-            .await?
-            .into_iter()
-            .filter(|(d, _)| !live.contains(d))
-            .collect();
-        if options.dry_run {
-            // (a dry run counts what the collection would remove, by what the
-            // scan finds: nothing of the files with a row while a pull runs,
-            // `forget_unused_files`)
-            if self.pull_in_progress()? {
-                live.extend(unreferenced.into_iter().map(|(d, _)| d));
-            }
-        } else {
-            self.forget_unused_files(unreferenced.into_iter().map(|(d, _)| d).collect(), report)
-                .await?;
+        // (a dry run counts what the collection would remove by what the
+        // scan finds)
+        if !options.dry_run {
+            let unreferenced: Vec<String> = self
+                .file_rows()
+                .await?
+                .into_iter()
+                .map(|(d, _)| d)
+                .filter(|d| !live.contains(d))
+                .collect();
+            self.forget_unused_files(unreferenced, report).await?;
             // the objects with no row (a pull that died after the commit):
-            // a file whose row stays is kept, as the rows of the files no
-            // layer references stay while a pull runs (it may use them)
+            // a file whose row stays is kept
             live.extend(self.file_rows().await?.into_iter().map(|(d, _)| d));
         }
         let (storage, dry_run) = (self.storage.clone(), options.dry_run);
@@ -1564,8 +1553,8 @@ mod freed_tests {
     }
 
     /// A dry run counts what the collection then frees: an object no row
-    /// names (what a pull that died left) too, and nothing of the files
-    /// with a row while a pull runs, which the collection keeps.
+    /// names (what a pull that died left) too, and nothing of the files a
+    /// pull in progress pins, which the collection keeps.
     #[tokio::test]
     async fn a_dry_run_counts_what_the_collection_frees() {
         let s = store().await;
@@ -1580,6 +1569,7 @@ mod freed_tests {
 
         std::fs::create_dir_all(&s.staging).unwrap();
         let held = holds::Hold::create(&s.staging, "pull-0000cafe").unwrap();
+        held.pin(holds::FILE, [name(1)]).unwrap();
         let pulling = s.gc.collect(dry.clone()).await.unwrap();
         assert_eq!(pulling.bytes_freed, 70, "{pulling:?}");
         assert!(orphan.exists());
@@ -1600,6 +1590,54 @@ mod freed_tests {
             (predicted.files_removed, predicted.bytes_freed),
             "{report:?}"
         );
+    }
+
+    /// While pulls run, the release after an image removal and a collection
+    /// free the files no layer references but those a live pull pins (it
+    /// counts on them before a layer names them), whichever of the pulls
+    /// pins them; the pins of a pull that died (its hold nobody holds) keep
+    /// nothing.  Once the pulls are over, what they pinned goes too.
+    #[tokio::test]
+    async fn only_the_files_live_pulls_pin_stay_while_they_run() {
+        let s = store().await;
+        s.layer(1, 10, &[(1, 100), (2, 30)], 0).await;
+        s.layer(2, 10, &[(3, 50), (4, 7)], 0).await;
+        std::fs::create_dir_all(&s.staging).unwrap();
+        let one = holds::Hold::create(&s.staging, "pull-0001").unwrap();
+        one.pin(holds::FILE, [name(1)]).unwrap();
+        let two = holds::Hold::create(&s.staging, "pull-0002").unwrap();
+        two.pin(holds::FILE, [name(3)]).unwrap();
+        let dead = s.staging.join("pull-0dead");
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::write(dead.join(holds::PINS), format!("file {}\n", name(2))).unwrap();
+
+        let report = s.gc.release_unused_layers().await.unwrap();
+        assert_eq!(
+            (
+                report.layers_removed,
+                report.files_removed,
+                report.bytes_freed
+            ),
+            (2, 2, 37),
+            "{report:?}"
+        );
+        assert!(s.files.contains(&name(1)) && s.files.contains(&name(3)));
+        assert!(!s.files.contains(&name(2)) && !s.files.contains(&name(4)));
+        let again = s.gc.collect(GcOptions::default()).await.unwrap();
+        assert_eq!(again.bytes_freed, 0, "{again:?}");
+
+        drop(two);
+        let dry = GcOptions {
+            dry_run: true,
+            ..Default::default()
+        };
+        assert_eq!(s.gc.collect(dry).await.unwrap().bytes_freed, 50);
+        let report = s.gc.collect(GcOptions::default()).await.unwrap();
+        assert_eq!((report.files_removed, report.bytes_freed), (1, 50));
+        assert!(s.files.contains(&name(1)) && !s.files.contains(&name(3)));
+        drop(one);
+        let report = s.gc.collect(GcOptions::default()).await.unwrap();
+        assert_eq!((report.files_removed, report.bytes_freed), (1, 100));
     }
 
     /// The same for the release after an image removal, with the image of the
