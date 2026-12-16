@@ -279,21 +279,20 @@ async fn removing_an_image_releases_the_layers_no_other_image_uses() {
     );
     all_files_stored(&e.db, &e.store, &second.id).await;
 
-    // a layer a lease pins (a pull in progress) stays
+    // a layer a lease pins (a pull in progress) stays, and so does a file it
+    // pins (one it found in the store for a file of its own)
     let held = holds::Hold::create(&e.staging, "pull-0000cafe").unwrap();
     held.pin(holds::LAYER, [other.key()]).unwrap();
+    held.pin(holds::FILE, [vid(&[5u8; 20_000])]).unwrap();
     e.service.remove(&second.id, false).await.unwrap();
     assert!(
         e.db.get_layer(&other.key()).await.is_ok(),
         "the leased layer stays"
     );
     assert!(e.db.get_layer(&shared.key()).await.is_err());
-    // (its files stay while a pull runs: the pull may have found one of
-    // them in the store for a file of its own; the next collection takes
-    // them)
     assert!(e.store.contains(&vid(&[5u8; 20_000])));
-    // (a collection meanwhile too: their rows stay, so their objects are
-    // no orphans)
+    // (a collection meanwhile too: its row stays, so its object is no
+    // orphan)
     gc(&e).collect(GcOptions::default()).await.unwrap();
     assert!(e.store.contains(&vid(&[5u8; 20_000])));
     drop(held);

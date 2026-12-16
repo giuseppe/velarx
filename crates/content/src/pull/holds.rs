@@ -49,9 +49,9 @@
 //! A hold is made under a temporary name (`.new-<random>`), locked, and only
 //! then renamed (the lock follows the open file): a directory with a name of
 //! a hold is never unlocked while its owner lives.  The file `pins` in it
-//! lists what the owner uses of the store, one `layer <key>` or `image <id>`
-//! a line, appended with a single write; the pins of a hold nobody holds are
-//! of no account.
+//! lists what the owner uses of the store, one `layer <key>`, `image <id>`
+//! or `file <key>` a line, appended with a single write; the pins of a hold
+//! nobody holds are of no account.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -66,6 +66,9 @@ pub const PINS: &str = "pins";
 pub const LAYER: &str = "layer";
 /// The kind of a pin of an image (its id), which keeps it from a prune.
 pub const IMAGE: &str = "image";
+/// The kind of a pin of a file of the store (its key) that a pull counts on
+/// before a layer names it: no collection removes it.
+pub const FILE: &str = "file";
 /// The start of the name a hold is made under.
 const BORN: &str = ".new-";
 
@@ -207,9 +210,9 @@ impl Hold {
         Ok(())
     }
 
-    /// Pin the `items` of `kind` ([`LAYER`], [`IMAGE`]): what the owner
-    /// uses, so that no collection or prune takes it.  The caller checks
-    /// that the item is still there.
+    /// Pin the `items` of `kind` ([`LAYER`], [`IMAGE`], [`FILE`]): what the
+    /// owner uses, so that no collection or prune takes it.  The caller
+    /// checks that the item is still there.
     pub fn pin<I: std::fmt::Display>(
         &self,
         kind: &str,
@@ -391,6 +394,7 @@ pub fn any_live(staging: &Path) -> io::Result<bool> {
 pub struct Pinned {
     pub layers: HashSet<String>,
     pub images: HashSet<String>,
+    pub files: HashSet<String>,
 }
 
 /// What the holds of `staging` that a process holds pin.  Only a hold that
@@ -414,6 +418,7 @@ pub fn pinned(staging: &Path) -> io::Result<Pinned> {
             match line.trim_end().split_once(' ') {
                 Some((LAYER, key)) => pinned.layers.insert(key.to_string()),
                 Some((IMAGE, id)) => pinned.images.insert(id.to_string()),
+                Some((FILE, key)) => pinned.files.insert(key.to_string()),
                 _ => false,
             };
         }
@@ -507,10 +512,12 @@ mod tests {
         assert!(stale(dir.path()).unwrap().is_empty());
         hold.pin(LAYER, ["sha256:1", "sha256:2"]).unwrap();
         hold.pin(IMAGE, ["abc"]).unwrap();
+        hold.pin(FILE, ["fsverity-sha256-12:ab"]).unwrap();
         let pinned = pinned(dir.path()).unwrap();
         assert_eq!(pinned.layers.len(), 2);
         assert!(pinned.layers.contains("sha256:2"));
         assert!(pinned.images.contains("abc"));
+        assert!(pinned.files.contains("fsverity-sha256-12:ab"));
     }
 
     /// A hold of the same name is refused, and not replaced.
