@@ -225,6 +225,18 @@ fn pull_error(state: &AppState, reference: &str, msg: &str) {
     );
 }
 
+/// The error of a pull that failed: the failure of the party that failed
+/// it, the image that cannot be lazy (`ImageNotLazy`, with its layers: the
+/// client that asked may pull it whole), else the words of the registry
+/// with the status they give.
+fn failure_of(e: velarx_types::ImageError) -> ApiError {
+    if matches!(e, velarx_types::ImageError::NotLazy { .. }) {
+        return e.into();
+    }
+    ApiError::of_transfer(&e, "", false)
+        .unwrap_or_else(|| ApiError::new(e.registry_status(), e.to_string()))
+}
+
 /// Pull what `args` asks, the progress of its blobs told on `progress`
 /// (dropped when it is full): with the policy `missing` or `never` an
 /// image of the store (or the instance of a manifest list of the store for
@@ -432,10 +444,8 @@ pub(crate) async fn pull_images(
             });
         }
         Err(e) => {
-            let msg = e.to_string();
-            pull_error(state, &reference, &msg);
-            return Err(ApiError::of_transfer(&e, "", false)
-                .unwrap_or_else(|| ApiError::new(e.registry_status(), msg)));
+            pull_error(state, &reference, &e.to_string());
+            return Err(failure_of(e));
         }
     };
     let mut ids: Vec<String> = Vec::new();
@@ -558,5 +568,37 @@ fn local_path(path: &std::path::Path, directory: Option<bool>) -> ApiResult<()> 
             path.display().to_string()
         ))),
         Err(e) => Err(ApiError::internal(format!("failed to access file: {e}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velarx_proto::engine::Condition;
+
+    #[test]
+    fn a_pull_that_cannot_be_lazy_fails_as_image_not_lazy() {
+        let layer = velarx_types::NotLazyLayer {
+            index: 1,
+            digest: "sha256:aa".into(),
+            media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            reason: velarx_proto::transfer::NotLazy::NoToc,
+        };
+        let mut e = failure_of(velarx_types::ImageError::NotLazy {
+            image: "registry.example/app:1".into(),
+            layers: vec![layer.clone()],
+        });
+        assert_eq!(e.condition(), Some(Condition::ImageNotLazy));
+        assert_eq!(
+            e.take_not_lazy(),
+            Some(("registry.example/app:1".to_string(), vec![layer]))
+        );
+    }
+
+    #[test]
+    fn another_failure_of_a_pull_has_the_status_of_the_registry() {
+        let e = failure_of(velarx_types::ImageError::Unauthorized("denied".into()));
+        assert_eq!(e.status.as_u16(), 401);
+        assert_eq!(e.condition(), None);
     }
 }
