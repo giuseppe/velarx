@@ -1340,6 +1340,61 @@ JSON
     check "rmi" 0 $?
 }
 
+@test "--lazy: the image of a pod is a pull in progress that the kubelet sees and a container runs on; an image that cannot be lazy is pulled whole" {
+    e2e_need_registry
+    # (not IMAGE, which the caller chooses: an image that can be lazy, and
+    # one that cannot)
+    local lazy=$E2E_REGISTRY/alpine:chunked gzip=$E2E_REGISTRY/e2e/alpine:gzip
+    e2e_registry_lacks "$lazy" && skip "no $lazy in the registry (tools/test-registries start makes it)"
+    e2e_registry_lacks "$gzip" && skip "no $gzip in the registry (tools/test-registries start makes it)"
+    # a second frontend of the same engine, with the option; `on-demand`, so
+    # that nothing completes the pull while the test looks at it
+    local sock=$WORKDIR/lazy-cri.sock
+    "$BIN/velarx-cri" --socket "$sock" --engine-socket "$ESOCK" --no-nri --lazy=on-demand >> "$WORKDIR/lazy-cri.log" 2>&1 3>&- &
+    local frontend=$!
+    e2e_wait_path_of "$sock" "$frontend" 60
+    lc () { crictl --timeout 120s -r "unix://$sock" -i "unix://$sock" "$@" 2> "$WORKDIR/crictl.err"; }
+    local name=${lazy##*/} out id
+    out=$(lc pull "$lazy")
+    check "pull" 0 $?
+    id=${out##* }
+    check_match "the image is a pull in progress" "${name%%:*}" "$("$SH" --socket "$ESOCK" image pulls)"
+    "$SH" --socket "$ESOCK" image exists "$lazy"
+    check "and not an image of the store" 1 $?
+    check_match "ListImages has it" "${name%%:*}" "$(lc images)"
+    check "ImageStatus finds it by its name, with the id the pull answered" "$id" "$(lc inspecti "$lazy" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["id"])')"
+    check "and by that id" "$id" "$(lc inspecti "$id" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["id"])')"
+    # a container made as the kubelet makes it, with the answer of the pull
+    cat > "$WORKDIR/lazypod.json" <<JSON
+{"metadata": {"name": "lazy", "namespace": "default", "uid": "lazy1", "attempt": 0}, "log_directory": "$WORKDIR/logs",
+ "linux": {"security_context": {"namespace_options": {"network": 2, "pid": 1, "ipc": 0}}}}
+JSON
+    echo "{\"metadata\": {\"name\": \"lazy\"}, \"image\": {\"image\": \"$id\"}, \"command\": [\"sleep\", \"300\"], \"linux\": {\"security_context\": {\"namespace_options\": {\"network\": 2, \"pid\": 1, \"ipc\": 0}}}}" > "$WORKDIR/lazyctr.json"
+    local pod ctr
+    pod=$(lc runp "$WORKDIR/lazypod.json")
+    check "runp" 0 $?
+    ctr=$(lc create "$pod" "$WORKDIR/lazyctr.json" "$WORKDIR/lazypod.json")
+    check "create on the pull in progress" 0 $?
+    lc start "$ctr" > /dev/null
+    check "start" 0 $?
+    check_match "the container reads a file, fetched when it is read" "^[0-9]+\." "$(lc exec -s "$ctr" cat /etc/alpine-release)"
+    check "its status names the image" "$id" "$(lc inspect "$ctr" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["imageId"])')"
+    check_match "the pull is still in progress" "${name%%:*}" "$("$SH" --socket "$ESOCK" image pulls)"
+    # an image with gzip layers has no table of contents: pulled whole
+    lc pull "$gzip" > /dev/null
+    check "the pull of an image that cannot be lazy" 0 $?
+    "$SH" --socket "$ESOCK" image exists "$gzip"
+    check "which is an image of the store" 0 $?
+    lc stopp "$pod" > /dev/null
+    lc rmp "$pod" > /dev/null
+    lc rmi "$lazy" > /dev/null
+    check "RemoveImage of the pull in progress" 0 $?
+    check "no pull is left" "" "$("$SH" --socket "$ESOCK" image pulls -q)"
+    lc rmi "$gzip" > /dev/null
+    kill "$frontend"
+    e2e_wait_exit "$frontend"
+}
+
 # push_artifact REPOSITORY TAG TYPE FILE=TITLE...: an artifact into the registry
 push_artifact () {
     python3 -I "$E2E_DIR/push-artifact.py" "$E2E_REGISTRY" "$@"

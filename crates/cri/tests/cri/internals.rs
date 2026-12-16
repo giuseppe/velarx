@@ -429,6 +429,86 @@ async fn a_pull_answers_the_id_of_the_engine() {
     assert_eq!(r.image_ref, "sha256img");
 }
 
+fn pull(image: &str) -> Request<PullImageRequest> {
+    Request::new(PullImageRequest {
+        image: Some(ImageSpec {
+            image: image.into(),
+            ..Default::default()
+        }),
+        auth: None,
+        sandbox_config: None,
+    })
+}
+
+/// Without `--lazy` an image is pulled whole and a container does not run on
+/// a pull in progress, as before the option.
+#[tokio::test]
+async fn an_image_is_pulled_whole_without_the_option() {
+    use velarx_proto::lazy::LazyPolicy;
+    let (mock, cri) = Mock::cri();
+    cri.pull_image(pull("alpine")).await.unwrap();
+    let pod = run_pod(&cri).await;
+    cri.create_container(Request::new(CreateContainerRequest {
+        pod_sandbox_id: pod,
+        config: Some(container_config()),
+        sandbox_config: None,
+    }))
+    .await
+    .unwrap();
+    let s = mock.st.lock().unwrap();
+    assert_eq!(s.pull_policies, [LazyPolicy::Full]);
+    assert_eq!(s.container_creates[0].lazy, LazyPolicy::Full);
+}
+
+/// With `--lazy` the image of a pod is pulled with the policy, and its
+/// containers are made to run on the pull in progress (the engine completes
+/// the pull first for a container that does not say so).
+#[tokio::test]
+async fn the_images_of_the_pods_are_pulled_and_run_with_the_policy() {
+    use velarx_proto::lazy::LazyPolicy;
+    for policy in [LazyPolicy::Progressive, LazyPolicy::OnDemand] {
+        let (mock, cri) = Mock::cri_with(|cri| cri.with_lazy(policy));
+        cri.pull_image(pull("alpine")).await.unwrap();
+        let pod = run_pod(&cri).await;
+        cri.create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod,
+            config: Some(container_config()),
+            sandbox_config: None,
+        }))
+        .await
+        .unwrap();
+        let s = mock.st.lock().unwrap();
+        assert_eq!(s.pull_policies, [policy]);
+        assert_eq!(s.container_creates[0].lazy, policy);
+    }
+}
+
+/// An image that cannot be lazy (a gzip layer, a registry without ranges)
+/// is pulled whole: the kubelet pulls any image, and the option does not
+/// make one fail that a pull without it takes.
+#[tokio::test]
+async fn an_image_that_cannot_be_lazy_is_pulled_whole() {
+    use velarx_proto::lazy::LazyPolicy;
+    let (mock, cri) = Mock::cri_with(|cri| cri.with_lazy(LazyPolicy::Progressive));
+    mock.st.lock().unwrap().pull_not_lazy = true;
+    let r = cri.pull_image(pull("alpine")).await.unwrap().into_inner();
+    assert_eq!(r.image_ref, "sha256img");
+    let s = mock.st.lock().unwrap();
+    assert_eq!(s.pull_policies, [LazyPolicy::Progressive, LazyPolicy::Full]);
+}
+
+/// Another failure of a lazy pull is the failure of the pull: it is not
+/// tried again whole.
+#[tokio::test]
+async fn a_lazy_pull_that_fails_is_not_tried_whole() {
+    use velarx_proto::lazy::LazyPolicy;
+    let (mock, cri) = Mock::cri_with(|cri| cri.with_lazy(LazyPolicy::Progressive));
+    mock.st.lock().unwrap().pull_fails = Some(Fail::Unavailable);
+    let e = cri.pull_image(pull("alpine")).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable);
+    assert_eq!(mock.st.lock().unwrap().pull_policies.len(), 1);
+}
+
 /// A pull in progress (a lazy pull whose files are not all there) is an
 /// image of the node for the kubelet: it is in the list, and it is found by
 /// the name the pod gave, by the id the pull answered and by its digest,

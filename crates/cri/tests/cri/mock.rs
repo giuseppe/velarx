@@ -71,6 +71,12 @@ pub struct State {
     pub pulls: Vec<(String, Option<velarx_registry::auth::RegistryAccess>)>,
     /// The namespace each of the pulls was for
     pub pull_namespaces: Vec<Option<String>>,
+    /// The policy of each `image_pull`
+    pub pull_policies: Vec<velarx_proto::lazy::LazyPolicy>,
+    /// A lazy `image_pull` is refused: the image cannot be lazy
+    pub pull_not_lazy: bool,
+    /// `image_pull` fails with this
+    pub pull_fails: Option<Fail>,
     pub exec_exit: i32,
     pub next: u32,
     /// `pod_dial` gives a connection (of 64 bytes of buffer) whose other
@@ -657,11 +663,20 @@ impl Engine for Mock {
         reference: &str,
         namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
-        _lazy: velarx_proto::lazy::LazyPolicy,
+        lazy: velarx_proto::lazy::LazyPolicy,
     ) -> Result<String> {
         let mut s = self.st.lock().unwrap();
         s.pulls.push((reference.into(), access.cloned()));
         s.pull_namespaces.push(namespace.map(str::to_string));
+        s.pull_policies.push(lazy);
+        if let Some(f) = &s.pull_fails {
+            return Err(f.error());
+        }
+        if s.pull_not_lazy && lazy.is_lazy() {
+            return Err(EngineError::NotLazy(format!(
+                "{reference} cannot be pulled lazily"
+            )));
+        }
         if let Some(answer) = &s.pull_answer {
             return Ok(answer.clone());
         }

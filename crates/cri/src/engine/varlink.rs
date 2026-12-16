@@ -104,8 +104,8 @@ pub(super) fn refused(e: wire::EngineError) -> EngineError {
         }
         E::InvalidState { message, .. }
         | E::NoCheckpoint { message, .. }
-        | E::NoPasta { message, .. }
-        | E::ImageNotLazy { message, .. } => EngineError::Precondition(message),
+        | E::NoPasta { message, .. } => EngineError::Precondition(message),
+        E::ImageNotLazy { message, .. } => EngineError::NotLazy(message),
         E::InvalidArgument { message, .. }
         | E::InvalidName { message, .. }
         | E::InvalidArchive { message, .. }
@@ -820,8 +820,10 @@ impl Engine for Varlink {
         reference: &str,
         namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
+        lazy: velarx_proto::lazy::LazyPolicy,
     ) -> Result<String> {
         let spec = wire::PullSpec {
+            lazy,
             source: reference.to_string(),
             policy_namespace: namespace.map(str::to_string),
             or_artifact: true,

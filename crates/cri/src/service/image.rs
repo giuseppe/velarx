@@ -213,7 +213,10 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
             .and_then(|s| s.metadata.as_ref())
             .map(|m| m.namespace.as_str())
             .filter(|n| !n.is_empty());
-        let pull = |lazy| self.engine.image_pull(&reference, namespace, access.as_ref(), lazy);
+        let pull = |lazy| {
+            self.engine
+                .image_pull(&reference, namespace, access.as_ref(), lazy)
+        };
         let id = match pull(self.lazy).await {
             Err(EngineError::NotLazy(why)) => {
                 tracing::info!("{reference} is pulled whole: {why}");
