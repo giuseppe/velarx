@@ -453,7 +453,17 @@ pub(crate) async fn pull_images(
         // (the store's id is not podman's)
         let id = match svc.get(&res.id).await {
             Ok(rec) => image_id(&rec),
-            Err(_) => res.id.clone(),
+            // (a lazy pull is not an image of the store yet: the id the
+            // image has there when it is complete)
+            Err(_) => match svc.staged_image(&res.id).await {
+                Ok(Some((rec, ..))) => image_id(&rec),
+                // (a pull that was completed between the two is in the
+                // store now)
+                _ => match svc.get(&res.id).await {
+                    Ok(rec) => image_id(&rec),
+                    Err(_) => res.id.clone(),
+                },
+            },
         };
         if !ids.contains(&id) {
             ids.push(id);
