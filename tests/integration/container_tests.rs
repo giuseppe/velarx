@@ -2107,3 +2107,92 @@ async fn a_holder_left_by_a_staging_that_did_not_end_is_ended() {
     .unwrap();
     assert!(gone, "busy is not ended");
 }
+/// A create --replace that is refused before it makes anything leaves the
+/// container it would replace: an id of another form, an image that is not
+/// there, a root directory that is not there, an id another container has,
+/// the namespaces of two pods.
+#[tokio::test]
+async fn a_replace_that_is_refused_leaves_the_container() {
+    use velarx_core::services::ContainerError;
+    use velarx_db::RecordState;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let mut old = with.record("old", RecordState::Created);
+    old.name = Some("keep".into());
+    e.db.insert_container(&old).await.unwrap();
+    let rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir_all(&rootfs).unwrap();
+    let replace = |req: velarx_wire::request::CreateContainerRequest| {
+        with.containers
+            .create(velarx_wire::request::CreateContainerRequest {
+                name: Some("keep".into()),
+                replace: true,
+                ..req
+            })
+    };
+    let bad_id = replace(velarx_wire::request::CreateContainerRequest {
+        id: Some("not-an-id".into()),
+        image: rootfs.display().to_string(),
+        rootfs: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        matches!(bad_id, Err(ContainerError::InvalidArgument(_))),
+        "{bad_id:?}"
+    );
+    assert_eq!(e.db.get_container("keep").await.unwrap().id, "old");
+    let no_image = replace(velarx_wire::request::CreateContainerRequest {
+        image: "localhost/none:latest".into(),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        matches!(no_image, Err(ContainerError::ImageNotFound(_))),
+        "{no_image:?}"
+    );
+    assert_eq!(e.db.get_container("keep").await.unwrap().id, "old");
+    let no_rootfs = replace(velarx_wire::request::CreateContainerRequest {
+        image: tmp.path().join("none").display().to_string(),
+        rootfs: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        matches!(no_rootfs, Err(ContainerError::InvalidArgument(_))),
+        "{no_rootfs:?}"
+    );
+    assert_eq!(e.db.get_container("keep").await.unwrap().id, "old");
+    let other = with.record(&"a".repeat(64), RecordState::Created);
+    e.db.insert_container(&other).await.unwrap();
+    let id_taken = replace(velarx_wire::request::CreateContainerRequest {
+        id: Some(other.id.clone()),
+        image: rootfs.display().to_string(),
+        rootfs: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        matches!(id_taken, Err(ContainerError::AlreadyExists(_))),
+        "{id_taken:?}"
+    );
+    assert_eq!(e.db.get_container("keep").await.unwrap().id, "old");
+    let (a, b) = ("6a".repeat(32), "6b".repeat(32));
+    held_pod(&tmp.path().join("root"), &a, &[]);
+    held_pod(&tmp.path().join("root"), &b, &[]);
+    let two_pods = replace(velarx_wire::request::CreateContainerRequest {
+        image: rootfs.display().to_string(),
+        rootfs: true,
+        ipc_mode: velarx_wire::request::NsMode::Container(a),
+        uts_mode: velarx_wire::request::NsMode::Container(b),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        matches!(two_pods, Err(ContainerError::InvalidArgument(_))),
+        "{two_pods:?}"
+    );
+    assert_eq!(e.db.get_container("keep").await.unwrap().id, "old");
+}

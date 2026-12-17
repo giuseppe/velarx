@@ -235,6 +235,31 @@ impl ContainerService {
     ) -> ContainerResult<String> {
         velarx_base::trace::point("create start");
         self.prepared(&mut req)?;
+        // (the container it replaces goes before the locks of the sandboxes
+        // it joins are taken: its removal waits for a start of it, which
+        // may wait for one of them.  One that takes the name meanwhile is
+        // in the way, not replaced under them)
+        let mut store = None;
+        if std::mem::take(&mut req.replace) {
+            if let Some(name) = &req.name {
+                if let Ok(old) = self.db.get_container(name).await {
+                    // (the store from the look at its image on, as below: a
+                    // removal of the image waits for the row of the new one)
+                    store = Some(StoreShared::new(self.lock_store().await?));
+                    // (only for a create that can be made: what it is
+                    // refused for before it makes anything, refuses it
+                    // before the container it replaces goes)
+                    self.check_replacement(&req, &old.id).await?;
+                    info!("Replacing the container {name}");
+                    // (the one looked at: the name may be another's by now)
+                    match self.delete(&old.id, true).await {
+                        Ok(()) | Err(ContainerError::NotFound(_)) => {}
+                        Err(ContainerError::Database(e)) if e.is_not_found() => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
         let _joins = self.check_sandbox_joins(&req).await?;
         // The store is held shared from here to the end, not narrowed to
         // the read of the image and the commit of the layers: from the
@@ -245,7 +270,10 @@ impl ContainerService {
         // volumes, that the proofs of `velarx-lock-core` rest on needs the
         // store held where the volumes are.  Shared holders never wait for
         // each other.
-        let _store = StoreShared::new(self.lock_store().await?);
+        let _store = match store {
+            Some(held) => held,
+            None => StoreShared::new(self.lock_store().await?),
+        };
         let image_name = req.image.clone();
         let result = retry_on_level_taken(|| async {
             let mut undo = CreateUndo::default();
@@ -307,21 +335,7 @@ impl ContainerService {
         undo: &mut CreateUndo,
         preview: Option<&mut Option<(serde_json::Value, String)>>,
     ) -> ContainerResult<String> {
-        // The id names the bundle and is the runtime's last argument: only
-        // the form the engine makes.
-        if let Some(id) = &req.id {
-            if !valid_container_id(id) {
-                return Err(ContainerError::InvalidArgument(format!(
-                    "invalid container id {id:?}: 64 lowercase hexadecimal digits"
-                )));
-            }
-        }
-        // the engine's own way to talk to CRIU
-        if let Some(k) = req.annotations.keys().find(|k| k.starts_with("org.criu.")) {
-            return Err(ContainerError::InvalidArgument(format!(
-                "the annotation {k} is the engine's"
-            )));
-        }
+        check_request(&req)?;
 
         if let Some(handler) = self.handler(req.runtime.as_deref().unwrap_or_default()) {
             for (k, v) in &handler.default_annotations {
@@ -331,11 +345,6 @@ impl ContainerService {
             }
         }
 
-        if let Some(mode) = dns_conflict(&req) {
-            return Err(ContainerError::InvalidArgument(format!(
-                "conflicting options: dns and the network mode: {mode}"
-            )));
-        }
         self.resolve_joined_network(&mut req).await?;
         let network_mode = req.network_mode.clone();
 
@@ -349,21 +358,8 @@ impl ContainerService {
         } else {
             let (image, staged) = self.image_for_create(&req).await?;
             velarx_base::trace::point("create image");
-            // the signature policy of now
-            let judging = self.signature_judging(&req.security_opt, &req.security_opts)?;
-            match &staged {
-                Some(pull) => {
-                    self.image_service
-                        .verify_staged(&req.image, pull, judging)
-                        .await?
-                }
-                None => {
-                    let tags = self.image_service.get_tags(&image.id).await?;
-                    self.image_service
-                        .verify_stored(&req.image, &image, &tags, judging)
-                        .await?
-                }
-            }
+            self.verify_signatures(&req, &image, staged.as_ref())
+                .await?;
             velarx_base::trace::point("create signatures");
             if image.is_lazy {
                 // (the monitor of the container fetches the files, the ones
@@ -1814,6 +1810,60 @@ impl ContainerService {
     /// it goes, and the container runs from the store.  An image that is
     /// neither is the client's to pull (with its options: `--lazy` pulls
     /// lazily).
+    /// What refuses the create of `req` before it makes anything, checked
+    /// before the container `old` it replaces goes: the request, the
+    /// sandboxes it joins, its root (a directory or an image and its
+    /// signatures) and an id another container has.
+    async fn check_replacement(
+        &self,
+        req: &CreateContainerRequest,
+        old: &str,
+    ) -> ContainerResult<()> {
+        check_request(req)?;
+        // (their locks are let go: the removal may wait for a start that
+        // waits for one, and the create takes them again)
+        drop(self.check_sandbox_joins(req).await?);
+        if req.rootfs {
+            crate::container::RootfsDir::parse(&req.image)
+                .map_err(ContainerError::InvalidArgument)?;
+        } else {
+            let (image, staged) = self.image_for_create(req).await?;
+            self.verify_signatures(req, &image, staged.as_ref()).await?;
+        }
+        if let Some(id) = &req.id {
+            if self.db.get_container(id).await.is_ok_and(|c| c.id != old) {
+                return Err(ContainerError::AlreadyExists(format!(
+                    "container already exists: {id}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The signature policy of now, for the image of `req`.
+    async fn verify_signatures(
+        &self,
+        req: &CreateContainerRequest,
+        image: &velarx_db::ImageRecord,
+        staged: Option<&velarx_content::pull::staged::StagedPull>,
+    ) -> ContainerResult<()> {
+        let judging = self.signature_judging(&req.security_opt, &req.security_opts)?;
+        match staged {
+            Some(pull) => {
+                self.image_service
+                    .verify_staged(&req.image, pull, judging)
+                    .await?
+            }
+            None => {
+                let tags = self.image_service.get_tags(&image.id).await?;
+                self.image_service
+                    .verify_stored(&req.image, image, &tags, judging)
+                    .await?
+            }
+        }
+        Ok(())
+    }
+
     async fn image_for_create(
         &self,
         req: &CreateContainerRequest,
@@ -2134,6 +2184,32 @@ fn open_to_sync(
         }
     }
     Ok(opened)
+}
+
+/// What a create of `req` is refused for whatever the store has: the form
+/// of its id, the annotations of the engine, the options that conflict.
+fn check_request(req: &CreateContainerRequest) -> ContainerResult<()> {
+    // The id names the bundle and is the runtime's last argument: only
+    // the form the engine makes.
+    if let Some(id) = &req.id {
+        if !valid_container_id(id) {
+            return Err(ContainerError::InvalidArgument(format!(
+                "invalid container id {id:?}: 64 lowercase hexadecimal digits"
+            )));
+        }
+    }
+    // the engine's own way to talk to CRIU
+    if let Some(k) = req.annotations.keys().find(|k| k.starts_with("org.criu.")) {
+        return Err(ContainerError::InvalidArgument(format!(
+            "the annotation {k} is the engine's"
+        )));
+    }
+    if let Some(mode) = dns_conflict(req) {
+        return Err(ContainerError::InvalidArgument(format!(
+            "conflicting options: dns and the network mode: {mode}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
