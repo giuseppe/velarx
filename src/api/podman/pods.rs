@@ -1075,6 +1075,18 @@ pub(super) async fn remove_pod(
     force: bool,
     timeout: Option<u64>,
 ) -> ApiResult<(Vec<String>, Vec<String>)> {
+    remove_pod_of(state, p, force, timeout, false).await
+}
+
+/// [`remove_pod`]; with `prune`, refused for a pod that is up under its
+/// lock (it was listed before it started).
+async fn remove_pod_of(
+    state: &Arc<AppState>,
+    p: &Pod,
+    force: bool,
+    timeout: Option<u64>,
+    prune: bool,
+) -> ApiResult<(Vec<String>, Vec<String>)> {
     let _op = state
         .pod_service
         .lock_operation(&p.id)
@@ -1083,6 +1095,9 @@ pub(super) async fn remove_pod(
     state.pod_service.adopt_sandbox(&p.id).await;
     // (what the operation before this one left)
     let p = &get(state, &p.id).await?;
+    if prune && up_for_prune(state, p).await? {
+        return Err(ApiError::internal(format!("pod {} is up", p.id)));
+    }
     let recs = records(state, p).await;
     // (podman's words: the pod's error, then the errors of the containers
     // as go-multierror writes them: one for each running one, and one for
@@ -1222,22 +1237,28 @@ pub(crate) async fn remove_named(
     Ok((p.id, removed, warnings))
 }
 
+/// Whether prune leaves the pod `p`: it runs, or may.
+async fn up_for_prune(state: &Arc<AppState>, p: &Pod) -> ApiResult<bool> {
+    // (one the engine that starts has yet to hold again may be up)
+    if state.pod_service.sandbox_adopting(&p.id) {
+        return Ok(true);
+    }
+    let m = members(state, p).await?;
+    Ok(matches!(
+        pod_status(p, &m, sandbox_up(state, p)),
+        PodStatus::Running | PodStatus::Degraded | PodStatus::Paused
+    ))
+}
+
 /// Remove the pods that do not run: their ids.
 pub(crate) async fn prune_of(state: &Arc<AppState>) -> ApiResult<Vec<String>> {
     let mut out = Vec::new();
     for p in state.pod_service.list().await.map_err(pod_error)? {
-        // (one the engine that starts has yet to hold again may be up)
-        if state.pod_service.sandbox_adopting(&p.id) {
+        if up_for_prune(state, &p).await? {
             continue;
         }
-        let m = members(state, &p).await?;
-        if matches!(
-            pod_status(&p, &m, sandbox_up(state, &p)),
-            PodStatus::Running | PodStatus::Degraded | PodStatus::Paused
-        ) {
-            continue;
-        }
-        if remove_pod(state, &p, false, Some(0)).await.is_ok() {
+        // (and again under its lock: it may have started since)
+        if remove_pod_of(state, &p, false, Some(0), true).await.is_ok() {
             out.push(p.id);
         }
     }

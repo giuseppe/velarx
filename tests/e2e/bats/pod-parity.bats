@@ -1124,3 +1124,28 @@ EOT
     check "and dangling after the pod went" "heldnet" "$(sc network ls --filter dangling=true --filter name=heldnet --format '{{.Name}}')"
     sc network rm heldnet > /dev/null 2>&1
 }
+
+# A prune that listed a pod before it started looks at it again under its
+# lock (held here from outside while its infra container starts, which
+# takes no lock of the pod): a pod up by then is kept.
+@test "pod prune keeps a pod that started while it waited for its lock" {
+    local id infra lock waits pruner
+    sh_ pod create --network none --name prunelate > /dev/null
+    id=$(sh_ pod inspect prunelate --format '{{.Id}}')
+    infra=$(sh_ pod inspect prunelate --format '{{.InfraContainerID}}')
+    lock=$XDG_DATA_HOME/velarx/pods/.$id.op.lock
+    e2e_hold_lock "$lock"
+    waits=$(lock_waits "$lock")
+    sh_ pod prune -f > "$WORKDIR/pruned" 2>&1 &
+    pruner=$!
+    wait_lock_waiter "$lock" "$waits"
+    check "the prune reaches the lock" 0 $?
+    sh_ container start "$infra" > /dev/null
+    check "the infra container starts" 0 $?
+    e2e_release_lock
+    wait "$pruner"
+    check "the prune is done" 0 $?
+    check "it pruned nothing" "" "$(grep -F "$id" "$WORKDIR/pruned")"
+    check "the pod is kept, up" Running "$(sh_ pod inspect prunelate --format '{{.State}}')"
+    sh_ pod rm -t 0 -f prunelate > /dev/null 2>&1
+}
