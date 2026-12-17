@@ -355,12 +355,15 @@ pub fn certificate(dir: &Path) -> io::Result<String> {
 }
 
 /// The file of the certificate of the authority of `dir`, whose first
-/// certificate is for the key `raw`.
+/// certificate is for the key `raw` and whose every one is a certificate.
 fn certificate_of(dir: &Path, raw: &[u8; 32]) -> io::Result<String> {
     let path = dir.join(CERT);
     let text = std::fs::read_to_string(&path)?;
     let of = pem_certificates(&text)
-        .and_then(|certificates| Ok(read_certificate(&certificates[0])?.0))
+        .and_then(|certificates| {
+            let keys: Result<Vec<_>, _> = certificates.iter().map(read_certificate).collect();
+            Ok(keys?[0].0)
+        })
         .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
     if of != *raw {
         return Err(invalid(format!(
@@ -565,6 +568,12 @@ mod tests {
         std::fs::write(dir.path().join(CERT), format!("{another}{own}")).unwrap();
         let e = sign_for_cluster(dir.path(), &text, "node-a", 30).unwrap_err();
         assert!(matches!(e, Unsigned::Authority(_)), "{e:?}");
+        // one that follows and is no certificate makes the file none
+        let junk = "-----BEGIN CERTIFICATE-----\nanVuaw==\n-----END CERTIFICATE-----\n";
+        std::fs::write(dir.path().join(CERT), format!("{own}{junk}")).unwrap();
+        let e = sign_for_cluster(dir.path(), &text, "node-a", 30).unwrap_err();
+        assert!(matches!(e, Unsigned::Authority(_)), "{e:?}");
+        assert!(certificate(dir.path()).is_err());
     }
 
     /// A request that is not one to sign is told apart from an authority
