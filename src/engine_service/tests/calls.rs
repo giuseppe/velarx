@@ -278,6 +278,7 @@ async fn the_service_answers_a_frontend_over_a_socket() {
                         vec![Filter {
                             key: "nonsense".into(),
                             values: vec!["x".into()],
+                            empty_value_only: None,
                         }],
                         false,
                         true,
@@ -303,6 +304,22 @@ async fn the_service_answers_a_frontend_over_a_socket() {
                         false,
                         -1,
                     )
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await;
+                assert!(matches!(
+                    replies.into_iter().next().unwrap().unwrap(),
+                    Err(EngineError::InvalidArgument { .. })
+                ));
+                // a key given twice: the second must not widen the first
+                let pod = |values: Vec<String>| Filter {
+                    key: "pod".into(),
+                    values,
+                    empty_value_only: None,
+                };
+                let replies: Vec<_> = conn
+                    .container_list(vec![pod(vec![]), pod(vec!["web".into()])], true, false, false, -1)
                     .await
                     .unwrap()
                     .collect()
@@ -521,6 +538,7 @@ async fn the_service_answers_a_frontend_over_a_socket() {
             let nonsense = Filter {
                 key: "nonsense".into(),
                 values: vec![],
+                empty_value_only: None,
             };
             let listed = connect::records(
                 conn.event_list(vec![nonsense], None, None, false)
@@ -531,6 +549,32 @@ async fn the_service_answers_a_frontend_over_a_socket() {
             .await
             .unwrap();
             assert!(matches!(listed, Err(EngineError::InvalidArgument { .. })), "{listed:?}");
+            // a filter that is not one of a prune, or has a value it cannot take, is
+            // refused, with no value too
+            for (key, values) in [
+                ("nonsense", vec![]),
+                ("nonsense", vec!["x".into()]),
+                ("dangling", vec!["x".into()]),
+                ("dangling", vec!["true".into(), "false".into()]),
+                ("until", vec!["x".into()]),
+                ("dangling", vec![]),
+                ("until", vec![]),
+                ("label", vec![]),
+                ("label!", vec![]),
+            ] {
+                let nonsense = Filter {
+                    key: key.into(),
+                    values,
+                    empty_value_only: None,
+                };
+                let pruned = connect::records(
+                    conn.image_prune(true, vec![nonsense]).await.unwrap(),
+                    Some,
+                )
+                .await
+                .unwrap();
+                assert!(matches!(pruned, Err(EngineError::InvalidArgument { .. })), "{pruned:?}");
+            }
             let spec = PullSpec {
                 source: "not a reference!".into(),
                 ..Default::default()

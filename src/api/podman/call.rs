@@ -16,21 +16,7 @@ pub fn json_value_of(b: &[u8]) -> ApiResult<Option<serde_json::Value>> {
     Ok(Some(godecode::first_value(b)?))
 }
 
-pub use velarx_proto::godecode::parse_bool;
-
-/// podman's label match: `KEY` is a label that is there, `KEY=VALUE` one
-/// with that value.
-pub fn label_matches<'a>(
-    labels: impl IntoIterator<Item = (&'a String, &'a String)>,
-    spec: &str,
-) -> bool {
-    let (k, v) = spec
-        .split_once('=')
-        .map_or((spec, None), |(k, v)| (k, Some(v)));
-    labels
-        .into_iter()
-        .any(|(lk, lv)| lk == k && v.is_none_or(|v| v == lv))
-}
+pub use velarx_proto::godecode::{label_matches, parse_bool};
 
 /// podman's FilterID: a prefix of the id when WANT is hexadecimal, else a
 /// regular expression found anywhere in the id.
@@ -82,65 +68,18 @@ pub fn check_prune_until(filters: &Filters) -> ApiResult<()> {
     }
 }
 
-/// The filters an image prune takes (`label`, `label!`, `until`; Docker's
-/// `dangling` is read by the handler), as `key=value`; any other is
-/// an error, whether or not there is an image.
-pub fn image_prune_filters(filters: &Filters) -> ApiResult<Vec<String>> {
-    if let Some(k) = filters
-        .keys()
-        .find(|k| !matches!(*k, "label" | "label!" | "until" | "dangling"))
-    {
-        return Err(ApiError::bad_request(format!("invalid filter {k:?}")));
-    }
-    Ok(filters
+/// The filters as `key=value`, one for each value.
+pub fn filter_args(filters: &Filters) -> Vec<String> {
+    filters
         .0
         .iter()
-        .filter(|(k, _)| matches!(k.as_str(), "label" | "label!" | "until"))
         .flat_map(|(k, vs)| vs.iter().map(move |v| format!("{k}={v}")))
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// podman's label match, whatever map the labels are in: `KEY` is a
-    /// label that is there (any value, the empty one too), `KEY=VALUE` one
-    /// with that value; a value may hold `=`.
-    #[test]
-    fn a_label_matches_by_key_or_by_key_and_value() {
-        let labels: std::collections::BTreeMap<String, String> =
-            [("a", "1"), ("e", ""), ("x", "y=z")]
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
-        for (spec, want) in [
-            ("a", true),
-            ("a=1", true),
-            ("a=2", false),
-            ("e", true),
-            ("e=", true),
-            ("x=y=z", true),
-            ("x=y", false),
-            ("b", false),
-            ("1", false),
-        ] {
-            assert_eq!(label_matches(&labels, spec), want, "{spec}");
-        }
-    }
-
-    #[test]
-    fn an_image_prune_takes_its_filters_only() {
-        let f = |j: &str| Filters::parse(j).unwrap();
-        assert_eq!(
-            image_prune_filters(&f(
-                r#"{"label":["a=b"],"until":["1h"],"dangling":["false"]}"#
-            ))
-            .unwrap(),
-            ["label=a=b", "until=1h"]
-        );
-        assert!(image_prune_filters(&f(r#"{"bogus":["1"]}"#)).is_err());
-    }
 
     /// A prune's filters that would select all or nothing are refused.
     #[test]

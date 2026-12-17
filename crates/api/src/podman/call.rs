@@ -344,6 +344,8 @@ impl Call {
         self.kind = kind;
         self.libpod = libpod;
         self.version = version;
+        // (Docker's label filter KEY= is the empty value only)
+        self.engine.empty_label_value_only = !libpod;
     }
 }
 
@@ -382,26 +384,6 @@ impl From<FiltersError> for ApiError {
     fn from(FiltersError(cause): FiltersError) -> Self {
         ApiError::internal(format!("failed to parse filters: {cause}")).with_cause(cause)
     }
-}
-
-/// The filters an image prune takes (`label`, `label!`, `until`; Docker's
-/// `dangling` is read by the handler); any other is an error, whether
-/// or not there is an image.
-pub fn image_prune_filters(filters: &Filters) -> ApiResult<Filters> {
-    if let Some(k) = filters
-        .keys()
-        .find(|k| !matches!(*k, "label" | "label!" | "until" | "dangling"))
-    {
-        return Err(ApiError::internal(format!("invalid filter {k:?}")));
-    }
-    Ok(Filters(
-        filters
-            .0
-            .iter()
-            .filter(|(k, _)| matches!(k.as_str(), "label" | "label!" | "until"))
-            .cloned()
-            .collect(),
-    ))
 }
 
 /// Query string to decoded pairs.

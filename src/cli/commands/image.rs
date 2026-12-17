@@ -1242,7 +1242,10 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
             external: _,
         } => {
             if !force
-                && !confirm_prune(if all {
+                && !confirm_prune(if filter.iter().any(|f| f.starts_with("dangling=")) {
+                    // (it chooses the images whatever --all says)
+                    "WARNING! This command removes the unused images the dangling filter selects."
+                } else if all {
                     "WARNING! This command removes all images without at least one container associated with them."
                 } else {
                     "WARNING! This command removes all dangling images."

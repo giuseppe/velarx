@@ -133,6 +133,9 @@ pub struct Ack {}
 pub struct Filter {
     pub key: String,
     pub values: Vec<String>,
+    /// `label` and `label!`: a value `KEY=` is the empty value only, as
+    /// Docker's; absent, any value, as podman's.
+    pub empty_value_only: Option<bool>,
 }
 
 /// One document the engine shaped for a podman client: in `inline` when it

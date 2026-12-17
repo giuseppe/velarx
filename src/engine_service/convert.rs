@@ -194,11 +194,40 @@ pub(super) fn op_error(kind: ErrorKind, e: crate::api::ops::Error) -> EngineErro
     }
 }
 
+/// The filters of a call, the label and annotation filters as the engine
+/// keeps them ([`velarx_proto::godecode::engine_label_spec`]); only a label
+/// filter can be the empty value only.
 pub(super) fn filters_of(filters: Vec<Filter>) -> Result<Filters, EngineError> {
+    let mut filters = filters;
+    for f in &mut filters {
+        let label = matches!(f.key.as_str(), "label" | "label!");
+        if label || matches!(f.key.as_str(), "annotation" | "annotation!") {
+            let exact = label && f.empty_value_only == Some(true);
+            for v in &mut f.values {
+                *v = velarx_proto::godecode::engine_label_spec(std::mem::take(v), exact);
+            }
+        }
+    }
+    filters_as_given(filters)
+}
+
+/// The filters of a call as it gives them (the events match them by
+/// themselves).
+pub(super) fn filters_as_given(filters: Vec<Filter>) -> Result<Filters, EngineError> {
     if filters.len() > MAX_FILTERS {
         return Err(EngineError::invalid(format!(
             "at most {MAX_FILTERS} filters in a call"
         )));
+    }
+    // (a map of the keys: a call that reads one entry of a key would ignore
+    // the others)
+    for (i, f) in filters.iter().enumerate() {
+        if filters[..i].iter().any(|o| o.key == f.key) {
+            return Err(EngineError::invalid(format!(
+                "the filter {} is given twice",
+                f.key
+            )));
+        }
     }
     Ok(Filters(
         filters.into_iter().map(|f| (f.key, f.values)).collect(),

@@ -153,12 +153,7 @@ pub(super) fn filter_match(
                     until_time(want).is_some_and(|t| created.saturating_mul(1_000_000_000) < t)
                 }
                 "id" => r.id.starts_with(convert::strip_sha256(want)),
-                "label" => {
-                    let (k, v) = want
-                        .split_once('=')
-                        .map_or((want, None), |(k, v)| (k, Some(v)));
-                    r.labels.get(k).is_some_and(|l| v.is_none_or(|v| l == v))
-                }
+                "label" => velarx_proto::godecode::label_matches(&r.labels, want),
                 _ => true,
             }
         };
@@ -310,5 +305,31 @@ mod tests {
         assert!(matches(f("lazy", &["true", "false"]), false));
         assert!(check_image_filters(&f("lazy", &["true"])).is_ok());
         assert!(check_image_filters(&f("lazy", &["maybe"])).is_err());
+    }
+
+    /// `label=KEY=` is `label=KEY`: an empty value is any value (podman's).
+    #[test]
+    fn an_empty_label_value_is_any_value() {
+        let image = velarx_proto::workload::ImageRecord {
+            labels: [("k".to_string(), "v".to_string())].into_iter().collect(),
+            ..Default::default()
+        };
+        let bounds = Bounds {
+            before: None,
+            since: None,
+        };
+        for (key, value, want) in [
+            ("label", "k=", true),
+            ("label", "k", true),
+            ("label", "j=", false),
+            ("label!", "k=", false),
+        ] {
+            let filters = Filters(vec![(key.to_string(), vec![value.to_string()])]);
+            assert_eq!(
+                filter_match(&filters, &image, &bounds),
+                want,
+                "{key}={value}"
+            );
+        }
     }
 }
