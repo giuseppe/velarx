@@ -1610,6 +1610,18 @@ pub fn pull_named<'a>(pulls: &'a [ImageRecord], want: &str) -> Option<&'a ImageR
     hits.all(|p| p.id == newest.id).then_some(newest)
 }
 
+/// Whether `want` is a name with no registry, which the engine makes a
+/// full name of (its aliases, its search registries); not an id in full or
+/// a digest (the start of an id may be a name too, as `cafe`).
+pub fn is_short_name(want: &str) -> bool {
+    let repository = velarx_base::reference::split(want).repository;
+    let qualified = repository
+        .split_once('/')
+        .is_some_and(|(first, _)| velarx_base::reference::is_registry_domain(first));
+    let id = id_digits(want).is_some_and(|hex| hex.len() >= 64 || hex.len() != want.len());
+    !repository.is_empty() && !qualified && !id
+}
+
 /// Whether `want` is the start of the ids of both `a` and `b`, which are
 /// two images: it names neither.
 pub fn starts_both(want: &str, a: &ImageRecord, b: &ImageRecord) -> bool {

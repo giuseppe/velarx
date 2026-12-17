@@ -53,6 +53,8 @@ pub struct State {
     pub images: Vec<ImageRecord>,
     /// The pulls in progress (`image_pulls`), the oldest first
     pub image_pulls: Vec<ImageRecord>,
+    /// The full names of a short name (`image_resolve`)
+    pub image_resolves: Vec<(String, Vec<String>)>,
     /// The pulls that failed, which `image_pulls` lists when asked
     pub failed_pulls: Vec<ImageRecord>,
     /// What each `image_remove` named
@@ -635,6 +637,12 @@ impl Engine for Mock {
 
     async fn image_list(&self) -> Result<Vec<ImageRecord>> {
         Ok(self.st.lock().unwrap().images.clone())
+    }
+
+    async fn image_resolve(&self, name: &str) -> Result<Vec<String>> {
+        let s = self.st.lock().unwrap();
+        let names = s.image_resolves.iter().find(|(short, _)| short == name);
+        Ok(names.map(|(_, full)| full.clone()).unwrap_or_default())
     }
 
     async fn image_pulls(&self, failed: bool) -> Result<Vec<ImageRecord>> {

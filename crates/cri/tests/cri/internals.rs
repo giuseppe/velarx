@@ -597,6 +597,58 @@ async fn a_pull_in_progress_is_an_image_of_the_node() {
     assert_eq!(s.images.len(), 1);
 }
 
+/// A short name names the pull in progress of the first of its full names
+/// that a pull has, as the engine pulls it.
+#[tokio::test]
+async fn a_short_name_names_a_pull_in_progress() {
+    let (mock, cri) = Mock::cri();
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.images.clear();
+        s.image_resolves = vec![
+            (
+                "team/app:1".into(),
+                vec![
+                    "registry.example/team/app:1".into(),
+                    "docker.io/team/app:1".into(),
+                ],
+            ),
+            // (a name that could be the start of an id)
+            ("cafe".into(), vec!["registry.example/cafe:latest".into()]),
+        ];
+        let pull = |id: &str, name: &str, digest: &str| velarx_proto::workload::ImageRecord {
+            id: id.into(),
+            names: vec![name.into()],
+            digest: digest.into(),
+            lazy: true,
+            ..Default::default()
+        };
+        s.image_pulls = vec![
+            pull(&"c0ffee".repeat(8), "docker.io/team/app:1", "sha256:abc"),
+            pull(
+                &"01234567".repeat(8),
+                "registry.example/cafe:latest",
+                "sha256:def",
+            ),
+        ];
+    }
+    let asked = |name: &str| {
+        Request::new(ImageStatusRequest {
+            image: Some(ImageSpec {
+                image: name.into(),
+                ..Default::default()
+            }),
+            verbose: false,
+        })
+    };
+    let found = cri.image_status(asked("team/app:1")).await.unwrap();
+    assert_eq!(found.into_inner().image.unwrap().id, "c0ffee".repeat(8));
+    let other = cri.image_status(asked("team/app:2")).await.unwrap();
+    assert!(other.into_inner().image.is_none());
+    let hex = cri.image_status(asked("cafe")).await.unwrap();
+    assert_eq!(hex.into_inner().image.unwrap().id, "01234567".repeat(8));
+}
+
 /// The start of the ids of an image of the store and of a pull in progress
 /// names neither: nothing is removed.
 #[tokio::test]

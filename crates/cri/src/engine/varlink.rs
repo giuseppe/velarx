@@ -795,6 +795,10 @@ impl Engine for Varlink {
         Ok(call!(self.image_inspect(id))?.image)
     }
 
+    async fn image_resolve(&self, name: &str) -> Result<Vec<String>> {
+        Ok(call!(self.image_resolve(name))?.names)
+    }
+
     async fn image_pulls(&self, failed: bool) -> Result<Vec<ImageRecord>> {
         // (the list reads every image of the store before the filter: not
         // for a node without a pull in progress, which is most of the time)

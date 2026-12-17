@@ -9,10 +9,10 @@ use tonic::{Request, Response, Status};
 
 impl<E: Engine> Cri<E> {
     /// The engine resolves the name (short names, IDs, digests).  An image
-    /// that is a pull in progress is found too, by its id or a name as the
-    /// engine lists it (no short name): the kubelet asks for the image it
-    /// pulled, and its containers run on it.  A pull that started after
-    /// the image of the store came has the name, as for a container.
+    /// that is a pull in progress is found too, by its id or a name: the
+    /// kubelet asks for the image it pulled, and its containers run on it.
+    /// A pull that started after the image of the store came has the name,
+    /// as for a container.
     pub(crate) async fn find_image(
         &self,
         want: &str,
@@ -23,7 +23,7 @@ impl<E: Engine> Cri<E> {
         // (the pulls before the store: one that is completed in between is
         // in the store by the time the store is asked)
         let pulls = self.engine.image_pulls(false).await.map_err(status)?;
-        let pull = pull_named(&pulls, want).cloned();
+        let pull = self.pull_of(&pulls, want).await?;
         let stored = found(self.engine.image_inspect(want).await).map_err(status)?;
         Ok(match (stored, pull) {
             // (the engine and the list of the pulls each found one image)
@@ -36,6 +36,29 @@ impl<E: Engine> Cri<E> {
             (Some(image), _) => Some(image),
             (None, pull) => pull,
         })
+    }
+
+    /// The pull `want` names among `pulls`, as the engine lists them (full
+    /// names); a short name is the first of the names the engine pulls it by
+    /// that a pull has.
+    async fn pull_of(
+        &self,
+        pulls: &[velarx_proto::workload::ImageRecord],
+        want: &str,
+    ) -> Result<Option<velarx_proto::workload::ImageRecord>, Status> {
+        if let Some(pull) = pull_named(pulls, want) {
+            return Ok(Some(pull.clone()));
+        }
+        if pulls.is_empty() || !is_short_name(want) {
+            return Ok(None);
+        }
+        let names = match self.engine.image_resolve(want).await {
+            Ok(names) => names,
+            // (what the engine takes for no name names no pull)
+            Err(EngineError::Invalid(_)) => return Ok(None),
+            Err(e) => return Err(status(e)),
+        };
+        Ok(names.iter().find_map(|n| pull_named(pulls, n)).cloned())
     }
 
     /// The artifact of the store `want` names (a name, a digest, or a name
@@ -253,7 +276,7 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
             Some(i) => Some(i),
             None => {
                 let pulls = self.engine.image_pulls(true).await.map_err(status)?;
-                pull_named(&pulls, want).cloned()
+                self.pull_of(&pulls, want).await?
             }
         };
         if let Some(i) = image {

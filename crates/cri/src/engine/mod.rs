@@ -323,6 +323,9 @@ pub trait Engine: Send + Sync + 'static {
 
     fn image_list(&self) -> impl Future<Output = Result<Vec<ImageRecord>>> + Send;
     fn image_inspect(&self, id: &str) -> impl Future<Output = Result<ImageRecord>> + Send;
+    /// The full names a pull of `name` tries, in order: those of a short
+    /// name through the aliases and the search registries of the engine.
+    fn image_resolve(&self, name: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
     /// The images that are pulls in progress (lazy pulls whose files are
     /// not all there): containers run on them, and they are not images of
     /// the store, so `image_list` and `image_inspect` do not have them.
