@@ -545,10 +545,12 @@ cdi_spec_dirs = [\"$WORKDIR/cdi\"]"
     cg=$(sc pod inspect --format '{{.CgroupPath}}' rmpod)
     check_match "the pod has a cgroup" "^/." "$cg"
     # (the monitor answers `run` before it removes the cgroup of the member:
-    # the one directory is waited for, not counted at once)
+    # its rmdir is waited for, not counted at once)
     cgroup_dirs () { find "/sys/fs/cgroup$cg" -mindepth 1 -maxdepth 1 -type d | wc -l; }
-    only_infra () { [ "$(cgroup_dirs)" = 1 ]; }
-    wait_for 30 only_infra || true
+    infra=$(sc pod inspect --format '{{.InfraContainerID}}' rmpod)
+    for d in "/sys/fs/cgroup$cg"/*/; do
+        [ "$(basename "$d")" = "$infra" ] || e2e_wait_gone "${d%/}" 30 || true
+    done
     check "the cgroup of the pod has the infra container's only" 1 "$(cgroup_dirs)"
     local start=$SECONDS
     sc pod rm -t 0 -f rmpod > /dev/null

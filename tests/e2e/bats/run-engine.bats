@@ -41,11 +41,13 @@ foreground_checks () {
     # while it runs: other clients see it, exec into it, attach to it, its
     # health is checked; then its log is there
     before=$(monitor_count)
+    # (the output of the run before goes before the wait reads the file)
+    : > "$WORKDIR/fg.out"
     "$SH" container run $mode --name fg --log-driver k8s-file --network none --health-cmd 'test -f /tmp/ok' --health-interval 1s \
         --health-retries 1 "$IMAGE" sh -c 'echo start; i=0; while [ ! -f /tmp/done ]; do sleep 0.2; i=$((i+1)); [ $i -lt 100 ] || break; done; echo end; exit 3' \
         > "$WORKDIR/fg.out" 2>&1 3>&- &
     fg=$!
-    wait_for 15 state_is fg running
+    wait_running fg "$WORKDIR/fg.out" '^start$'
     check "$tag: running" 0 $?
     if test -n "$mode"; then
         check "$tag: no monitor process" "$before" "$(monitor_count)"
@@ -153,9 +155,9 @@ got-term" "$(cat "$WORKDIR/nmsig.out")"
     # killed, the process leaves a consistent state: the exit is recorded
     # later, nothing stays mounted
     "$SH" container run --no-monitor --name nmk --network none \
-        "$IMAGE" sleep 2 > /dev/null 2>&1 3>&- &
+        "$IMAGE" sh -c 'echo up; exec sleep 2' > "$WORKDIR/nmk.out" 2>&1 3>&- &
     p=$!
-    wait_for 15 state_is nmk running
+    wait_running nmk "$WORKDIR/nmk.out" '^up$'
     id=$(sh_ container inspect nmk | sed -n 's/.*"id": "\([0-9a-f]*\)".*/\1/p' | head -1)
     kill -KILL "$p"
     wait "$p" 2> /dev/null
@@ -383,7 +385,7 @@ $(echo "$want" | sed -n 2p) unpacked/dir/data-hole
         "$(sh_ ps -a -q --filter is-build=true 2>&1)"
     run_root=$(sh_ info --format '{{.Store.RunRoot}}')
     graph_root=$(sh_ info --format '{{.Store.GraphRoot}}')
-    wait_for 30 monitors_gone "$run_root"
+    wait_monitors_gone "$run_root"
     check "no server: Ctrl-C leaves no monitor" "" "$(e2e_monitors "$run_root")"
     check "no server: Ctrl-C leaves no mount of a container" 0 "$(mounts_of_bundles)"
     check "no server: Ctrl-C leaves nothing of the build" "" \
@@ -632,11 +634,17 @@ $(echo "$want" | sed -n 2p) unpacked/dir/data-hole
         sh_ stats --no-stream dlm > /dev/null 2>&1
         check "no server: stats of a container in its scope" 0 $?
         sh_ rm -t 0 -f dlm > /dev/null 2>&1
-        # (the monitor goes after the container, and systemd drops its empty scope)
+        # (the monitor goes after the container, and systemd drops its empty
+        # scope: looked at again at each signal of the manager, a removal of
+        # a unit among them)
         no_scope_of () {
             test -z "$("${sctl[@]}" list-units --all --plain --no-legend "velarx-*$1*" 2> /dev/null)"
         }
-        wait_for 10 no_scope_of "$id"
+        scopes_gone () {
+            local SCTL=("${sctl[@]}")
+            e2e_wait_manager 10 no_scope_of "$1"
+        }
+        scopes_gone "$id"
         check "no server: the scope and its cgroups are gone after rm" 0 $?
         check "no server: no cgroup is left" 0 "$(test -e "$cgdir"; echo $((1 - $?)))"
         # no-conmon: the container in a scope, the monitor stays with its caller
@@ -663,7 +671,7 @@ $(echo "$want" | sed -n 2p) unpacked/dir/data-hole
         check "no server: stop and start, a scope each time" \
             " active active active active active" "$starts"
         sh_ rm -t 0 -f dln > /dev/null 2>&1
-        wait_for 10 no_scope_of "$id"
+        scopes_gone "$id"
         check "no server: no-conmon, no scope is left after rm" 0 $?
         check "no server: no-conmon, no cgroup is left" 1 \
             "$(test -e "/sys/fs/cgroup$(dirname "$scopecg")/velarx-$id.scope" && echo 0 || echo 1)"
@@ -687,17 +695,22 @@ $(echo "$want" | sed -n 2p) unpacked/dir/data-hole
         done
         sh_ rm -t 0 -f dlx > /dev/null 2>&1
         new_empty () { comm -13 <(echo "$before") <(empty_scopes); }
-        # (polled: the manager tells nobody that it collected a unit)
-        no_new_empty () { [ -z "$(new_empty)" ]; }
+        # (those there are now, looked at again at each signal of the
+        # manager: one another file makes meanwhile is waited for too)
+        none_new_empty () { [ -z "$(new_empty)" ]; }
+        no_new_empty () {
+            local SCTL=("${sctl[@]}")
+            e2e_wait_manager 10 none_new_empty
+        }
         # (the result of the wait, not a look after it: the files beside this
         # one make and collect scopes of their own all along)
-        wait_for 10 no_new_empty
+        no_new_empty
         check "no server: a run that fails before its start leaves no scope" 0 $?
         # --no-monitor: the command monitors the container, in its scope
-        "$SH" run --no-monitor --name dlnm --network none "$IMAGE" sleep 100 > /dev/null 2>&1 3>&- &
+        "$SH" run --no-monitor --name dlnm --network none "$IMAGE" sh -c 'echo up; exec sleep 100' \
+            > "$WORKDIR/dlnm.out" 2>&1 3>&- &
         nm=$!
-        running_dlnm () { test "$(state_of dlnm)" = running; }
-        wait_for 10 running_dlnm
+        wait_running dlnm "$WORKDIR/dlnm.out" '^up$' 10
         id=$(sh_ container inspect --format '{{.Id}}' dlnm 2> /dev/null)
         cpid=$(sh_ container inspect --format '{{.State.Pid}}' dlnm 2> /dev/null)
         check "no server: --no-monitor, the container has a scope" active \
@@ -706,7 +719,7 @@ $(echo "$want" | sed -n 2p) unpacked/dir/data-hole
             "$(cat "/sys/fs/cgroup$(dirname "$scopecg")/velarx-$id.scope/container/cgroup.procs" 2> /dev/null)"
         sh_ rm -t 0 -f dlnm > /dev/null 2>&1
         wait "$nm" 2> /dev/null
-        wait_for 10 no_scope_of "$id"
+        scopes_gone "$id"
         check "no server: --no-monitor, no scope is left after rm" 0 $?
         # limits: the runtime asks the manager for the scope and applies them
         # there, and the monitor has a scope of its own
@@ -721,7 +734,7 @@ $(echo "$want" | sed -n 2p) unpacked/dir/data-hole
         cg=$(sed -n 's/^0:://p' "/proc/${cpid:-0}/cgroup" 2> /dev/null)
         check "no server: the limit applies" 67108864 "$(cat "/sys/fs/cgroup$cg/memory.max" 2> /dev/null)"
         sh_ rm -t 0 -f dlq > /dev/null 2>&1
-        wait_for 10 no_scope_of "$id"
+        scopes_gone "$id"
         check "no server: no scope is left after rm with limits" 0 $?
     fi
 
@@ -752,25 +765,16 @@ $(echo "$want" | sed -n 2p) unpacked/dir/data-hole
 
 }
 
-no_monitors () {
-    test "$(e2e_monitors "$WORKDIR" | wc -l)" = 0
-}
-
-# no monitor runs for the run root $1
-monitors_gone () {
-    test -z "$(e2e_monitors "$1")"
-}
-
 # the monitor looks after its container and records
 # what happens to it: nothing else runs, the command that started it is gone
 @test "no server: the monitor records the exit, the restarts and the health, and removes an --rm container" {
     stop_daemon
     # a foreground --rm run killed (-9) before its container exits: the
     # monitor removes the container and records its exit, once
-    "$SH" container run --rm --name lk --network none --cgroups=disabled "$IMAGE" sleep 3 \
-        3>&- > /dev/null 2>&1 &
+    "$SH" container run --rm --name lk --network none --cgroups=disabled "$IMAGE" \
+        sh -c 'echo up; exec sleep 3' 3>&- > "$WORKDIR/lk.out" 2>&1 &
     p=$!
-    wait_for 15 state_is lk running
+    wait_running lk "$WORKDIR/lk.out" '^up$'
     kill -9 "$p"
     wait "$p" 2> /dev/null
     wait_removed lk
@@ -779,7 +783,7 @@ monitors_gone () {
     out=$(sh_ events --stream=false --since 1m --filter container=lk 2>&1)
     check "a killed run --rm: one died event" 1 "$(grep -c ' died ' <<< "$out")"
     check "a killed run --rm: one remove event" 1 "$(grep -c ' remove ' <<< "$out")"
-    wait_for 30 no_monitors
+    wait_monitors_gone "$WORKDIR"
     check "a killed run --rm: no monitor is left" 0 "$(e2e_monitors "$WORKDIR" | wc -l)"
 
     # a detached container with a restart policy: the monitor restarts it
@@ -787,7 +791,7 @@ monitors_gone () {
     sh_ container run -d --name lrp --restart on-failure:2 --network none --cgroups=disabled \
         "$IMAGE" sh -c 'sleep 0.3; exit 3' > /dev/null
     wait_restarts lrp 2 60
-    wait_for 30 no_monitors
+    wait_monitors_gone "$WORKDIR"
     check "restart policy, no server: the monitor restarted it twice" 2 "$(field restart_count lrp)"
     check "restart policy, no server: the last exit" 3 "$(field exit_code lrp)"
     out=$(sh_ events --stream=false --since 1m --filter container=lrp 2>&1)
@@ -818,7 +822,7 @@ monitors_gone () {
     stop_daemon
     local vols bundles
     vols=$(sh_ volume ls -q | wc -l)
-    bundles=$(ls "$XDG_DATA_HOME/velarx/bundles" 2> /dev/null | wc -l)
+    bundles=$(ls "$XDG_DATA_HOME/velarx/bundles" 2> /dev/null)
     for i in 1 2 3; do
         sh_ container run --rm --network none -v /data "$IMAGE" true > /dev/null
         check "run --rm -v /data: the anonymous volume is gone when run returns ($i)" \
@@ -826,8 +830,14 @@ monitors_gone () {
     done
     # (its files, which no command shows, go when its monitor has released
     # its mounts, a moment later)
-    bundles_back () { test "$(ls "$XDG_DATA_HOME/velarx/bundles" 2> /dev/null | wc -l)" = "$bundles"; }
-    wait_for 10 bundles_back
+    # (the removal of each that was not there before)
+    bundles_back () {
+        local b
+        for b in $(ls "$XDG_DATA_HOME/velarx/bundles" 2> /dev/null); do
+            grep -qx "$b" <<< "$bundles" || e2e_wait_gone "$XDG_DATA_HOME/velarx/bundles/$b" 10 || return 1
+        done
+    }
+    bundles_back
     check "run --rm: its files go too" 0 $?
     sh_ container run --rm --network none --name rmc "$IMAGE" sh -c 'exit 3' > /dev/null
     check "run --rm: the exit code" 3 $?
@@ -960,10 +970,10 @@ monitors_gone () {
     mkdir -p "$tmp"
     TMPDIR=$tmp sh_ container run --rm --network none "$IMAGE" true
     check "a command that ends" "" "$(ls -A "$tmp")"
-    TMPDIR=$tmp sh_ container run --name ipkill --network none "$IMAGE" sleep 100 > /dev/null 2>&1 3>&- &
+    TMPDIR=$tmp sh_ container run --name ipkill --network none "$IMAGE" sh -c 'echo up; exec sleep 100' \
+        > "$WORKDIR/ipkill.out" 2>&1 3>&- &
     pid=$!
-    ipkill_runs () { [ "$(state_of ipkill)" = running ]; }
-    wait_for 30 ipkill_runs || e2e_die "the container does not run"
+    wait_running ipkill "$WORKDIR/ipkill.out" '^up$' 30 || e2e_die "the container does not run"
     # (the process of the command: the background shell or its child)
     local cmd p ino listening=
     for p in $pid $(cat /proc/$pid/task/*/children 2> /dev/null); do
