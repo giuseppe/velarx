@@ -329,6 +329,24 @@ fn remove_stale(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The extended attribute that names the role of a Varlink socket.
+pub const VARLINK_XATTR: &str = "user.varlink";
+
+/// Tag the Varlink `listener` and the socket file it is bound to at `path`
+/// with their roles in `user.varlink` (`listen` and `entrypoint`, the
+/// Varlink specification's "Recognizing Varlink Socket Inodes"), for whoever
+/// looks for the Varlink services on the host.  Call it after the bind and
+/// before the service is announced as ready.  Best effort: the attributes
+/// are informational, and a kernel before 7.0 or a file system that has no
+/// extended attributes on sockets refuses them, which is no error.
+pub fn tag_varlink(listener: &impl std::os::fd::AsFd, path: Option<&Path>) {
+    let flags = rustix::fs::XattrFlags::empty();
+    let _ = rustix::fs::fsetxattr(listener, VARLINK_XATTR, b"listen", flags);
+    if let Some(path) = path {
+        let _ = rustix::fs::lsetxattr(path, VARLINK_XATTR, b"entrypoint", flags);
+    }
+}
+
 /// Check the process at the other end of a connection we accepted: its user
 /// must be one `trusted` accepts (`trusted_uid`, except in tests).
 pub fn check_client(stream: &impl std::os::fd::AsFd, trusted: fn(u32) -> bool) -> io::Result<()> {
@@ -515,6 +533,45 @@ mod tests {
         std::fs::write(&path, b"precious").unwrap();
         assert!(bind_private(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"precious");
+    }
+
+    /// The listener says `listen` and its file `entrypoint`, where the
+    /// kernel and the file system keep extended attributes on sockets (the
+    /// test says so and passes where they do not).
+    #[test]
+    fn test_a_varlink_socket_is_tagged_with_its_roles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("v.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        tag_varlink(&listener, Some(&path));
+        let mut value = [0u8; 16];
+        match rustix::fs::lgetxattr(&path, VARLINK_XATTR, &mut value) {
+            Ok(n) => assert_eq!(&value[..n], b"entrypoint"),
+            Err(e) => {
+                // (only where a socket file takes no attribute at all)
+                let probe = rustix::fs::lsetxattr(
+                    &path,
+                    "user.probe",
+                    b"x",
+                    rustix::fs::XattrFlags::empty(),
+                );
+                assert!(probe.is_err(), "entrypoint not set: {e}");
+                eprintln!("skipped: no user xattrs on socket files here ({e})");
+            }
+        }
+        match rustix::fs::fgetxattr(&listener, VARLINK_XATTR, &mut value) {
+            Ok(n) => assert_eq!(&value[..n], b"listen"),
+            Err(e) => {
+                let probe = rustix::fs::fsetxattr(
+                    &listener,
+                    "user.probe",
+                    b"x",
+                    rustix::fs::XattrFlags::empty(),
+                );
+                assert!(probe.is_err(), "listen not set: {e}");
+                eprintln!("skipped: no user xattrs on sockfs here ({e})");
+            }
+        }
     }
 
     #[test]

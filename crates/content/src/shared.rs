@@ -113,6 +113,7 @@ impl SharedRegistry {
     fn start(&self) -> io::Result<UnixStream> {
         use std::os::unix::fs::OpenOptionsExt;
         let listener = velarx_base::ipc::bind_private_long(&self.socket)?;
+        velarx_base::ipc::tag_varlink(&listener, Some(&self.socket));
         let started = (|| {
             // (waits in the queue of the listener until the fetcher
             // accepts it)

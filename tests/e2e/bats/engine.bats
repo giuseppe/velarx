@@ -43,6 +43,33 @@ PY
 }
 alive () { e2e_alive "$1"; }
 
+# varlink_role SOCKET: the user.varlink attribute of the socket file, or
+# "unsupported" where a socket file of this directory takes no attribute
+varlink_role () {
+    python3 -I - "$1" <<'PY'
+import os, socket, sys
+path = sys.argv[1]
+probe = os.path.join(os.path.dirname(path), "xattr-probe.sock")
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.bind(probe)
+    os.setxattr(probe, "user.probe", b"x", follow_symlinks=False)
+except OSError:
+    print("unsupported")
+    sys.exit(0)
+finally:
+    s.close()
+    try:
+        os.unlink(probe)
+    except OSError:
+        pass
+try:
+    print(os.getxattr(path, "user.varlink", follow_symlinks=False).decode())
+except OSError as e:
+    print("none: %s" % e)
+PY
+}
+
 setup_file () {
     command -v python3 > /dev/null || skip "no python3"
     e2e_setup_file
@@ -102,8 +129,13 @@ teardown_file () {
     e2e_wait_path "$SOCK"
     check "by hand: the socket is in a private directory" 700 "$(stat -c %a "$RUN")"
     check "by hand: the socket is its user's" 600 "$(stat -c %a "$SOCK")"
+    # (GetInfo first: the path exists from the bind, the tag is set after it)
     info=$(varlink GetInfo)
     echo "$info" > "$WORKDIR/info"
+    role=$(varlink_role "$SOCK")
+    if [ "$role" != unsupported ]; then
+        check "by hand: the socket is tagged as a Varlink entrypoint" entrypoint "$role"
+    fi
     check "by hand: GetInfo says who it is" \
         "{\"parameters\":{\"name\":\"velarx\",\"version\":\"$version\",\"interface\":1,\"digest\":\"$digest\",\"rootful\":$([ "$(id -u)" = 0 ] && echo true || echo false)},\"continues\":false}" "$info"
     check "by hand: Ping" '{"parameters":{},"continues":false}' "$(varlink Ping)"
@@ -156,6 +188,10 @@ PY
     ENGINE=$(head -1 "$WORKDIR/lifeline.out")
     echo "$ENGINE" >> "$WORKDIR/pids"
     check "started by a frontend: GetInfo" yes "$(varlink GetInfo | grep -q "\"version\":\"$version\"" && echo yes)"
+    role=$(varlink_role "$SOCK")
+    if [ "$role" != unsupported ]; then
+        check "started by a frontend: the engine tags the socket it was passed" entrypoint "$role"
+    fi
     check "started by a frontend: it runs as long as the lifeline" alive "$(alive "$ENGINE")"
     # (a window: an engine that would leave when idle does so within 3 s)
     sleep 3

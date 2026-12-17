@@ -53,6 +53,7 @@ pub fn bind_socket(
     let socket = settings.network_socket(config);
     let listener = velarx_base::ipc::bind_private(&socket)
         .map_err(|e| anyhow::anyhow!("cannot create the socket {}: {e}", socket.display()))?;
+    velarx_base::ipc::tag_varlink(&listener, Some(&socket));
     Ok((listener, socket))
 }
 

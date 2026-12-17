@@ -112,6 +112,15 @@ Velarx is split into small binaries that talk over typed Varlink interfaces
 | `velarx-quadlet` | Quadlet generator and unit manager (uses Podman's quadlet translator) |
 | `velarx-p2p` | Optional libp2p/QUIC peer-to-peer content source and overlay network driver |
 
+The Varlink sockets Velarx binds (the engine's, each monitor's
+`monitor.sock`, the store, image fetch, registry fetcher and peer-to-peer
+services) carry the `user.varlink` extended attribute of the Varlink
+specification: `entrypoint` on the socket file and `listen` on the
+listening socket.  It is best effort (Linux 7.0+ and a file system that
+keeps extended attributes on sockets) and informational only; the REST
+API, CRI and other non-Varlink sockets are not tagged.  A socket that
+systemd passes is tagged by systemd, if at all.
+
 ## Requirements
 
 * **Linux 6.12+** (6.16+ for rootless containers; 7.1+ for path-based
