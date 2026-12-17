@@ -1458,3 +1458,77 @@ async fn the_release_of_a_stopped_pod_is_not_in_a_container_named_as_it() {
         "detached in a namespace: {seen:?}"
     );
 }
+
+/// The engine of [`engine_with_a_driver`] with `c1` on the network `fnet`
+/// of the driver, as a forced removal of the network finds it, the driver
+/// having been asked nothing yet.
+async fn on_a_driver_network(
+    dir: &std::path::Path,
+) -> (
+    ContainerNetworks,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    NetworkRecord,
+) {
+    let (nets, seen) = engine_with_a_driver(dir, Default::default()).await;
+    let planned = nets
+        .plan(&NetRequest {
+            name: "web".into(),
+            networks: vec!["fnet".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    nets.prepare_remote("c1", &planned.spec, planned.own_ifnames())
+        .await
+        .unwrap();
+    nets.commit("c1", &planned).await.unwrap();
+    let id = "f1".repeat(32);
+    let row = id.clone();
+    nets.db
+        .conn()
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO network_attachments (owner, network_id, idx, ip, remote) VALUES ('c1', ?1, 0, '10.99.0.2', 'fake')",
+                [row],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let n = nets.db.get_network(&id).await.unwrap();
+    seen.lock().unwrap().clear();
+    (nets, seen, n)
+}
+
+/// A forced removal of a network of a driver tells the driver about an
+/// owner whose namespace is gone too, and drops it from its setup.
+#[tokio::test]
+async fn a_forced_removal_tells_the_driver_without_a_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let (nets, seen, n) = on_a_driver_network(dir.path()).await;
+    assert!(nets.live_netns("c1").await.is_none());
+    nets.remote_network_removed(&n).await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["detach c1"], "the driver is told");
+    assert!(nets.spec("c1").await.unwrap().unwrap().remote.is_empty());
+}
+
+/// What the driver could not detach stays in the setup: the release of
+/// the owner asks it again.
+#[tokio::test]
+async fn a_forced_removal_keeps_what_the_driver_did_not_detach() {
+    let dir = tempfile::tempdir().unwrap();
+    let (nets, _, n) = on_a_driver_network(dir.path()).await;
+    std::fs::remove_file(dir.path().join("fake.sock")).unwrap();
+    nets.remote_network_removed(&n).await.unwrap();
+    let spec = nets.spec("c1").await.unwrap().unwrap();
+    assert_eq!(spec.remote.len(), 1, "kept for the retry: {spec:?}");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    velarx_netkernel::remote::testing::serve_preparing(
+        &dir.path().join("fake.sock"),
+        Box::new(Recorder(std::sync::Arc::clone(&seen), false)),
+        Default::default(),
+    )
+    .unwrap();
+    let _ = nets.teardown("c1").await;
+    assert_eq!(*seen.lock().unwrap(), ["detach c1"], "the retry detaches");
+}
