@@ -529,8 +529,16 @@ pub(crate) async fn list_of(
     let bounds = Bounds { before, since };
     // (podman: `intermediate=true` lists them without --all)
     let intermediates = filters.get("intermediate").iter().any(|v| v == "true");
+    // (`lazy=true` alone lists the pulls in progress: no image of the store
+    // is one, and the store is not listed)
+    let pulls_only = filters.0.iter().any(|(k, v)| {
+        k == "lazy"
+            && !v.is_empty()
+            && v.iter()
+                .all(|v| velarx_proto::godecode::parse_bool(v) == Some(true))
+    });
     let mut out = Vec::new();
-    if manifest_lists {
+    if manifest_lists && !pulls_only {
         for l in state.image_service.manifest_lists().await? {
             let r = list_record(&l);
             let patterns = filters.get("reference");
@@ -548,48 +556,53 @@ pub(crate) async fn list_of(
             out.push(r);
         }
     }
-    let records = state.image_service.list().await?;
-    let api_ids: HashMap<&str, String> = records
-        .iter()
-        .map(|r| (r.id.as_str(), image_id(r)))
-        .collect();
-    let mut built_on = state.image_service.build_lineage().await?;
-    built_on.retain(|_, p| p != velarx_db::BUILD_SCRATCH);
-    let parents: HashSet<&str> = built_on.values().map(String::as_str).collect();
-    let using = state
-        .db
-        .container_counts_by_image()
-        .await
-        .map_err(|e| ApiError::db("listing the containers that use an image", e))?;
-    for rec in records.iter().cloned() {
-        let has_children = parents.contains(rec.id.as_str());
-        let parent_id = built_on
-            .get(&rec.id)
-            .and_then(|p| api_ids.get(p.as_str()))
-            .cloned()
-            .unwrap_or_default();
-        // (an image removed since the list is left out)
-        let Some(v) = View::load(state, rec).await? else {
-            continue;
-        };
-        // the intermediate images of the builds are shown with all, or
-        // when they are asked for
-        if !all && !intermediates && has_children && v.names.is_empty() {
-            continue;
+    let records = match pulls_only {
+        true => Vec::new(),
+        false => state.image_service.list().await?,
+    };
+    if !pulls_only {
+        let api_ids: HashMap<&str, String> = records
+            .iter()
+            .map(|r| (r.id.as_str(), image_id(r)))
+            .collect();
+        let mut built_on = state.image_service.build_lineage().await?;
+        built_on.retain(|_, p| p != velarx_db::BUILD_SCRATCH);
+        let parents: HashSet<&str> = built_on.values().map(String::as_str).collect();
+        let using = state
+            .db
+            .container_counts_by_image()
+            .await
+            .map_err(|e| ApiError::db("listing the containers that use an image", e))?;
+        for rec in records.iter().cloned() {
+            let has_children = parents.contains(rec.id.as_str());
+            let parent_id = built_on
+                .get(&rec.id)
+                .and_then(|p| api_ids.get(p.as_str()))
+                .cloned()
+                .unwrap_or_default();
+            // (an image removed since the list is left out)
+            let Some(v) = View::load(state, rec).await? else {
+                continue;
+            };
+            // the intermediate images of the builds are shown with all, or
+            // when they are asked for
+            if !all && !intermediates && has_children && v.names.is_empty() {
+                continue;
+            }
+            let mut r = v.record();
+            r.parent_id = parent_id;
+            r.has_children = has_children;
+            r.containers = using.get(&v.rec.id).copied().unwrap_or(0) as u64;
+            if !filter_match(filters, &r, &bounds) {
+                continue;
+            }
+            // every name of an image that matches, as podman lists them, but
+            // for a single fully qualified reference with a tag or digest
+            if let [one] = filters.get("reference") {
+                narrow_names(&mut r.names, one);
+            }
+            out.push(r);
         }
-        let mut r = v.record();
-        r.parent_id = parent_id;
-        r.has_children = has_children;
-        r.containers = using.get(&v.rec.id).copied().unwrap_or(0) as u64;
-        if !filter_match(filters, &r, &bounds) {
-            continue;
-        }
-        // every name of an image that matches, as podman lists them, but
-        // for a single fully qualified reference with a tag or digest
-        if let [one] = filters.get("reference") {
-            narrow_names(&mut r.names, one);
-        }
-        out.push(r);
     }
     // the pulls in progress, which the filter `lazy` lists
     if filters
@@ -599,8 +612,13 @@ pub(crate) async fn list_of(
     {
         let stored: HashSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
         for pull in state.image_service.staged_pulls() {
-            // (a pull that was completed since the list is listed there)
-            if stored.contains(pull.id.as_str()) {
+            // (a pull that was completed since the list is listed there;
+            // without the list, the store is asked for that image alone)
+            let completed = match pulls_only {
+                true => state.db.get_image(&pull.id).await.is_ok(),
+                false => stored.contains(pull.id.as_str()),
+            };
+            if completed {
                 continue;
             }
             let mut r = View::of_pull(state, &pull).await?.record();
