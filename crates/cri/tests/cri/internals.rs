@@ -597,6 +597,143 @@ async fn a_pull_in_progress_is_an_image_of_the_node() {
     assert_eq!(s.images.len(), 1);
 }
 
+/// An id in full removes every image of that configuration: the image of
+/// the store and the pull in progress that has the id too.
+#[tokio::test]
+async fn an_id_removes_the_image_of_the_store_and_the_pull_that_has_it() {
+    let (mock, cri) = Mock::cri();
+    let id = "c0ffee".repeat(8);
+    let image = |tag: &str, digest: &str, lazy| velarx_proto::workload::ImageRecord {
+        id: id.clone(),
+        names: vec![format!("registry.example/app:{tag}")],
+        digest: digest.into(),
+        lazy,
+        ..Default::default()
+    };
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.images = vec![image("gzip", "sha256:aaa", false)];
+        s.image_pulls = vec![image("chunked", "sha256:abc", true)];
+        s.failed_pulls = vec![image("failed", "sha256:fff", true)];
+    }
+    let remove = |want: &str| {
+        Request::new(RemoveImageRequest {
+            image: Some(ImageSpec {
+                image: want.into(),
+                ..Default::default()
+            }),
+        })
+    };
+    cri.remove_image(remove(&id)).await.unwrap();
+    {
+        let mut s = mock.st.lock().unwrap();
+        assert_eq!(s.image_removes, [id.as_str(), "sha256:abc", "sha256:fff"]);
+        assert!(s.images.is_empty() && s.image_pulls.is_empty() && s.failed_pulls.is_empty());
+        // a name removes the image it names alone
+        s.images = vec![image("gzip", "sha256:aaa", false)];
+        s.image_pulls = vec![image("chunked", "sha256:abc", true)];
+        s.image_removes.clear();
+    }
+    cri.remove_image(remove("registry.example/app:chunked"))
+        .await
+        .unwrap();
+    let s = mock.st.lock().unwrap();
+    assert_eq!(s.image_removes, ["sha256:abc"]);
+    assert_eq!(s.images.len(), 1);
+}
+
+/// A short name names the pull in progress of the first of its full names
+/// that a pull has, as the engine pulls it.
+#[tokio::test]
+async fn a_short_name_names_a_pull_in_progress() {
+    let (mock, cri) = Mock::cri();
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.images.clear();
+        s.image_resolves = vec![
+            (
+                "team/app:1".into(),
+                vec![
+                    "registry.example/team/app:1".into(),
+                    "docker.io/team/app:1".into(),
+                ],
+            ),
+            // (a name that could be the start of an id)
+            ("cafe".into(), vec!["registry.example/cafe:latest".into()]),
+        ];
+        let pull = |id: &str, name: &str, digest: &str| velarx_proto::workload::ImageRecord {
+            id: id.into(),
+            names: vec![name.into()],
+            digest: digest.into(),
+            lazy: true,
+            ..Default::default()
+        };
+        s.image_pulls = vec![
+            pull(&"c0ffee".repeat(8), "docker.io/team/app:1", "sha256:abc"),
+            pull(
+                &"01234567".repeat(8),
+                "registry.example/cafe:latest",
+                "sha256:def",
+            ),
+        ];
+    }
+    let asked = |name: &str| {
+        Request::new(ImageStatusRequest {
+            image: Some(ImageSpec {
+                image: name.into(),
+                ..Default::default()
+            }),
+            verbose: false,
+        })
+    };
+    let found = cri.image_status(asked("team/app:1")).await.unwrap();
+    assert_eq!(found.into_inner().image.unwrap().id, "c0ffee".repeat(8));
+    let other = cri.image_status(asked("team/app:2")).await.unwrap();
+    assert!(other.into_inner().image.is_none());
+    let hex = cri.image_status(asked("cafe")).await.unwrap();
+    assert_eq!(hex.into_inner().image.unwrap().id, "01234567".repeat(8));
+}
+
+/// The start of the ids of an image of the store and of a pull in progress
+/// names neither: nothing is removed.
+#[tokio::test]
+async fn the_start_of_the_ids_of_an_image_and_a_pull_names_neither() {
+    let (mock, cri) = Mock::cri();
+    let image = |id: &str, stored_ns, lazy| velarx_proto::workload::ImageRecord {
+        id: id.into(),
+        digest: format!("sha256:{id}"),
+        stored_ns,
+        lazy,
+        ..Default::default()
+    };
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.images = vec![image("abc1", 5, false)];
+        s.image_pulls = vec![image("abc2", 9, true)];
+    }
+    let spec = |id: &str| {
+        Some(ImageSpec {
+            image: id.into(),
+            ..Default::default()
+        })
+    };
+    let refused = cri
+        .remove_image(Request::new(RemoveImageRequest { image: spec("abc") }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert!(mock.st.lock().unwrap().image_removes.is_empty());
+    let found = cri
+        .image_status(Request::new(ImageStatusRequest {
+            image: spec("abc2"),
+            verbose: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(found.image.unwrap().id, "abc2");
+}
+
 /// A pull that failed is no image of the node, and RemoveImage removes it
 /// by the id the kubelet has of it.
 #[tokio::test]

@@ -9,10 +9,10 @@ use tonic::{Request, Response, Status};
 
 impl<E: Engine> Cri<E> {
     /// The engine resolves the name (short names, IDs, digests).  An image
-    /// that is a pull in progress is found too, by its id or a name as the
-    /// engine lists it (no short name): the kubelet asks for the image it
-    /// pulled, and its containers run on it.  A pull that started after
-    /// the image of the store came has the name, as for a container.
+    /// that is a pull in progress is found too, by its id or a name: the
+    /// kubelet asks for the image it pulled, and its containers run on it.
+    /// A pull that started after the image of the store came has the name,
+    /// as for a container.
     pub(crate) async fn find_image(
         &self,
         want: &str,
@@ -23,13 +23,56 @@ impl<E: Engine> Cri<E> {
         // (the pulls before the store: one that is completed in between is
         // in the store by the time the store is asked)
         let pulls = self.engine.image_pulls(false).await.map_err(status)?;
-        let pull = pull_named(&pulls, want).cloned();
+        let pull = self.pull_of(&pulls, want).await?;
         let stored = found(self.engine.image_inspect(want).await).map_err(status)?;
         Ok(match (stored, pull) {
+            // (the engine and the list of the pulls each found one image)
+            (Some(image), Some(pull)) if starts_both(want, &image, &pull) => {
+                return Err(Status::invalid_argument(format!(
+                    "{want}: the start of the id of several images"
+                )));
+            }
             (Some(image), Some(pull)) if pull.stored_ns > image.stored_ns => Some(pull),
             (Some(image), _) => Some(image),
             (None, pull) => pull,
         })
+    }
+
+    /// The pull `want` names among `pulls`, as the engine lists them (full
+    /// names); a short name is the first of the names the engine pulls it by
+    /// that a pull has.
+    async fn pull_of(
+        &self,
+        pulls: &[velarx_proto::workload::ImageRecord],
+        want: &str,
+    ) -> Result<Option<velarx_proto::workload::ImageRecord>, Status> {
+        if let Some(pull) = pull_named(pulls, want) {
+            return Ok(Some(pull.clone()));
+        }
+        if pulls.is_empty() || !is_short_name(want) {
+            return Ok(None);
+        }
+        let names = match self.engine.image_resolve(want).await {
+            Ok(names) => names,
+            // (what the engine takes for no name names no pull)
+            Err(EngineError::Invalid(_)) => return Ok(None),
+            Err(e) => return Err(status(e)),
+        };
+        Ok(names.iter().find_map(|n| pull_named(pulls, n)).cloned())
+    }
+
+    /// The image RemoveImage removes for `want`: the one ImageStatus finds,
+    /// else a pull that failed, which is no image of the node and is removed
+    /// as one (its staging goes with it).
+    async fn image_to_remove(
+        &self,
+        want: &str,
+    ) -> Result<Option<velarx_proto::workload::ImageRecord>, Status> {
+        if let Some(image) = self.find_image(want).await? {
+            return Ok(Some(image));
+        }
+        let pulls = self.engine.image_pulls(true).await.map_err(status)?;
+        self.pull_of(&pulls, want).await
     }
 
     /// The artifact of the store `want` names (a name, a digest, or a name
@@ -241,16 +284,7 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
         } else {
             &spec.image
         };
-        // (a pull that failed is no image of the node, and is removed as
-        // one: its staging goes with it)
-        let image = match self.find_image(want).await? {
-            Some(i) => Some(i),
-            None => {
-                let pulls = self.engine.image_pulls(true).await.map_err(status)?;
-                pull_named(&pulls, want).cloned()
-            }
-        };
-        if let Some(i) = image {
+        if let Some(i) = self.image_to_remove(want).await? {
             // (a pull in progress goes by the digest of its manifest, which
             // is its alone: its id is also the id of an image of the store
             // with the same configuration, and its tag may be a newer pull's.
@@ -259,6 +293,21 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
             let image = if i.lazy { &i.digest } else { &i.id };
             // (an image that a call at the same time removed is gone: done)
             found(self.engine.image_remove(image).await).map_err(status)?;
+            // (an id in full is of every image of that configuration, an
+            // image of the store and the pulls that have it, those that
+            // failed too: the kubelet removes an image by its id, once, and
+            // each goes)
+            let mut gone = vec![i.digest.clone()];
+            while is_id_of(want, &i) {
+                match self.image_to_remove(want).await? {
+                    Some(next) if !gone.contains(&next.digest) => {
+                        let image = if next.lazy { &next.digest } else { &next.id };
+                        found(self.engine.image_remove(image).await).map_err(status)?;
+                        gone.push(next.digest);
+                    }
+                    _ => break,
+                }
+            }
         } else {
             // (a name removes that name, a digest every name of the manifest
             // that is still of it: one that a pull moved to another manifest

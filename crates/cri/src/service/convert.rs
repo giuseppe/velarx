@@ -1012,10 +1012,14 @@ fn image_spec(name: &str) -> Option<cri::ImageSpec> {
 /// pod's status): the name by digest it was made with (that of an index, for
 /// one), else its repository at the digest of its manifest, as containerd
 /// and CRI-O give it, else (an image with no name or no digest) its ID.
+/// A container whose image is gone (a pull in progress that a reboot
+/// discarded) has what it was asked with: the kubelet refuses a status
+/// with no reference, and then never starts the container again.
 pub fn image_ref_of(c: &ContainerRecord) -> String {
     let repository = |name: &str| velarx_base::reference::split(name).repository.to_string();
     match c.image.split_once('@') {
         Some((name, digest)) => format!("{}@{digest}", repository(name)),
+        None if c.image_id.is_empty() => c.image.clone(),
         None if c.image_digest.is_empty() || c.image.is_empty() || c.image == c.image_id => {
             c.image_id.clone()
         }
@@ -1608,6 +1612,30 @@ pub fn pull_named<'a>(pulls: &'a [ImageRecord], want: &str) -> Option<&'a ImageR
     });
     let newest = hits.next_back()?;
     hits.all(|p| p.id == newest.id).then_some(newest)
+}
+
+/// Whether `want` is the id of `image` in full (with or without `sha256:`).
+pub fn is_id_of(want: &str, image: &ImageRecord) -> bool {
+    id_digits(want) == Some(image.id.as_str())
+}
+
+/// Whether `want` is a name with no registry, which the engine makes a
+/// full name of (its aliases, its search registries); not an id in full or
+/// a digest (the start of an id may be a name too, as `cafe`).
+pub fn is_short_name(want: &str) -> bool {
+    let repository = velarx_base::reference::split(want).repository;
+    let qualified = repository
+        .split_once('/')
+        .is_some_and(|(first, _)| velarx_base::reference::is_registry_domain(first));
+    let id = id_digits(want).is_some_and(|hex| hex.len() >= 64 || hex.len() != want.len());
+    !repository.is_empty() && !qualified && !id
+}
+
+/// Whether `want` is the start of the ids of both `a` and `b`, which are
+/// two images: it names neither.
+pub fn starts_both(want: &str, a: &ImageRecord, b: &ImageRecord) -> bool {
+    id_digits(want)
+        .is_some_and(|hex| a.id != b.id && a.id.starts_with(hex) && b.id.starts_with(hex))
 }
 
 /// Whether the image `stored` of the store is the pull `pull`, completed
@@ -2782,6 +2810,12 @@ mod tests {
         );
         assert_eq!(image_ref_of(&c("quay.io/x/y:latest", "")), "abc");
         assert_eq!(image_ref_of(&c("abc", "sha256:1")), "abc");
+        // (the image is gone: what the container was asked with)
+        let gone = ContainerRecord {
+            image: "abc".into(),
+            ..Default::default()
+        };
+        assert_eq!(image_ref_of(&gone), "abc");
     }
 
     /// A container of the type `spc_t`, its own or its sandbox's, has its
