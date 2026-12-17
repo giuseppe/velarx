@@ -1321,7 +1321,10 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     } else {
         match CgroupManager::new() {
             Ok(mut cm) => {
-                if let Err(e) = cm.init_daemon_cgroup() {
+                // (the pods whose sandboxes are held, which their adoption
+                // holds again: their cgroups stay with what they counted)
+                let held = held_sandboxes(&config.server.root_dir.join("pods"));
+                if let Err(e) = cm.init_daemon_cgroup(held.as_deref()) {
                     if systemd_mode {
                         anyhow::bail!("the cgroup manager of the daemon (systemd or split): the daemon's cgroup: {e}");
                     }
@@ -1526,9 +1529,49 @@ fn engine_command(config_path: &Path) -> Option<Vec<std::ffi::OsString>> {
     ])
 }
 
+/// The pods in `dir` whose sandboxes are held, which their adoption holds
+/// again; None when they cannot be listed.
+fn held_sandboxes(dir: &std::path::Path) -> Option<Vec<String>> {
+    use velarx_runtime::pods::store::{PodState, PodStore};
+    let pods = PodStore {
+        dir: dir.to_path_buf(),
+    }
+    .list();
+    let pods = match pods {
+        Ok(pods) => pods,
+        Err(e) => {
+            warn!("Cannot list the pods, no cgroup of the last daemon is removed: {e}");
+            return None;
+        }
+    };
+    let held = pods.into_iter().filter(|p| {
+        p.sandbox.is_some()
+            && (p.closing || matches!(p.state, PodState::Running | PodState::Paused))
+    });
+    Some(held.map(|p| p.id).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pods that cannot be listed are not taken for none: the sweep of the
+    /// cgroups would remove those of their held sandboxes.  A store without
+    /// pods has none.
+    #[test]
+    fn pods_that_cannot_be_listed_are_not_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pods = dir.path().join("pods");
+        assert_eq!(held_sandboxes(&pods), Some(Vec::new()));
+        std::fs::create_dir(&pods).unwrap();
+        std::fs::set_permissions(&pods, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // (root reads it all the same)
+        if std::fs::read_dir(&pods).is_err() {
+            assert_eq!(held_sandboxes(&pods), None);
+        }
+        std::fs::set_permissions(&pods, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     /// A restart names the socket file of the daemon, and the holds of the
     /// other frontends by the numbers of their copies, which this process
