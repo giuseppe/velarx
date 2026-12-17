@@ -487,18 +487,23 @@ pub struct Sockets {
 /// Bind the sockets of the service.
 pub fn bind_sockets(config: &Config, settings: &Settings) -> anyhow::Result<Sockets> {
     let mut paths = Vec::new();
-    let mut bind = |socket: PathBuf| {
+    // (`varlink`: whether the socket speaks Varlink, tagged so; the control
+    // socket speaks lines of text)
+    let mut bind = |socket: PathBuf, varlink: bool| {
         let listener = velarx_base::ipc::bind_private(&socket)
             .map_err(|e| anyhow::anyhow!("cannot create the socket {}: {e}", socket.display()))?;
+        if varlink {
+            velarx_base::ipc::tag_varlink(&listener, Some(&socket));
+        }
         paths.push(socket);
         anyhow::Ok(listener)
     };
     // The socket first: a service nobody can talk to is not worth starting.
-    let control = bind(settings.control_socket(config))?;
+    let control = bind(settings.control_socket(config), false)?;
     // And the socket on which the pulls ask for chunks
-    let fetcher = bind(settings.fetcher_socket(config))?;
+    let fetcher = bind(settings.fetcher_socket(config), true)?;
     // And the one on which the bootstrap peers are added and removed
-    let peers = bind(settings.peers_socket(config))?;
+    let peers = bind(settings.peers_socket(config), true)?;
     Ok(Sockets {
         control,
         fetcher,

@@ -505,7 +505,9 @@ impl Proxy {
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                     ) =>
                 {
-                    velarx_base::ipc::bind_private_long(&socket)?
+                    let listener = velarx_base::ipc::bind_private_long(&socket)?;
+                    velarx_base::ipc::tag_varlink(&listener, Some(&socket));
+                    listener
                 }
                 Err(e) => return Err(e),
             }

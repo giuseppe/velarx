@@ -163,7 +163,10 @@ fn connect_or_bind_held(
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
-            Ok(Err(velarx_base::ipc::bind_private(socket)?))
+            // (every service bound here speaks Varlink)
+            let listener = velarx_base::ipc::bind_private(socket)?;
+            velarx_base::ipc::tag_varlink(&listener, Some(socket));
+            Ok(Err(listener))
         }
         // (any other error says nothing of the instance: taking its socket
         // over could split the service in two)

@@ -467,11 +467,10 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
         SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
         None,
     )?;
-    net::bind(
-        &listener,
-        &SocketAddrUnix::new(proto::socket_path(&dir, proto::SOCKET))?,
-    )?;
+    let socket = proto::socket_path(&dir, proto::SOCKET);
+    net::bind(&listener, &SocketAddrUnix::new(&socket)?)?;
     net::listen(&listener, 16)?;
+    velarx_base::ipc::tag_varlink(&listener, Some(&socket));
 
     let logger = open_logger(&cfg)?;
     let cfg_stall_ms = cfg.client_stall_ms;

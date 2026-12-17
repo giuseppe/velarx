@@ -234,6 +234,9 @@ async fn engine_listener(
         return Ok(Some((listener, own.then_some(socket))));
     }
     if let Some(listener) = listen {
+        // (the frontend that bound it is no Varlink service: tagged here;
+        // one bound here is tagged at its bind, systemd's by systemd)
+        velarx_base::ipc::tag_varlink(&listener, Some(&socket));
         return Ok(Some((listener, Some(socket))));
     }
     // (an engine that is stopping refuses a hold and says when it has
