@@ -480,6 +480,7 @@ pub struct Sockets {
     control: std::os::unix::net::UnixListener,
     fetcher: std::os::unix::net::UnixListener,
     peers: std::os::unix::net::UnixListener,
+    broadcast: std::os::unix::net::UnixListener,
     /// Their paths
     pub paths: Vec<PathBuf>,
 }
@@ -504,10 +505,13 @@ pub fn bind_sockets(config: &Config, settings: &Settings) -> anyhow::Result<Sock
     let fetcher = bind(settings.fetcher_socket(config), true)?;
     // And the one on which the bootstrap peers are added and removed
     let peers = bind(settings.peers_socket(config), true)?;
+    // And the one of the messages to every member
+    let broadcast = bind(settings.broadcast_socket(config), true)?;
     Ok(Sockets {
         control,
         fetcher,
         peers,
+        broadcast,
         paths,
     })
 }
@@ -556,6 +560,8 @@ pub(crate) async fn start_node(
                 std::time::Duration::from_secs(p2p.bootstrap_retry_max_secs.max(1)),
             ),
             serving: p2p.serving,
+            broadcast: (role == super::Role::Content && p2p.broadcast.enabled)
+                .then(|| p2p.broadcast.limits()),
         })
         .await?,
     ))
@@ -600,6 +606,7 @@ pub async fn run_with(
         control: listener,
         fetcher: fetcher_listener,
         peers: peers_listener,
+        broadcast: broadcast_listener,
         ..
     } = sockets;
 
@@ -665,6 +672,12 @@ pub async fn run_with(
             crate::peers_service::listen_port(&p2p.listen_addresses),
         )
         .service(),
+    )?;
+    let _broadcast = serve_on_thread(
+        broadcast_listener,
+        "p2p-broadcast",
+        limits,
+        crate::broadcast_service::Backend(Arc::clone(&node)).service(),
     )?;
 
     let svc = Arc::new(Service {

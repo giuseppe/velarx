@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The interface org.velarx.Broadcast: messages to every member of the
+# swarm of a peer-to-peer service, signed by the node that sent them,
+# passed on by every node that takes them.  Best effort: no order, no
+# history, a member that is away misses them.  A topic is any name of
+# 1 to 128 letters, digits, `-`, `_` and `.`, a service that has
+# broadcasts takes them all, payloads of at most `max_size` bytes and
+# `rate` messages a second of each member.  A client calls GetInfo on
+# each connection and refuses a `proto` other than its own (1).
+# Generated from the Rust types (crates/proto/src/broadcast.rs) by the
+# test `broadcast::tests::the_interface_file_is_current`:
+# VELARX_WRITE_INTERFACES=1 cargo test -p velarx-proto --lib broadcast
+# writes it.
+# Who may call: a peer of the same user or root (SO_PEERCRED); any
+# accepted peer may make every call.
+
+interface org.velarx.Broadcast
+
+# Who serves the interface and what it can do.  The limits are `max_size`, the longest payload in bytes, and `rate`,
+# the messages a second of one member.
+method GetInfo() -> (
+	name: string,
+	# The version of the package
+	version: string,
+	# The version of the protocol (1): compared for equality, it changes
+	# only for a deliberate break
+	proto: int,
+	# Words; a client ignores those it does not know
+	capabilities: []string,
+	# Named limits (`max_size`, `rate`); a client ignores those it does not know
+	limits: [string]int
+)
+
+# Send `payload` on `topic` to every member of the swarm, this node
+# included, signed by the key of this node.  Best effort: a member
+# that is away misses it, and the members may receive the messages of
+# different senders in different orders.
+method Broadcast(topic: string, payload: string) -> ()
+
+# The messages on `topic`, one a reply, called with `more`: the first
+# reply has no message and says the subscription is armed, a message
+# sent after it is received.  The subscription ends when the client
+# closes the connection, or with the error Lagged.
+method Subscribe(topic: string) -> (
+	# None in the first reply: the subscription is armed, what is sent
+	# after it is received
+	message: ?(
+		topic: string,
+		# The peer id of the member that sent it, as its signature proves
+		origin: string,
+		# When the member sent it, by its clock, in milliseconds since the epoch
+		sent: int,
+		payload: string
+	)
+)
+
+# Not a topic: 1 to 128 letters, digits, `-`, `_` and `.`
+error InvalidTopic (topic: string)
+
+# A payload of more than `limit` bytes
+error TooLarge (limit: int)
+
+# More messages of this node than the rate of the settings, or more
+# topics subscribed at once than the service follows: again later
+error Limited (reason: string)
+
+# The subscriber was more than the queue of the settings behind: the
+# subscription ends, `missed` messages were not received
+error Lagged (missed: int)
+
+# The service is stopping, or the call was not made as it must be
+error Failed (reason: string)
+
+# The service is at its limit of connections and refuses this one, as
+# the answer to its first call: the caller asks again later
+error Unavailable (reason: string)

@@ -51,7 +51,7 @@ use tracing::{debug, info, warn};
 use velarx_base::sync::Locked;
 use velarx_revoke_core::{Held, Part};
 
-const MAX_CERT_WIRE: usize = 8 << 10;
+pub(crate) const MAX_CERT_WIRE: usize = 8 << 10;
 /// How long the exchange of certificates on a connection may take.
 const EXCHANGE: Duration = Duration::from_secs(10);
 /// The most a list may take, refused before it is parsed or its signature
@@ -846,6 +846,36 @@ impl Authority {
             .map_err(|e| self.refuse(None, e))
     }
 
+    /// Who the certificate of a node that is not a peer names, judged now
+    /// as a member (no role applies), without counting a refusal: the origin
+    /// of a message that came through other peers.
+    pub fn vouch(&self, end: &CertificateDer<'_>) -> Result<Admitted, Error> {
+        self.judge(end, &[], UnixTime::now(), Usage::Control)
+    }
+
+    /// Who this node's own certificate names, judged now as
+    /// [`Self::vouch`] does but for the allow-list, which names the peers
+    /// this node admits, not itself.
+    pub fn vouch_own(&self) -> Result<Admitted, Error> {
+        let end = CertificateDer::from(self.certificate());
+        self.judge_as(
+            &end,
+            &[],
+            UnixTime::now(),
+            Usage::Control,
+            &Config::default(),
+        )
+    }
+
+    /// The certificate of this node (DER), as it shows it to its peers.
+    pub fn certificate(&self) -> Vec<u8> {
+        self.own_key()
+            .cert
+            .first()
+            .map(|c| c.to_vec())
+            .unwrap_or_default()
+    }
+
     /// [`Self::verify`] without counting a refusal.
     fn judge(
         &self,
@@ -853,6 +883,18 @@ impl Authority {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
         usage: Usage,
+    ) -> Result<Admitted, Error> {
+        self.judge_as(end, intermediates, now, usage, &self.config)
+    }
+
+    /// [`Self::judge`] with the allow-list of `allowed`.
+    fn judge_as(
+        &self,
+        end: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+        usage: Usage,
+        allowed: &Config,
     ) -> Result<Admitted, Error> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         let max_age = self.config.revocation_max_age;
@@ -869,7 +911,7 @@ impl Authority {
             now,
             usage,
             &state.revoked,
-            &self.config,
+            allowed,
         )
     }
 
@@ -1452,8 +1494,7 @@ where
     S: futures::AsyncRead + futures::AsyncWrite + Unpin + Send,
 {
     let deadline = tokio::time::Instant::now() + EXCHANGE;
-    let own = authority.own_key();
-    let cert = own.cert.first().map(|c| c.to_vec()).unwrap_or_default();
+    let cert = authority.certificate();
     let theirs = async {
         write_part(io, &cert).await?;
         read_part(io, MAX_CERT_WIRE).await

@@ -367,6 +367,23 @@ member:
   as the node heard them, for as long as that peer claims it (a node that
   starts when both claim it takes the smaller container id), the log tells of
   the collision, and `name.<peer id>` reaches the container of one peer.
+* **Broadcasts** (`org.velarx.Broadcast`): a message is signed by the key of
+  its origin, so a member that passes it on can drop it but neither change
+  it nor send it as another; who may send is who may join the swarm.  With
+  a certificate authority a message carries the certificate of its origin,
+  and every node judges it as it would a peer's (signed by a CA it trusts,
+  valid, not revoked, allowed), so a member cannot pass on the messages of
+  a key that is not, or no longer, admitted; with a swarm key any holder
+  can make keys, and the rate of each origin does not bound what a member
+  sends.  Broadcasts are on by default (`enabled`).  A node takes any
+  topic (a name, not a list of the settings: the bounds below hold
+  whatever the topic, and a node follows at most 1024 topics subscribed to
+  at once), payloads up to
+  `max_size`, `rate` messages a second of each origin (of 4096 origins at
+  most at once: a new one is refused while they all send), and messages
+  within `max_age` of its clock (a message replayed later is stale; one replayed sooner is
+  remembered as taken).  What a payload says is the business of the
+  programs that subscribe: velarx-p2p never reads it.
 * With `mdns = true` the node announces itself on the local network.
 
 ## Denial of service

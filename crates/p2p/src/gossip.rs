@@ -74,6 +74,9 @@ pub enum GossipMessage {
         /// List of DNS records from this peer
         records: Vec<DnsRecord>,
     },
+    /// A message to every member, passed on by each node that takes it
+    /// ([`crate::broadcast`])
+    Broadcast(crate::broadcast::Envelope),
 }
 
 pub(crate) fn sane_string(s: &str, max: usize) -> bool {
@@ -180,7 +183,7 @@ impl GossipDiscovery {
                 debug!("Received a peer query from {}", from);
             }
             // (taken by the node, which has the authority)
-            GossipMessage::Revocations { .. } => {}
+            GossipMessage::Revocations { .. } | GossipMessage::Broadcast(_) => {}
             // (the overlay's: a content node keeps nothing of it)
             GossipMessage::TunOverlayAnnounce { .. } | GossipMessage::DnsRecordAnnounce { .. } => {}
         }

@@ -15,6 +15,8 @@
 
 pub mod authority;
 pub mod bootstrap;
+pub mod broadcast;
+mod broadcast_service;
 pub mod ca;
 pub mod cli;
 pub mod control;
@@ -137,6 +139,9 @@ pub enum P2PError {
     StoreFailed,
     #[error("timeout")]
     Timeout,
+    /// A message to every member that is not sent
+    #[error("{0}")]
+    Broadcast(broadcast::Dropped),
     /// The peer had no room to answer (it may have what was asked for)
     #[error("the peer has no room to answer")]
     Busy,
@@ -337,6 +342,9 @@ pub struct P2PConfig {
     pub announce_images: bool,
     /// The filter of the layers this node holds, told to the peers
     pub filter: filter::Config,
+    /// The messages to every member the node sends, takes and passes on
+    /// ([`broadcast`]); none: it does none of that
+    pub broadcast: Option<broadcast::Limits>,
 }
 
 impl Default for P2PConfig {
@@ -361,6 +369,7 @@ impl Default for P2PConfig {
             quic_streams: 4,
             announce_images: false,
             filter: filter::Config::default(),
+            broadcast: None,
         }
     }
 }
@@ -454,6 +463,8 @@ pub struct P2PNode {
     admission: Arc<serve::Admission>,
     /// The task of the swarm: `shutdown` returns once it ended
     swarm_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The messages to every member, when the node takes some
+    broadcast: Option<Arc<broadcast::Hub>>,
 }
 
 /// The streams a request for `chunks` chunks is spread over with
@@ -605,6 +616,13 @@ impl P2PNode {
             .identity
             .clone()
             .unwrap_or_else(libp2p::identity::Keypair::generate_ed25519);
+        let hub = config.broadcast.clone().map(|limits| {
+            Arc::new(broadcast::Hub::new(
+                limits,
+                identity.clone(),
+                authority.clone(),
+            ))
+        });
         let dial_for_transport = dial.clone();
         let mut swarm = libp2p::SwarmBuilder::with_existing_identity(identity)
             .with_tokio()
@@ -826,6 +844,7 @@ impl P2PNode {
             });
         }
         let swarm_authority = config.authority.clone();
+        let swarm_broadcast = hub.clone();
         let swarm_task = tokio::spawn(async move {
             run_swarm(SwarmTask {
                 swarm,
@@ -843,6 +862,7 @@ impl P2PNode {
                 counters: counters_clone,
                 dial,
                 authority: swarm_authority,
+                broadcast: swarm_broadcast,
             })
             .await;
         });
@@ -862,6 +882,7 @@ impl P2PNode {
             counters,
             admission,
             swarm_task: std::sync::Mutex::new(Some(swarm_task)),
+            broadcast: hub,
             cmd_tx,
         })
     }
@@ -976,6 +997,24 @@ impl P2PNode {
     /// them): shared with the source of the pulls.
     pub fn knowledge(&self) -> &Arc<knowledge::Knowledge> {
         self.gossip.knowledge()
+    }
+
+    /// Send `payload` on `topic` to every member of the swarm, this node's
+    /// subscribers included ([`broadcast`]).
+    pub async fn broadcast(&self, topic: String, payload: String) -> P2PResult<()> {
+        let hub = self.broadcast.as_ref().ok_or(P2PError::NotConnected)?;
+        let envelope = hub.originate(topic, payload).map_err(P2PError::Broadcast)?;
+        self.cmd_tx
+            .send(P2PCommand::BroadcastGossip {
+                msg: GossipMessage::Broadcast(envelope),
+            })
+            .await
+            .map_err(|_| P2PError::NotConnected)
+    }
+
+    /// The messages to every member this node takes, when it takes any.
+    pub fn broadcasts(&self) -> Option<&Arc<broadcast::Hub>> {
+        self.broadcast.as_ref()
     }
 
     /// Send `msg` to all the connected peers.
@@ -1814,6 +1853,8 @@ struct SwarmTask {
     dial: Arc<dial_filter::DialFilter>,
     /// What admits the peers, if the swarm has an authority
     authority: Option<Arc<authority::Authority>>,
+    /// The messages to every member, taken and passed on
+    broadcast: Option<Arc<broadcast::Hub>>,
 }
 
 /// What the node knows of its peers to tell others, and when it asked and
@@ -1899,6 +1940,55 @@ fn dial_all(swarm: &mut Swarm<VelarxBehaviour>, addresses: &[Multiaddr]) {
     }
 }
 
+/// Send `envelope` to the connected peers but `except`, within what may
+/// wait for an answer ([`tun_tunnel::Sent`]): past it, to a slow peer or to
+/// all, it is dropped (best effort, as the broadcasts are).
+fn spread(
+    swarm: &mut Swarm<VelarxBehaviour>,
+    sent: &mut tun_tunnel::Sent<request_response::OutboundRequestId>,
+    envelope: &broadcast::Envelope,
+    except: Option<PeerId>,
+) {
+    let peers: Vec<PeerId> = swarm
+        .connected_peers()
+        .filter(|p| Some(**p) != except)
+        .cloned()
+        .collect();
+    for peer in peers {
+        if !sent.may_send(&peer) {
+            debug!(
+                "A broadcast on `{}` is not sent to {peer}: too many wait for an answer",
+                limits::short(&envelope.topic)
+            );
+            continue;
+        }
+        let id = swarm
+            .behaviour_mut()
+            .gossip
+            .send_request(&peer, GossipMessage::Broadcast(envelope.clone()));
+        sent.sent(id, peer);
+    }
+}
+
+/// Take `envelope`, which `from` sent, and pass it on to the other
+/// connected peers (its origin is told it by whom it took it from, or has it).
+fn pass_on(
+    swarm: &mut Swarm<VelarxBehaviour>,
+    sent: &mut tun_tunnel::Sent<request_response::OutboundRequestId>,
+    hub: &broadcast::Hub,
+    from: PeerId,
+    envelope: broadcast::Envelope,
+) {
+    match hub.receive(&envelope) {
+        Ok(()) => spread(swarm, sent, &envelope, Some(from)),
+        Err(broadcast::Dropped::Duplicate) => {}
+        Err(e) => debug!(
+            "A broadcast on `{}` from {from} is not taken: {e}",
+            limits::short(&envelope.topic)
+        ),
+    }
+}
+
 async fn run_swarm(task: SwarmTask) {
     let SwarmTask {
         mut swarm,
@@ -1916,6 +2006,7 @@ async fn run_swarm(task: SwarmTask) {
         counters,
         dial,
         authority,
+        broadcast,
     } = task;
     let entropy = entropy::Entropy::system();
     // The address the QUIC endpoint is bound to
@@ -1942,6 +2033,8 @@ async fn run_swarm(task: SwarmTask) {
         None;
     // The packets of the overlay sent and not answered, and the peer of each
     let mut tun_sent = tun_tunnel::Sent::<request_response::OutboundRequestId>::default();
+    // The broadcasts sent and not answered, and the peer of each
+    let mut broadcast_sent = tun_tunnel::Sent::<request_response::OutboundRequestId>::default();
 
     loop {
         tokio::select! {
@@ -2300,6 +2393,12 @@ async fn run_swarm(task: SwarmTask) {
                                         }
                                         GossipReply::default()
                                     }
+                                    GossipMessage::Broadcast(envelope) => {
+                                        if let Some(hub) = &broadcast {
+                                            pass_on(&mut swarm, &mut broadcast_sent, hub, peer, envelope);
+                                        }
+                                        GossipReply::default()
+                                    }
                                     request => {
                                         match &overlay {
                                             Some(overlay) => overlay.handle_gossip_message(peer, request).await,
@@ -2312,6 +2411,7 @@ async fn run_swarm(task: SwarmTask) {
                             }
                             request_response::Message::Response { request_id, response } => {
                                 filter_sent.remove(&request_id);
+                                broadcast_sent.done(&request_id);
                                 // The answer to our question: the peers of the peer
                                 if let Some((from, done)) = exchanging.asked.remove(&request_id) {
                                     let named = response.peers.unwrap_or_default();
@@ -2344,6 +2444,7 @@ async fn run_swarm(task: SwarmTask) {
                         request_response::Event::OutboundFailure { request_id, peer, error, .. }
                     )) => {
                         debug!("Gossip to {} failed: {:?}", peer, error);
+                        broadcast_sent.done(&request_id);
                         // (not again for the whole filter sent after a
                         // failure: the next refresh sends it)
                         if filter_sent.remove(&request_id) == Some(false)
@@ -2510,6 +2611,9 @@ async fn run_swarm(task: SwarmTask) {
                     }
                     Some(P2PCommand::DialProvider { peer, done }) => {
                         dial_provider(&mut swarm, &mut dialing, &counters, peer, Some(done));
+                    }
+                    Some(P2PCommand::BroadcastGossip { msg: GossipMessage::Broadcast(envelope) }) => {
+                        spread(&mut swarm, &mut broadcast_sent, &envelope, None);
                     }
                     Some(P2PCommand::BroadcastGossip { msg }) => {
                         let peers: Vec<PeerId> = swarm.connected_peers().cloned().collect();

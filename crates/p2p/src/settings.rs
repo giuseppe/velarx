@@ -14,8 +14,8 @@ use velarx_config::Config;
 #[serde(deny_unknown_fields)]
 #[serde(default)]
 pub struct Settings {
-    /// Control socket; the sockets of the fetcher, of the bootstrap peers
-    /// and of the overlay network are next to it
+    /// Control socket; the sockets of the fetcher, of the bootstrap peers,
+    /// of the broadcasts and of the overlay network are next to it
     pub socket: Option<PathBuf>,
     /// Where the node listens (multiaddr); loopback by default, so that
     /// starting the service opens nothing to the network until the file
@@ -112,6 +112,69 @@ pub struct Settings {
     /// What the node serves to the peers, at most
     pub serving: crate::Serving,
     pub overlay: Overlay,
+    pub broadcast: Broadcast,
+}
+
+/// The messages to every member of the swarm (`org.velarx.Broadcast` on
+/// `p2p-broadcast.sock`, [`crate::broadcast`]), on any topic; on by
+/// default, since a node that is off passes nothing on
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(default)]
+pub struct Broadcast {
+    /// Whether the node sends, takes and passes on broadcasts; off: none
+    pub enabled: bool,
+    /// The longest payload, in bytes (1 to 1 MiB)
+    pub max_size: usize,
+    /// How old, or ahead of the node's clock, a message may be (10 to
+    /// 86400): the clocks of the members must agree that well
+    pub max_age_secs: u64,
+    /// Messages a second of one origin (1 to 10000)
+    pub rate: u32,
+    /// The messages a subscriber may be behind before it is cut off (1 to
+    /// 65536)
+    pub queue: usize,
+}
+
+impl Default for Broadcast {
+    fn default() -> Self {
+        let limits = crate::broadcast::Limits::default();
+        Self {
+            enabled: true,
+            max_size: limits.max_size,
+            max_age_secs: limits.max_age.as_secs(),
+            rate: limits.rate,
+            queue: limits.queue,
+        }
+    }
+}
+
+impl Broadcast {
+    fn validate(&self) -> anyhow::Result<()> {
+        if !(1..=1 << 20).contains(&self.max_size) {
+            anyhow::bail!("broadcast.max_size must be 1 to 1048576");
+        }
+        if !(10..=86400).contains(&self.max_age_secs) {
+            anyhow::bail!("broadcast.max_age_secs must be 10 to 86400");
+        }
+        if !(1..=10000).contains(&self.rate) {
+            anyhow::bail!("broadcast.rate must be 1 to 10000");
+        }
+        if !(1..=65536).contains(&self.queue) || !self.queue.is_power_of_two() {
+            anyhow::bail!("broadcast.queue must be a power of two, 1 to 65536");
+        }
+        Ok(())
+    }
+
+    /// What the node takes.
+    pub fn limits(&self) -> crate::broadcast::Limits {
+        crate::broadcast::Limits {
+            max_size: self.max_size,
+            max_age: std::time::Duration::from_secs(self.max_age_secs),
+            rate: self.rate,
+            queue: self.queue,
+        }
+    }
 }
 
 /// The overlay network of the containers: the networks of the driver of a
@@ -200,6 +263,7 @@ impl Default for Settings {
             query_peers: 8,
             serving: crate::Serving::default(),
             overlay: Overlay::default(),
+            broadcast: Broadcast::default(),
         }
     }
 }
@@ -273,6 +337,7 @@ impl Settings {
             anyhow::bail!("ca_sweep_secs must be 1 to 3600");
         }
         self.serving.validate().map_err(|e| anyhow::anyhow!(e))?;
+        self.broadcast.validate()?;
         for (key, addresses) in [
             ("listen_addresses", &self.listen_addresses),
             ("bootstrap_peers", &self.bootstrap_peers),
@@ -401,6 +466,11 @@ impl Settings {
         self.sibling_socket(config, "p2p-peers.sock")
     }
 
+    /// The socket of the messages to every member (`org.velarx.Broadcast`).
+    pub fn broadcast_socket(&self, config: &Config) -> PathBuf {
+        self.sibling_socket(config, "p2p-broadcast.sock")
+    }
+
     /// The socket of the overlay network (`org.velarx.Network`): a network
     /// provider of the engine names it.
     pub fn network_socket(&self, config: &Config) -> PathBuf {
@@ -418,6 +488,23 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_broadcast_queue_is_a_power_of_two() {
+        for (queue, ok) in [
+            (1, true),
+            (1024, true),
+            (65536, true),
+            (3, false),
+            (0, false),
+        ] {
+            let b = Broadcast {
+                queue,
+                ..Broadcast::default()
+            };
+            assert_eq!(b.validate().is_ok(), ok, "{queue}");
+        }
+    }
 
     /// The header of the overlay's settings.
     const OVERLAY: &str = "[sources.external.settings.overlay]\n";

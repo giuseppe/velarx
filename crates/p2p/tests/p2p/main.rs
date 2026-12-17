@@ -10,6 +10,7 @@ mod common;
 
 mod announce_tests;
 mod authority_tests;
+mod broadcast_tests;
 mod dial_tests;
 mod exchange_tests;
 mod fuzz_corpus_tests;
