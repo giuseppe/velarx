@@ -63,7 +63,10 @@ impl Monitor {
         let restored = self.restore.is_some();
         // --conmon-pidfile: the pid that stays (after leaving the parent),
         // once there is a container
-        let created = self.create();
+        let created = match self.cfg.hold {
+            true => Ok(()),
+            false => self.create(),
+        };
         velarx_base::trace::point("monitor created");
         let created = created.and_then(|()| match &self.cfg.monitor_pid_file {
             Some(path) => write_pid_file(path, rustix::process::getpid().as_raw_nonzero().get()),
@@ -363,8 +366,12 @@ impl Monitor {
                         ),
                     ));
                 }
-                runtime_delete(&self.cfg);
-                crate::resctrl::remove_groups_of(&self.cfg.id);
+                // (a monitor without a container: the one of that id is
+                // another's)
+                if !self.cfg.hold {
+                    runtime_delete(&self.cfg);
+                    crate::resctrl::remove_groups_of(&self.cfg.id);
+                }
                 self.done = true;
                 Some(empty())
             }
@@ -519,6 +526,37 @@ impl Monitor {
                     Err(e) => Some(error_reply(error::FAILED, format!("pidfd: {e}"))),
                 }
             }
+            Request::HeldFd(p) => {
+                let held = match p.role.as_str() {
+                    iface::HELD_SHM => self.shm.as_ref(),
+                    _ => {
+                        return Some(error_reply(
+                            error::INVALID_ARGUMENT,
+                            format!("no descriptor of the role {:?}", p.role),
+                        ))
+                    }
+                };
+                let Some(held) = held else {
+                    return Some(error_reply(
+                        error::NOT_RUNNING,
+                        format!("the monitor holds no {}", p.role),
+                    ));
+                };
+                match held.try_clone() {
+                    Ok(fd) => {
+                        let t = now();
+                        if let Some(c) = self.client(id) {
+                            c.reply_with(
+                                encode_reply(&iface::HeldFdReply { fd: 0 }, false),
+                                vec![fd],
+                                t,
+                            );
+                        }
+                        None
+                    }
+                    Err(e) => Some(error_reply(error::FAILED, format!("{}: {e}", p.role))),
+                }
+            }
             Request::Detach => {
                 match self.exec_of(id) {
                     // (its output, with no one to take it, is dropped)
@@ -537,6 +575,9 @@ impl Monitor {
 
     /// `Start`.
     fn start_call(&mut self, attach_wait_ms: u64) -> Vec<u8> {
+        if self.cfg.hold {
+            return error_reply(error::INVALID_STATE, "a holding monitor starts nothing");
+        }
         let started = |m: &Monitor| {
             encode_reply(
                 &StartReply {
@@ -628,7 +669,11 @@ impl Monitor {
             None => None,
         };
         if let Some(fd) = resources {
-            if !self.running() {
+            // (one made and not started has its cgroup already; a monitor
+            // that only holds namespaces made none)
+            let created =
+                self.state == RunState::Created && self.init.is_some() && self.exited.is_none();
+            if !(self.running() || created) {
                 return Err((error::NOT_RUNNING, "the container is not running".into()));
             }
             let path = format!("/proc/{}/fd/{}", std::process::id(), fd.as_raw_fd());

@@ -535,6 +535,10 @@ impl ContainerService {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ContainerResult<()>> + Send + 'a>> {
         Box::pin(async move {
             for dep in config.dependencies() {
+                // (the sandbox of a pod is started with its pod)
+                if self.sandbox_config_of(dep).await.is_some() {
+                    continue;
+                }
                 let rec = self.db.get_container(dep).await.map_err(|_| {
                     ContainerError::NotFound(format!("{dep}, which the container needs"))
                 })?;
@@ -701,6 +705,9 @@ impl ContainerService {
                 None
             }
         };
+        // (what the namespaces of its pod are kept by: a removal tried
+        // again finds it while it may run)
+        self.try_end_holding_monitor(&container.id).await?;
         if config.is_some() {
             self.release_network(&container).await;
         } else if let Err(e) = self.network.teardown(&container.id).await {

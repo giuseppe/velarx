@@ -695,6 +695,7 @@ fn write_cache(
     let path = cache_file(cfg, &net.name, &a.container_id, &a.ifname)?;
     let mut o = json!({
         "kind": "cniCacheV1",
+        "generation": generation()?,
         "containerId": a.container_id,
         "config": base64::engine::general_purpose::STANDARD.encode(net.text.as_bytes()),
         "ifName": a.ifname,
@@ -845,10 +846,55 @@ fn del_with(cfg: &CniConfig, net: &Network, a: &Attachment, prev: Option<&Value>
     first.map_or(Ok(()), Err)
 }
 
+/// The number of the lock files of the attachments.
+const ATTACHMENT_LOCKS: u64 = 64;
+
+/// The lock of the attachment of the interface IFNAME of CONTAINER_ID, held
+/// by its ADD, its DEL and the GC of it: one of [`ATTACHMENT_LOCKS`] files of
+/// the cache directory, chosen by FNV-1a of the two (the same in every
+/// process and build), never removed.  `wait` false: None when it is held.
+fn attachment_lock(
+    cfg: &CniConfig,
+    container_id: &str,
+    ifname: &str,
+    wait: bool,
+) -> CniResult<Option<velarx_sys::flock::Held>> {
+    use rustix::fs::FlockOperation;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in container_id.bytes().chain([0]).chain(ifname.bytes()) {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    let dir = cfg.cache_dir.join("locks");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir.join(format!("attachment-{:02}", hash % ATTACHMENT_LOCKS)))?;
+    let op = match wait {
+        true => FlockOperation::LockExclusive,
+        false => FlockOperation::NonBlockingLockExclusive,
+    };
+    match velarx_sys::flock::flock_retrying(&file, op) {
+        Ok(()) => Ok(Some(velarx_sys::flock::Held::new(file))),
+        Err(e) if !wait && e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// ADD: the result of the last plugin.  A failed ADD is undone; the
 /// result is cached (an ADD that cannot be cached is undone as well).
+/// Under the lock of the attachment, from the first plugin to the cache.
 pub fn add(cfg: &CniConfig, net: &Network, a: &Attachment) -> CniResult<Value> {
     check_requests(net, a)?;
+    let _lock = attachment_lock(cfg, &a.container_id, &a.ifname, true)?;
     let mut prev: Option<Value> = None;
     for p in &net.plugins {
         match run_plugin(cfg, net, p, "ADD", prev.as_ref(), a) {
@@ -872,8 +918,10 @@ pub fn add(cfg: &CniConfig, net: &Network, a: &Attachment) -> CniResult<Value> {
 }
 
 /// DEL with the cached results of the ADD, else with the current
-/// configuration; nothing to delete is no error.
+/// configuration; nothing to delete is no error.  Under the lock of the
+/// attachment, to the removal of its cache.
 pub fn del(cfg: &CniConfig, a: &Attachment) -> CniResult<()> {
+    let _lock = attachment_lock(cfg, &a.container_id, &a.ifname, true)?;
     let cached = cached_networks(cfg, a);
     if !cached.is_empty() {
         let mut first = None;
@@ -1030,23 +1078,75 @@ pub fn result_mac(result: &Value, ifname: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// A name of its own for each cache entry an ADD writes: an entry written
+/// again has another, which its file and its inode (reused once the file
+/// before is gone) do not tell.
+fn generation() -> CniResult<String> {
+    // (a random UUID of the kernel)
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    Ok(id.trim().to_string())
+}
+
+/// The generation of the cache entry O.
+fn generation_of(o: &Value) -> String {
+    o.get("generation")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The generation of the cache entry at PATH now.
+fn generation_at(path: &Path) -> Option<String> {
+    let o = read_capped(path, CONFIG_MAX).ok()?;
+    Some(generation_of(&serde_json::from_str::<Value>(&o).ok()?))
+}
+
+/// The results the cache has, by their files and generations.
+fn cached(cfg: &CniConfig) -> impl Iterator<Item = (PathBuf, String, Value)> {
+    let dir = cfg.cache_dir.join("results");
+    let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    all.filter_map(|e| {
+        let path = e.path();
+        let o = read_capped(&path, CONFIG_MAX).ok()?;
+        let o = serde_json::from_str::<Value>(&o).ok()?;
+        Some((path, generation_of(&o), o))
+    })
+}
+
+/// [`gc`] of the attachments the cache has before LIVE is made (by what
+/// the store says then): one that a create writes meanwhile, of a
+/// container LIVE may not know, is not asked about and stays, also when
+/// it has the ID of one listed (its entry is a file of its own).  Nothing
+/// when LIVE cannot be made.
+pub fn gc_listed(
+    cfg: &CniConfig,
+    live: impl FnOnce() -> Option<Box<dyn Fn(&str) -> bool>>,
+) -> usize {
+    let listed: std::collections::HashSet<(PathBuf, String)> =
+        cached(cfg).map(|(path, gen, _)| (path, gen)).collect();
+    let Some(live) = live() else {
+        return 0;
+    };
+    gc_entries(cfg, &|path, gen, id| {
+        !listed.contains(&(path.to_path_buf(), gen.to_string())) || live(id)
+    })
+}
+
 /// The attachments of the cache whose container LIVE says is gone: DEL
 /// (with the cached configuration and result, without a namespace) and
 /// forgotten.  The number released.
 pub fn gc(cfg: &CniConfig, live: &dyn Fn(&str) -> bool) -> usize {
-    let dir = cfg.cache_dir.join("results");
+    gc_entries(cfg, &|_, _, id| live(id))
+}
+
+/// [`gc`] of the entries LIVE, by their file, generation and container,
+/// does not keep.
+fn gc_entries(cfg: &CniConfig, live: &dyn Fn(&Path, &str, &str) -> bool) -> usize {
     let mut released = 0;
-    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let path = e.path();
-        let Some(o) = read_capped(&path, CONFIG_MAX)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        else {
-            continue;
-        };
+    for (path, gen, o) in cached(cfg) {
         let field = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let (id, ifname, net) = (field("containerId"), field("ifName"), field("networkName"));
-        if id.is_empty() || live(&id) {
+        if id.is_empty() || live(&path, &gen, &id) {
             continue;
         }
         let arg = |k: &str| {
@@ -1058,6 +1158,16 @@ pub fn gc(cfg: &CniConfig, live: &dyn Fn(&str) -> bool) -> usize {
                 .and_then(|p| p.get(1).and_then(Value::as_str))
                 .unwrap_or("")
                 .to_string()
+        };
+        // (one an ADD or a DEL is at is not stale: it is left to them; they
+        // wait for this lock, so the entry stays what is checked below)
+        let _lock = match attachment_lock(cfg, &id, &ifname, false) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!("CNI GC of {id}: {e}");
+                continue;
+            }
         };
         let a = Attachment {
             container_id: id.clone(),
@@ -1071,6 +1181,11 @@ pub fn gc(cfg: &CniConfig, live: &dyn Fn(&str) -> bool) -> usize {
             tracing::warn!("CNI GC of {id}: the cached attachment cannot be read");
             continue;
         };
+        // (the entry read again is the one listed: one an ADD wrote since
+        // is another container's)
+        if generation_at(&path).as_deref() != Some(gen.as_str()) {
+            continue;
+        }
         match del_with(cfg, &network, &a, result.as_ref()) {
             Ok(()) => {
                 let _ = std::fs::remove_file(&path);

@@ -388,6 +388,13 @@ pub struct Monitor {
     /// The rootless namespace of the bridge networks, held for life: the
     /// monitor is one of its holders.
     bridge_netns: Option<OwnedFd>,
+    /// The other namespaces of the pod, held for life: their kinds are
+    /// `MonitorConfig::pod_ns`.
+    pod_ns: Vec<OwnedFd>,
+    /// The `/dev/shm` of the container, a detached tmpfs held until it
+    /// exits for good: a clone of it is mounted for the runtime only
+    /// (`HeldShm`), which the spec binds.
+    shm: Option<OwnedFd>,
     /// The spec of the runs after the first: the bundle's, with the pinned
     /// namespaces.
     restart_spec: Option<PathBuf>,
@@ -760,6 +767,9 @@ impl Monitor {
                         diag(&format!("reopen the log: {e}"));
                     }
                 }
+                // (one that holds namespaces has no container: it ends, as
+                // a `Quit` ends it)
+                _ if self.cfg.hold => self.done = true,
                 _ => {
                     // Whoever stops the monitor (a service manager that
                     // stops the unit it is the main process of) wants the

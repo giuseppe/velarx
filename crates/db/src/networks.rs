@@ -74,14 +74,27 @@ impl Database {
                 if !force {
                     let users: i64 = tx.query_row(
                         "SELECT COUNT(*) FROM network_attachments a
-                         JOIN containers c ON c.id = a.container_id
+                         LEFT JOIN containers c ON c.id = a.owner
                          WHERE a.network_id = ?1
                            AND NOT (COALESCE(json_extract(c.config, '$.auto_remove'), 0)
-                                    AND c.state IN ('stopped', 'exited'))",
+                                    AND COALESCE(c.state, '') IN ('stopped', 'exited'))",
                         [&id],
                         |r| r.get(0),
                     )?;
-                    if users > 0 {
+                    // (the sandbox of a pod on a network whose driver gives the
+                    // addresses has no attachment: its setup names it by the
+                    // name the plan resolved)
+                    let sandboxes: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM network_owners o,
+                              json_each(CASE WHEN json_valid(o.spec) THEN o.spec ELSE '{}' END, '$.remote') r,
+                              networks n
+                         WHERE n.id = ?1
+                           AND NOT EXISTS (SELECT 1 FROM containers c WHERE c.id = o.id)
+                           AND json_extract(r.value, '$.network') = n.name",
+                        [&id],
+                        |r| r.get(0),
+                    )?;
+                    if users > 0 || sandboxes > 0 {
                         return Err(already_exists(format!("network {owned} is being used")));
                     }
                 }

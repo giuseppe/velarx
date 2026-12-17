@@ -2357,10 +2357,21 @@ pub(crate) async fn amend_of(
         });
     }
     // The bundle keeps them for the next start; a running container gets
-    // them when it has a cgroup to put them in.  The runtime first: what it
+    // them when it has a cgroup to put them in, an initialized one too (its
+    // start does not read the bundle again).  The runtime first: what it
     // refuses changes nothing.
-    let alive = lifecycle::status(state, &rec).await.alive();
-    let running = alive && cfg.cgroups_path.is_some();
+    let st = lifecycle::status(state, &rec).await;
+    // (an initialized one whose monitor is gone, as the record does not
+    // say yet, has nothing to change: the next initialization reads the
+    // bundle; one whose monitor cannot be looked at is asked)
+    let initialized = st.state == RunState::Initialized && {
+        let dir = state.container_service.mon_dir(&rec.id);
+        crate::api::off_thread(move || Ok(velarx_runtime::monitor::live_monitor(&dir).is_some()))
+            .await
+            .unwrap_or(true)
+    };
+    let made = st.alive() || initialized;
+    let running = made && cfg.cgroups_path.is_some();
     lifecycle::update_resources(
         state,
         &rec.id,
@@ -2451,7 +2462,7 @@ pub(crate) async fn amend_of(
         record::save(state, &rec.id, &api).await?;
     }
     drop(lock);
-    if alive {
+    if made {
         state
             .container_service
             .update_monitor(&rec.id, &cfg, u.restart.is_some(), health.is_some())
@@ -2544,7 +2555,7 @@ mod tests {
         assert_eq!(list_of(&state, query()).await.unwrap().len(), 2);
         test_store::alter(
             &state,
-            "INSERT INTO network_containers (container_id, spec) VALUES ('c2', 'not json')",
+            "INSERT INTO network_owners (id, spec) VALUES ('c2', 'not json')",
         );
         let Err(e) = list_of(&state, query()).await else {
             panic!("a container that cannot be read must not leave the list");
@@ -2623,7 +2634,7 @@ mod tests {
         }
         test_store::alter(
             &state,
-            "INSERT INTO network_containers (container_id, spec) VALUES ('c2', 'not json')",
+            "INSERT INTO network_owners (id, spec) VALUES ('c2', 'not json')",
         );
         let Err(e) = list_of(&state, query(&["dead"])).await else {
             panic!("a member that cannot be read must not leave the list");

@@ -435,6 +435,7 @@ pub fn pod_spec(s: &PodCreate) -> Result<PodSpec> {
         annotations: s.identity.clone(),
         infra_annotations: s.infra_annotations.clone(),
         infra_image: Some(s.infra_image.clone()).filter(|i| !i.is_empty()),
+        infra_image_no_pull: s.infra_image_no_pull,
         security_opts: s.infra.security_opts.clone(),
         infra_oom_score_adj: s.infra.oom_score_adj,
         infra_read_only: s.infra.read_only_rootfs,
@@ -467,6 +468,8 @@ pub fn pod_spec(s: &PodCreate) -> Result<PodSpec> {
         spec.host_pid = true;
         spec.share_pid = false;
     }
+    // (only a shared PID namespace needs a process to be the first of it)
+    spec.held_namespaces = !spec.share_pid;
     if s.userns_auto {
         spec.userns = Some(UsernsChoice::Auto(None));
     }
@@ -597,6 +600,10 @@ impl Engine for Varlink {
             image_id: made.image_id,
             spec: document(made.spec, fds).await?,
         })
+    }
+
+    async fn container_init(&self, id: &str) -> Result<()> {
+        call!(self.container_init(id)).map(|_| ())
     }
 
     async fn container_start(&self, id: &str) -> Result<()> {
@@ -1198,7 +1205,7 @@ mod tests {
         assert_eq!(spec.hostname.as_deref(), Some("h"));
         assert_eq!(spec.networks, ["host"]);
         assert!(spec.host_ipc && !spec.share_ipc);
-        assert!(spec.host_pid && !spec.share_pid);
+        assert!(spec.host_pid && !spec.share_pid && spec.held_namespaces);
         assert_eq!(spec.userns, Some(UsernsChoice::Auto(None)));
         assert_eq!(
             spec.gid_mappings.len(),

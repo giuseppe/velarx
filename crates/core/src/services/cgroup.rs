@@ -521,7 +521,31 @@ impl CgroupManager {
         let Some(dir) = self.pod_cgroup_dir(parent, pod) else {
             return Ok(None);
         };
-        Ok((dir.exists() && !velarx_sys::watch::wait_removed(&dir, limit)?).then_some(dir))
+        // (removed here once the cgroups of its containers are: a pod whose
+        // sandbox the engine holds has no member that removes it)
+        let start = std::time::Instant::now();
+        let watch = velarx_sys::watch::Watch::new()?;
+        let flags =
+            rustix::fs::inotify::WatchFlags::DELETE | rustix::fs::inotify::WatchFlags::DELETE_SELF;
+        loop {
+            // (watched before it is looked at: no removal falls between)
+            match watch.add(&dir, flags) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                r => r?,
+            }
+            match fs::remove_dir(&dir) {
+                Ok(()) => return Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::ENOTEMPTY)) => {}
+                Err(e) => return Err(e),
+            }
+            let Some(left) = limit.checked_sub(start.elapsed()) else {
+                return Ok(Some(dir));
+            };
+            if !watch.wait(left)? {
+                return Ok(dir.exists().then_some(dir));
+            }
+        }
     }
 
     /// Remember the limits of a pod the engine knew before this run: its
@@ -559,12 +583,20 @@ impl CgroupManager {
         })
     }
 
+    /// The pod whose cgroup holds the one of the container with
+    /// `cgroups_path`.
+    pub fn pod_of(&self, cgroups_path: &str) -> Option<String> {
+        let pod_dir = self.plan_of(cgroups_path)?.pod_dir?;
+        Some(pod_dir.file_name()?.to_str()?.to_string())
+    }
+
     /// Remove the empty cgroups of a container (and of its pod, if it was
-    /// the last one in it): what is not empty stays.
-    pub fn remove_container(&self, cgroups_path: &str) {
+    /// the last one in it, unless `keep_pod`): what is not empty stays.
+    pub fn remove_container(&self, cgroups_path: &str, keep_pod: bool) {
         let _starts = self.starts.locked();
         if let Some(plan) = self.plan_of(cgroups_path) {
-            velarx_runtime::settle::cgroup::remove_dirs(&plan.dir, plan.pod_dir.as_deref());
+            let pod_dir = plan.pod_dir.as_deref().filter(|_| !keep_pod);
+            velarx_runtime::settle::cgroup::remove_dirs(&plan.dir, pod_dir);
         }
     }
 
@@ -662,6 +694,12 @@ impl CgroupManager {
             .split_whitespace()
             .map(str::to_string)
             .collect()
+    }
+
+    /// The directory of the cgroup `relative` to the hierarchy.
+    pub fn cgroup_dir_of(&self, relative: &str) -> Option<PathBuf> {
+        (!relative.split('/').any(|c| c == ".."))
+            .then(|| self.base_path.join(relative.trim_start_matches('/')))
     }
 
     /// The directory of the cgroup process `pid` is in.
@@ -1151,15 +1189,36 @@ mod tests {
         // preparing twice, as a restart does
         cm.prepare_container(&a).unwrap();
 
-        cm.remove_container(&a);
+        cm.remove_container(&a, false);
         assert!(!root.join(P).join(A).exists());
         assert!(root.join(P).join(B).join("runtime").exists());
         assert!(root.join(P).exists(), "the pod has another container");
-        cm.remove_container(&b);
+        cm.remove_container(&b, false);
         assert!(!root.join(P).exists());
         assert!(root.exists(), "the daemon's own cgroup stays");
         // nothing of it to remove again
-        cm.remove_container(&b);
+        cm.remove_container(&b, false);
+    }
+
+    /// The cgroup of a pod whose sandbox is held stays when its last
+    /// member goes; the removal of the pod removes it.
+    #[test]
+    fn the_cgroup_of_a_held_pod_stays_until_the_pod_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cm = manager(dir.path(), "/u/s.service");
+        let a = cm.container_cgroup_path(None, Some(P), A);
+        let root = dir.path().join("u/s.service");
+        cm.prepare_container(&a).unwrap();
+        assert_eq!(cm.pod_of(&a).as_deref(), Some(P));
+        cm.remove_container(&a, true);
+        assert!(!root.join(P).join(A).exists());
+        assert!(
+            root.join(P).exists(),
+            "the pod's cgroup stays with its sandbox"
+        );
+        cm.remove_pod(None, P);
+        assert!(!root.join(P).exists());
+        assert_eq!(cm.pod_of(&cm.container_cgroup_path(None, None, A)), None);
     }
 
     #[test]

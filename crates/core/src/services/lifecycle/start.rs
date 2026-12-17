@@ -2,9 +2,11 @@
 use super::chain_rule::{self, Facts, Mode, Root};
 use super::root_fd;
 use super::*;
+use crate::services::container::SandboxGate;
 use crate::services::image::seal::Enforcing;
 use crate::services::SignatureJudging;
 use velarx_db::RecordState;
+use velarx_nsid::Kind;
 use velarx_types::digest::Digest;
 use velarx_wire::chain::Chain;
 use velarx_wire::request::{CgroupsMode, NetworkMode};
@@ -79,6 +81,10 @@ pub(super) struct PolicyRestart {
     pub count: u32,
 }
 
+/// The run directory, below a container's, of a monitor that only keeps
+/// namespaces for it.
+pub(super) const HOLD_DIR: &str = "hold";
+
 /// What the start of a monitor is made of, beside its configuration.
 struct MonitorStart<'a> {
     container: &'a ContainerRecord,
@@ -86,6 +92,11 @@ struct MonitorStart<'a> {
     /// The run directory of the monitor.
     dir: &'a Path,
     netns: Option<&'a velarx_netkernel::netns::Netns>,
+    /// The namespaces of the pod's sandbox the container joins, besides
+    /// the network one
+    pod_ns: &'a [(Kind, Arc<OwnedFd>)],
+    /// The /dev/shm of the container, which the monitor holds
+    shm: Option<&'a Arc<OwnedFd>>,
     restore: Option<&'a velarx_wire::monitor::client::Restore>,
     /// The monitor that serves the mounts, started before the overlays.
     early: Option<EarlyMonitor>,
@@ -106,10 +117,33 @@ struct Launched {
     own_monitor: bool,
     /// The number the monitor has the network namespace at.
     netns_number: i32,
+    /// The numbers it has the other namespaces of a sandbox at
+    pod_ns_numbers: Vec<i32>,
     moved: Option<tokio::task::JoinHandle<()>>,
     scope_dirs: Option<crate::services::scope::Dirs>,
     /// Where the log of the monitor was before it.
     chain_from: Option<u64>,
+}
+
+/// The sandbox of a pod without an infra container that a container is a
+/// member of, and what of it the container joins.
+struct SandboxJoin {
+    pod: String,
+    /// The namespaces to join besides the network one
+    others: Vec<(Kind, Arc<OwnedFd>)>,
+    /// The container is in the network namespace of the sandbox
+    net: bool,
+}
+
+impl SandboxJoin {
+    /// The descriptors the monitor of a member has the namespaces as.
+    fn numbers(&self, netns: Option<i32>, pod_ns: &[i32]) -> Vec<(Kind, i32)> {
+        let net = netns.filter(|_| self.net).map(|fd| (Kind::Net, fd));
+        let others = self.others.iter().map(|(k, _)| *k);
+        net.into_iter()
+            .chain(others.zip(pod_ns.iter().copied()))
+            .collect()
+    }
 }
 
 /// The lock of the start of a container, until it is dropped.
@@ -142,22 +176,6 @@ fn set_namespace_paths(spec_path: &Path, paths: &[(&str, String)]) -> io::Result
             }
         }
     }
-    crate::container::spec_file::write(spec_path, &spec)
-}
-
-/// Make the tmpfs on /dev/shm of the spec at SPEC_PATH a bind of DIR (the
-/// spec stays as it is without one).
-fn bind_shm(spec_path: &Path, dir: &Path) -> io::Result<()> {
-    let mut spec: serde_json::Value = serde_json::from_slice(&std::fs::read(spec_path)?)?;
-    let Some(mount) = spec["mounts"]
-        .as_array_mut()
-        .and_then(|m| m.iter_mut().find(|m| m["destination"] == "/dev/shm"))
-        .filter(|m| m["type"] == "tmpfs")
-    else {
-        return Ok(());
-    };
-    *mount = serde_json::json!({"destination": "/dev/shm", "type": "bind",
-        "source": dir, "options": ["rbind", "nosuid", "noexec", "nodev"]});
     crate::container::spec_file::write(spec_path, &spec)
 }
 
@@ -533,6 +551,8 @@ impl ContainerService {
             // (set by `create_in_monitor_with`: the descriptors it passes)
             fds: Default::default(),
             preserve_holes: self.supervision.preserve_holes.clone(),
+            pod_ns: Vec::new(),
+            hold: false,
             notify_label: notify_label(config),
             private_mounts: !mounts_reach_the_host(config),
             seccomp_notifier: None,
@@ -1299,6 +1319,10 @@ impl ContainerService {
             Err(e) if no_monitor(&e) => return Ok(()),
             Err(e) => return Err(io_error(e)),
         };
+        // (for a test: the wait begins, with the process to wait for)
+        if velarx_base::trace::enabled() {
+            velarx_base::trace::point(&format!("monitor wait {}", dir.display()));
+        }
         let does_not_end = |_| {
             io_error(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -1351,6 +1375,18 @@ impl ContainerService {
         let mut pins = Vec::new();
         let mut paths = Vec::new();
         for (kind, target) in joined {
+            // (the sandbox of a pod has no process: its monitor gets the
+            // namespace, see `sandbox_join`)
+            if self.sandbox_config_of(target).await.is_some() {
+                // (the user, IPC and UTS namespaces only: a sandbox has no
+                // process, no PID namespace and no cgroup namespace)
+                if matches!(kind, "pid" | "cgroup") {
+                    return Err(ContainerError::InvalidArgument(format!(
+                        "the sandbox of the pod {target} has no {kind} namespace to join"
+                    )));
+                }
+                continue;
+            }
             let rec = self
                 .db
                 .get_container(target)
@@ -1383,31 +1419,211 @@ impl ContainerService {
         Ok(pins)
     }
 
+    /// The pod whose sandbox the container of `config` joins, and the kinds
+    /// of the namespaces it joins.
+    async fn joined_sandbox(
+        &self,
+        config: &ContainerConfig,
+    ) -> ContainerResult<Option<(String, Vec<Kind>)>> {
+        let joined = crate::services::container::joined_targets(config);
+        let mut found: Option<String> = None;
+        let mut kinds = Vec::new();
+        for (kind, target) in joined {
+            let Some(target) = target else {
+                continue;
+            };
+            if self.sandbox_config_of(target).await.is_some() {
+                if found.as_deref().is_some_and(|f| f != target) {
+                    return Err(ContainerError::InvalidArgument(
+                        "the namespaces the container joins are those of one pod's sandbox".into(),
+                    ));
+                }
+                found = Some(target.to_string());
+                kinds.push(kind);
+            }
+        }
+        Ok(found.map(|pod| (pod, kinds)))
+    }
+
+    /// The namespaces of the sandbox of `pod` (network, IPC, UTS, user) the
+    /// container of `config` is in through other containers, whose processes
+    /// `join_namespaces` pinned: its monitor holds them as a member's does.
+    /// One whose target is in another namespace of that kind (a sandbox
+    /// stopped and made again since it started) is not taken.
+    async fn sandbox_through_others(
+        &self,
+        pod: &str,
+        config: &ContainerConfig,
+    ) -> ContainerResult<Option<SandboxJoin>> {
+        use std::os::fd::AsFd as _;
+        let joined = crate::services::container::joined_targets(config);
+        let sandbox = self.sandbox(pod);
+        let mut net = false;
+        let mut others = Vec::new();
+        for (kind, target) in joined {
+            // (those it joins in the sandbox itself are `sandbox_join`'s)
+            let Some(target) = target.filter(|t| *t != pod) else {
+                continue;
+            };
+            if self.sandbox_through(kind, target).await?.as_deref() != Some(pod) {
+                continue;
+            }
+            match kind {
+                Kind::Net => {
+                    net = true;
+                    continue;
+                }
+                Kind::Ipc | Kind::Uts | Kind::User => {}
+                _ => continue,
+            }
+            let Some(fd) = (sandbox.as_ref())
+                .and_then(|s| s.others().iter().find(|(k, _)| *k == kind))
+                .map(|(_, fd)| std::sync::Arc::clone(fd))
+            else {
+                continue;
+            };
+            let pid = match self.db.get_container(target).await {
+                Ok(rec) => rec.pid.filter(|p| *p > 0),
+                Err(_) => None,
+            };
+            let theirs = pid.and_then(|pid| {
+                velarx_nsid::open_file(&format!("/proc/{pid}/ns/{}", kind.name())).ok()
+            });
+            let same = theirs.is_some_and(|t| {
+                matches!(
+                    (velarx_nsid::id_of(t.as_fd()), velarx_nsid::id_of(fd.as_fd())),
+                    (Ok(a), Ok(b)) if a.is_same(&b)
+                )
+            });
+            if same {
+                others.push((kind, fd));
+            }
+        }
+        Ok((net || !others.is_empty()).then(|| SandboxJoin {
+            pod: pod.to_string(),
+            others,
+            net,
+        }))
+    }
+
+    /// The lock of the sandbox whose namespaces the container of `config`
+    /// joins, if it joins those of one.
+    pub(in crate::services) async fn sandbox_gate_of(
+        &self,
+        config: &ContainerConfig,
+    ) -> ContainerResult<Option<SandboxGate>> {
+        // (the namespaces it joins, itself or through other containers, are
+        // those of one sandbox: refused otherwise)
+        let reached = self.sandbox_reached(config).await?;
+        if let Some((pod, _)) = self.joined_sandbox(config).await? {
+            return Ok(Some(self.sandbox_gate(&pod).await?));
+        }
+        // (one that joins a container that joins it is in its namespaces
+        // all the same: a stop of the sandbox comes before or finds it)
+        match reached {
+            Some(pod) => Ok(Some(self.sandbox_gate(&pod).await?.indirect())),
+            None => Ok(None),
+        }
+    }
+
+    /// The same, for a container that is made in those namespaces: refused
+    /// when the pod is being removed (the removal looked for the containers
+    /// that use the sandbox, under the lock, before it went on).
+    pub(in crate::services) async fn sandbox_enter(
+        &self,
+        config: &ContainerConfig,
+    ) -> ContainerResult<Option<SandboxGate>> {
+        let gate = self.sandbox_gate_of(config).await?;
+        if let Some(pod) = gate.as_ref().map(SandboxGate::pod) {
+            if self.sandbox_is_removed(pod).await {
+                return Err(ContainerError::InvalidArgument(format!(
+                    "the pod {pod}, whose namespaces the container joins, is being removed"
+                )));
+            }
+            if self.sandbox_is_closing(pod).await {
+                return Err(ContainerError::InvalidArgument(format!(
+                    "the sandbox of the pod {pod}, whose namespaces the container joins, was not stopped whole: stop the pod again"
+                )));
+            }
+        }
+        Ok(gate)
+    }
+
+    /// The sandbox of `gate` as the container of `config` joins it.
+    async fn sandbox_join(
+        &self,
+        gate: &SandboxGate,
+        config: &ContainerConfig,
+    ) -> ContainerResult<SandboxJoin> {
+        let pod = gate.pod().to_string();
+        let kinds = match self.joined_sandbox(config).await? {
+            Some((joined, kinds)) if joined == pod => kinds,
+            _ => {
+                return Err(ContainerError::InvalidArgument(format!(
+                    "the container joins no namespace of the pod {pod}"
+                )))
+            }
+        };
+        let gone = || {
+            ContainerError::NotRunning(format!(
+                "the sandbox of the pod {pod}, whose namespaces the container joins"
+            ))
+        };
+        // (under its lock: only the namespaces of a start that was recorded,
+        // not those a start left that the engine ended in, half set up)
+        if !self.sandbox_is_up(&pod).await {
+            return Err(gone());
+        }
+        // (the engine holds it from here on, also when a command of its own
+        // process started it; one it cannot hold again, its published ports
+        // taken, is torn down by the reconciliation: nothing joins it)
+        self.sandbox_adopt(gate).await?;
+        let sandbox = self.sandbox(&pod).ok_or_else(gone)?;
+        let mut others = Vec::new();
+        for kind in kinds.iter().filter(|k| **k != Kind::Net) {
+            let fd = sandbox.others().iter().find(|(k, _)| k == kind);
+            let not_shared = || {
+                ContainerError::InvalidArgument(format!(
+                    "the pod {pod} does not share its {} namespace",
+                    kind.name()
+                ))
+            };
+            others.push((*kind, fd.ok_or_else(not_shared)?.1.clone()));
+        }
+        Ok(SandboxJoin {
+            pod,
+            others,
+            net: kinds.contains(&Kind::Net),
+        })
+    }
+
     /// /dev/shm of the containers of an IPC namespace, as podman shares it:
     /// a container that is `shareable` (the default, the infra container of a
     /// pod) has a tmpfs of the engine there, and the ones that join its IPC
     /// namespace (`--ipc container:ID`, the members of the pod, and the
     /// containers that join those) bind the same; those that join a container
     /// with the IPC namespace of the host bind the host's.  A target without
-    /// one (`--ipc none`, or where the engine could not mount it) leaves the
-    /// member its own tmpfs.
+    /// one (`--ipc none`, or where the engine could not make it, or whose
+    /// monitor is gone) leaves the member its own tmpfs.  The tmpfs is in no
+    /// mount table: its monitor gets it as a descriptor (the spec binds it
+    /// through that), and each monitor that binds it has a copy of its own.
     pub(super) async fn share_shm(
         &self,
         bundle: &Path,
-        container: &ContainerRecord,
         config: &ContainerConfig,
-    ) -> ContainerResult<ShmMount> {
+    ) -> ContainerResult<Option<OwnedFd>> {
+        use velarx_runtime::container::spec_file::{bind_shm, unbind_shm};
         let o = &config.options;
-        let mut mounted = ShmMount(None);
         if user_has_dev_shm(config) {
-            return Ok(mounted);
+            return Ok(None);
         }
-        let dir = match o.ipc_ns.strip_prefix("container:") {
+        let spec = bundle.join("config.json");
+        let shm = match o.ipc_ns.strip_prefix("container:") {
             Some(target) => {
                 // (the container whose /dev/shm the target has)
                 let mut owner = target.to_string();
                 for _ in 0..16 {
-                    let Ok(rec) = self.db.get_container(&owner).await else {
+                    let Ok(rec) = self.share_target(&owner).await else {
                         break;
                     };
                     let theirs = super::super::container::stored_config(&rec)?;
@@ -1422,28 +1638,39 @@ impl ContainerService {
                         },
                     }
                 }
-                let dir = if owner.is_empty() {
-                    PathBuf::from("/dev/shm")
-                } else {
-                    self.mon_dir(&owner).join("shm")
-                };
-                if !dir.is_dir() {
-                    return Ok(mounted);
+                if owner.is_empty() {
+                    bind_shm(&spec, "/dev/shm")?;
+                    return Ok(None);
                 }
-                dir
-            }
-            None if o.shm_shareable && o.ipc_ns.is_empty() => {
-                let dir = self.mon_dir(&container.id).join("shm");
-                mounted = make_shm_dir(&dir, config)?;
-                if mounted.0.is_none() {
-                    return Ok(mounted);
+                match self.monitor_shm(&owner).await? {
+                    Some(fd) => Some(fd),
+                    None => self.sandbox_shm(&owner).await?,
                 }
-                dir
             }
-            None => return Ok(mounted),
+            None if o.shm_shareable && o.ipc_ns.is_empty() => make_shm(config)?,
+            None => None,
         };
-        bind_shm(&bundle.join("config.json"), &dir)?;
-        Ok(mounted)
+        match &shm {
+            Some(_) => bind_shm(&spec, velarx_nsid::HELD)?,
+            // (not the descriptor of an earlier run)
+            None => unbind_shm(&spec, o.shm_size.unwrap_or(64 << 20))?,
+        }
+        Ok(shm)
+    }
+
+    /// A copy of the /dev/shm the monitor of the container `id` holds
+    /// (`HeldFd`), while it runs; else of the one that keeps the namespaces
+    /// of its pod for its restore (`hold_in_monitor`), while that one lives.
+    /// None when neither holds one; an error when one that serves does not
+    /// answer.
+    pub(in crate::services) async fn monitor_shm(&self, id: &str) -> io::Result<Option<OwnedFd>> {
+        let dir = self.mon_dir(id);
+        tokio::task::spawn_blocking(move || match held_shm(&dir)? {
+            Some(fd) => Ok(Some(fd)),
+            None => held_shm(&dir.join(HOLD_DIR)),
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     /// Start a monitor for the container, which creates it with the
@@ -1536,22 +1763,46 @@ impl ContainerService {
             config.start_error = None;
         }
         let dir = self.mon_dir(&container.id);
-        if self.start_restarting(&container.id, &dir, check).await? {
-            return Ok(Some(dir));
+        // (under the lock of the sandbox, refused once it is stopping or
+        // removed; let go before the dependencies start, which may join it)
+        {
+            let _gate = self.sandbox_enter(&config).await?;
+            if self.start_restarting(&container.id, &dir, check).await? {
+                return Ok(Some(dir));
+            }
         }
         self.start_dependencies(&config).await?;
+        // (a stop of the sandbox it joins comes before, or once it runs:
+        // never between the two; the initialized one too)
+        let gate = self.sandbox_enter(&config).await?;
         if self.checkpoint_record(&container.id).restore_on_start {
             info!(
                 "Restoring container {} from its staged checkpoint",
                 container.id
             );
-            self.restore_in_place_locked(&container.id, &Default::default(), check)
+            self.restore_in_place_locked(&container.id, &Default::default(), check, gate.as_ref())
                 .await?;
             return Ok(Some(dir));
         }
         info!("Starting container {}", container.id);
         if container.state == RecordState::Initialized {
-            if self.monitor_created(&dir).await {
+            // (one initialized in the namespaces of a sandbox that was
+            // stopped since, as a stop of its pod passed it, is made again
+            // in those of now: its monitor keeps none of them)
+            let current = match gate.as_ref().filter(|g| g.direct()) {
+                Some(g) => {
+                    let s = self.sandbox_join(g, &config).await?;
+                    monitor_alive(&dir).is_some_and(|m| {
+                        let held = self.network.records().pod_held_by(&s.pod, m.pid as i32);
+                        matches!(held, Ok(true))
+                    })
+                }
+                None => true,
+            };
+            if !current {
+                self.stop_monitor(&container, libc::SIGKILL, Duration::ZERO)
+                    .await?;
+            } else if self.monitor_created(&dir).await {
                 check.refuse_unchecked(
                     name,
                     "it was initialized (`container init`, or a client attached to it before its start): its monitor mounted its file systems then",
@@ -1561,14 +1812,15 @@ impl ContainerService {
                     .start_created(&container, dir, None, pid, attach)
                     .await
                     .map(Some);
+            } else {
+                warn!(
+                    "The monitor of the initialized container {} is gone",
+                    container.id
+                );
             }
-            warn!(
-                "The monitor of the initialized container {} is gone",
-                container.id
-            );
         }
         let (events, pid) = self
-            .create_in_monitor(&container, &config, &dir, check)
+            .create_in_monitor(&container, &config, &dir, check, gate.as_ref())
             .await?;
         self.notify_action(&container, "init", Vec::new());
         self.start_created(&container, dir, Some(events), pid, attach)
@@ -1831,9 +2083,18 @@ impl ContainerService {
         }
         let config: ContainerConfig = serde_json::from_str(&container.config)?;
         let dir = self.mon_dir(&container.id);
+        // (held until it is initialized: a stop of the sandbox comes
+        // before, or finds its monitor recorded)
+        let gate = self.sandbox_enter(&config).await?;
         info!("Initializing container {}", container.id);
         let (events, pid) = self
-            .create_in_monitor(&container, &config, &dir, &StartCheck::Engine)
+            .create_in_monitor(
+                &container,
+                &config,
+                &dir,
+                &StartCheck::Engine,
+                gate.as_ref(),
+            )
             .await?;
         if let Err(e) = self
             .db
@@ -1859,6 +2120,243 @@ impl ContainerService {
         Ok(())
     }
 
+    /// Keep the namespaces of the pod of the container `id`, which is
+    /// restored when it starts, with a monitor that runs no container.  It
+    /// has a run directory of its own below the container's, so the monitor
+    /// of the restore starts while it lives.  `_start`: the start lock of
+    /// the container, which the caller holds from before it changes the
+    /// files of the container to after the staging is recorded or undone (a
+    /// start finds it staged whole, or not at all).  The lock of the
+    /// sandbox, which the caller holds until the staging is recorded: a stop
+    /// of the sandbox comes before, or ends this monitor.
+    pub(in crate::services) async fn hold_in_monitor(
+        self: &Arc<Self>,
+        id: &str,
+        _start: &StartLock,
+    ) -> ContainerResult<Option<SandboxGate>> {
+        let container = self.db.get_container(id).await?;
+        if container.state != RecordState::Created {
+            return Ok(None);
+        }
+        let config: ContainerConfig = serde_json::from_str(&container.config)?;
+        let Some(gate) = self.sandbox_enter(&config).await? else {
+            return Ok(None);
+        };
+        // (one that joins it through another container has its namespaces
+        // from the processes of that one: nothing to hold)
+        if !gate.direct() {
+            return Ok(Some(gate));
+        }
+        let sandbox = self.sandbox_join(&gate, &config).await?;
+        // (one that keeps the namespaces of the sandbox of now stays: none
+        // is ended before another holds them, which an engine that ends in
+        // between would leave with nothing to keep the sandbox)
+        let at = self.mon_dir(id).join(HOLD_DIR);
+        let held = tokio::task::spawn_blocking(move || monitor_alive(&at).map(|m| m.pid)).await;
+        if let Ok(Some(pid)) = held {
+            if (self.network.records())
+                .pod_held_by(&sandbox.pod, pid as i32)
+                .unwrap_or(false)
+            {
+                return Ok(Some(gate));
+            }
+        }
+        // (the /dev/shm of the sandbox too, which a member that joins its
+        // IPC namespace has: the monitor of the restore takes it from this
+        // one, `monitor_shm`)
+        let shm = match config.options.ipc_ns == format!("container:{}", sandbox.pod) {
+            true => self.sandbox_shm(&sandbox.pod).await?.map(Arc::new),
+            false => None,
+        };
+        self.end_holding_monitor(id).await;
+        // (what it made is ended when it did not come up)
+        let made = async {
+            let dir = self.mon_dir(id).join(HOLD_DIR);
+            std::fs::create_dir_all(&dir)?;
+            // (the network namespace of the sandbox when the container joins
+            // it; one of its own is set up by the restore, not here)
+            let joins = config.network_mode == NetworkMode::Container(sandbox.pod.clone());
+            let netns = match joins {
+                true => self.network.live_netns(&sandbox.pod).await,
+                false => None,
+            };
+            let mut mc = self.monitor_config(&container, &config)?;
+            // (it has no container: nothing of one is its own)
+            mc.hold = true;
+            mc.leave_parent = false;
+            mc.image = None;
+            mc.log.driver = crate::monitor::config::LogDriver::None;
+            mc.pid_file = None;
+            mc.monitor_pid_file = None;
+            let start = MonitorStart {
+                container: &container,
+                config: &config,
+                dir: &dir,
+                netns: netns.as_ref(),
+                pod_ns: &sandbox.others,
+                shm: shm.as_ref(),
+                restore: None,
+                early: None,
+            };
+            let mut launched = self
+                .launch_monitor(&start, &mut mc, Vec::new(), None)
+                .await?;
+            let answer = tokio::time::timeout(
+                CREATE_TIMEOUT,
+                launched
+                    .daemon_end
+                    .next::<velarx_wire::monitor::iface::Subscribed>(),
+            )
+            .await;
+            let (Ok(Ok(Some(_))), Some(monitor)) = (answer, launched.monitor_pid) else {
+                return Err(io_error(io::Error::other(
+                    "the monitor that keeps the namespaces of the pod did not start",
+                )));
+            };
+            let netns_number = netns.as_ref().map(|_| launched.netns_number);
+            let fds = sandbox.numbers(netns_number, &launched.pod_ns_numbers);
+            self.sandbox_holds(&sandbox.pod, monitor as i32, &fds);
+            Ok::<(), ContainerError>(())
+        }
+        .await;
+        if made.is_err() {
+            self.end_holding_monitor(id).await;
+        }
+        made.map(|()| Some(gate))
+    }
+
+    /// End the monitor that keeps the namespaces of a pod for the container
+    /// `id` (`hold_in_monitor`), if there is one.
+    pub(in crate::services) async fn end_holding_monitor(&self, id: &str) {
+        if let Err(e) = self.try_end_holding_monitor(id).await {
+            warn!("Cannot end the monitor that keeps the namespaces: {e}");
+        }
+    }
+
+    /// [`Self::end_holding_monitor`], an error when the monitor may still
+    /// run: its run directory stays then.
+    pub(in crate::services) async fn try_end_holding_monitor(
+        &self,
+        id: &str,
+    ) -> ContainerResult<()> {
+        let dir = self.mon_dir(id).join(HOLD_DIR);
+        if !dir.exists() {
+            return Ok(());
+        }
+        let at = dir.clone();
+        let _ = tokio::task::spawn_blocking(move || client::quit(&at)).await;
+        self.wait_monitor_gone(&dir).await?;
+        if let Err(e) = velarx_runtime::settle::remove::remove_tree(&dir) {
+            warn!("Cannot remove {}: {e}", dir.display());
+        }
+        Ok(())
+    }
+
+    /// A restored container was left running by an engine that did not get
+    /// to end the monitor that kept the namespaces for it: record the one
+    /// it runs under as their holder, then end that monitor.
+    pub(super) async fn retire_holding_monitor(&self, container: &ContainerRecord) {
+        let dir = self.mon_dir(&container.id);
+        if !dir.join(HOLD_DIR).exists() {
+            return;
+        }
+        let Ok(config) = serde_json::from_str::<ContainerConfig>(&container.config) else {
+            return;
+        };
+        // (the start lock before the lock of the sandbox, as a start takes
+        // them: a restore staged meanwhile is seen whole or not at all)
+        let _start = match self.start_lock(&container.id).await {
+            Ok(lock) => lock,
+            Err(e) => {
+                warn!(
+                    "The monitor that keeps the namespaces for {} stays: {e}",
+                    container.id
+                );
+                return;
+            }
+        };
+        let joined = match self.sandbox_gate_of(&config).await {
+            Ok(Some(gate)) if gate.direct() => {
+                (self.sandbox_join(&gate, &config).await).map(|s| Some((s, gate)))
+            }
+            Ok(Some(_)) => Ok(None),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        // (the monitor it runs under now, under the lock of the sandbox: a
+        // command that held it may have ended or replaced both)
+        if !dir.join(HOLD_DIR).exists() {
+            return;
+        }
+        let at = dir.clone();
+        let monitor = tokio::task::spawn_blocking(move || {
+            let pid = match monitor_alive(&at) {
+                Some(m) => m.pid,
+                None => return Some(None),
+            };
+            // (the numbers it keeps them at: those a monitor in a process of
+            // its own wrote, as the launch reads them, else those it was
+            // spawned with)
+            let held: Option<(Option<i32>, Vec<i32>)> =
+                std::fs::read(at.join(velarx_wire::monitor::proto::HELD_FDS_FILE))
+                    .ok()
+                    .and_then(|j| serde_json::from_slice(&j).ok());
+            let fds = match held {
+                Some(numbers) => numbers,
+                None => {
+                    let fds = MonitorConfig::read(&at).ok()?.fds;
+                    (fds.netns, fds.pod_ns)
+                }
+            };
+            Some(Some((pid, fds)))
+        })
+        .await;
+        // (a complete staging is a new restore, which keeps it)
+        let staged = self.checkpoint_record(&container.id);
+        let staged = staged.restore_on_start && staged.checkpointed && staged.path.is_some();
+        match (joined, monitor) {
+            (Ok(Some((sandbox, _gate))), Ok(Some(Some((pid, (netns, pod_ns)))))) => {
+                let fds = sandbox.numbers(netns, &pod_ns);
+                self.sandbox_holds(&sandbox.pod, pid as i32, &fds);
+                self.end_holding_monitor(&container.id).await;
+            }
+            // (no sandbox is left: nothing to keep)
+            (Ok(None), _) => self.end_holding_monitor(&container.id).await,
+            // (the restored one ended: nothing of it to keep, unless a
+            // restore was staged since)
+            (Ok(Some(_)), Ok(Some(None))) if !staged => {
+                self.end_holding_monitor(&container.id).await
+            }
+            _ => warn!(
+                "The monitor that keeps the namespaces for {} stays",
+                container.id
+            ),
+        }
+    }
+
+    /// End the monitor that keeps the namespaces for the container `id`,
+    /// never started, when no restore is staged in it: an engine that ended
+    /// while it staged one left it (`stage_restore`, under the start lock,
+    /// as this looks).
+    pub(super) async fn end_unstaged_holder(&self, id: &str) -> ContainerResult<()> {
+        if !self.mon_dir(id).join(HOLD_DIR).exists() {
+            return Ok(());
+        }
+        let _start = self.start_lock(id).await?;
+        let created = match self.db.get_container(id).await {
+            Ok(c) => c.state == RecordState::Created,
+            Err(velarx_types::DbError::NotFound(_)) => false,
+            Err(e) => return Err(e.into()),
+        };
+        // (a staging that ended half way leaves the flag, and no images: the
+        // flag stays, the monitor does not)
+        let staged = self.checkpoint_record(id);
+        if created && !(staged.restore_on_start && staged.checkpointed && staged.path.is_some()) {
+            self.end_holding_monitor(id).await;
+        }
+        Ok(())
+    }
+
     /// Whether the monitor in `dir` holds a container it did not start.
     pub(super) async fn monitor_created(&self, dir: &Path) -> bool {
         let dir = dir.to_path_buf();
@@ -1877,9 +2375,10 @@ impl ContainerService {
         config: &ContainerConfig,
         dir: &Path,
         check: &StartCheck,
+        gate: Option<&SandboxGate>,
     ) -> ContainerResult<(MonitorConn, i32)> {
         match self
-            .create_in_monitor_with(container, config, dir, None, check)
+            .create_in_monitor_with(container, config, dir, None, check, gate)
             .await
         {
             // (the monitor could not make the root file system: when an
@@ -1938,7 +2437,9 @@ impl ContainerService {
 
     /// The same; with `restore` the monitor restores the checkpoint instead
     /// of creating the container, which then runs (its network is the one
-    /// CRIU restored).
+    /// CRIU restored).  `gate`: the lock of the sandbox the container joins
+    /// ([`Self::sandbox_enter`]), held by the caller until the state of the
+    /// container is written.
     pub(in crate::services) async fn create_in_monitor_with(
         self: &Arc<Self>,
         container: &velarx_db::ContainerRecord,
@@ -1946,6 +2447,7 @@ impl ContainerService {
         dir: &Path,
         restore: Option<velarx_wire::monitor::client::Restore>,
         check: &StartCheck,
+        gate: Option<&SandboxGate>,
     ) -> ContainerResult<(MonitorConn, i32)> {
         let judged = self.verify_image_at_start(container, config).await?;
         let bundle_path = self.bundle_dir(&container.id);
@@ -1971,8 +2473,32 @@ impl ContainerService {
         // exists in them.
         let notifier = self.prepare_notifier(&container.id, &bundle_path, config)?;
         let pins = self.join_namespaces(&bundle_path, config).await?;
-        // (released when the container is not made: no exit says so)
-        let shm = self.share_shm(&bundle_path, container, config).await?;
+        let sandbox = match gate {
+            // (with those it is in through other containers, as below)
+            Some(g) if g.direct() => {
+                let mut join = self.sandbox_join(g, config).await?;
+                if let Some(more) = self.sandbox_through_others(g.pod(), config).await? {
+                    join.net |= more.net;
+                    for (kind, fd) in more.others {
+                        if !join.others.iter().any(|(k, _)| *k == kind) {
+                            join.others.push((kind, fd));
+                        }
+                    }
+                }
+                Some(join)
+            }
+            _ if self.joined_sandbox(config).await?.is_some() => {
+                return Err(io_error(io::Error::other(
+                    "a container joins the namespaces of a sandbox without its lock",
+                )))
+            }
+            // (one in namespaces of the sandbox through other containers:
+            // its monitor holds them too, and is a holder of the sandbox
+            // once those ended; it joins nothing more)
+            Some(g) => self.sandbox_through_others(g.pod(), config).await?,
+            None => None,
+        };
+        let shm = self.share_shm(&bundle_path, config).await?.map(Arc::new);
 
         // The network namespace of a container the engine sets the network
         // up for is made (a shareable one from the pool or new, or the one of
@@ -1998,12 +2524,6 @@ impl ContainerService {
             if let Some(ip) = made.address {
                 self.update_hosts_address(&bundle_path, &config.hostname, &ip.to_string())
                     .await;
-            }
-            if let Some(path) = made.path {
-                velarx_runtime::network::spec_netns::set_spec_netns(
-                    &bundle_path.join("config.json"),
-                    &path,
-                )?;
             }
             Ok(made.netns)
         }
@@ -2051,10 +2571,16 @@ impl ContainerService {
                 config,
                 dir,
                 netns: netns.as_ref(),
+                pod_ns: sandbox.as_ref().map_or(&[], |s| &s.others),
+                shm: shm.as_ref(),
                 restore: restore.as_ref(),
                 early: None,
             };
             let rootfs_fds = self.fresh_mounts(&mut start, &judged, &mut mc).await?;
+            // (the monitor of an earlier run said which descriptor of its own
+            // it kept the network namespace as)
+            let _ = std::fs::remove_file(dir.join(velarx_wire::monitor::proto::NETNS_FD_FILE));
+            let _ = std::fs::remove_file(dir.join(velarx_wire::monitor::proto::HELD_FDS_FILE));
             let launched = match start.early.take() {
                 Some(early) => self.hand_over(&start, &mc, early, &rootfs_fds).await?,
                 None => {
@@ -2067,22 +2593,29 @@ impl ContainerService {
                 monitor_pid,
                 own_monitor,
                 netns_number,
+                pod_ns_numbers,
                 moved,
                 scope_dirs,
                 chain_from,
             } = launched;
+            let netns_number = netns.as_ref().map(|_| netns_number);
 
             // The monitor holds the namespace of the container: it is a
             // holder of it, and a pasta starts on the monitor's descriptor
             // while the runtime creates the container.  A monitor that
             // leaves its parent (a unit's) has its pid for good only once
             // it created the container: it is known after that.
-            if let (Some(monitor), false) = (monitor_pid, mc.leave_parent) {
-                let pasta = (own_monitor && netns.is_some()).then_some(netns_number);
+            // (one that runs in the process of the command says which
+            // descriptors it has once it started: below)
+            if let (Some(monitor), false, true) = (monitor_pid, mc.leave_parent, own_monitor) {
                 self.network
-                    .monitor_started(&container.id, monitor as i32, pasta)
+                    .monitor_started(&container.id, monitor as i32, netns_number, own_monitor)
                     .await
                     .map_err(|e| ContainerError::Io(io::Error::other(e.to_string())))?;
+                if let Some(s) = &sandbox {
+                    let fds = s.numbers(netns_number, &pod_ns_numbers);
+                    self.sandbox_holds(&s.pod, monitor as i32, &fds);
+                }
             }
             let mut events = daemon_end;
             velarx_base::trace::point("start monitor spawned");
@@ -2132,16 +2665,38 @@ impl ContainerService {
             };
             let pid = status.as_ref().and_then(|s| s.pid).unwrap_or(0);
             // (the monitor that left its parent wrote its own pid before it
-            // answered)
-            if mc.leave_parent {
-                if let Some(monitor) = std::fs::read_to_string(dir.join(MONITOR_PID_FILE))
+            // answered; one whose runtime made the network namespace says
+            // which descriptor it keeps it as)
+            let made_fd =
+                std::fs::read_to_string(dir.join(velarx_wire::monitor::proto::NETNS_FD_FILE))
                     .ok()
-                    .and_then(|p| p.trim().parse().ok())
-                {
+                    .and_then(|n| n.trim().parse::<i32>().ok());
+            let mut netns_number = netns_number;
+            let mut pod_ns_numbers = pod_ns_numbers;
+            if !own_monitor {
+                let held: Option<(Option<i32>, Vec<i32>)> =
+                    std::fs::read(dir.join(velarx_wire::monitor::proto::HELD_FDS_FILE))
+                        .ok()
+                        .and_then(|j| serde_json::from_slice(&j).ok());
+                if let Some((netns, pod_ns)) = held {
+                    netns_number = netns;
+                    pod_ns_numbers = pod_ns;
+                }
+            }
+            if mc.leave_parent || made_fd.is_some() || !own_monitor {
+                let written = std::fs::read_to_string(dir.join(MONITOR_PID_FILE))
+                    .ok()
+                    .and_then(|p| p.trim().parse().ok());
+                let spawned = monitor_pid.filter(|_| !mc.leave_parent).map(|p| p as i32);
+                if let Some(monitor) = spawned.or(written) {
                     self.network
-                        .monitor_started(&container.id, monitor, None)
+                        .monitor_started(&container.id, monitor, netns_number.or(made_fd), false)
                         .await
                         .map_err(|e| ContainerError::Io(io::Error::other(e.to_string())))?;
+                    if let Some(s) = &sandbox {
+                        let fds = s.numbers(netns_number, &pod_ns_numbers);
+                        self.sandbox_holds(&s.pod, monitor, &fds);
+                    }
                 }
             }
             // a target that exited may have left its pid to another process
@@ -2198,7 +2753,6 @@ impl ContainerService {
         })
         .await?;
 
-        shm.keep();
         Ok((events, pid))
     }
 
@@ -2221,15 +2775,33 @@ impl ContainerService {
         let health_log_dir = open_health_log_dir(config).map(Arc::new);
         // (a rootless engine: the namespace of the bridge networks, which
         // the monitor holds; the published ports it holds)
-        let for_monitor = self.network.for_monitor(&container.id).await?;
+        let mut for_monitor = self.network.for_monitor(&container.id).await?;
+        // (one in the network of a sandbox holds that of its bridges, as an
+        // infra container does: the namespace outlives a killed holder
+        // process while a monitor holds it)
+        // (one that is in it through other containers, too)
+        if let NetworkMode::Container(target) = &config.network_mode {
+            if for_monitor.bridge_netns.is_none() {
+                if let Some(pod) = self.sandbox_through(Kind::Net, target).await? {
+                    for_monitor.bridge_netns = self.network.bridge_netns_for(&pod).await?;
+                }
+            }
+        }
         let bridge_netns = for_monitor.bridge_netns.map(Arc::new);
         let netns = start.netns;
+        mc.pod_ns = start
+            .pod_ns
+            .iter()
+            .map(|(kind, _)| kind.name().to_string())
+            .collect();
         mc.fds = velarx_base::spawn::InheritedFds::layout(
             self.supervision.listen_fds.len(),
             rootfs_fds.len(),
             netns.is_some(),
             health_log_dir.is_some(),
             bridge_netns.is_some(),
+            start.pod_ns.len(),
+            start.shm.is_some(),
         );
         // (where the monitor has the namespace: after the descriptors
         // for the container and the mounts, from 4)
@@ -2251,8 +2823,22 @@ impl ContainerService {
         // configuration, which it reads once (a container its monitor
         // removes, `--rm`, has no engine that removes them after it).
         let server_cgroup = self.server_monitor_cgroup(config);
+        // (the cgroup of a pod whose sandbox the engine holds stays with the
+        // sandbox, not with its last member: what it used is counted on)
+        let held_pod = match server_cgroup
+            .as_ref()
+            .and_then(|(cm, path)| cm.pod_of(path))
+        {
+            Some(pod) => self.sandbox_config_of(&pod).await.is_some(),
+            None => false,
+        };
         if let (Some((cm, path)), Some(s)) = (&server_cgroup, mc.settle.as_mut()) {
-            s.cgroup = cm.plan_of(path);
+            s.cgroup = cm.plan_of(path).map(|mut plan| {
+                if held_pod {
+                    plan.pod_dir = None;
+                }
+                plan
+            });
         }
         if fs_socket.is_none() {
             self.write_monitor_config(start, mc)?;
@@ -2281,6 +2867,8 @@ impl ContainerService {
             env: crate::userns::rootless::marker_env(),
             rootfs_fds,
             netns: netns.map(|n| n.shared()),
+            pod_ns: start.pod_ns.iter().map(|(_, fd)| fd.clone()).collect(),
+            shm: start.shm.cloned(),
             fs_socket: fs_socket.map(Arc::new),
             health_log_dir,
             bridge_netns,
@@ -2318,6 +2906,9 @@ impl ContainerService {
             .cgroups_path
             .as_deref()
             .and_then(crate::services::cgroups_mode::engine_scope_dir)
+            // (a monitor without a container leaves the scope to the one
+            // that has it)
+            .filter(|_| !mc.hold)
         {
             Some(scope_dir) => {
                 let id = container.id.clone();
@@ -2391,10 +2982,17 @@ impl ContainerService {
                 // `container` (`CgroupManager`); the file says which
                 // cgroups go with the container's files.
                 // (a systemd scope of `cgroup_manager = "systemd"` is the manager's)
+                // (that of a monitor that holds namespaces is the
+                // container's, where its removal looks: its own directory
+                // is below the container's)
+                let recorded = match mc.hold {
+                    true => self.mon_dir(&container.id),
+                    false => dir.to_path_buf(),
+                };
                 let server_monitor = match &server_cgroup {
                     Some((cm, path)) => match cm.prepare_container(path) {
                         Ok(monitor) => {
-                            if let Err(e) = std::fs::write(dir.join(CGROUP_FILE), path) {
+                            if let Err(e) = std::fs::write(recorded.join(CGROUP_FILE), path) {
                                 warn!("The cgroup of {} was not recorded: {e}", container.id);
                             }
                             Some(monitor)
@@ -2423,12 +3021,20 @@ impl ContainerService {
                     scope: (crate::services::cgroups_mode::monitor_needs_scope(
                         config.cgroups,
                         config.cgroups_path.as_deref(),
-                    ) && if self.caller_supervised {
-                        self.supervision.systemd_cgroups.get()?
-                    } else {
-                        config.cgroup_mode == Some(velarx_wire::request::CgroupMode::Scope)
-                    } && crate::services::cgroups_mode::scope_manager_answers()?)
-                    .then(|| crate::services::cgroups_mode::monitor_scope(&container.id)),
+                    ) && (mc.hold
+                        || if self.caller_supervised {
+                            self.supervision.systemd_cgroups.get()?
+                        } else {
+                            config.cgroup_mode == Some(velarx_wire::request::CgroupMode::Scope)
+                        })
+                        && crate::services::cgroups_mode::scope_manager_answers()?)
+                    .then(|| {
+                        let scope = crate::services::cgroups_mode::monitor_scope(&container.id);
+                        match mc.hold {
+                            true => format!("{scope}-hold"),
+                            false => scope,
+                        }
+                    }),
                     ..opts
                 };
                 let cmd = velarx_base::spawn::command(
@@ -2512,6 +3118,7 @@ impl ContainerService {
             monitor_pid,
             own_monitor,
             netns_number,
+            pod_ns_numbers: mc.fds.pod_ns.clone(),
             moved,
             scope_dirs,
             chain_from,
@@ -2903,65 +3510,64 @@ fn user_has_dev_shm(config: &ContainerConfig) -> bool {
         .any(|m| matches!(velarx_path::clean(&m.target).as_str(), "/dev" | "/dev/shm"))
 }
 
-/// The directory of the /dev/shm of a shareable container: a tmpfs of the
-/// size of the container's `--shm-size`, with the label of the container's
-/// files (it goes with [`release_shm_dir`] when the container exits, and
-/// when this or the rest of the start fails).  None where the engine cannot
-/// mount one: the container keeps the tmpfs the runtime mounts, and nobody
-/// shares it.
-fn make_shm_dir(dir: &Path, config: &ContainerConfig) -> ContainerResult<ShmMount> {
-    use crate::container::selinux;
-    use std::os::unix::fs::PermissionsExt;
-    velarx_runtime::settle::mounts::detach_mounts_below(dir);
-    let _ = velarx_base::tree::remove_dir_all_confined(dir);
-    std::fs::create_dir_all(dir)?;
-    let size = config.options.shm_size.unwrap_or(64 << 20);
-    let mounted = rustix::mount::mount(
-        "shm",
-        dir,
-        "tmpfs",
-        rustix::mount::MountFlags::NOSUID
-            | rustix::mount::MountFlags::NODEV
-            | rustix::mount::MountFlags::NOEXEC,
-        std::ffi::CString::new(format!("mode=1777,size={}k", size.div_ceil(1024)))
-            .ok()
-            .as_deref(),
-    );
-    if let Err(e) = mounted {
-        tracing::debug!("cannot mount the /dev/shm of the container at {dir:?}: {e}");
-        let _ = std::fs::remove_dir(dir);
-        return Ok(ShmMount(None));
+/// A copy of the /dev/shm the process that serves `dir` holds (a monitor's
+/// run directory, a sandbox's): None when nothing serves there or it holds
+/// none, an error when one serves and does not give it (it may hold one).
+pub(in crate::services) fn held_shm(dir: &Path) -> io::Result<Option<OwnedFd>> {
+    use velarx_wire::monitor::{client, iface};
+    match client::held_fd(dir, iface::HELD_SHM) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) if client::is_error(&e, iface::error::NOT_RUNNING) => Ok(None),
+        Err(e) => Err(e),
     }
-    let mounted = ShmMount(Some(dir.to_path_buf()));
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777))?;
+}
+
+/// The /dev/shm of a shareable container: a tmpfs of the size of the
+/// container's `--shm-size`, with the label of the container's files, made
+/// detached (in no mount table): it goes when the last monitor that holds
+/// it does.  None where the engine cannot make one: the container keeps the
+/// tmpfs the runtime mounts, and nobody shares it.
+pub(in crate::services) fn make_shm(config: &ContainerConfig) -> ContainerResult<Option<OwnedFd>> {
+    use crate::container::selinux;
+    use rustix::mount::{fsconfig_create, fsconfig_set_string, fsmount, fsopen};
+    use rustix::mount::{FsMountFlags, FsOpenFlags, MountAttrFlags};
+    let size = config.options.shm_size.unwrap_or(64 << 20);
+    let made = fsopen("tmpfs", FsOpenFlags::FSOPEN_CLOEXEC).and_then(|fs| {
+        fsconfig_set_string(&fs, "mode", "1777")?;
+        fsconfig_set_string(&fs, "size", format!("{}k", size.div_ceil(1024)))?;
+        fsconfig_create(&fs)?;
+        fsmount(
+            &fs,
+            FsMountFlags::FSMOUNT_CLOEXEC,
+            MountAttrFlags::MOUNT_ATTR_NOSUID
+                | MountAttrFlags::MOUNT_ATTR_NODEV
+                | MountAttrFlags::MOUNT_ATTR_NOEXEC,
+        )
+    });
+    let shm = match made {
+        Ok(fd) => fd,
+        Err(e) => {
+            tracing::debug!("cannot make the /dev/shm of the container: {e}");
+            return Ok(None);
+        }
+    };
     let Some(s) = config.selinux.as_ref().filter(|_| selinux::enabled()) else {
-        return Ok(mounted);
+        return Ok(Some(shm));
     };
     if let (_, Some(label)) = selinux::labels(s, config.privileged, selinux::Contexts::host()) {
-        selinux::relabel_path(dir, &label, &[]).map_err(|e| {
-            ContainerError::InvalidArgument(format!("cannot relabel {}: {e}", dir.display()))
+        selinux::relabel_root(&shm, &label).map_err(|e| {
+            ContainerError::InvalidArgument(format!("cannot relabel the /dev/shm: {e}"))
         })?;
     }
-    Ok(mounted)
-}
-
-/// The /dev/shm a start mounted for its container: it goes when the start
-/// fails before the container is made (then no exit is recorded).
-pub(super) struct ShmMount(Option<PathBuf>);
-
-impl ShmMount {
-    /// The container was made: its exit releases it.
-    fn keep(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for ShmMount {
-    fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            velarx_runtime::settle::mounts::release_shm_dir(&dir);
-        }
-    }
+    Ok(Some(shm))
 }
 
 /// What every mount of a container's start is asked with.
@@ -3016,20 +3622,18 @@ pub(in crate::services) fn mount_label(config: &ContainerConfig) -> Option<Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{bind_shm, set_namespace_paths, StartCheck};
+    use super::{set_namespace_paths, StartCheck};
+    use velarx_runtime::container::spec_file::{bind_shm, unbind_shm};
     use velarx_types::digest::Digest;
 
-    /// A /dev/shm whose making fails once it is mounted (here its label,
-    /// which no file can have) is not left behind: the container's
-    /// directory can be removed.
+    /// The /dev/shm of a shareable container is a tmpfs of its size and
+    /// mode in no mount table, which the monitor clones for the runtime;
+    /// one whose label cannot be set is refused.
     #[test]
-    fn a_shm_that_fails_once_mounted_is_unmounted() {
+    fn the_shm_is_a_tmpfs_in_no_mount_table() {
         use crate::container::selinux;
-        if !selinux::enabled() {
-            return;
-        }
+        use rustix::mount::{open_tree, OpenTreeFlags};
         velarx_base::testing::in_child(|| {
-            use rustix::mount::{mount_change, MountPropagationFlags};
             // (without user namespaces there is nothing this process may mount)
             if velarx_sys::namespace::unshare_user_mapped_to_root(
                 rustix::thread::UnshareFlags::NEWNS,
@@ -3038,25 +3642,33 @@ mod tests {
             {
                 return;
             }
-            mount_change(
-                "/",
-                MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
-            )
-            .unwrap();
-            let d = tempfile::tempdir().unwrap();
-            let dir = d.path().join("shm");
-            let config = crate::container::ContainerConfig {
-                selinux: Some(selinux::SelinuxConfig {
+            let table = || std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+            let before = table();
+            let mut config = crate::container::ContainerConfig::default();
+            config.options.shm_size = Some(1 << 20);
+            let shm = super::make_shm(&config).unwrap().expect("a tmpfs");
+            assert_eq!(table(), before, "the /dev/shm is in the mount table");
+            let fs = rustix::fs::fstatfs(&shm).unwrap();
+            assert_eq!(fs.f_type as u64, 0x0102_1994, "not a tmpfs");
+            assert_eq!(fs.f_blocks as u64 * fs.f_bsize as u64, 1 << 20);
+            let st = rustix::fs::fstat(&shm).unwrap();
+            assert_eq!(st.st_mode & 0o7777, 0o1777);
+            // (what the monitor does for the runtime)
+            let flags = OpenTreeFlags::OPEN_TREE_CLONE
+                | OpenTreeFlags::OPEN_TREE_CLOEXEC
+                | OpenTreeFlags::AT_EMPTY_PATH;
+            let copy = open_tree(&shm, "", flags).unwrap();
+            assert_eq!(rustix::fs::fstatfs(&copy).unwrap().f_type, fs.f_type);
+            if selinux::enabled() {
+                config.selinux = Some(selinux::SelinuxConfig {
                     filetype: Some("no\nlabel".into()),
                     ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let Err(e) = super::make_shm_dir(&dir, &config) else {
-                panic!("a label with a newline is refused");
-            };
-            assert!(e.to_string().contains("cannot relabel"), "{e}");
-            assert!(!dir.exists(), "the /dev/shm is left at {dir:?}");
+                });
+                let Err(e) = super::make_shm(&config) else {
+                    panic!("a label with a newline is refused");
+                };
+                assert!(e.to_string().contains("cannot relabel"), "{e}");
+            }
         });
     }
 
@@ -3265,15 +3877,42 @@ mod tests {
     fn the_shared_shm_keeps_the_process_first() {
         let dir = tempfile::tempdir().unwrap();
         let path = sorted_spec(dir.path());
-        bind_shm(&path, std::path::Path::new("/run/x/shm")).unwrap();
+        bind_shm(&path, velarx_nsid::HELD).unwrap();
         first_args_is_the_command(&path);
-        let spec: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(spec["mounts"][0]["type"], "bind");
-        assert_eq!(spec["mounts"][0]["source"], "/run/x/shm");
-        // (a bind already: the spec is not written again)
+        let mount = |path: &std::path::Path| {
+            let spec: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            spec["mounts"][0].clone()
+        };
+        assert_eq!(mount(&path)["type"], "bind");
+        assert_eq!(mount(&path)["source"], velarx_nsid::HELD);
+        // (the monitor names its directory, and a later run the same)
+        let held = format!(
+            "/run/mon/x/{}",
+            velarx_runtime::container::spec_file::HELD_SHM
+        );
+        bind_shm(&path, &held).unwrap();
+        assert_eq!(mount(&path)["source"], held.as_str());
+        bind_shm(&path, &held).unwrap();
+        assert_eq!(mount(&path)["source"], held.as_str());
+        first_args_is_the_command(&path);
+        // (a bind of the host's: the spec is not written again)
+        bind_shm(&path, "/dev/shm").unwrap();
         let before = std::fs::read(&path).unwrap();
-        bind_shm(&path, std::path::Path::new("/run/y/shm")).unwrap();
+        assert_eq!(mount(&path)["source"], "/dev/shm");
+        bind_shm(&path, &held).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        unbind_shm(&path, 1 << 20).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // (a run without the /dev/shm of an earlier one: the runtime's tmpfs)
+        let path = sorted_spec(dir.path());
+        bind_shm(&path, &held).unwrap();
+        unbind_shm(&path, 1 << 20).unwrap();
+        assert_eq!(mount(&path)["type"], "tmpfs");
+        assert_eq!(mount(&path)["options"][4], "size=1024k");
+        first_args_is_the_command(&path);
+        let before = std::fs::read(&path).unwrap();
+        unbind_shm(&path, 2 << 20).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

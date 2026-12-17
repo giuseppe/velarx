@@ -135,6 +135,30 @@ impl InChild {
         Ok(())
     }
 
+    /// Mount a clone of the detached or attached mount `mount` on the
+    /// directory `at` (`open_tree` with `OPEN_TREE_CLONE`, `move_mount`).
+    pub fn mount_clone_at(&self, mount: i32, at: &std::ffi::CStr) -> io::Result<()> {
+        use rustix::mount::{move_mount, open_tree, MoveMountFlags, OpenTreeFlags};
+        // SAFETY: the caller's descriptor, open in this child, which runs
+        // nothing else meanwhile.
+        let mount = unsafe { BorrowedFd::borrow_raw(mount) };
+        let clone = open_tree(
+            mount,
+            c"",
+            OpenTreeFlags::OPEN_TREE_CLONE
+                | OpenTreeFlags::OPEN_TREE_CLOEXEC
+                | OpenTreeFlags::AT_EMPTY_PATH,
+        )?;
+        move_mount(
+            &clone,
+            c"",
+            rustix::fs::CWD,
+            at,
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+        )?;
+        Ok(())
+    }
+
     /// Unblock all signals, for a child that is going to exec.
     pub fn unblock_signals(&self) -> io::Result<()> {
         // SAFETY: a full empty set is valid; sigprocmask only reads it.

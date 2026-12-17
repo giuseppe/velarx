@@ -413,24 +413,28 @@ impl ContainerService {
     ) -> ContainerResult<CheckpointRecord> {
         let container = self.db.get_container(id).await?;
         let _lock = self.start_lock(&container.id).await?;
+        let config: ContainerConfig = serde_json::from_str(&container.config)?;
+        let gate = self.sandbox_enter(&config).await?;
         // (the command that restores gives the digests: the engine goes by
         // none it records)
         let check = crate::services::StartCheck::User {
             digests: crate::services::verify_image_digests(&opts.verify_image)?,
             option: true,
         };
-        self.restore_in_place_locked(&container.id, opts, &check)
+        self.restore_in_place_locked(&container.id, opts, &check, gate.as_ref())
             .await
     }
 
-    /// `restore_in_place` by the holder of the lock of the start; `check`
-    /// the start it is (a start of a user restores a staged checkpoint with
-    /// the digests typed on it).
+    /// `restore_in_place` by the holder of the lock of the start, and of
+    /// that of the sandbox the container joins (`gate`); `check` the start
+    /// it is (a start of a user restores a staged checkpoint with the
+    /// digests typed on it).
     pub(super) async fn restore_in_place_locked(
         self: &Arc<Self>,
         id: &str,
         opts: &RestoreOptions,
         check: &crate::services::StartCheck,
+        gate: Option<&crate::services::container::SandboxGate>,
     ) -> ContainerResult<CheckpointRecord> {
         if opts.name.is_some()
             || opts.pod.is_some()
@@ -472,7 +476,7 @@ impl ContainerService {
             velarx_runtime::network::spec_netns::spec_netns(&bundle.join("config.json")).ok();
         let began = std::time::Instant::now();
         let restored = self
-            .create_in_monitor_with(&container, &config, &mon, Some(req), check)
+            .create_in_monitor_with(&container, &config, &mon, Some(req), check, gate)
             .await;
         let took = began.elapsed().as_micros() as i64;
         if let Some(netns) = netns {
@@ -521,6 +525,8 @@ impl ContainerService {
             return Err(e.into());
         }
         self.watch_monitor(container.id.clone(), events);
+        // (the monitor of the restore keeps the namespaces of a pod now)
+        self.end_holding_monitor(&container.id).await;
         self.update_ext(&container.id, move |e| e.stopped_by_user = false)
             .await?;
         let mut record = self.checkpoint_record(&container.id);
@@ -856,13 +862,45 @@ impl ContainerService {
             return Err(invalid("a container with a terminal cannot be restored"));
         }
         let (staging, _) = self.extract_archive(archive).await?;
+        // (one start of the container at a time: a start meanwhile finds
+        // it staged whole, or not at all, and the original command does not
+        // run from files half changed; held until the record is written, or
+        // until what was staged is gone)
+        let start = self.start_lock(&container.id).await?;
+        let container = self.db.get_container(&container.id).await?;
+        if container.state != RecordState::Created {
+            return Err(ContainerError::InvalidArgument(format!(
+                "the container {} is {}: a checkpoint is staged in a container that was never started",
+                container.id, container.state
+            )));
+        }
+        // (the monitor that keeps the namespaces first, under the lock of
+        // the sandbox: one that is stopping refuses it before anything of
+        // the container is changed, and a stop of it ends that monitor
+        // after; a staging before stays as it was)
+        let _gate = self.hold_in_monitor(&container.id, &start).await?;
+        // (whether the files of the container are changed, the archive's
+        // at least in part, or a staging before changed them)
+        let mut changed = self.checkpoint_record(&container.id).restore_on_start;
+        let left = CheckpointRecord {
+            id: container.id.clone(),
+            restore_on_start: true,
+            ..Default::default()
+        };
         let staged = async {
-            let diff = staging.path().join(crarchive::ROOTFS_DIFF);
-            if !ignore_rootfs && diff.is_file() {
-                self.apply_rootfs_diff(&container.id, &diff).await?;
-            }
+            // (the images of a staging before go first, and the new ones
+            // stay where they were extracted until the files are changed: an
+            // engine that ends meanwhile leaves no images to restore from)
             let images = self.fresh_checkpoint_dir(&container.id)?;
             std::fs::remove_dir(&images)?;
+            let diff = staging.path().join(crarchive::ROOTFS_DIFF);
+            if !ignore_rootfs && diff.is_file() {
+                changed = true;
+                // (an engine that ends while it applies them leaves a
+                // container that only restores, which fails with no images)
+                self.write_checkpoint_record(&container.id, &left)?;
+                self.apply_rootfs_diff(&container.id, &diff).await?;
+            }
             std::fs::rename(staging.path().join(crarchive::IMAGES), &images)?;
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -875,13 +913,32 @@ impl ContainerService {
                 restore_on_start: true,
                 ..Default::default()
             };
+            // (the record says the start restores: written once all of it
+            // is there)
             self.write_checkpoint_record(&container.id, &record)?;
             ContainerResult::Ok(record)
         }
         .await;
         if staged.is_err() {
+            // (the monitor this one started, or one a staging before did)
+            self.end_holding_monitor(&container.id).await;
             remove_tree(&self.checkpoint_dir(&container.id)).await;
+            let path = self.checkpoint_record_path(&container.id);
+            if changed {
+                // (its files are the archive's: a start restores, which
+                // fails with no images, and never runs its command on them)
+                if let Err(e) = self.write_checkpoint_record(&container.id, &left) {
+                    tracing::warn!(
+                        "The container {} cannot be marked as not startable: {e}",
+                        container.id
+                    );
+                }
+            } else {
+                // (one a staging before left would restore what is gone)
+                let _ = std::fs::remove_file(path);
+            }
         }
+        drop(start);
         staged
     }
 

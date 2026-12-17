@@ -16,6 +16,11 @@
 #                                       until the ActiveState of the systemd unit is STATE (SCTL is
 #                                       the systemctl command of the file)
 #   e2e_wait_listening CTR [PORT]       until the container listens on the port
+#   lock_waits FILE                     the waits for the lock of FILE so far
+#   wait_lock_waiter FILE BEFORE [LIMIT]
+#                                       until a process waits in flock(2) for FILE, once
+#                                       more than BEFORE (E2E_TRACE)
+#   e2e_hold_lock FILE [posix]          hold the lock of FILE until e2e_release_lock
 #   e2e_spawn_ready NAME COMMAND...     COMMAND in the background, as
 #                                       a service that says READY=1
 #
@@ -83,6 +88,54 @@ e2e_wait_unit_state () {
         sleep 0.1
     done
     return 1
+}
+
+# e2e_re TEXT: TEXT as a regular expression that matches it alone
+e2e_re () { printf '%s' "$1" | sed 's/[][\.*^$()+?{}|]/\\&/g'; }
+
+# lock_waits FILE: how many times a process of the engine was about to wait
+# in flock(2) for the lock of FILE, held by another: the trace points
+# `lock wait PATH` (velarx_sys::flock) of a file whose setup_file set
+# E2E_TRACE.
+lock_waits () {
+    grep -cE " lock wait $(e2e_re "$(realpath "$1")")\$" "$VELARX_TRACE_FILE" 2> /dev/null || true
+}
+
+# wait_lock_waiter FILE BEFORE [LIMIT]: until what is tested reached the
+# lock (a wait more than the BEFORE of lock_waits): its trace point is the
+# event.
+wait_lock_waiter () {
+    e2e_wait_line "$VELARX_TRACE_FILE" " lock wait $(e2e_re "$(realpath "$1")")\$" "${3:-30}" $(( $2 + 1 ))
+}
+
+# e2e_hold_lock FILE [posix]: a process takes the lock of FILE (flock, or a
+# POSIX record lock) and holds it until e2e_release_lock, never for a time;
+# E2E_HOLDER is its pid.  Returns once the lock is held.  A file that uses it
+# calls e2e_release_lock in its teardown too.
+e2e_hold_lock () {
+    local d
+    d=$(mktemp -d "$WORKDIR/holder.XXXXXX")
+    mkfifo "$d/release"
+    exec {E2E_HOLD_FD}<> "$d/release"
+    python3 -I -c '
+import fcntl, sys
+f = open(sys.argv[1], "a+")
+(fcntl.lockf if sys.argv[2] == "posix" else fcntl.flock)(f, fcntl.LOCK_EX)
+print("locked", flush=True)
+sys.stdin.readline()' "$1" "${2:-flock}" < "$d/release" > "$d/out" 2>&1 3>&- {E2E_HOLD_FD}>&- &
+    E2E_HOLDER=$!
+    e2e_wait_line "$d/out" '^locked$' 30 || { cat "$d/out" >&2; e2e_die "the lock of $1 is not taken"; }
+}
+
+# e2e_release_lock: tell the holder to end, and wait for its end (nothing
+# when none holds).
+e2e_release_lock () {
+    [ -n "${E2E_HOLDER:-}" ] || return 0
+    echo >&"$E2E_HOLD_FD"
+    e2e_wait_exit "$E2E_HOLDER" 10 || kill -KILL "$E2E_HOLDER" 2> /dev/null
+    wait "$E2E_HOLDER" 2> /dev/null
+    exec {E2E_HOLD_FD}>&-
+    E2E_HOLDER=
 }
 
 # e2e_spawn_ready PIDVAR COMMAND...: COMMAND runs in the background with

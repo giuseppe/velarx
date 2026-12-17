@@ -352,6 +352,12 @@ by-precreate" "$out"
     out=$(sh_ container restore cp 2>&1)
     check "restore" "cp" "$out"
     check "running after the restore" running "$(state_of cp)"
+    # (the runtime got the held /dev/shm from a directory, mounted in a mount
+    # namespace of its own while it ran)
+    n=$(grep -s held-shm /proc/[0-9]*/mountinfo | grep -cF "$WORKDIR" || true)
+    check "the /dev/shm of the restore is mounted nowhere" 0 "$n"
+    check "and its directory is removed" "" "$(find "$WORKDIR" -name held-shm 2> /dev/null)"
+    check "the restored /dev/shm" y "$(sh_ container exec cp sh -c 'echo y > /dev/shm/f && cat /dev/shm/f')"
     wait_count cp $((last + 2))
     next=$(sh_ container logs cp | tail -1)
     test "$next" -gt "$last"

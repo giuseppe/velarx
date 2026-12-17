@@ -1219,6 +1219,13 @@ type PodRecord (
 	name: string,
 	created_ns: int,
 	status: PodStatus,
+	# It has no infra container and its sandbox is not up: its namespaces
+	# cannot be joined, whatever of it still runs
+	sandbox_down: bool,
+	# The engine that starts has yet to hold its sandbox again: it is not
+	# up until then, though its namespaces may be there (`sandbox_down`
+	# says)
+	sandbox_pending: bool,
 	infra_id: string,
 	# Its containers, the infra container first
 	members: []PodMember,
@@ -1265,6 +1272,10 @@ type PodSpec (
 	ports: []PodPortMapping,
 	labels: [string]string,
 	annotations: [string]string,
+	# The pod needs no infra container: the namespaces its members share are
+	# held by descriptors (the engine keeps one for a runtime that needs a
+	# sandbox container)
+	held_namespaces: bool,
 	# Share PID namespace among containers
 	share_pid: bool,
 	# Share IPC namespace among containers
@@ -1290,6 +1301,9 @@ type PodSpec (
 	gid_mappings: []IdMapping,
 	# Infra container image
 	infra_image: ?string,
+	# A missing infra image is an error, not pulled: the caller pulls it
+	# with credentials of its own and asks again
+	infra_image_no_pull: bool,
 	# Infra container command
 	infra_command: ?[]string,
 	# Name of the infra container (default `<first 12 characters of the pod id>-infra`)

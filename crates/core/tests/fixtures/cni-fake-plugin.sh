@@ -4,6 +4,8 @@
 # each plugin: it logs its environment and its input to ../log, answers ADD
 # with an address, fails the ADD of the plugin named in ../fail and the
 # STATUS of the one in ../notready, and sleeps when it is called `slow`.
+# The DEL of the one named in ../hold says it began by the fifo ../del-began,
+# waits for a line of the fifo ../del-go, and logs its end.
 type=$(basename "$0")
 root=$(dirname "$0")/..
 {
@@ -14,6 +16,11 @@ root=$(dirname "$0")/..
 } >> "$root/log"
 if test "$type" = slow; then
     exec sleep 3600
+fi
+if test "$CNI_COMMAND" = DEL && test "$(cat "$root/hold" 2> /dev/null)" = "$type"; then
+    echo began > "$root/del-began"
+    read -r _ < "$root/del-go"
+    echo "== $type DEL end" >> "$root/log"
 fi
 if test "$CNI_COMMAND" = ADD; then
     if test "$(cat "$root/fail" 2> /dev/null)" = "$type"; then

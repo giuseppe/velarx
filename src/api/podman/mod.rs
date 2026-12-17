@@ -283,12 +283,16 @@ pub(crate) mod test_store {
             name: name.into(),
             state: velarx_core::services::PodState::Created,
             infra_container_id: None,
+            sandbox: None,
             container_ids: members.iter().map(|m| m.to_string()).collect(),
             spec: Default::default(),
             created_at: "2026-01-01T00:00:00Z".into(),
             started_at: None,
             exit_code: None,
             removing: false,
+            closing: false,
+            paused: false,
+            close_on_exit: false,
         };
         let pods = state.container_service.root_dir.join("pods");
         std::fs::create_dir_all(&pods).unwrap();

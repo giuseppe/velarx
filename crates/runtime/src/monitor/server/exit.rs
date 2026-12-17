@@ -213,6 +213,8 @@ impl Monitor {
         self.out_r = None;
         self.err_r = None;
         self.pty = None;
+        // (the containers that joined its `/dev/shm` keep it)
+        self.shm = None;
         if let Some(e) = &mut self.exited {
             e.drain_until = None;
         }

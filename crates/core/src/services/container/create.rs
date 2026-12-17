@@ -104,7 +104,7 @@ const LEVEL_ATTEMPTS: u32 = 8;
 /// The store is locked shared: creates run at the same time and one may
 /// record the level another chose.  That is rare and the next pick is
 /// another level, so the create is made again, from nothing.
-async fn retry_on_level_taken<T, F, Fut>(mut attempt: F) -> ContainerResult<T>
+pub(super) async fn retry_on_level_taken<T, F, Fut>(mut attempt: F) -> ContainerResult<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ContainerResult<T>>,
@@ -119,6 +119,44 @@ where
     Err(ContainerError::LevelsTaken(LEVEL_ATTEMPTS))
 }
 
+/// What `req` asks of the network for `owner`, a container or the sandbox
+/// of a pod.
+pub(super) fn net_request(
+    req: &CreateContainerRequest,
+    owner: &str,
+) -> ContainerResult<crate::network::engine::NetRequest> {
+    Ok(crate::network::engine::NetRequest {
+        name: req.name.clone().unwrap_or_default(),
+        network_mode: req.network_mode.clone(),
+        networks: req.networks.clone(),
+        ports: req
+            .ports
+            .iter()
+            .map(|p| {
+                velarx_wire::addr::PortSpec::single(
+                    &p.host_ip,
+                    p.host_port,
+                    p.container_port,
+                    &p.protocol,
+                )
+            })
+            .collect::<Result<_, _>>()
+            .map_err(|e| {
+                ContainerError::Network(velarx_netkernel::error::NetworkError::InvalidConfig(e))
+            })?,
+        ip: req.ip_address.clone(),
+        ip6: req.ip6_address.clone(),
+        mac: req.mac_address.clone(),
+        aliases: req.network_aliases.clone(),
+        implicit_aliases: std::iter::once(owner.chars().take(12).collect())
+            .chain(Some(req.hostname.clone()))
+            .collect(),
+        annotations: req.annotations.clone().into_iter().collect(),
+        cni_annotations: req.cni_annotations.clone(),
+        cni_ip_ranges: req.cni_ip_ranges.clone(),
+    })
+}
+
 /// The refusal of a name that a container has.
 fn name_in_use(name: &str, by: &str) -> String {
     format!(
@@ -129,7 +167,7 @@ fn name_in_use(name: &str, by: &str) -> String {
 impl ContainerService {
     /// The request made ready to create a container from: its name checked,
     /// the cgroups mode it has.
-    fn prepared(&self, req: &mut CreateContainerRequest) -> ContainerResult<()> {
+    pub(super) fn prepared(&self, req: &mut CreateContainerRequest) -> ContainerResult<()> {
         if let Some(name) = &req.name {
             let bare = name.strip_prefix('/').unwrap_or(name);
             if !valid_container_name(bare) {
@@ -153,12 +191,51 @@ impl ContainerService {
         .map_err(ContainerError::InvalidArgument)
     }
 
+    /// Make the bundle directory of `id`, the engine's only; it is the claim
+    /// on the id: who finds it made has lost.
+    pub(super) fn make_bundle_dir(&self, id: &str) -> ContainerResult<PathBuf> {
+        let bundle_path = self.bundle_dir(id);
+        if let Some(parent) = bundle_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::create_dir(&bundle_path) {
+            Ok(()) => {
+                velarx_lock_core::traced!(saw_claim(|s| s.bundle_free = Some(true)));
+                velarx_lock_core::traced!(did_claim(velarx_lock_core::claim::Op::ClaimBundle));
+                // (the bundle is what the create makes of its own, for the store program)
+                velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::MakeDir));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                velarx_lock_core::traced!(saw_claim(|s| s.bundle_free = Some(false)));
+                return Err(ContainerError::AlreadyExists(format!(
+                    "container already exists: {id}"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        use std::os::unix::fs::PermissionsExt;
+        // (their requests, images of checkpoints, secrets' sources: the
+        // engine's only)
+        if let Some(parent) = bundle_path.parent() {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+        // the bundle is the base of a `directory` plan, which the monitor
+        // refuses when its group or others can write it: a umask of 002 (a
+        // user private group) must not make it so
+        let mode = fs::metadata(&bundle_path)?.permissions().mode() & 0o7777;
+        if mode & 0o022 != 0 {
+            fs::set_permissions(&bundle_path, fs::Permissions::from_mode(mode & !0o022))?;
+        }
+        Ok(bundle_path)
+    }
+
     pub async fn create(
         self: &Arc<Self>,
         mut req: CreateContainerRequest,
     ) -> ContainerResult<String> {
         velarx_base::trace::point("create start");
         self.prepared(&mut req)?;
+        let _joins = self.check_sandbox_joins(&req).await?;
         // The store is held shared from here to the end, not narrowed to
         // the read of the image and the commit of the layers: from the
         // first thing the create makes (the bundle, a volume, the root of
@@ -766,13 +843,7 @@ impl ContainerService {
         // and so may the daemon).
         let network_namespace_path = match &network_mode {
             NetworkMode::Container(target) => {
-                let joined = match self.db.get_container(target).await {
-                    Ok(c) => c,
-                    Err(velarx_types::DbError::NotFound(_)) => {
-                        return Err(ContainerError::NotFound(target.to_string()));
-                    }
-                    Err(e) => return Err(e.into()),
-                };
+                let joined = self.share_target(target).await?;
                 // (a target that does not run has no namespace yet)
                 if joined.state.is_alive() {
                     self.network
@@ -795,38 +866,7 @@ impl ContainerService {
         // are allocated once the record exists.
         let net_plan = self
             .network
-            .plan(&crate::network::engine::NetRequest {
-                name: req.name.clone().unwrap_or_default(),
-                network_mode: req.network_mode.clone(),
-                networks: req.networks.clone(),
-                ports: req
-                    .ports
-                    .iter()
-                    .map(|p| {
-                        velarx_wire::addr::PortSpec::single(
-                            &p.host_ip,
-                            p.host_port,
-                            p.container_port,
-                            &p.protocol,
-                        )
-                    })
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| {
-                        ContainerError::Network(
-                            velarx_netkernel::error::NetworkError::InvalidConfig(e),
-                        )
-                    })?,
-                ip: req.ip_address.clone(),
-                ip6: req.ip6_address.clone(),
-                mac: req.mac_address.clone(),
-                aliases: req.network_aliases.clone(),
-                implicit_aliases: std::iter::once(container_id.chars().take(12).collect())
-                    .chain(Some(req.hostname.clone()))
-                    .collect(),
-                annotations: req.annotations.clone().into_iter().collect(),
-                cni_annotations: req.cni_annotations.clone(),
-                cni_ip_ranges: req.cni_ip_ranges.clone(),
-            })
+            .plan(&net_request(&req, &container_id)?)
             .await?;
         // A shareable namespace is made by the network setup before the
         // runtime creates the container, which joins it (the monitor writes
@@ -1037,6 +1077,7 @@ impl ContainerService {
             labels: super::bundle::container_labels(&image_config.config.labels, &req.labels),
             build_owner: req.build_owner,
             hostname,
+            hosts_names: None,
             user: req.user.clone(),
             group_add: req.group_add.clone(),
             process_user: None,
@@ -1222,42 +1263,7 @@ impl ContainerService {
             }
         }
 
-        let bundle_path = self.bundle_dir(&container_id);
-        // (the bundle is the claim on the id: the create that finds it
-        // made has lost, and what it removes when it fails is its own)
-        if let Some(parent) = bundle_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        match fs::create_dir(&bundle_path) {
-            Ok(()) => {
-                velarx_lock_core::traced!(saw_claim(|s| s.bundle_free = Some(true)));
-                velarx_lock_core::traced!(did_claim(velarx_lock_core::claim::Op::ClaimBundle));
-                // (the bundle is what the create makes of its own, for the store program)
-                velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::MakeDir));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                velarx_lock_core::traced!(saw_claim(|s| s.bundle_free = Some(false)));
-                return Err(ContainerError::AlreadyExists(format!(
-                    "container already exists: {container_id}"
-                )));
-            }
-            Err(e) => return Err(e.into()),
-        }
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // (their requests, images of checkpoints, secrets' sources: the
-            // engine's only)
-            if let Some(parent) = bundle_path.parent() {
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-            }
-            // the bundle is the base of a `directory` plan, which the
-            // monitor refuses when its group or others can write it: a
-            // umask of 002 (a user private group) must not make it so
-            let mode = fs::metadata(&bundle_path)?.permissions().mode() & 0o7777;
-            if mode & 0o022 != 0 {
-                fs::set_permissions(&bundle_path, fs::Permissions::from_mode(mode & !0o022))?;
-            }
-        }
+        let bundle_path = self.make_bundle_dir(&container_id)?;
         // (the bundle and the writable layer of the container: what a create
         // that fails from here on removes)
         undo.writable = Some(self.writable(&container_id));
@@ -1463,7 +1469,13 @@ impl ContainerService {
             };
             req.hosts_image = Some(String::from_utf8_lossy(&hosts).into_owned());
         }
-        let inherited = self.inherited_etc(&req, !uid_mappings.is_empty()).await?;
+        let inherited = self
+            .inherited_etc(
+                &req,
+                !uid_mappings.is_empty(),
+                velarx_base::idmap::to_parent(&uid_mappings, 0),
+            )
+            .await?;
         let etc_mounts = self.setup_etc_files(
             &bundle_path,
             &config,
@@ -1484,6 +1496,21 @@ impl ContainerService {
             }
         }
         config.mounts.extend(etc_mounts);
+        // (a file of its own in the network of a sandbox whose address a CNI
+        // network gives: its names go on that address, now and as the
+        // sandbox starts again)
+        if let NetworkMode::Container(target) = &req.network_mode {
+            let cni =
+                (self.sandbox_config_of(target).await).is_some_and(|c| c.hosts_names.is_some());
+            if cni && !req.no_hosts {
+                let hosts = self.hosts_config(&config, &req, &net_plan.etc, &[])?;
+                config.hosts_names = hosts.container_names();
+                if let Some(names) = config.hosts_names.clone() {
+                    self.sandbox_hosts_copy(target, vec![(bundle_path.clone(), names)])
+                        .await;
+                }
+            }
+        }
         self.relabel_mounts(&config, &bundle_path).await?;
 
         // the path the runtime is given for the root file system
@@ -1965,7 +1992,7 @@ impl ContainerService {
         // (the networks of drivers that are processes of their own, after
         // the others)
         self.network
-            .attach_remote(container_id, pid)
+            .attach_remote(container_id, format!("/proc/{pid}/ns/net").into())
             .await
             .map_err(|e| ContainerError::Io(std::io::Error::other(e.to_string())))?;
 
@@ -1980,7 +2007,7 @@ impl ContainerService {
 /// name is one interface's).  The names were checked when the driver gave
 /// them (`Prepared::check`); the names of an interface that does not pass
 /// `valid_ifname` are refused here too.
-fn add_net_devices(
+pub(super) fn add_net_devices(
     spec: &mut serde_json::Value,
     devices: &[velarx_netkernel::remote::Device],
 ) -> ContainerResult<()> {

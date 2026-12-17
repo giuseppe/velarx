@@ -9,7 +9,9 @@ use super::lifecycle;
 use crate::api::AppState;
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use velarx_core::services::StartCheck;
 use velarx_core::services::{Pod, PodError, PodResources, PodSpec, PodState};
 use velarx_proto::pod::PodAction;
@@ -175,18 +177,50 @@ async fn members(state: &AppState, p: &Pod) -> ApiResult<Vec<PodMember>> {
         .unwrap_or_default())
 }
 
-/// podman's pod states, from the states of the containers.
-fn pod_status(p: &Pod, members: &[PodMember]) -> PodStatus {
+/// Whether the pod has a sandbox without an infra container, and it is up.
+fn sandbox_up(state: &AppState, p: &Pod) -> bool {
+    p.sandbox.is_some() && state.pod_service.sandbox_ready(p)
+}
+
+/// Whether a stop of the pod `p`, whose members say `status`, has something
+/// to do: a member that runs, or a sandbox to stop (whose namespaces may be
+/// gone, its network still to release; one whose teardown did not end, also
+/// of a pod that is stopped, is torn down again).
+fn stop_has_work(p: &Pod, status: PodStatus) -> bool {
+    let open = p.sandbox.is_some() && (p.state != PodState::Stopped || p.closing);
+    open || matches!(
+        status,
+        PodStatus::Running | PodStatus::Degraded | PodStatus::Paused
+    )
+}
+
+/// Whether the pod has a sandbox without an infra container which is not up
+/// (`up`): stopped, or with namespaces that cannot be opened again.
+fn sandbox_down(p: &Pod, up: bool) -> bool {
+    p.sandbox.is_some() && !up
+}
+
+/// podman's pod states, from the states of the containers.  `sandbox`: the
+/// sandbox of the pod is up without an infra container, and counts as that
+/// container, running, would.
+fn pod_status(p: &Pod, members: &[PodMember], sandbox: bool) -> PodStatus {
     // (an init container runs to its end at the start: it does not count)
     let members: Vec<&PodMember> = members.iter().filter(|m| !m.init).collect();
-    let running = members
+    let mut running = members
         .iter()
         .filter(|m| m.state == RunState::Running)
         .count();
-    if members.iter().any(|m| m.state == RunState::Paused) && running == 0 {
+    // (a sandbox that is up is a running part as an infra container is,
+    // a paused one when `pod pause` paused the pod)
+    running += usize::from(sandbox && !p.paused);
+    let paused = sandbox && p.paused;
+    if (paused || members.iter().any(|m| m.state == RunState::Paused)) && running == 0 {
         return PodStatus::Paused;
     }
-    if !members.is_empty() && running == members.len() {
+    let count = members.len() + usize::from(sandbox);
+    // (members that outlive the namespaces of their sandbox are not a
+    // running pod)
+    if count > 0 && running == count && !sandbox_down(p, sandbox) {
         return PodStatus::Running;
     }
     if running > 0 {
@@ -223,12 +257,13 @@ fn networks_of(spec: &PodSpec, rootless: bool) -> Vec<String> {
 }
 
 /// The record of the pod `p` whose containers are `members`.
-fn record(p: &Pod, members: Vec<PodMember>) -> PodRecord {
+fn record(p: &Pod, members: Vec<PodMember>, sandbox: bool) -> PodRecord {
     PodRecord {
         id: p.id.clone(),
         name: p.name.clone(),
         created_ns: super::convert::record_time_ns(&p.created_at),
-        status: pod_status(p, &members),
+        status: pod_status(p, &members, sandbox),
+        sandbox_down: sandbox_down(p, sandbox),
         infra_id: p.infra_container_id.clone().unwrap_or_default(),
         members,
         networks: networks(&p.spec),
@@ -269,7 +304,7 @@ fn device_nodes(devices: &[String]) -> Vec<velarx_proto::workload::DeviceNode> {
         .collect()
 }
 
-fn pod_error(e: PodError) -> ApiError {
+pub(super) fn pod_error(e: PodError) -> ApiError {
     match e {
         // podman's words, which its clients show
         PodError::NotFound(ref name) => {
@@ -284,6 +319,8 @@ fn pod_error(e: PodError) -> ApiError {
             ApiError::conflict(e.to_string()).with_cause("pod already exists")
         }
         PodError::Container(_) => ApiError::invalid_state(e.to_string()),
+        PodError::Adopting(_) => ApiError::new(503, e.to_string())
+            .with_condition(velarx_proto::engine::Condition::Unavailable),
         e => e.into(),
     }
 }
@@ -441,9 +478,35 @@ pub(crate) async fn list_of(state: &AppState, filters: &Filters) -> ApiResult<Ve
     check_filters(filters)?;
     let pods = state.pod_service.list().await.map_err(pod_error)?;
     let ms = pod_members(state, &pods).await?;
+    // (the sandboxes that may be up, looked at together; one the engine
+    // that starts is holding again is not up until it did, and the others
+    // are listed meanwhile: its inspect says to try again.  Those pending
+    // are taken once, before: one held again since is up, and said so)
+    let pending: std::collections::HashSet<&str> = (pods.iter())
+        .filter(|p| state.pod_service.sandbox_adopting(&p.id))
+        .map(|p| p.id.as_str())
+        .collect();
+    let asked: Vec<String> = (pods.iter())
+        .filter(|p| {
+            p.sandbox.is_some()
+                && !p.closing
+                && matches!(p.state, PodState::Running | PodState::Paused)
+        })
+        .map(|p| p.id.clone())
+        .collect();
+    let ups = state.container_service.sandboxes_up(asked.clone()).await;
+    let up: std::collections::HashSet<&str> = (asked.iter().zip(ups))
+        .filter_map(|(p, up)| up.then_some(p.as_str()))
+        .collect();
     let mut out = Vec::new();
     for (p, ms) in pods.iter().zip(ms) {
-        let r = record(p, ms);
+        // (one the engine that starts has yet to hold again is not up, its
+        // published ports not looked at, though its namespaces may be: what
+        // `sandbox_down` says of it)
+        let (intact, pending) = (up.contains(p.id.as_str()), pending.contains(p.id.as_str()));
+        let mut r = record(p, ms, intact && !pending);
+        r.sandbox_pending = pending;
+        r.sandbox_down = sandbox_down(p, intact);
         if filter_match(filters, &r) {
             out.push(r);
         }
@@ -457,9 +520,21 @@ pub(super) async fn get(state: &AppState, key: &str) -> ApiResult<Pod> {
 
 /// A pod, with what its infra container says of its network.
 pub(crate) async fn inspect_of(state: &Arc<AppState>, name: &str) -> ApiResult<PodRecord> {
-    let p = get(state, name).await?;
-    let mut pod = record(&p, members(state, &p).await?);
+    let mut p = get(state, name).await?;
+    if p.sandbox.is_some() {
+        (state.pod_service)
+            .sandbox_adopted([p.id.as_str()])
+            .await
+            .map_err(pod_error)?;
+        // (as the adoption left it: a sandbox it could not hold is stopped)
+        p = get(state, &p.id).await?;
+    }
+    let mut pod = record(&p, members(state, &p).await?, sandbox_up(state, &p));
     pod.cgroup_path = state.pod_service.cgroup_path(&p).map_err(pod_error)?;
+    if p.sandbox.is_some() {
+        sandbox_inspect(state, &p, &mut pod).await;
+        return Ok(pod);
+    }
     if pod.infra_id.is_empty() {
         return Ok(pod);
     }
@@ -478,6 +553,41 @@ pub(crate) async fn inspect_of(state: &Arc<AppState>, name: &str) -> ApiResult<P
         pod.host_pid = infra.host.pid_mode == "host";
     }
     Ok(pod)
+}
+
+/// What the sandbox of `p`, which has no process, says of the pod and of its
+/// network.
+async fn sandbox_inspect(state: &Arc<AppState>, p: &Pod, pod: &mut PodRecord) {
+    match state.network_service.interfaces(&p.id).await {
+        Ok(interfaces) => {
+            for i in interfaces {
+                let ips = [i.ip.map(IpAddr::V4), i.ip6.map(IpAddr::V6)];
+                pod.ips
+                    .extend(ips.into_iter().flatten().map(|ip| ip.to_string()));
+            }
+        }
+        Err(e) => tracing::warn!("Cannot read the network of the pod {}: {e}", p.name),
+    }
+    pod.oci_runtime = p
+        .spec
+        .runtime
+        .clone()
+        .unwrap_or_else(velarx_runtime::container::runtime_name);
+    pod.host_ipc = p.spec.host_ipc;
+    pod.host_pid = p.spec.host_pid;
+    pod.netns_path = netns_published(pod.sandbox_down, || {
+        state.container_service.sandbox_netns_path(&p.id)
+    });
+}
+
+/// The path of the network namespace of a sandbox that is up, `path`
+/// finds; none for one that is not (one whose stop did not end keeps the
+/// descriptors of its namespaces to try again: nothing joins them).
+fn netns_published(down: bool, path: impl FnOnce() -> Option<std::path::PathBuf>) -> String {
+    match down {
+        true => String::new(),
+        false => path().map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
+    }
 }
 
 /// The pod is there.
@@ -577,6 +687,68 @@ async fn check_members(
         .check_pod_digests(&members, check.typed(), option)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))
+}
+
+/// [`start_all`], the sandbox of a pod without an infra container first.
+async fn open_and_start(
+    state: &Arc<AppState>,
+    pod: &Pod,
+    recs: &[velarx_db::ContainerRecord],
+    check: &StartCheck,
+) -> Vec<String> {
+    if let Err(e) = state.pod_service.open_sandbox(&pod.id).await {
+        return vec![e.to_string()];
+    }
+    let mut errs = start_all(state, pod, recs, check).await;
+    // (no member holds the namespaces and this process is about to end)
+    if !state.container_service.outlives_the_call()
+        && state.container_service.sandbox_ends_with_us(&pod.id)
+    {
+        errs.extend(close(state, pod).await);
+    }
+    errs
+}
+
+/// Stop the sandbox of a pod without an infra container once none of its
+/// members runs: what failed.
+async fn close_when_empty(
+    state: &Arc<AppState>,
+    pod: &Pod,
+    recs: &[velarx_db::ContainerRecord],
+) -> Option<String> {
+    pod.sandbox.as_ref()?;
+    if !ended_within(state, recs, Duration::from_secs(10)).await {
+        return Some("a container of the pod does not end: its sandbox stays".to_string());
+    }
+    close(state, pod).await
+}
+
+/// Whether the containers of `recs` have all ended, waiting `patience` for
+/// those just signalled.
+async fn ended_within(
+    state: &Arc<AppState>,
+    recs: &[velarx_db::ContainerRecord],
+    patience: Duration,
+) -> bool {
+    let ended = async {
+        for rec in recs {
+            // (a wait that failed proves nothing: the record says)
+            if lifecycle::status(state, rec).await.alive()
+                && state.container_service.wait(&rec.id).await.is_err()
+                && lifecycle::status(state, rec).await.alive()
+            {
+                return false;
+            }
+        }
+        true
+    };
+    tokio::time::timeout(patience, ended).await.unwrap_or(false)
+}
+
+/// Stop the sandbox of a pod without an infra container: what failed.
+async fn close(state: &Arc<AppState>, pod: &Pod) -> Option<String> {
+    let closed = state.pod_service.close_sandbox(&pod.id).await;
+    closed.err().map(|e| e.to_string())
 }
 
 /// Start the containers of a pod: the infra container, the init containers
@@ -708,23 +880,50 @@ async fn run_of(
     };
     let id = get(&state, name).await?.id;
     let _op = state.pod_service.lock_operation(&id).await.map_err(gone)?;
+    // (before its members stop: what keeps the namespaces may be them alone)
+    state.pod_service.adopt_sandbox(&id).await;
     let p = state.pod_service.get(&id).await.map_err(gone)?;
     let recs = records(&state, &p).await;
     let m = members(&state, &p).await?;
-    let status = pod_status(&p, &m);
+    let status = pod_status(&p, &m, sandbox_up(&state, &p));
     let svc = &state.pod_service;
     let (id, name) = (p.id.as_str(), p.name.as_str());
     // (`ended`: the state of the pod if none of its containers runs once the
     // operation is done; otherwise the pod takes what its containers are)
     // (podman's: a pod without an infra container needs a member to start)
-    if matches!(op, PodAction::Start | PodAction::Restart) && recs.is_empty() {
+    if matches!(op, PodAction::Start | PodAction::Restart) && recs.is_empty() && p.sandbox.is_none()
+    {
         return Err(ApiError::internal(format!(
             "no containers in pod {id} have no dependencies, cannot start pod: no such container"
         )));
     }
+    // (the namespaces of a sandbox no member holds end with a command that
+    // runs in its own process: there is nothing to start them for)
+    let alone = !state.container_service.outlives_the_call();
+    if alone
+        && p.sandbox.is_some()
+        && recs.is_empty()
+        && matches!(op, PodAction::Start | PodAction::Restart)
+    {
+        return Err(ApiError::internal(format!(
+            "pod {name} has no container and no infra container: its sandbox is kept by the engine service, which this command has to ask (--socket, --remote)"
+        )));
+    }
+    // (it reserves the host ports a sandbox publishes: another process could
+    // bind them while it is up)
+    if alone
+        && p.sandbox.is_some()
+        && matches!(op, PodAction::Start | PodAction::Restart)
+        && !(op == PodAction::Start && sandbox_up(&state, &p))
+        && state.container_service.sandbox_needs_engine(&p.id).await
+    {
+        return Err(ApiError::internal(format!(
+            "pod {name} publishes host ports, which the engine service reserves: this command has to ask it (--socket, --remote)"
+        )));
+    }
     let (action, errs, ended) = match op {
         PodAction::Start => {
-            if status == PodStatus::Running {
+            if status == PodStatus::Running && (p.sandbox.is_none() || sandbox_up(&state, &p)) {
                 if let Some(d) = verify.iter().flatten().next() {
                     return Err(ApiError::bad_request(format!(
                         "pod {name}: --verify-image {}: it runs, on the file systems the monitors of its containers mounted when they started: nothing would be checked now; stop it, then start it with --verify-image",
@@ -745,22 +944,17 @@ async fn run_of(
             state.pod_service.ensure_slice(&p).map_err(pod_error)?;
             (
                 "start",
-                start_all(&state, &p, &recs, &check).await,
+                open_and_start(&state, &p, &recs, &check).await,
                 PodState::Exited,
             )
         }
         PodAction::Stop => {
-            if !matches!(
-                status,
-                PodStatus::Running | PodStatus::Degraded | PodStatus::Paused
-            ) {
+            if !stop_has_work(&p, status) {
                 return Ok(None);
             }
-            (
-                "stop",
-                stop_all(&state, &recs, timeout).await,
-                PodState::Stopped,
-            )
+            let mut errs = stop_all(&state, &recs, timeout).await;
+            errs.extend(close_when_empty(&state, &p, &recs).await);
+            ("stop", errs, PodState::Stopped)
         }
         PodAction::Restart => {
             let check = pod_check(&verify);
@@ -768,13 +962,19 @@ async fn run_of(
             // (its `--rm` members are kept by the stop, and throw-away
             // again once started)
             let mut errs = stop_all(&state, &recs, timeout).await;
-            state.pod_service.ensure_slice(&p).map_err(pod_error)?;
-            errs.extend(start_all(&state, &p, &recs, &check).await);
+            // (a sandbox that did not stop is not started again, nor its
+            // members: the stop is what fails)
+            if let Some(closed) = close_when_empty(&state, &p, &recs).await {
+                errs.push(closed);
+            } else {
+                state.pod_service.ensure_slice(&p).map_err(pod_error)?;
+                errs.extend(open_and_start(&state, &p, &recs, &check).await);
+            }
             ("restart", errs, PodState::Exited)
         }
         PodAction::Kill => {
             let st = &state;
-            let errs = each(recs.iter().rev(), |rec| async move {
+            let mut errs = each(recs.iter().rev(), |rec| async move {
                 if lifecycle::status(st, rec).await.alive() {
                     lifecycle::kill(st, rec, sig).await
                 } else {
@@ -782,6 +982,32 @@ async fn run_of(
                 }
             })
             .await;
+            // (a sandbox is its members' while one runs; a kill that ends
+            // them all ends it too, as it ends an infra container.  A member
+            // may handle SIGTERM or SIGINT, and end later or go on: the
+            // sandbox is stopped once they ended)
+            let ends =
+                p.sandbox.is_some() && matches!(sig, libc::SIGKILL | libc::SIGTERM | libc::SIGINT);
+            if ends {
+                // (a member that was made and not started has its namespaces:
+                // it is made again, in those of the sandbox that starts next)
+                errs.extend(
+                    each(recs.iter(), |rec| async move {
+                        match lifecycle::status(st, rec).await.state {
+                            RunState::Initialized => {
+                                lifecycle::stop(st, rec, Some(0), None).await.map(|_| ())
+                            }
+                            _ => Ok(()),
+                        }
+                    })
+                    .await,
+                );
+                if sig == libc::SIGKILL {
+                    errs.extend(close_when_empty(&state, &p, &recs).await);
+                } else if let Err(e) = state.pod_service.close_after_members(&p.id).await {
+                    errs.push(e.to_string());
+                }
+            }
             ("kill", errs, PodState::Exited)
         }
         PodAction::Pause => ("pause", pause_all(&state, &recs).await, PodState::Stopped),
@@ -801,6 +1027,11 @@ async fn run_of(
     };
     // (also after a failure: the containers that did change are recorded)
     svc.settle(id, ended).await.map_err(pod_error)?;
+    // (a sandbox has no process to pause: it is paused as the pod is)
+    if p.sandbox.is_some() && matches!(op, PodAction::Pause | PodAction::Unpause) {
+        let paused = matches!(op, PodAction::Pause) && errs.is_empty();
+        svc.mark_paused(id, paused).await.map_err(pod_error)?;
+    }
     if matches!(op, PodAction::Stop) {
         svc.stop_slice(id).await.map_err(pod_error)?;
     }
@@ -849,6 +1080,7 @@ pub(super) async fn remove_pod(
         .lock_operation(&p.id)
         .await
         .map_err(pod_error)?;
+    state.pod_service.adopt_sandbox(&p.id).await;
     // (what the operation before this one left)
     let p = &get(state, &p.id).await?;
     let recs = records(state, p).await;
@@ -994,9 +1226,13 @@ pub(crate) async fn remove_named(
 pub(crate) async fn prune_of(state: &Arc<AppState>) -> ApiResult<Vec<String>> {
     let mut out = Vec::new();
     for p in state.pod_service.list().await.map_err(pod_error)? {
+        // (one the engine that starts has yet to hold again may be up)
+        if state.pod_service.sandbox_adopting(&p.id) {
+            continue;
+        }
         let m = members(state, &p).await?;
         if matches!(
-            pod_status(&p, &m),
+            pod_status(&p, &m, sandbox_up(state, &p)),
             PodStatus::Running | PodStatus::Degraded | PodStatus::Paused
         ) {
             continue;
@@ -1095,12 +1331,16 @@ mod tests {
             name: "n".into(),
             state,
             infra_container_id: Some("i".into()),
+            sandbox: None,
             container_ids: vec![],
             spec: PodSpec::default(),
             created_at: "2026-01-01T00:00:00Z".into(),
             started_at: started.then(|| "2026-01-01T00:00:01Z".into()),
             exit_code: None,
             removing: false,
+            closing: false,
+            paused: false,
+            close_on_exit: false,
         }
     }
 
@@ -1114,19 +1354,82 @@ mod tests {
         }
     }
 
+    /// Members that run do not make a pod whose sandbox is not up running.
+    #[test]
+    fn a_pod_whose_sandbox_is_down_is_not_running() {
+        let mut p = pod(PodState::Running, true);
+        p.sandbox = Some(Default::default());
+        let members = [m(RunState::Running)];
+        assert_eq!(pod_status(&p, &members, true), PodStatus::Running);
+        assert!(!sandbox_down(&p, true));
+        assert_eq!(pod_status(&p, &members, false), PodStatus::Degraded);
+        assert!(sandbox_down(&p, false));
+        p.sandbox = None;
+        assert_eq!(pod_status(&p, &members, false), PodStatus::Running);
+        assert!(!sandbox_down(&p, false));
+    }
+
+    /// The namespace of a sandbox that is not up is not published, though
+    /// its descriptors are there.
+    #[test]
+    fn the_netns_of_a_sandbox_that_is_down_is_not_published() {
+        let at = || Some(std::path::PathBuf::from("/proc/1/fd/3"));
+        assert_eq!(netns_published(false, at), "/proc/1/fd/3");
+        assert_eq!(netns_published(true, at), "");
+        assert_eq!(netns_published(false, || None), "");
+    }
+
+    /// A stop of a stopped pod whose sandbox teardown did not end tears it
+    /// down again; of one that ended, nothing.
+    #[test]
+    fn a_stop_after_a_teardown_that_failed_tears_down_again() {
+        let mut p = pod(PodState::Stopped, true);
+        p.sandbox = Some(Default::default());
+        assert!(!stop_has_work(&p, PodStatus::Exited));
+        p.closing = true;
+        assert!(stop_has_work(&p, PodStatus::Exited));
+        p.sandbox = None;
+        assert!(!stop_has_work(&p, PodStatus::Exited));
+        assert!(stop_has_work(&p, PodStatus::Running));
+    }
+
+    /// The sandbox runs as an infra container would: a pod whose only
+    /// workload is paused has a part that runs.
+    #[test]
+    fn a_paused_member_leaves_the_sandbox_running() {
+        let mut p = pod(PodState::Running, true);
+        p.sandbox = Some(Default::default());
+        let members = [m(RunState::Paused)];
+        assert_eq!(pod_status(&p, &members, true), PodStatus::Degraded);
+        assert_eq!(pod_status(&p, &members, false), PodStatus::Paused);
+        // (`pod pause` paused the pod: its sandbox too)
+        p.paused = true;
+        assert_eq!(pod_status(&p, &members, true), PodStatus::Paused);
+        assert_eq!(
+            pod_status(&p, &[m(RunState::Running)], true),
+            PodStatus::Degraded
+        );
+    }
+
     #[test]
     fn status_from_the_containers() {
         use RunState::{Created, Exited, Paused, Running};
         let created = pod(PodState::Created, false);
-        assert_eq!(pod_status(&created, &[m(Created)]), PodStatus::Created);
-        let started = pod(PodState::Running, true);
-        assert_eq!(pod_status(&started, &[m(Running)]), PodStatus::Running);
         assert_eq!(
-            pod_status(&started, &[m(Running), m(Exited)]),
+            pod_status(&created, &[m(Created)], false),
+            PodStatus::Created
+        );
+        let started = pod(PodState::Running, true);
+        assert_eq!(
+            pod_status(&started, &[m(Running)], false),
+            PodStatus::Running
+        );
+        assert_eq!(
+            pod_status(&started, &[m(Running), m(Exited)], false),
             PodStatus::Degraded
         );
-        assert_eq!(pod_status(&started, &[m(Exited)]), PodStatus::Exited);
-        assert_eq!(pod_status(&started, &[m(Paused)]), PodStatus::Paused);
+        assert_eq!(pod_status(&started, &[m(Exited)], false), PodStatus::Exited);
+        assert_eq!(pod_status(&started, &[m(Paused)], false), PodStatus::Paused);
     }
 
     #[test]
@@ -1134,7 +1437,7 @@ mod tests {
         let f = |j: &str| Filters::parse(j).unwrap();
         let mut p = pod(PodState::Running, true);
         p.spec.labels.insert("app".into(), "web".into());
-        let r = record(&p, vec![m(RunState::Running), m(RunState::Exited)]);
+        let r = record(&p, vec![m(RunState::Running), m(RunState::Exited)], false);
         assert_eq!(r.status, PodStatus::Degraded);
         assert_eq!(r.created_ns, 1_767_225_600_000_000_000);
         assert_eq!(

@@ -693,8 +693,8 @@ v2" "$out"
     check_match "in podman's words" "joining IPC of container [0-9a-f]{64} is not allowed: non-shareable IPC" "$out"
     out=$(sh_ container run --rm --network none --ipc none "$IMAGE" sh -c 'test -e /dev/shm; echo $?' 2>&1)
     check "--ipc none has no /dev/shm" 1 "$out"
-    # the tmpfs of the engine goes with its container (the ones that joined
-    # it keep theirs), in the namespace of the engine where it was mounted
+    # the tmpfs of the engine is in no mount table: the monitor of its
+    # container holds it, and those of the containers that joined it
     shd=$(sh_ container inspect --format '{{.ID}}' shd)
     shm_mounts () {
         if [ "$(id -u)" = 0 ]; then
@@ -703,17 +703,19 @@ v2" "$out"
             sh_ unshare grep -c "/mon/${shd:0:12}/shm " /proc/self/mountinfo
         fi
     }
-    check "the /dev/shm of the engine is mounted" 1 "$(shm_mounts)"
+    check "the /dev/shm of the engine is not mounted" 0 "$(shm_mounts)"
     sh_ container stop -t 0 shd > /dev/null
-    check "and goes when its container exits" 0 "$(shm_mounts)"
     check "the containers that joined it keep it" hi "$(sh_ container exec shj cat /dev/shm/f 2>&1)"
     sh_ container start shd > /dev/null
-    check "a start mounts it again" 1 "$(shm_mounts)"
+    check "a start makes a new one" "" "$(sh_ container exec shd ls /dev/shm 2>&1)"
+    out=$(sh_ container run --rm --network none --ipc container:shd "$IMAGE" sh -c 'echo new > /dev/shm/g; ls /dev/shm' 2>&1)
+    check "which is shared again" g "$out"
+    check "the started one sees it" new "$(sh_ container exec shd cat /dev/shm/g 2>&1)"
+    check "still not mounted" 0 "$(shm_mounts)"
     # (the containers of one rm are removed at once: the one that joined shd
     # goes first, in a command of its own)
     sh_ container rm -f -t 0 shj shp > /dev/null
     sh_ container rm -f -t 0 shd > /dev/null
-    check "and a removal takes it" 0 "$(shm_mounts)"
     # the mounts of the user keep their place
     out=$(sh_ container run --rm --network none --tmpfs /dev/shm:rw,size=1m "$IMAGE" df -k /dev/shm 2>&1 | tail -1 | awk '{print $2}')
     check "--tmpfs /dev/shm" 1024 "$out"

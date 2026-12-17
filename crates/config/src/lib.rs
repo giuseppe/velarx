@@ -927,6 +927,11 @@ pub struct RuntimeTable {
     /// ask for none, in place of the engine's default one
     #[serde(default)]
     pub default_seccomp_profile: Option<PathBuf>,
+    /// Whether a pod of this runtime has an infra container even when its
+    /// containers share no PID namespace (a runtime of virtual machines or
+    /// sandboxes); unset: yes unless the runtime is crun, runc or youki
+    #[serde(default)]
+    pub infra_container: Option<bool>,
 }
 
 /// One path or a list of them.

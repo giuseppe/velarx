@@ -5,7 +5,7 @@
 //! This is similar to Kubernetes pods or Podman pods.
 
 use crate::services::cgroups_mode::PodCgroup;
-use crate::services::container::ContainerService;
+use crate::services::container::{ContainerService, SandboxGate};
 use crate::services::podlogs;
 use crate::services::{CgroupMode, CgroupsMode, NetworkMode, NsMode, UsernsChoice};
 use std::path::{Path, PathBuf};
@@ -41,6 +41,10 @@ pub enum PodError {
     Logs(String),
     #[error("{0}")]
     Ids(#[from] velarx_base::ids::IdsError),
+    /// The engine that started has yet to hold the sandbox of the pod
+    /// again: whether it is up is not known yet (a call again knows).
+    #[error("the engine is holding the sandbox of the pod {0} again: try again")]
+    Adopting(String),
 }
 
 pub type PodResult<T> = Result<T, PodError>;
@@ -109,6 +113,7 @@ fn add_infra_annotations(
     }
 }
 
+use velarx_proto::pod::INFRA_IMAGE_ERROR;
 pub use velarx_proto::pod::{
     PodDnsConfig, PodPortMapping, PodResources, PodSecurityContext, PodSpec,
 };
@@ -193,6 +198,14 @@ impl StoreBlocking for PodStore {
 pub struct PodService {
     container_service: Arc<ContainerService>,
     store: PodStore,
+    /// The pods whose sandboxes the engine that starts holds again in the
+    /// background ([`Self::adopt_sandboxes`]): not ready until it did.
+    adopting: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Those of them whose last try did not get the operation lock: the
+    /// next wait for one tries again.
+    adopt_failed: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Told each time one of them is done, or its try failed.
+    adopted: tokio::sync::Notify,
 }
 
 fn invalid(m: String) -> PodError {
@@ -589,6 +602,9 @@ impl PodService {
             store: PodStore {
                 dir: root_dir.join("pods"),
             },
+            adopting: Default::default(),
+            adopt_failed: Default::default(),
+            adopted: tokio::sync::Notify::new(),
         };
         // the cgroups of the pods that have limits are made again with them
         if let Some(cm) = &service.container_service.cgroup_manager {
@@ -833,17 +849,48 @@ impl PodService {
 
         info!("Creating pod {} ({})", spec.name, pod_id);
 
+        // (before anything is made: a runtime the engine has not fails here)
+        if spec.held_namespaces
+            && (spec.held_needs_infra()
+                || self
+                    .container_service
+                    .runtime_needs_infra(spec.runtime.as_deref())
+                    .map_err(|e| PodError::Container(e.to_string()))?)
+        {
+            spec.held_namespaces = false;
+        }
+        // (a sandbox: held until the record of the pod is written, from its
+        // bundle to that record nothing names it, and a sweep of what no
+        // record names would take it for a leftover.  An infra container
+        // takes it as a create does.  Before the cgroup: nothing to undo)
+        let _store = match !spec.no_infra && spec.held_namespaces {
+            true => self
+                .container_service
+                .lock_store()
+                .await
+                .map_err(|e| PodError::Container(e.to_string()))?,
+            false => None,
+        };
         self.make_cgroup(&pod_id, &spec)?;
-
-        let infra_container_id = if spec.no_infra {
-            None
-        } else {
-            match self.create_infra_container(&pod_id, &spec).await {
-                Ok(id) => Some(id),
-                Err(e) => {
-                    self.remove_cgroup(&pod_id, &spec);
-                    return Err(e);
-                }
+        let made = async {
+            Ok::<_, PodError>(if spec.no_infra {
+                (None, None)
+            } else if spec.held_namespaces {
+                let req = self.shared_request(&pod_id, &spec)?;
+                let config = self.container_service.sandbox_create(&pod_id, req).await;
+                let config = config.map_err(|e| PodError::Container(e.to_string()))?;
+                (None, Some(Box::new(config)))
+            } else {
+                let infra = self.create_infra_container(&pod_id, &spec).await?;
+                (Some(infra), None)
+            })
+        }
+        .await;
+        let (infra_container_id, sandbox) = match made {
+            Ok(made) => made,
+            Err(e) => {
+                self.remove_cgroup(&pod_id, &spec);
+                return Err(e);
             }
         };
 
@@ -852,16 +899,23 @@ impl PodService {
             name: spec.name.clone(),
             state: PodState::Created,
             infra_container_id,
+            sandbox,
             container_ids: Vec::new(),
             spec,
             created_at: chrono::Utc::now().to_rfc3339(),
             started_at: None,
             exit_code: None,
             removing: false,
+            closing: false,
+            paused: false,
+            close_on_exit: false,
         };
 
         if let Err(e) = self.store.add_blocking(&pod).await {
             // (a pod of that name was made meanwhile, or the disk failed)
+            if pod.sandbox.is_some() {
+                self.container_service.sandbox_remove(&pod_id).await;
+            }
             if let Some(infra) = &pod.infra_container_id {
                 if let Err(d) = self.container_service.delete(infra, true).await {
                     warn!("The infra container of the pod {pod_id} was not removed: {d}");
@@ -905,15 +959,25 @@ impl PodService {
                     ))),
                 };
             }
+            Err(velarx_types::ImageError::NotFound(_)) if spec.infra_image_no_pull => {
+                return Err(PodError::Container(velarx_proto::pod::infra_image_missing(
+                    &image,
+                )))
+            }
             Err(velarx_types::ImageError::NotFound(_)) => {}
-            Err(e) => return Err(PodError::Container(format!("the infra image {image}: {e}"))),
+            Err(e) => {
+                return Err(PodError::Container(format!(
+                    "{INFRA_IMAGE_ERROR} {image}: {e}"
+                )))
+            }
         }
         info!("Pulling the infra image {}", image);
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let pulled = images.pull(&image, Default::default(), tx).await;
         let _ = drain.await;
-        pulled.map_err(|e| PodError::Container(format!("pull the infra image {image}: {e}")))?;
+        pulled
+            .map_err(|e| PodError::Container(format!("pull {INFRA_IMAGE_ERROR} {image}: {e}")))?;
         Ok(image)
     }
 
@@ -932,8 +996,6 @@ impl PodService {
 
     /// Create the infrastructure (pause) container
     async fn create_infra_container(&self, pod_id: &str, spec: &PodSpec) -> PodResult<String> {
-        use crate::services::CreateContainerRequest;
-
         let infra_image = self.infra_image(spec).await?;
         // The image says what runs (`/catatonit -P`, `/pause`); an image
         // that says nothing runs `/pause`, as with podman.
@@ -958,15 +1020,46 @@ impl PodService {
             .infra_name
             .clone()
             .unwrap_or_else(|| format!("{}-infra", &pod_id[..pod_id.len().min(12)]));
+        let mut req = self.shared_request(pod_id, spec)?;
+        req.name = Some(infra_name);
+        req.conmon_pidfile = spec.infra_conmon_pidfile.clone();
+        req.image = infra_image.to_string();
+        // (the infra command replaces the entrypoint of the image, as podman's)
+        req.entrypoint = infra_command;
+        req.labels
+            .insert("io.velarx.infra.container".to_string(), "true".to_string());
+
+        let container_id = self
+            .container_service
+            .create(req)
+            .await
+            .map_err(|e| match e {
+                crate::services::ContainerError::ImageNotFound(_) => {
+                    PodError::ImageNotFound(e.to_string())
+                }
+                e => PodError::Container(e.to_string()),
+            })?;
+
+        info!(
+            "Created infra container {} for pod {}",
+            container_id, pod_id
+        );
+
+        Ok(container_id)
+    }
+
+    /// What the pod has of its own that its members share: asked of its infra
+    /// container, or of its sandbox.
+    fn shared_request(
+        &self,
+        pod_id: &str,
+        spec: &PodSpec,
+    ) -> PodResult<crate::services::CreateContainerRequest> {
+        use crate::services::CreateContainerRequest;
 
         let mut req = CreateContainerRequest {
-            name: Some(infra_name),
             // (its cgroup is below the pod's like its members')
             pod: Some(pod_id.to_string()),
-            image: infra_image.to_string(),
-            conmon_pidfile: spec.infra_conmon_pidfile.clone(),
-            // (the infra command replaces the entrypoint of the image, as podman's)
-            entrypoint: infra_command,
             hostname: spec.hostname.clone().unwrap_or_else(|| spec.name.clone()),
             ..CreateContainerRequest::default()
         };
@@ -1027,9 +1120,6 @@ impl PodService {
             .insert("io.velarx.pod.id".to_string(), pod_id.to_string());
         req.labels
             .insert("io.velarx.pod.name".to_string(), spec.name.clone());
-        req.labels
-            .insert("io.velarx.infra.container".to_string(), "true".to_string());
-
         let sc = &spec.security_context;
         req.user = match (sc.run_as_user, sc.run_as_group) {
             (Some(uid), Some(gid)) => format!("{uid}:{gid}"),
@@ -1073,24 +1163,7 @@ impl PodService {
         req.network_aliases = spec.network_aliases.clone();
         req.cni_annotations = spec.cni_annotations.clone();
         req.cni_ip_ranges = spec.cni_ip_ranges.clone();
-
-        let container_id = self
-            .container_service
-            .create(req)
-            .await
-            .map_err(|e| match e {
-                crate::services::ContainerError::ImageNotFound(_) => {
-                    PodError::ImageNotFound(e.to_string())
-                }
-                e => PodError::Container(e.to_string()),
-            })?;
-
-        info!(
-            "Created infra container {} for pod {}",
-            container_id, pod_id
-        );
-
-        Ok(container_id)
+        Ok(req)
     }
 
     /// Take the operation lock of the pod `id`: the start, stop, kill,
@@ -1200,6 +1273,11 @@ impl PodService {
     pub async fn settle(&self, id: &str, ended: PodState) -> PodResult<()> {
         let _lock = self.store.lock_pod_blocking(id).await?;
         let pod = self.get_pod_by_id(id).await?;
+        // (the state of a sandbox without an infra container is what was
+        // made of its namespaces: `open_sandbox`, `close_sandbox`)
+        if pod.sandbox.is_some() {
+            return Ok(());
+        }
         let mut runs = Vec::new();
         for c in pod.container_ids.iter().chain(&pod.infra_container_id) {
             runs.push(self.member_run(c).await);
@@ -1242,6 +1320,498 @@ impl PodService {
         }
     }
 
+    /// The lock of the sandbox of the pod `id` ([`SandboxGate`]).
+    async fn gate(&self, id: &str) -> PodResult<SandboxGate> {
+        (self.container_service.sandbox_gate(id).await)
+            .map_err(|e| PodError::Container(e.to_string()))
+    }
+
+    /// Whether the sandbox of a pod without an infra container is there: it
+    /// was started and not stopped, and its namespaces are held.
+    pub fn sandbox_ready(&self, pod: &Pod) -> bool {
+        !self.sandbox_adopting(&pod.id) && self.ready_sandbox(pod).is_some()
+    }
+
+    /// `f` under the lock of the sandbox of the pod `id`, if it is up then
+    /// (a stop comes before or after it, never during).
+    pub async fn with_ready_sandbox<T>(
+        &self,
+        id: &str,
+        f: impl std::future::Future<Output = T>,
+    ) -> PodResult<Option<T>> {
+        let _gate = self.gate(id).await?;
+        let pod = self.get_pod_by_id(id).await?;
+        if !self.sandbox_ready(&pod) {
+            return Ok(None);
+        }
+        Ok(Some(f.await))
+    }
+
+    /// Wait (10 s at most) until the engine that starts held again the
+    /// sandboxes of the pods `ids` it is holding again, so that whether they
+    /// are up is known: [`PodError::Adopting`] when one is still not.
+    pub async fn sandbox_adopted<'a>(
+        self: &Arc<Self>,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> PodResult<()> {
+        let ids: Vec<&str> = ids.into_iter().collect();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            // (registered before the look: an end between them is not missed)
+            let done = self.adopted.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            let Some(id) = ids.iter().find(|id| self.sandbox_adopting(id)) else {
+                return Ok(());
+            };
+            // (one whose try failed is tried again; this wait ends at once)
+            if velarx_base::sync::Locked::locked(&self.adopt_failed).remove(*id) {
+                drop(self.adopt_in_background(id.to_string()));
+                return Err(PodError::Adopting((*id).to_string()));
+            }
+            if tokio::time::timeout_at(deadline, done).await.is_err() {
+                return Err(PodError::Adopting((*id).to_string()));
+            }
+        }
+    }
+
+    /// Whether the engine that starts has yet to hold the sandbox of the pod
+    /// `id` again: its published ports may not be its own.
+    pub fn sandbox_adopting(&self, id: &str) -> bool {
+        use velarx_base::sync::Locked as _;
+        self.adopting.locked().contains(id)
+    }
+
+    /// The sandbox of `pod` if it is there ([`Self::sandbox_ready`]): what
+    /// the pod says first, as a sandbox that was stopped, or whose stop did
+    /// not end, may still have descriptors to release its network in.
+    pub fn ready_sandbox(&self, pod: &Pod) -> Option<Arc<crate::services::sandbox::Sandbox>> {
+        if pod.closing || !matches!(pod.state, PodState::Running | PodState::Paused) {
+            return None;
+        }
+        self.container_service.sandbox(&pod.id)
+    }
+
+    /// Start the sandbox of a pod without an infra container: its
+    /// namespaces and its network.  Under its lock until it is recorded
+    /// running: a member that starts meanwhile finds it whole, or not made.
+    pub async fn open_sandbox(&self, id: &str) -> PodResult<()> {
+        let pod = self.get_pod_by_id(id).await?;
+        let Some(config) = &pod.sandbox else {
+            return Ok(());
+        };
+        let gate = self.gate(&pod.id).await?;
+        // (what a stop of it left half way is stopped first)
+        let pod = self.get_pod_by_id(&pod.id).await?;
+        if pod.closing {
+            return Err(PodError::InvalidState(format!(
+                "the sandbox of the pod {} was not stopped whole: stop the pod again",
+                pod.name
+            )));
+        }
+        // (a container in the namespaces stays in those it was started in:
+        // what depends on them is stopped before the sandbox is made again,
+        // a member or one of its own that joins them)
+        // (namespaces of a start that was not recorded, the engine ended in
+        // it, may be half set up: they are not taken as they are)
+        let committed = matches!(pod.state, PodState::Running | PodState::Paused);
+        let held = match committed {
+            true => self.container_service.sandbox_adopt(&gate).await,
+            false => Ok(false),
+        };
+        if !matches!(held, Ok(true)) {
+            if let Some(c) = (self.container_service)
+                .sandbox_dependent(&gate, &pod.container_ids)
+                .await
+            {
+                return Err(PodError::Container(format!(
+                    "the namespaces of the sandbox of the pod {} are lost while {c} depends on them: stop it first",
+                    pod.name
+                )));
+            }
+            // (one that is made again is not ready until its network is set
+            // up: a list or an inspect meanwhile opens it half made)
+            if committed {
+                self.store
+                    .modify_blocking(&pod.id, |p| p.state = PodState::Stopped)
+                    .await?;
+            } else {
+                (self.container_service.sandbox_close(&gate).await)
+                    .map_err(|e| PodError::Container(e.to_string()))?;
+            }
+        }
+        self.container_service
+            .sandbox_open(
+                &gate,
+                config,
+                crate::services::sandbox::Share {
+                    ipc: pod.spec.share_ipc,
+                    uts: pod.spec.share_uts,
+                },
+            )
+            .await
+            .map_err(|e| PodError::Container(e.to_string()))?;
+        let now = chrono::Utc::now().to_rfc3339();
+        self.store
+            .modify_blocking(&pod.id, move |p| {
+                p.state = PodState::Running;
+                p.paused = false;
+                // (a kill before is done with)
+                p.close_on_exit = false;
+                p.started_at.get_or_insert(now);
+            })
+            .await
+    }
+
+    /// Record that `pod pause` (`paused`) or `pod unpause` was done to the
+    /// pod `id`, whose sandbox has no process to pause.
+    pub async fn mark_paused(&self, id: &str, paused: bool) -> PodResult<()> {
+        self.store
+            .modify_blocking(id, move |p| p.paused = paused)
+            .await
+    }
+
+    /// Stop the sandbox of a pod without an infra container: release its
+    /// network and let its namespaces go, unless a container depends on it.
+    pub async fn close_sandbox(&self, id: &str) -> PodResult<()> {
+        if self.get_pod_by_id(id).await?.sandbox.is_none() {
+            return Ok(());
+        }
+        // (a member that starts meanwhile is recorded before this looks, or
+        // finds the sandbox stopped)
+        let gate = self.gate(id).await?;
+        let pod = self.get_pod_by_id(id).await?;
+        self.close_sandbox_locked(&pod, &gate).await
+    }
+
+    /// [`Self::close_sandbox`] of `pod`, read under the lock `gate`.
+    async fn close_sandbox_locked(&self, pod: &Pod, gate: &SandboxGate) -> PodResult<()> {
+        if let Some(c) = (self.container_service)
+            .sandbox_dependent(gate, &pod.container_ids)
+            .await
+        {
+            return Err(PodError::InvalidState(format!(
+                "{c} depends on the namespaces of the pod {}: its sandbox stays",
+                pod.name
+            )));
+        }
+        self.end_sandbox_locked(pod, gate).await
+    }
+
+    /// Stop the sandbox of `pod` under the lock `gate`, whatever depends on
+    /// it: [`Self::close_sandbox_locked`] once nothing does, or one the
+    /// engine lost (its members find it not ready and are made again in
+    /// the sandbox of the next start: see the start of an initialized one).
+    async fn end_sandbox_locked(&self, pod: &Pod, gate: &SandboxGate) -> PodResult<()> {
+        // (recorded first: a stop that fails half way leaves a sandbox that
+        // is not ready, which the next stop tries again, its descriptors
+        // kept for that)
+        self.store
+            .modify_blocking(&pod.id, |p| p.closing = true)
+            .await?;
+        // (a container to be restored keeps the namespaces by a monitor)
+        for id in &pod.container_ids {
+            (self.container_service)
+                .try_end_holding_monitor(id)
+                .await
+                .map_err(|e| PodError::Container(e.to_string()))?;
+        }
+        self.container_service
+            .sandbox_close(gate)
+            .await
+            .map_err(|e| PodError::Container(e.to_string()))?;
+        self.store
+            .modify_blocking(&pod.id, |p| {
+                p.state = PodState::Stopped;
+                p.closing = false;
+                p.paused = false;
+                p.close_on_exit = false;
+            })
+            .await?;
+        self.stop_slice(&pod.id).await
+    }
+
+    /// The pod `id` was killed by a signal its members may outlive (they
+    /// handle it, and go on or end later): its sandbox is stopped once
+    /// they ended, as an infra container ends with them, unless a start of
+    /// the pod comes first.  Recorded, so that an engine that starts stops
+    /// it when this process is gone.
+    pub async fn close_after_members(self: &Arc<Self>, id: &str) -> PodResult<()> {
+        self.store
+            .modify_blocking(id, |p| p.close_on_exit = true)
+            .await?;
+        self.close_when_members_end(id.to_string()).await;
+        Ok(())
+    }
+
+    /// [`Self::close_after_members`] of the pod `id`: the engine service
+    /// looks again at each change of the records (the end of a container
+    /// is one) until none keeps the sandbox, in the background; a command
+    /// of its own stops it only when none keeps it already, and leaves the
+    /// rest to the engine that starts next.
+    async fn close_when_members_end(self: &Arc<Self>, id: String) {
+        let svc = Arc::clone(self);
+        let wait = svc.container_service.outlives_the_call();
+        let close = async move {
+            // (watched before the first look: no end falls between)
+            let mut changes = match wait {
+                true => svc.container_service.db.watch_changes().ok(),
+                false => None,
+            };
+            loop {
+                let Ok(gate) = svc.gate(&id).await else {
+                    return;
+                };
+                let Ok(pod) = svc.get_pod_by_id(&id).await else {
+                    return;
+                };
+                if !pod.close_on_exit || pod.closing {
+                    return;
+                }
+                if (svc.container_service)
+                    .sandbox_dependent(&gate, &pod.container_ids)
+                    .await
+                    .is_none()
+                {
+                    match svc.end_sandbox_locked(&pod, &gate).await {
+                        Ok(()) => velarx_base::trace::point(&format!(
+                            "sandbox closed after its members {}",
+                            pod.id
+                        )),
+                        Err(e) => {
+                            warn!("The sandbox of the pod {} was not stopped: {e}", pod.name)
+                        }
+                    }
+                    return;
+                }
+                drop(gate);
+                let Some(c) = changes.as_mut() else {
+                    return;
+                };
+                if c.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        match wait {
+            true => drop(tokio::spawn(close)),
+            false => close.await,
+        }
+    }
+
+    /// Hold the sandbox of the running pod `id` if this process does not:
+    /// its network is released in its namespaces, which only the monitors of
+    /// its members may keep by then.
+    pub async fn adopt_sandbox(&self, id: &str) {
+        let Ok(pod) = self.get_pod_by_id(id).await else {
+            return;
+        };
+        if pod.state == PodState::Running && pod.sandbox.is_some() {
+            let Ok(gate) = self.gate(&pod.id).await else {
+                return;
+            };
+            if let Err(e) = self.container_service.sandbox_adopt(&gate).await {
+                warn!("The sandbox of the pod {} is not held again: {e}", pod.name);
+            }
+        }
+    }
+
+    /// Stop the sandboxes that no member keeps, while this process still has
+    /// their namespaces to release their networks in: what an engine does
+    /// before it ends.
+    pub async fn close_memberless_sandboxes(&self) {
+        let Ok(pods) = self.list().await else {
+            return;
+        };
+        // (a command of its own that starts the pod, or a container that
+        // starts in its sandbox, is waited for: what it left is what is
+        // looked at.  Not for long, for all of them, the releases of their
+        // networks included: a pod another command keeps busy, or whose
+        // network is not released in time, is reconciled by the start that
+        // follows)
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        for listed in pods.iter().filter(|p| p.sandbox.is_some()) {
+            let locked = tokio::time::timeout_at(deadline, async {
+                let op = self.lock_operation(&listed.id).await.ok()?;
+                let gate = self.gate(&listed.id).await.ok()?;
+                Some((op, gate))
+            })
+            .await;
+            let Ok(Some((_op, gate))) = locked else {
+                continue;
+            };
+            let Ok(pod) = self.get_pod_by_id(&listed.id).await else {
+                continue;
+            };
+            if pod.sandbox.is_none() || !self.container_service.sandbox_ends_with_us(&pod.id) {
+                continue;
+            }
+            match tokio::time::timeout_at(deadline, self.close_sandbox_locked(&pod, &gate)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!("The sandbox of the pod {} was not stopped: {e}", pod.name),
+                Err(_) => {
+                    warn!(
+                        "The sandbox of the pod {} was not stopped in time",
+                        pod.name
+                    );
+                    // (its release may still run: the locks stay taken until
+                    // this process ends, and it with it)
+                    std::mem::forget((_op, gate));
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Hold again the sandboxes whose members' monitors keep their
+    /// namespaces, and release the network of those nothing keeps: what an
+    /// engine does when it starts.  A pod a command of its own keeps busy
+    /// (its init containers may run for long) is looked at once it is done,
+    /// while the engine serves.
+    pub async fn adopt_sandboxes(self: &Arc<Self>) {
+        let Ok(pods) = self.list().await else {
+            return;
+        };
+        // (a pod that is not running may have had its network set up by a
+        // start that did not end.  Whether one is up is not known until it
+        // is held again when it has published ports, which may be another's
+        // now; one without is up while its namespaces are)
+        let mut adopted = Vec::new();
+        for listed in pods.iter().filter(|p| p.sandbox.is_some()) {
+            use velarx_base::sync::Locked as _;
+            let (svc, id) = (Arc::clone(self), listed.id.clone());
+            let network = &self.container_service.network;
+            if network
+                .held_ports(&id)
+                .await
+                .map_or(true, |p| !p.is_empty())
+            {
+                self.adopting.locked().insert(id.clone());
+            }
+            adopted.push(svc.adopt_in_background(id));
+        }
+        // (one wait for all, their locks included, the operation ones and
+        // those of the sandboxes: what is not done by then goes on in the
+        // background, and the engine serves meanwhile)
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        for mut one in adopted {
+            let _ = tokio::time::timeout_at(deadline, &mut one).await;
+        }
+    }
+
+    /// Hold again the sandbox of the pod `id` ([`Self::adopt_sandboxes`]).
+    fn adopt_in_background(self: &Arc<Self>, id: String) -> tokio::task::JoinHandle<()> {
+        let svc = Arc::clone(self);
+        tokio::spawn(async move {
+            use velarx_base::sync::Locked as _;
+            let adopted = match svc.lock_operation(&id).await {
+                Ok(op) => Ok(svc.adopt_sandbox_locked(&id, op).await),
+                Err(e) => Err(e),
+            };
+            match adopted {
+                Ok(true) => {
+                    svc.adopting.locked().remove(&id);
+                    // (a kill whose members ended, or end, while no engine
+                    // was there to stop the sandbox)
+                    if svc.get_pod_by_id(&id).await.is_ok_and(|p| p.close_on_exit) {
+                        svc.close_when_members_end(id.clone()).await;
+                    }
+                }
+                // (one not looked at is tried again as one whose lock was
+                // not taken)
+                Ok(false) => {
+                    if svc.adopting.locked().contains(&id) {
+                        svc.adopt_failed.locked().insert(id);
+                    }
+                }
+                // (it stays to be held again, its published ports not looked
+                // at: the waits for it end now, the next one tries again)
+                Err(e) => {
+                    warn!("The sandbox of the pod {id} is not held again: {e}");
+                    if svc.adopting.locked().contains(&id) {
+                        svc.adopt_failed.locked().insert(id);
+                    }
+                }
+            }
+            svc.adopted.notify_waiters();
+        })
+    }
+
+    /// [`Self::adopt_sandboxes`] of the pod `id`, whose operation lock is
+    /// `_op`: what a start or a stop of a command of its own left is what
+    /// is looked at.
+    async fn adopt_sandbox_locked(&self, id: &str, _op: std::fs::File) -> bool {
+        let pod = match self.get_pod_by_id(id).await {
+            Ok(pod) => pod,
+            Err(PodError::NotFound(_)) => return true,
+            Err(_) => return false,
+        };
+        // (a removal that did not end leaves the flag: it keeps the
+        // members from starting)
+        if pod.removing {
+            let _ = self.cancel_removal(&pod.id).await;
+        }
+        let Ok(gate) = self.gate(&pod.id).await else {
+            return false;
+        };
+        let pod = match self.get_pod_by_id(id).await {
+            Ok(pod) => pod,
+            Err(PodError::NotFound(_)) => return true,
+            Err(_) => return false,
+        };
+        let pod = &pod;
+        let held = || velarx_base::trace::point(&format!("sandbox adopted {}", pod.id));
+        // (a start that was not recorded left namespaces that may be half
+        // set up: they are closed, not held as one that runs)
+        let committed = matches!(pod.state, PodState::Running | PodState::Paused);
+        let lost = match self.container_service.sandbox_adopt(&gate).await {
+            // (a stop that the end of the engine cut short goes on: its
+            // network and ports are released, a restore's monitor ended)
+            Ok(true) if pod.closing => {
+                if let Err(e) = self.end_sandbox_locked(pod, &gate).await {
+                    warn!("The sandbox of the pod {} was not stopped: {e}", pod.name);
+                }
+                return true;
+            }
+            Ok(true) if committed => {
+                held();
+                return true;
+            }
+            Ok(_) => false,
+            Err(e) => {
+                // (its published ports are not its own: it is closed, as
+                // one nothing keeps, and its members find it not ready)
+                warn!("The sandbox of the pod {} is not held again: {e}", pod.name);
+                true
+            }
+        };
+        if !lost && !pod.closing && committed && self.container_service.sandbox(&pod.id).is_some() {
+            held();
+            return true;
+        }
+        // (its addresses and published ports are taken until then; not
+        // from under a container that depends on it, unless its published
+        // ports are another's now: the rules would send what comes to them
+        // to the pod)
+        let closed = if pod.state == PodState::Running && lost {
+            self.end_sandbox_locked(pod, &gate).await
+        } else if pod.state == PodState::Running {
+            self.close_sandbox_locked(pod, &gate).await
+        } else if let Some(c) = (self.container_service)
+            .sandbox_dependent(&gate, &pod.container_ids)
+            .await
+        {
+            Err(PodError::InvalidState(format!("{c} depends on it")))
+        } else {
+            (self.container_service.sandbox_close(&gate).await)
+                .map_err(|e| PodError::Container(e.to_string()))
+        };
+        if let Err(e) = closed {
+            warn!("The sandbox of the pod {} was not stopped: {e}", pod.name);
+        }
+        true
+    }
+
     /// The slice of a stopped pod is gone (the next start makes it again with
     /// its limits); a pod that runs, or has no slice, keeps it.
     pub async fn stop_slice(&self, id: &str) -> PodResult<()> {
@@ -1276,9 +1846,10 @@ impl PodService {
         info!("Removing pod {}", pod.name);
         // From here no container joins the pod (a `run --pod` meanwhile is
         // refused): the members are removed until none is left.
-        self.store
-            .modify_blocking(&pod.id, |p| p.removing = true)
-            .await?;
+        // (one that began it looked already, and no container joins it since)
+        if !pod.removing {
+            self.begin_removal(&pod.id).await?;
+        }
 
         // (those gone already are no error)
         let gone = |e: &crate::services::ContainerError| {
@@ -1294,22 +1865,55 @@ impl PodService {
             if members.is_empty() {
                 break;
             }
+            let mut failed = Vec::new();
             for container_id in &members {
                 match self.container_service.delete(container_id, force).await {
                     Err(e) if !gone(&e) => {
-                        warn!("Error removing container {}: {}", container_id, e)
+                        warn!("Error removing container {}: {}", container_id, e);
+                        failed.push((container_id.clone(), e));
                     }
                     _ => {}
                 }
             }
-            // (the pod forgets them, removed or not: the removal ends)
+            // (the pod forgets them, removed or not: the removal ends; one
+            // with a sandbox keeps those not removed, and its sandbox)
+            let kept = match pod.sandbox {
+                Some(_) => failed.iter().map(|(c, _)| c.clone()).collect(),
+                None => Vec::new(),
+            };
             self.store
                 .modify_blocking(&pod.id, move |p| {
-                    p.container_ids.retain(|c| !members.contains(c))
+                    p.container_ids
+                        .retain(|c| !members.contains(c) || kept.contains(c))
                 })
                 .await?;
+            if let (Some(_), Some((c, e))) = (&pod.sandbox, failed.into_iter().next()) {
+                return Err(PodError::InvalidState(format!(
+                    "pod {} is not removed: its container {c} is not removed: {e}",
+                    pod.name
+                )));
+            }
         }
 
+        if pod.sandbox.is_some() {
+            // (what it took goes with it, never under a container that
+            // depends on it: one whose removal failed stops the removal)
+            let gate = self.gate(&pod.id).await?;
+            let now = self.get_pod_by_id(&pod.id).await?;
+            if let Some(c) = (self.container_service)
+                .sandbox_dependent(&gate, &now.container_ids)
+                .await
+            {
+                return Err(PodError::InvalidState(format!(
+                    "pod {} is not removed: {c} depends on the namespaces of its sandbox",
+                    pod.name
+                )));
+            }
+            if let Err(e) = self.close_sandbox_locked(&now, &gate).await {
+                warn!("Error stopping the sandbox of the pod {}: {e}", pod.name);
+            }
+            self.container_service.sandbox_remove(&pod.id).await;
+        }
         if let Some(infra_id) = infra.take() {
             match self.container_service.delete(&infra_id, force).await {
                 Err(e) if !gone(&e) => warn!("Error removing infra container: {}", e),
@@ -1351,14 +1955,54 @@ impl PodService {
         }
 
         self.store.remove_blocking(&pod.id).await?;
+        if pod.sandbox.is_some() {
+            // (the engine service lets go of what it holds of it)
+            self.container_service.db.announce_change();
+        }
 
         Ok(())
     }
 
     /// The pod is being removed: no container is added to it from now on.
     pub async fn begin_removal(&self, id_or_name: &str) -> PodResult<()> {
-        let id = self.get(id_or_name).await?.id;
-        self.store.modify_blocking(&id, |p| p.removing = true).await
+        let pod = self.get(id_or_name).await?;
+        let id = pod.id;
+        // (a create, an init or a start that joins its sandbox looks at the
+        // flag under it)
+        let _gate = match pod.sandbox {
+            Some(_) => Some(self.gate(&id).await?),
+            None => None,
+        };
+        self.store
+            .modify_blocking(&id, |p| p.removing = true)
+            .await?;
+        // (a container of its own that joined the namespaces of the sandbox
+        // lives in them, and in the ids it took.  One made from here on does
+        // not start: the flag is looked at there, and was set first)
+        let pod = self.get(&id).await?;
+        if pod.sandbox.is_none() {
+            return Ok(());
+        }
+        let users = self.container_service.sandbox_dependents(&id).await;
+        let refused = match users {
+            Ok(users) => {
+                let users: Vec<_> = users
+                    .into_iter()
+                    .filter(|c| !pod.container_ids.contains(c))
+                    .collect();
+                if users.is_empty() {
+                    return Ok(());
+                }
+                PodError::InvalidState(format!(
+                    "pod {} has containers that share its namespaces: {}",
+                    pod.name,
+                    users.join(", ")
+                ))
+            }
+            Err(e) => PodError::Container(e.to_string()),
+        };
+        self.cancel_removal(&id).await?;
+        Err(refused)
     }
 
     /// The removal of the pod failed: it takes containers again.
@@ -1420,7 +2064,11 @@ impl PodService {
                 pod.name
             )));
         }
-        let infra = pod.infra_container_id.clone();
+        // (what the members take their settings from)
+        let infra = pod
+            .infra_container_id
+            .clone()
+            .or_else(|| pod.sandbox.as_ref().map(|_| pod.id.clone()));
         if infra.is_none() && !pod.spec.no_infra {
             return Err(PodError::InvalidConfig(format!(
                 "the pod {} has no infra container to share namespaces with",
@@ -1431,10 +2079,15 @@ impl PodService {
         if let Some(infra) = &infra {
             apply_shares(req, &pod.spec, infra)?;
         }
-        // the user namespace of a pod is its infra container's
+        // the user namespace of a pod is its infra container's (or its
+        // sandbox's, which the ranges of the pod give one too)
+        let ranged = pod
+            .sandbox
+            .as_ref()
+            .is_some_and(|c| !c.uid_mappings.is_empty() || !c.gid_mappings.is_empty());
         if let Some(infra) = infra
             .as_ref()
-            .filter(|_| pod.spec.userns.as_ref().is_some_and(|u| !u.is_host()))
+            .filter(|_| ranged || pod.spec.userns.as_ref().is_some_and(|u| !u.is_host()))
         {
             let join = UsernsChoice::Container(infra.clone());
             let own = !req.userns_mode.is_host() && req.userns_mode != join;
@@ -1455,7 +2108,7 @@ impl PodService {
             if keep_id_member_wants_user(&pod.spec.userns, &req.user) {
                 let record = self
                     .container_service
-                    .inspect(infra)
+                    .share_target(infra)
                     .await
                     .map_err(|e| PodError::Container(e.to_string()))?;
                 req.user = super::container::stored_config(&record)
@@ -1495,7 +2148,7 @@ impl PodService {
         }
         if let Some(infra) = infra {
             // started after it (podman starts the infra container first)
-            if !req.requires.contains(&infra) {
+            if pod.sandbox.is_none() && !req.requires.contains(&infra) {
                 req.requires.push(infra.clone());
             }
             // the containers of a pod share the SELinux label of its infra
@@ -2064,12 +2717,16 @@ mod tests {
             name: name.into(),
             state: PodState::Created,
             infra_container_id: None,
+            sandbox: None,
             container_ids: Vec::new(),
             spec: PodSpec::default(),
             created_at: String::new(),
             started_at: None,
             exit_code: None,
             removing: false,
+            closing: false,
+            paused: false,
+            close_on_exit: false,
         }
     }
 

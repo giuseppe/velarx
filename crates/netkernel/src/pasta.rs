@@ -531,6 +531,24 @@ fn exited_before_end(pasta: &std::os::fd::OwnedFd, ended: &std::os::fd::OwnedFd)
     }
 }
 
+/// Watch the pasta of the container ID, which a process before this one
+/// started on NETNS and watched, from here on: started again first when it
+/// died while none watched it.
+fn watch_again(
+    s: &Supervisor,
+    id: &str,
+    argv: Vec<String>,
+    netns: &Path,
+    pid_file: &Path,
+    log_file: &Path,
+) -> io::Result<()> {
+    if !is_running(pid_file) {
+        start(&argv, netns, pid_file, log_file)?;
+    }
+    s.watch(id, argv, netns, pid_file, log_file);
+    Ok(())
+}
+
 fn supervise(id: &str, w: Watched) {
     use std::sync::atomic::Ordering;
     let mut restarts: Vec<std::time::Instant> = Vec::new();
@@ -808,6 +826,29 @@ impl NetDriver for Pasta {
         if let Some(s) = &self.supervisor {
             s.watch(&a.container, plan.argv, netns, &pid_file, &log_file);
         }
+        Ok(())
+    }
+
+    /// The pasta of A is watched again on NETNS (one that died while no
+    /// engine watched it is started again first).
+    fn watch_again(&self, netns: &Path, a: &Attachment) -> NetworkResult<()> {
+        let Some(s) = &self.supervisor else {
+            return Ok(());
+        };
+        let prog = require_pasta()?;
+        let mac = a.mac.map(|m| m.to_string());
+        let plan = plan(
+            &prog,
+            &a.ports,
+            mac.as_deref(),
+            &self.options.options,
+            rustix::process::geteuid().is_root(),
+        );
+        let (pid_file, log_file) = (
+            self.file(&a.container, "pid"),
+            self.file(&a.container, "log"),
+        );
+        watch_again(s, &a.container, plan.argv, netns, &pid_file, &log_file)?;
         Ok(())
     }
 
@@ -1569,6 +1610,30 @@ mod tests {
         assert!(!supervisor.is_watched("c"), "the watch outlived the run");
         fake.kill();
         assert!(!fake.started_now(), "pasta was started on the next run");
+    }
+
+    /// A pasta that the engine before watched is watched again by the next
+    /// one: started again when it died while none watched it, and when it
+    /// dies after.
+    #[test]
+    fn a_pasta_is_watched_again_by_the_next_engine() {
+        let supervisor = Supervisor::default();
+        let fake = FakePasta::default();
+        // (it died while no engine watched it)
+        watch_again(
+            &supervisor,
+            "c",
+            fake.argv.clone(),
+            &fake.netns,
+            &fake.pid_file,
+            &fake.log_file,
+        )
+        .unwrap();
+        fake.wait_started();
+        assert!(supervisor.is_watched("c"));
+        fake.kill();
+        fake.wait_started();
+        supervisor.unwatch("c");
     }
 
     /// A pasta is the process of its pid file whatever its program is

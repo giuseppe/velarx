@@ -60,6 +60,12 @@ fn is_child_of(parent: usize) -> bool {
 /// maps of the namespace through `/proc/<pid>/` and kills and waits for
 /// the child when it is done.
 pub fn start_user_namespace_holder() -> io::Result<i32> {
+    start_namespace_holder(rustix::thread::UnshareFlags::empty())
+}
+
+/// As [`start_user_namespace_holder`], with new namespaces of the kinds of
+/// `others` too, which the new user namespace owns.
+pub fn start_namespace_holder(others: rustix::thread::UnshareFlags) -> io::Result<i32> {
     extern "C" fn child_fn(parent: *mut libc::c_void) -> libc::c_int {
         // The child runs on its own copy of the stack and only calls
         // prctl, getppid and pause, which are async-signal-safe.
@@ -85,7 +91,7 @@ pub fn start_user_namespace_holder() -> io::Result<i32> {
         libc::clone(
             child_fn,
             stack_top as *mut libc::c_void,
-            libc::CLONE_NEWUSER | libc::SIGCHLD,
+            libc::CLONE_NEWUSER | others.bits() as libc::c_int | libc::SIGCHLD,
             std::process::id() as usize as *mut libc::c_void,
         )
     };

@@ -287,7 +287,7 @@ impl ContainerService {
         if let Err(e) = self.forget_in_runtime(&container).await {
             warn!("Cannot delete container {id} in its runtime: {e}");
         }
-        self.forget_cgroups(id);
+        self.forget_cgroups(id).await;
         let (_, removed) = self.settle_container(&container, &info).await?;
         if removed {
             self.notice_removed(&container, info.code);
@@ -298,15 +298,26 @@ impl ContainerService {
 
     /// The empty cgroups of a container whose monitor is gone (it removes
     /// them at its end).
-    fn forget_cgroups(&self, id: &str) {
+    async fn forget_cgroups(&self, id: &str) {
         let Some(cm) = &self.cgroup_manager else {
             return;
         };
         match std::fs::read_to_string(self.mon_dir(id).join(CGROUP_FILE)) {
-            Ok(path) => cm.remove_container(&path),
+            Ok(path) => self.remove_cgroups(cm, &path).await,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => warn!("Cannot read the cgroup of container {id}: {e}"),
         }
+    }
+
+    /// The empty cgroups of the container with `path`; the one of its pod
+    /// stays when the pod has a sandbox, as at the end of its monitor: the
+    /// removal of the pod removes it.
+    async fn remove_cgroups(&self, cm: &crate::services::cgroup::CgroupManager, path: &str) {
+        let held = match cm.pod_of(path) {
+            Some(pod) => self.sandbox_config_of(&pod).await.is_some(),
+            None => false,
+        };
+        cm.remove_container(path, held);
     }
 
     /// The record of container `id` if it is running, paused or created.
@@ -683,7 +694,7 @@ impl ContainerService {
             }
         };
         if let (Some(cm), Some(path)) = (&self.cgroup_manager, cgroup) {
-            cm.remove_container(&path);
+            self.remove_cgroups(cm, &path).await;
         }
         let dirs = [
             self.log_dir(id),

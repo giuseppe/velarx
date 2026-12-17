@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! What the bridge networks keep about containers: the address of each
-//! container on each network (IPAM), the network settings of the container
-//! (published ports, MAC address...) and the addresses of the pooled
-//! network namespaces.
+//! What the bridge networks keep about their owners, the containers and the
+//! sandboxes of pods (those with no infra container): the address of each on
+//! each network (IPAM), its network settings (published ports, MAC
+//! address...) and the addresses of the pooled network namespaces.
+//!
+//! An owner is a row of `network_owners`: that of a container is made with
+//! the first thing recorded of its network and goes with the container, that
+//! of a sandbox is added and removed with it.
 //!
 //! `network_id` has no foreign key: the default network is not a row of
 //! `networks`.  `network rm` removes the attachments of the network.
@@ -13,22 +17,26 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use velarx_types::{DbError, DbResult};
 
 pub const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS network_owners (
+    id TEXT PRIMARY KEY,
+    spec TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS containers_network_owner AFTER DELETE ON containers
+BEGIN
+    DELETE FROM network_owners WHERE id = OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS network_attachments (
-    container_id TEXT NOT NULL REFERENCES containers(id) ON DELETE CASCADE,
+    owner TEXT NOT NULL REFERENCES network_owners(id) ON DELETE CASCADE,
     network_id TEXT NOT NULL,
     idx INTEGER NOT NULL,
     ip TEXT,
     aliases TEXT NOT NULL DEFAULT '[]',
     ip6 TEXT,
     remote TEXT,
-    PRIMARY KEY (container_id, network_id)
+    PRIMARY KEY (owner, network_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_network_attachments_ip ON network_attachments(network_id, ip);
 CREATE INDEX IF NOT EXISTS idx_network_attachments_network ON network_attachments(network_id);
-CREATE TABLE IF NOT EXISTS network_containers (
-    container_id TEXT PRIMARY KEY REFERENCES containers(id) ON DELETE CASCADE,
-    spec TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS netns_pool (
     slot TEXT NOT NULL,
     network_id TEXT NOT NULL,
@@ -40,15 +48,15 @@ CREATE TABLE IF NOT EXISTS netns_pool (
 CREATE INDEX IF NOT EXISTS idx_netns_pool_ip ON netns_pool(network_id, ip);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_network_attachments_ip6 ON network_attachments(network_id, ip6);
 -- The host ports picked for the published ports given without one (`-p 80`):
--- one container each, from the create to the removal.
+-- one owner each, from the create to the removal.
 CREATE TABLE IF NOT EXISTS host_ports (
-    container_id TEXT NOT NULL REFERENCES containers(id) ON DELETE CASCADE,
+    owner TEXT NOT NULL REFERENCES network_owners(id) ON DELETE CASCADE,
     host_ip TEXT NOT NULL,
     proto TEXT NOT NULL,
     port INTEGER NOT NULL,
     PRIMARY KEY (host_ip, proto, port)
 );
-CREATE INDEX IF NOT EXISTS idx_host_ports_container ON host_ports(container_id);
+CREATE INDEX IF NOT EXISTS idx_host_ports_owner ON host_ports(owner);
 -- (a port is looked for on every address: the primary key, address first,
 -- cannot find it)
 CREATE INDEX IF NOT EXISTS idx_host_ports_port ON host_ports(proto, port);
@@ -68,7 +76,7 @@ CREATE TABLE IF NOT EXISTS network_ipam (
 /// A container on a network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentRow {
-    pub container_id: String,
+    pub owner: String,
     pub network_id: String,
     /// The interface is `eth<idx>` unless the container's setup names it.
     pub idx: u32,
@@ -139,7 +147,7 @@ where
 fn row_to_attachment(row: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentRow> {
     let aliases: String = row.get(4)?;
     Ok(AttachmentRow {
-        container_id: row.get(0)?,
+        owner: row.get(0)?,
         network_id: row.get(1)?,
         idx: row.get::<_, i64>(2)?.clamp(0, i64::from(u32::MAX)) as u32,
         ip: address(row, 3, "ip")?,
@@ -149,7 +157,7 @@ fn row_to_attachment(row: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentRow>
     })
 }
 
-const ATTACHMENT_COLUMNS: &str = "container_id, network_id, idx, ip, aliases, ip6, remote";
+const ATTACHMENT_COLUMNS: &str = "owner, network_id, idx, ip, aliases, ip6, remote";
 
 /// Whether the host port `?2` of the protocol `?1` is held on the address of
 /// a new mapping (`?3`: every address) or on every address.
@@ -286,18 +294,52 @@ fn map_err(e: velarx_types::SqlError) -> DbError {
     DbError::Sqlite(e)
 }
 
+/// The owner row of the container `id`; none for one that is gone, whose
+/// rows are refused then.
+fn ensure_owner(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO network_owners (id, spec)
+         SELECT id, '{}' FROM containers WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 impl Database {
+    /// Add the sandbox of the pod `pod` as an owner.
+    pub async fn net_add_sandbox(&self, pod: &str) -> DbResult<()> {
+        let pod = pod.to_string();
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO network_owners (id, spec) VALUES (?1, '{}')",
+                [pod],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Remove the sandbox `pod` as an owner, with its addresses and ports.
+    pub async fn net_remove_sandbox(&self, pod: &str) -> DbResult<()> {
+        let pod = pod.to_string();
+        self.call(move |conn| {
+            conn.execute("DELETE FROM network_owners WHERE id = ?1", [pod])?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Attach the container to the network with an address of CHOICE, in
     /// one transaction: two containers never get the same address.
     pub async fn net_attach(
         &self,
-        container_id: &str,
+        owner: &str,
         network_id: &str,
         idx: u32,
         aliases: &[String],
         choice: IpChoice,
     ) -> DbResult<(Ipv4Addr, Option<Ipv6Addr>)> {
-        self.net_attach_by(container_id, network_id, idx, aliases, choice, None)
+        self.net_attach_by(owner, network_id, idx, aliases, choice, None)
             .await
     }
 
@@ -306,20 +348,20 @@ impl Database {
     /// engine only gives the address.
     pub async fn net_attach_by(
         &self,
-        container_id: &str,
+        owner: &str,
         network_id: &str,
         idx: u32,
         aliases: &[String],
         choice: IpChoice,
         remote: Option<&str>,
     ) -> DbResult<(Ipv4Addr, Option<Ipv6Addr>)> {
-        let (container_id, network_id) = (container_id.to_string(), network_id.to_string());
+        let (owner, network_id) = (owner.to_string(), network_id.to_string());
         let remote = remote.map(String::from);
         let aliases = serde_json::to_string(aliases)
             .map_err(|e| DbError::Sqlite(velarx_types::SqlError::Other(Box::new(e))))?;
         self.conn
             .call(move |conn| {
-                let volatile = volatile::container(conn, &container_id);
+                let volatile = volatile::container(conn, &owner);
                 volatile::run(conn, volatile, |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 if choice.registered {
@@ -339,6 +381,7 @@ impl Database {
                         )));
                     }
                 }
+                ensure_owner(&tx, &owner)?;
                 let Some(ip) = pick_ip(&tx, &network_id, &choice)? else {
                     return Err(conflict(match choice.requested {
                         Some(r) => format!("the address {r} is already used"),
@@ -355,10 +398,10 @@ impl Database {
                     })?),
                 };
                 let n = tx.execute(
-                    "INSERT INTO network_attachments (container_id, network_id, idx, ip, aliases, ip6, remote)
+                    "INSERT INTO network_attachments (owner, network_id, idx, ip, aliases, ip6, remote)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
                     rusqlite::params![
-                        container_id,
+                        owner,
                         network_id,
                         idx,
                         ip.to_string(),
@@ -384,13 +427,14 @@ impl Database {
     /// is taken.
     pub async fn net_reserve_host_ports(
         &self,
-        container_id: &str,
+        owner: &str,
         ports: &[(String, String, u16)],
     ) -> DbResult<()> {
-        let (container_id, ports) = (container_id.to_string(), ports.to_vec());
+        let (owner, ports) = (owner.to_string(), ports.to_vec());
         self.conn
             .call(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                ensure_owner(&tx, &owner)?;
                 for (ip, proto, port) in &ports {
                     // (a port on every address is taken on each of them too)
                     let every = ip.is_empty() || ip == "0.0.0.0" || ip == "::";
@@ -403,9 +447,9 @@ impl Database {
                         return Err(conflict(format!("the host port {port}/{proto} is taken")));
                     }
                     let n = tx.execute(
-                        "INSERT INTO host_ports (container_id, host_ip, proto, port)
+                        "INSERT INTO host_ports (owner, host_ip, proto, port)
                          VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
-                        rusqlite::params![container_id, ip, proto, port],
+                        rusqlite::params![owner, ip, proto, port],
                     )?;
                     if n == 0 {
                         return Err(conflict(format!("the host port {port}/{proto} is taken")));
@@ -422,19 +466,19 @@ impl Database {
     /// pooled namespace).
     pub async fn net_reassign(
         &self,
-        container_id: &str,
+        owner: &str,
         network_id: &str,
         choice: IpChoice,
     ) -> DbResult<Ipv4Addr> {
-        let (container_id, network_id) = (container_id.to_string(), network_id.to_string());
+        let (owner, network_id) = (owner.to_string(), network_id.to_string());
         self.conn
             .call(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let ip = pick_ip(&tx, &network_id, &choice)?
                     .ok_or_else(|| conflict("no free address in the network".into()))?;
                 tx.execute(
-                    "UPDATE network_attachments SET ip = ?3 WHERE container_id = ?1 AND network_id = ?2",
-                    rusqlite::params![container_id, network_id, ip.to_string()],
+                    "UPDATE network_attachments SET ip = ?3 WHERE owner = ?1 AND network_id = ?2",
+                    rusqlite::params![owner, network_id, ip.to_string()],
                 )?;
                 tx.commit()?;
                 Ok(ip)
@@ -461,7 +505,7 @@ impl Database {
                 conn,
                 &format!(
                     "SELECT {ATTACHMENT_COLUMNS} FROM network_attachments \
-                         WHERE container_id IN ({{marks}}) ORDER BY container_id, idx"
+                         WHERE owner IN ({{marks}}) ORDER BY owner, idx"
                 ),
                 &containers,
                 row_to_attachment,
@@ -469,7 +513,7 @@ impl Database {
             let mut out: std::collections::HashMap<String, Vec<AttachmentRow>> =
                 std::collections::HashMap::new();
             for row in rows {
-                out.entry(row.container_id.clone()).or_default().push(row);
+                out.entry(row.owner.clone()).or_default().push(row);
             }
             Ok(out)
         })
@@ -483,7 +527,7 @@ impl Database {
         let id = network_id.to_string();
         self.call(move |conn| {
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT {ATTACHMENT_COLUMNS} FROM network_attachments WHERE network_id = ?1 ORDER BY container_id"
+                    "SELECT {ATTACHMENT_COLUMNS} FROM network_attachments WHERE network_id = ?1 ORDER BY owner"
                 ))?;
                 let rows = stmt
                     .query_map([id], row_to_attachment)?
@@ -494,13 +538,13 @@ impl Database {
     }
 
     /// Remove the attachment; false if there was none.
-    pub async fn net_detach(&self, container_id: &str, network_id: &str) -> DbResult<bool> {
-        let (c, n) = (container_id.to_string(), network_id.to_string());
+    pub async fn net_detach(&self, owner: &str, network_id: &str) -> DbResult<bool> {
+        let (c, n) = (owner.to_string(), network_id.to_string());
         self.call(move |conn| {
             let volatile = volatile::container(conn, &c);
             volatile::run(conn, volatile, |conn| {
                 Ok(conn.execute(
-                    "DELETE FROM network_attachments WHERE container_id = ?1 AND network_id = ?2",
+                    "DELETE FROM network_attachments WHERE owner = ?1 AND network_id = ?2",
                     [c, n],
                 )? > 0)
             })
@@ -525,25 +569,58 @@ impl Database {
         .await
     }
 
-    /// The network settings of a container (JSON), kept with it.
-    pub async fn net_set_container_spec(&self, container_id: &str, spec: &str) -> DbResult<()> {
-        let (c, s) = (container_id.to_string(), spec.to_string());
-        self.call(move |conn| {
-            let volatile = volatile::container(conn, &c);
-            volatile::run(conn, volatile, |conn| {
-                conn.execute(
-                    "INSERT INTO network_containers (container_id, spec) VALUES (?1, ?2)
-                         ON CONFLICT(container_id) DO UPDATE SET spec = excluded.spec",
-                    [c, s],
-                )?;
-                Ok(())
-            })
-        })
-        .await
+    /// The network settings of an owner (JSON), kept with it.
+    pub async fn net_set_container_spec(&self, owner: &str, spec: &str) -> DbResult<()> {
+        self.net_set_container_spec_on(owner, spec, &[]).await
     }
 
-    pub async fn net_container_spec(&self, container_id: &str) -> DbResult<Option<String>> {
-        let c = container_id.to_string();
+    /// [`Self::net_set_container_spec`] of a setup on the networks `on`
+    /// (ids), which no attachment row names (their driver gives the
+    /// addresses): refused when one was removed, at once with the write, so
+    /// that a removal of one sees the setup or the setup sees it gone.
+    pub async fn net_set_container_spec_on(
+        &self,
+        owner: &str,
+        spec: &str,
+        on: &[String],
+    ) -> DbResult<()> {
+        let (c, s, on) = (owner.to_string(), spec.to_string(), on.to_vec());
+        self.conn
+            .call(move |conn| {
+                let volatile = volatile::container(conn, &c);
+                volatile::run(conn, volatile, |conn| {
+                    let tx = crate::write_tx(conn)?;
+                    for id in &on {
+                        let there = tx
+                            .query_row("SELECT 1 FROM networks WHERE id = ?1", [id], |_| Ok(()))
+                            .optional()?;
+                        if there.is_none() {
+                            return Err(velarx_types::SqlError::Other(Box::new(
+                                std::io::Error::new(
+                                    std::io::ErrorKind::NotFound,
+                                    format!("network {id} was removed"),
+                                ),
+                            )));
+                        }
+                    }
+                    ensure_owner(&tx, &c)?;
+                    let set = tx.execute(
+                        "UPDATE network_owners SET spec = ?2 WHERE id = ?1",
+                        [&c, &s],
+                    )?;
+                    if set == 0 {
+                        return Err(rusqlite::Error::QueryReturnedNoRows.into());
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(map_err)
+    }
+
+    pub async fn net_container_spec(&self, owner: &str) -> DbResult<Option<String>> {
+        let c = owner.to_string();
         self.call(move |conn| net_container_spec(conn, &c)).await
     }
 
@@ -557,8 +634,7 @@ impl Database {
         self.call(move |conn| {
             let rows = crate::query_in(
                 conn,
-                "SELECT container_id, spec FROM network_containers \
-                     WHERE container_id IN ({marks})",
+                "SELECT id, spec FROM network_owners WHERE id IN ({marks})",
                 &containers,
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )?;
@@ -568,8 +644,8 @@ impl Database {
     }
 
     /// Move the addresses of the container to the pooled namespace SLOT.
-    pub async fn netns_pool_put(&self, slot: &str, container_id: &str) -> DbResult<()> {
-        let (slot, c) = (slot.to_string(), container_id.to_string());
+    pub async fn netns_pool_put(&self, slot: &str, owner: &str) -> DbResult<()> {
+        let (slot, c) = (slot.to_string(), owner.to_string());
         self.conn
             .call(move |conn| netns_pool_put(conn, &slot, &c))
             .await
@@ -578,8 +654,8 @@ impl Database {
 
     /// Give the addresses of the pooled namespace SLOT to the container if
     /// it has the same networks on the same interfaces: false otherwise.
-    pub async fn netns_pool_take(&self, slot: &str, container_id: &str) -> DbResult<bool> {
-        let (slot, c) = (slot.to_string(), container_id.to_string());
+    pub async fn netns_pool_take(&self, slot: &str, owner: &str) -> DbResult<bool> {
+        let (slot, c) = (slot.to_string(), owner.to_string());
         self.conn
             .call(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -589,7 +665,7 @@ impl Database {
                     .collect::<Result<_, _>>()?;
                 let mine: Vec<(String, i64)> = tx
                     .prepare(
-                        "SELECT network_id, idx FROM network_attachments WHERE container_id = ?1 ORDER BY network_id",
+                        "SELECT network_id, idx FROM network_attachments WHERE owner = ?1 ORDER BY network_id",
                     )?
                     .query_map([&c], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<Result<_, _>>()?;
@@ -599,13 +675,13 @@ impl Database {
                     return Ok(false);
                 }
                 tx.execute(
-                    "UPDATE network_attachments SET ip = NULL WHERE container_id = ?1",
+                    "UPDATE network_attachments SET ip = NULL WHERE owner = ?1",
                     [&c],
                 )?;
                 tx.execute("DELETE FROM netns_pool WHERE slot = ?1", [&slot])?;
                 for (net, _, ip) in &pooled {
                     tx.execute(
-                        "UPDATE network_attachments SET ip = ?3 WHERE container_id = ?1 AND network_id = ?2",
+                        "UPDATE network_attachments SET ip = ?3 WHERE owner = ?1 AND network_id = ?2",
                         [&c, net, ip],
                     )?;
                 }
@@ -635,7 +711,7 @@ pub fn net_attachments_of_container(
     id: &str,
 ) -> Result<Vec<AttachmentRow>, velarx_types::SqlError> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {ATTACHMENT_COLUMNS} FROM network_attachments WHERE container_id = ?1 ORDER BY idx"
+        "SELECT {ATTACHMENT_COLUMNS} FROM network_attachments WHERE owner = ?1 ORDER BY idx"
     ))?;
     let rows = stmt
         .query_map([id], row_to_attachment)?
@@ -649,11 +725,9 @@ pub fn net_container_spec(
     c: &str,
 ) -> Result<Option<String>, velarx_types::SqlError> {
     Ok(conn
-        .query_row(
-            "SELECT spec FROM network_containers WHERE container_id = ?1",
-            [c],
-            |r| r.get(0),
-        )
+        .query_row("SELECT spec FROM network_owners WHERE id = ?1", [c], |r| {
+            r.get(0)
+        })
         .optional()?)
 }
 
@@ -667,14 +741,14 @@ pub fn netns_pool_put(
     let n = tx.execute(
         "INSERT INTO netns_pool (slot, network_id, idx, ip)
              SELECT ?1, network_id, idx, ip FROM network_attachments
-             WHERE container_id = ?2 AND ip IS NOT NULL",
+             WHERE owner = ?2 AND ip IS NOT NULL",
         [&slot, &c],
     )?;
     if n == 0 {
         return Err(conflict("the container has no address to pool".into()));
     }
     tx.execute(
-        "UPDATE network_attachments SET ip = NULL WHERE container_id = ?1",
+        "UPDATE network_attachments SET ip = NULL WHERE owner = ?1",
         [&c],
     )?;
     tx.commit()?;
@@ -1166,6 +1240,57 @@ mod tests {
 
     /// A network that is used is not removed, one that is removed takes no
     /// attachment; one that is not a row (the default network) does.
+    /// The setup of a sandbox on a network whose driver gives the addresses
+    /// (no attachment row) and a removal of that network exclude each other:
+    /// the removal sees the setup, or the setup the network gone.
+    #[tokio::test]
+    async fn a_sandbox_setup_and_a_removal_exclude_each_other() {
+        let db = db_with(&[]).await;
+        db.insert_network(&network("n", "net", "10.90.2.0/24"))
+            .await
+            .unwrap();
+        db.net_add_sandbox("pod").await.unwrap();
+        let spec = r#"{"remote": [{"network": "net", "driver": "d"}]}"#;
+        db.net_set_container_spec_on("pod", spec, &["n".into()])
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.delete_network_unused("net", false).await,
+            Err(DbError::AlreadyExists(_))
+        ));
+        db.net_set_container_spec("pod", "{}").await.unwrap();
+        db.delete_network_unused("net", false).await.unwrap();
+        // the other way: the network went first
+        assert!(matches!(
+            db.net_set_container_spec_on("pod", spec, &["n".into()])
+                .await,
+            Err(DbError::NotFound(_))
+        ));
+    }
+
+    /// A setup names a network by the name the plan resolved: a network
+    /// whose id starts with that name is not the one it is on.
+    #[tokio::test]
+    async fn a_sandbox_setup_names_a_network_by_its_name_only() {
+        let db = db_with(&[]).await;
+        db.insert_network(&network("n1", "a", "10.90.3.0/24"))
+            .await
+            .unwrap();
+        db.insert_network(&network("a2", "other", "10.90.4.0/24"))
+            .await
+            .unwrap();
+        db.net_add_sandbox("pod").await.unwrap();
+        let spec = r#"{"remote": [{"network": "a", "driver": "d"}]}"#;
+        db.net_set_container_spec_on("pod", spec, &["n1".into()])
+            .await
+            .unwrap();
+        db.delete_network_unused("other", false).await.unwrap();
+        assert!(matches!(
+            db.delete_network_unused("a", false).await,
+            Err(DbError::AlreadyExists(_))
+        ));
+    }
+
     #[tokio::test]
     async fn an_attachment_and_a_removal_exclude_each_other() {
         let db = db_with(&["a", "b"]).await;

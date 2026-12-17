@@ -216,7 +216,7 @@ fn under_a_service_manager_the_monitor_leaves_its_parent() {
 fn the_sockets_of_a_socket_activation_reach_the_runtime_as_descriptor_3() {
     use std::os::fd::AsFd;
     let mut fx = Fixture::new("sleep 30");
-    fx.config.fds = velarx_base::spawn::InheritedFds::layout(1, 0, false, false, false);
+    fx.config.fds = velarx_base::spawn::InheritedFds::layout(1, 0, false, false, false, 0, false);
     fx.config.write(&fx.run_dir).unwrap();
     // A listening socket, as systemd passes it.
     let sock = std::os::unix::net::UnixListener::bind(fx.dir.path().join("l.sock")).unwrap();
@@ -758,12 +758,16 @@ fn make_pod(
         name: "pod".into(),
         state: PodState::Running,
         infra_container_id: Some(infra.into()),
+        sandbox: None,
         container_ids: vec![fx.config.id.clone()],
         spec,
         created_at: "2026-01-01T00:00:00Z".into(),
         started_at: None,
         exit_code: None,
         removing: false,
+        closing: false,
+        paused: false,
+        close_on_exit: false,
     })
     .unwrap();
     let mon_root = fx.dir.path().join("pods-mon");

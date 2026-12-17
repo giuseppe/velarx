@@ -520,14 +520,42 @@ from-hot1" "$out"
     out=$(sh_ network connect --ip6 fd00:213:99::5 cnet2 rt1 2>&1)
     check_match "an address outside the subnet is refused" "requested static ip fd00:213:99::5 not in any subnet on network cnet2" "$out"
     sh_ network rm cnet2 > /dev/null
+    # (a pod with no infra container, as the CRI makes them, with a published
+    # port: its network is the pod's)
+    python3 -I - "$SOCK" << 'PY'
+import json, os, socket, sys
+spec = {"name": "rlpod", "held_namespaces": True, "networks": ["rtnet"], "share_net": True,
+        "ports": [{"container_port": 80, "host_port": 18071, "protocol": "tcp"}]}
+fd, w = os.pipe()
+os.write(w, json.dumps(spec).encode())
+os.close(w)
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+socket.send_fds(s, [json.dumps({"method": "org.velarx.Engine.PodCreate", "parameters": {"spec": 0}}).encode() + b"\0"], [fd])
+buf = b""
+while not buf.endswith(b"\0"):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+sys.exit(0 if b"error" not in buf else 1)
+PY
+    check "a pod with no infra container" 0 $?
+    sh_ pod start rlpod > /dev/null
+    pod=$(sh_ pod inspect --format '{{.Id}}' rlpod)
     # the rules a flush took away are made again
     nft delete table ip velarx
     check "the table is gone" 1 "$(nft list table ip velarx > /dev/null 2>&1; echo $?)"
     id=$(sh_ container inspect --format '{{.Id}}' rt1)
     check "network reload prints the ID" "$id" "$(sh_ network reload rt1)"
     check "the table is back" 0 "$(nft list table ip velarx > /dev/null 2>&1; echo $?)"
+    check "the port of the pod is not forwarded yet" 0 "$(nft list table ip velarx | grep -c 18071)"
+    out=$(sh_ network reload -a)
     check "network reload --all: its ID among those of the running containers" "$id" \
-        "$(sh_ network reload -a | grep -x "$id")"
+        "$(echo "$out" | grep -x "$id")"
+    check "and the ID of the pod" "$pod" "$(echo "$out" | grep -x "$pod")"
+    check_match "the port of the pod is forwarded again" "18071" "$(nft list table ip velarx)"
+    sh_ pod rm -t 0 -f rlpod > /dev/null
     sh_ network disconnect cnet rt1 > /dev/null
     sh_ container rm -f -t 0 rt1 > /dev/null
     sh_ network rm rtnet cnet > /dev/null
@@ -558,6 +586,40 @@ from-hot1" "$out"
     out=$(run_ctr --network container:tgt "$IMG" sh -c 'echo | nc -w 2 127.0.0.1 80')
     check "network container: after a restart of the target" "from-tgt" "$out"
     sh_ container rm -t 0 -f dep tgt > /dev/null
+}
+
+@test "network container: of a target that joined a namespace whose path is gone" {
+    # (the namespace the target joined is the one it is pinned to, not the
+    # file it was named by)
+    path=$WORKDIR/pinned-ns
+    touch "$path"
+    unshare --net="$path" true
+    sh_ container run -d --name onpath --network "ns:$path" "$IMG" sleep 600 > /dev/null
+    check "it runs" 0 $?
+    joined=$(sh_ container exec onpath readlink /proc/self/ns/net)
+    umount "$path"
+    rm -f "$path"
+    check "the namespace is joined by a container of the target" "$joined" \
+        "$(run_ctr --network container:onpath "$IMG" readlink /proc/self/ns/net)"
+    sh_ container rm -f -t 0 onpath > /dev/null
+}
+
+@test "network container: of a target on the host network or on none" {
+    # (no setup made a namespace for these targets)
+    sh_ container run -d --name onhost --network host "$IMG" sleep 600 > /dev/null
+    sh_ container run -d --name onnone --network none "$IMG" sleep 600 > /dev/null
+    host=$(nse readlink /proc/self/ns/net)
+    check "of a target on the host network" "$host" \
+        "$(run_ctr --network container:onhost "$IMG" readlink /proc/self/ns/net)"
+    none=$(sh_ container exec onnone readlink /proc/self/ns/net)
+    check "of a target with no network" "$none" \
+        "$(run_ctr --network container:onnone "$IMG" readlink /proc/self/ns/net)"
+    check "which is not that of the host" 1 $(( $([ "$none" != "$host" ] && echo 1) ))
+    stop_daemon
+    start_daemon net
+    check "of a target with no network, after a restart of the daemon" "$none" \
+        "$(run_ctr --network container:onnone "$IMG" readlink /proc/self/ns/net)"
+    sh_ container rm -t 0 -f onhost onnone > /dev/null
 }
 
 @test "a container stopped and started again by the same daemon has its network" {

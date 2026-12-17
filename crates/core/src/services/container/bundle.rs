@@ -73,6 +73,116 @@ pub fn keeps_image_resolv_conf(req: &CreateContainerRequest) -> bool {
     req.has_network_mode(&NetworkMode::Off)
 }
 
+/// The resolv.conf of a container made of `req`: the one of the container
+/// whose network namespace it joins (`inherited`), else the host's for the
+/// network of the host, else the name server of its network driver
+/// (`driver_dns`), else those the user or the network setup gives.
+fn resolv_text(
+    req: &CreateContainerRequest,
+    driver_dns: Option<std::net::Ipv4Addr>,
+    net: &crate::network::engine::EtcInfo,
+    inherited: Option<String>,
+) -> ContainerResult<String> {
+    use crate::services::etc_files::{build_resolv_conf, host_resolv_conf, ResolvParams};
+    let read_text = |p: &str| fs::read_to_string(p).ok();
+    Ok(if let Some(text) = inherited {
+        text
+    } else if req.has_network_mode(&NetworkMode::Host) {
+        // the servers, search domains and options of the host's
+        // resolv.conf, as podman (a host that has none gives an
+        // empty one; a lone `.` search is none)
+        let host = match fs::read_to_string("/etc/resolv.conf") {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(ContainerError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("reading /etc/resolv.conf: {e}"),
+                )))
+            }
+        };
+        build_resolv_conf(&ResolvParams {
+            host: &host,
+            nameservers: req.dns.clone(),
+            search: req.dns_search.clone(),
+            options: req.dns_options.clone(),
+            host_netns: true,
+            ..ResolvParams::default()
+        })
+    } else if let Some(dns) = driver_dns {
+        // only the name server of a network driver that is a process
+        // of its own, which resolves the names of the containers of
+        // its network and forwards the others
+        // (as podman with the name server of a netavark network)
+        build_resolv_conf(&ResolvParams {
+            host: &host_resolv_conf(false, read_text),
+            nameservers: vec![dns.to_string()],
+            search: req.dns_search.clone(),
+            keep_host_search: true,
+            options: req.dns_options.clone(),
+            ..ResolvParams::default()
+        })
+    } else {
+        // The servers the user gives, else those the network setup
+        // gives (the DNS server of a bridge network, the forwarder of
+        // pasta) and the host's.
+        let own_dns = !req.dns.is_empty();
+        build_resolv_conf(&ResolvParams {
+            host: &host_resolv_conf(false, read_text),
+            nameservers: if own_dns {
+                req.dns.clone()
+            } else {
+                net.nameservers.clone()
+            },
+            keep_host_servers: !own_dns && net.keep_host_servers,
+            search: if !req.dns_search.is_empty() {
+                req.dns_search.clone()
+            } else if own_dns {
+                Vec::new()
+            } else {
+                net.search.clone()
+            },
+            keep_host_search: req.dns_search.is_empty(),
+            options: req.dns_options.clone(),
+            ipv6: net.ipv6,
+            host_netns: false,
+        })
+    })
+}
+
+/// The resolv.conf of a sandbox with no name server of a network driver.
+pub(super) const ETC_RESOLV_OWN: &str = "resolv.conf.own";
+/// The same with one (a placeholder, the one a start gets in its place).
+pub(super) const ETC_RESOLV_DRIVER: &str = "resolv.conf.driver";
+
+/// Save the two resolv.conf a start of the sandbox writes, by whether its
+/// network driver gives a name server then.  None where the sandbox has the
+/// image's file or a mount of the user (what they say stays), or the
+/// host's: a driver gives none there.
+pub(super) fn save_resolv_choices(
+    bundle_path: &Path,
+    config: &ContainerConfig,
+    req: &CreateContainerRequest,
+    net: &crate::network::engine::EtcInfo,
+) -> ContainerResult<()> {
+    if keeps_image_resolv_conf(req)
+        || req.has_network_mode(&NetworkMode::Host)
+        || config.mounts.iter().any(|m| m.target == "/etc/resolv.conf")
+    {
+        return Ok(());
+    }
+    let placeholder = std::net::Ipv4Addr::UNSPECIFIED;
+    fs::write(
+        bundle_path.join(ETC_RESOLV_OWN),
+        resolv_text(req, None, net, None)?,
+    )?;
+    fs::write(
+        bundle_path.join(ETC_RESOLV_DRIVER),
+        resolv_text(req, Some(placeholder), net, None)?,
+    )?;
+    Ok(())
+}
+
 /// The /etc files of the container whose network namespace a new one joins.
 pub(super) struct InheritedEtc {
     /// Its bundle
@@ -863,27 +973,28 @@ impl ContainerService {
         &self,
         req: &CreateContainerRequest,
         mapped: bool,
+        mapped_root: Option<u32>,
     ) -> ContainerResult<Option<InheritedEtc>> {
         use std::os::unix::fs::MetadataExt;
         let NetworkMode::Container(target) = &req.network_mode else {
             return Ok(None);
         };
-        let rec = self
-            .db
-            .get_container(target)
-            .await
-            .map_err(|_| ContainerError::NotFound(target.to_string()))?;
+        let rec = self.share_target(target).await?;
         let dir = self.bundle_dir(&rec.id);
         // (files the donor gave to the root of its user namespace are not
         // ours to share with a container that has another)
-        let ours = |name: &str| {
-            fs::symlink_metadata(dir.join(name))
-                .is_ok_and(|m| m.is_file() && m.uid() == rustix::process::geteuid().as_raw())
+        let owned_by = |name: &str, uid: u32| {
+            fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.uid() == uid)
         };
+        let ours = |name: &str| owned_by(name, rustix::process::geteuid().as_raw());
+        // (the hosts of the root of its own user namespace, the one of the
+        // donor's: a pod's whose namespaces are held, whose address a CNI
+        // network writes in it as its sandbox starts)
+        let theirs = |name: &str| mapped_root.is_some_and(|uid| owned_by(name, uid));
         Ok(Some(InheritedEtc {
             resolv_text: donor_resolv(&dir),
             share_resolv: !mapped && ours(ETC_RESOLV),
-            share_hosts: !mapped && ours(ETC_HOSTS),
+            share_hosts: (!mapped && ours(ETC_HOSTS)) || (mapped && theirs(ETC_HOSTS)),
             dir,
         }))
     }
@@ -901,8 +1012,6 @@ impl ContainerService {
         net: &crate::network::engine::EtcInfo,
         inherited: Option<InheritedEtc>,
     ) -> ContainerResult<Vec<MountConfig>> {
-        use crate::services::etc_files::{build_resolv_conf, host_resolv_conf, ResolvParams};
-        let read_text = |p: &str| fs::read_to_string(p).ok();
         let user_mounts = |dest: &str| config.mounts.iter().any(|m| m.target == dest);
         let mut mounts = Vec::new();
 
@@ -910,70 +1019,12 @@ impl ContainerService {
             .as_ref()
             .filter(|i| i.share_resolv)
             .map(|i| i.dir.join(ETC_RESOLV));
-        let resolv_content =
-            if let Some(text) = inherited.as_ref().and_then(|i| i.resolv_text.clone()) {
-                text
-            } else if req.has_network_mode(&NetworkMode::Host) {
-                // the servers, search domains and options of the host's
-                // resolv.conf, as podman (a host that has none gives an
-                // empty one; a lone `.` search is none)
-                let host = match fs::read_to_string("/etc/resolv.conf") {
-                    Ok(text) => text,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                    Err(e) => {
-                        return Err(ContainerError::Io(std::io::Error::new(
-                            e.kind(),
-                            format!("reading /etc/resolv.conf: {e}"),
-                        )))
-                    }
-                };
-                build_resolv_conf(&ResolvParams {
-                    host: &host,
-                    nameservers: req.dns.clone(),
-                    search: req.dns_search.clone(),
-                    options: req.dns_options.clone(),
-                    host_netns: true,
-                    ..ResolvParams::default()
-                })
-            } else if let Some(dns) = driver_dns {
-                // only the name server of a network driver that is a process
-                // of its own, which resolves the names of the containers of
-                // its network and forwards the others
-                // (as podman with the name server of a netavark network)
-                build_resolv_conf(&ResolvParams {
-                    host: &host_resolv_conf(false, read_text),
-                    nameservers: vec![dns.to_string()],
-                    search: req.dns_search.clone(),
-                    keep_host_search: true,
-                    options: req.dns_options.clone(),
-                    ..ResolvParams::default()
-                })
-            } else {
-                // The servers the user gives, else those the network setup
-                // gives (the DNS server of a bridge network, the forwarder of
-                // pasta) and the host's.
-                let own_dns = !req.dns.is_empty();
-                build_resolv_conf(&ResolvParams {
-                    host: &host_resolv_conf(false, read_text),
-                    nameservers: if own_dns {
-                        req.dns.clone()
-                    } else {
-                        net.nameservers.clone()
-                    },
-                    keep_host_servers: !own_dns && net.keep_host_servers,
-                    search: if !req.dns_search.is_empty() {
-                        req.dns_search.clone()
-                    } else if own_dns {
-                        Vec::new()
-                    } else {
-                        net.search.clone()
-                    },
-                    keep_host_search: req.dns_search.is_empty(),
-                    options: req.dns_options.clone(),
-                    ipv6: net.ipv6,
-                    host_netns: false,
-                })
-            };
+        let resolv_content = resolv_text(
+            req,
+            driver_dns,
+            net,
+            inherited.as_ref().and_then(|i| i.resolv_text.clone()),
+        )?;
 
         let linked = shared_resolv.as_ref().and_then(|donor| {
             linked_file_mount(bundle_path, ETC_RESOLV, donor, "/etc/resolv.conf")
@@ -1054,6 +1105,17 @@ impl ContainerService {
         net: &crate::network::engine::EtcInfo,
         ips: &[std::net::IpAddr],
     ) -> ContainerResult<String> {
+        Ok(self.hosts_config(config, req, net, ips)?.generate_hosts())
+    }
+
+    /// The entries of [`Self::hosts_content`].
+    pub(super) fn hosts_config(
+        &self,
+        config: &ContainerConfig,
+        req: &CreateContainerRequest,
+        net: &crate::network::engine::EtcInfo,
+        ips: &[std::net::IpAddr],
+    ) -> ContainerResult<crate::services::etc_files::HostsConfig> {
         use crate::services::etc_files::HostsConfig;
         let mut hosts = HostsConfig::new();
         let name = req.name.as_deref();
@@ -1106,7 +1168,7 @@ impl ContainerService {
         hosts
             .add_extra_hosts(&req.add_hosts, host.as_deref())
             .map_err(ContainerError::InvalidArgument)?;
-        Ok(hosts.generate_hosts())
+        Ok(hosts)
     }
 
     /// The address of the container changed (it took a pooled network
@@ -1115,17 +1177,22 @@ impl ContainerService {
     /// that cannot be changed (a process of the container holds its lock)
     /// is a warning: the container starts with the old address in it.
     pub(crate) async fn update_hosts_address(&self, bundle_path: &Path, hostname: &str, ip: &str) {
-        let (bundle, hostname, ip) = (
-            bundle_path.to_path_buf(),
-            hostname.to_string(),
-            ip.to_string(),
-        );
-        let done = tokio::task::spawn_blocking(move || {
-            edit_bundle_file(&bundle, ETC_HOSTS, |content| {
-                crate::services::etc_files::HostsConfig::with_new_address(content, &hostname, &ip)
-            })
+        let (hostname, ip) = (hostname.to_string(), ip.to_string());
+        self.edit_hosts(bundle_path, move |content| {
+            crate::services::etc_files::HostsConfig::with_new_address(content, &hostname, &ip)
         })
-        .await;
+        .await
+    }
+
+    /// [`Self::update_hosts_address`] by EDIT, which gives the new content.
+    pub(crate) async fn edit_hosts(
+        &self,
+        bundle_path: &Path,
+        edit: impl FnOnce(&str) -> Option<String> + Send + 'static,
+    ) {
+        let bundle = bundle_path.to_path_buf();
+        let done =
+            tokio::task::spawn_blocking(move || edit_bundle_file(&bundle, ETC_HOSTS, edit)).await;
         match done {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
@@ -1148,7 +1215,7 @@ impl ContainerService {
         let NetworkMode::Container(target) = &config.network_mode else {
             return None;
         };
-        let donor = self.db.get_container(target).await.ok()?;
+        let donor = self.share_target(target).await.ok()?;
         let own = self.bundle_dir(&rec.id).join(ETC_HOSTS);
         let theirs = self.bundle_dir(&donor.id).join(ETC_HOSTS);
         let (a, b) = (

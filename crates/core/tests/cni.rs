@@ -185,6 +185,120 @@ fn the_attachments_of_gone_containers_are_released() {
     assert!(log(dir).contains("CNI_CONTAINERID=gone"));
 }
 
+/// The attachments are listed before what the store says is taken: one a
+/// create writes in between, of a container the store did not know when
+/// it was asked, is not released.
+#[test]
+fn an_attachment_made_while_the_store_is_read_is_not_released() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let cfg = setup(dir);
+    write_conflist(dir);
+    let net = cni::load(&cfg, None).unwrap();
+    cni::add(&cfg, &net, &attachment("gone")).unwrap();
+    let released = cni::gc_listed(&cfg, || {
+        // (another process makes one while this one reads the store,
+        // which knows neither)
+        cni::add(&cfg, &net, &attachment("made")).unwrap();
+        Some(Box::new(|_: &str| false))
+    });
+    assert_eq!(released, 1);
+    assert!(!dir.join("cache/results/testnet-gone-eth0").exists());
+    assert!(dir.join("cache/results/testnet-made-eth0").exists());
+
+    // one listed whose container is made again with the same ID while the
+    // store is read: the entry of the new one is not released
+    std::fs::remove_file(dir.join("cache/results/testnet-made-eth0")).unwrap();
+    cni::add(&cfg, &net, &attachment("again")).unwrap();
+    let released = cni::gc_listed(&cfg, || {
+        cni::add(&cfg, &net, &attachment("again")).unwrap();
+        Some(Box::new(|_: &str| false))
+    });
+    assert_eq!(released, 0);
+    assert!(dir.join("cache/results/testnet-again-eth0").exists());
+}
+
+/// The GC of an attachment holds its lock through the DEL: an ADD of the
+/// same container and interface that starts meanwhile runs its plugins
+/// only after it.
+#[test]
+fn an_add_waits_for_the_gc_of_the_same_attachment() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let cfg = setup(&dir);
+    write_conflist(&dir);
+    let net = cni::load(&cfg, None).unwrap();
+    cni::add(&cfg, &net, &attachment("again")).unwrap();
+    for fifo in ["del-began", "del-go"] {
+        velarx_base::testing::make_fifo(&dir.join(fifo));
+    }
+    std::fs::write(dir.join("hold"), "fake2").unwrap();
+    std::fs::remove_file(dir.join("log")).unwrap();
+    let gc = std::thread::spawn({
+        let cfg = cfg.clone();
+        move || cni::gc(&cfg, &|_| false)
+    });
+    // (the DEL of fake2, the first, began: the GC holds the lock.  Opened
+    // for reading and writing, which does not wait for a writer: a GC that
+    // never runs the DEL fails the test once the time is up)
+    let mut began = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(dir.join("del-began"))
+        .unwrap();
+    let mut fds = [rustix::event::PollFd::new(
+        &began,
+        rustix::event::PollFlags::IN,
+    )];
+    let limit = rustix::event::Timespec {
+        tv_sec: 10,
+        tv_nsec: 0,
+    };
+    let ready = rustix::event::poll(&mut fds, Some(&limit)).unwrap();
+    assert_eq!(ready, 1, "the GC does not run the DEL");
+    let mut line = [0u8; 16];
+    assert!(began.read(&mut line).unwrap() > 0);
+    // (the lock of the attachment, the one there is: told when it is
+    // waited for)
+    let locks: Vec<_> = std::fs::read_dir(dir.join("cache/locks"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    let told = velarx_sys::flock::on_wait(&locks[0]);
+    let add = std::thread::spawn({
+        let (cfg, net) = (cfg.clone(), net.clone());
+        move || cni::add(&cfg, &net, &attachment("again"))
+    });
+    // until the ADD waits for the lock of the attachment (one that does not
+    // wait runs its plugin during the DEL, which the log below shows)
+    assert!(
+        told.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "the ADD does not wait for the lock of the attachment"
+    );
+    // (read and write: the open waits for no reader, which a plugin that
+    // ended would never be; kept open until the GC returns)
+    let go = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("del-go"))
+        .unwrap();
+    writeln!(&go).unwrap();
+    assert_eq!(gc.join().unwrap(), 1);
+    drop(go);
+    add.join().unwrap().unwrap();
+    let l = log(&dir);
+    let (end, added) = (
+        l.find("== fake2 DEL end").unwrap(),
+        l.find("== fake1 ADD").unwrap(),
+    );
+    assert!(end < added, "the ADD ran during the DEL: {l}");
+    assert!(dir.join("cache/results/testnet-again-eth0").exists());
+}
+
 #[test]
 fn a_del_gets_the_pod_cidr_and_the_ports_of_the_add() {
     // (the bridge of a node takes its range from the pod CIDR: its DEL,

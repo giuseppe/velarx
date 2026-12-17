@@ -65,12 +65,7 @@ impl Database {
                 volatile::run(conn, removed, |conn| {
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 if let (Some(taken), Some(level)) = (distinct, &selinux_level) {
-                    let mut stmt = tx.prepare(
-                        "SELECT selinux_level FROM containers WHERE selinux_level IS NOT NULL",
-                    )?;
-                    let used = stmt
-                        .query_map([], |row| row.get::<_, String>(0))?
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let used = selinux_levels(&tx)?;
                     if used.iter().any(|u| taken(level, u)) {
                         return Err(velarx_types::SqlError::Other(Box::new(LevelTaken(
                             level.clone(),
@@ -327,15 +322,66 @@ impl Database {
         done
     }
 
-    /// The SELinux levels the containers have (`selinux_level`).
-    pub async fn container_selinux_levels(&self) -> DbResult<Vec<String>> {
+    /// The SELinux levels in use: those of the containers and of the
+    /// sandboxes of pods.
+    pub async fn selinux_levels(&self) -> DbResult<Vec<String>> {
+        self.call(|conn| Ok(selinux_levels(conn)?)).await
+    }
+
+    /// Take `level` for the sandbox of the pod `pod`; with `taken` only if
+    /// no level in use overlaps it ([`DbError::LevelTaken`], see
+    /// [`Database::insert_container_distinct`]).
+    pub async fn take_sandbox_level(
+        &self,
+        pod: &str,
+        level: &str,
+        taken: Option<fn(&str, &str) -> bool>,
+    ) -> DbResult<()> {
+        let (pod, level) = (pod.to_string(), level.to_string());
+        self.conn
+            .call(move |conn| {
+                let tx = crate::write_tx(conn)?;
+                if let Some(taken) = taken {
+                    if selinux_levels(&tx)?.iter().any(|u| taken(&level, u)) {
+                        return Err(velarx_types::SqlError::Other(Box::new(LevelTaken(level))));
+                    }
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO sandbox_levels (pod_id, level) VALUES (?1, ?2)",
+                    [pod, level],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| refusal(e, || "the level of the sandbox".to_string()))
+    }
+
+    /// The pods that have a sandbox's ids, SELinux level or addresses taken
+    /// (an owner of the network that is no container is a sandbox).
+    pub async fn sandbox_reservations(&self) -> DbResult<Vec<String>> {
         self.call(|conn| {
-            let mut stmt = conn
-                .prepare("SELECT selinux_level FROM containers WHERE selinux_level IS NOT NULL")?;
-            let levels = stmt
+            let mut stmt = conn.prepare(
+                "SELECT pod_id FROM sandbox_levels
+                 UNION SELECT substr(id, 1, instr(id, '.') - 1) FROM userns_allocations
+                       WHERE label = 'pod' AND instr(id, '.') > 0
+                 UNION SELECT id FROM network_owners
+                       WHERE id NOT IN (SELECT id FROM containers)",
+            )?;
+            let pods = stmt
                 .query_map([], |row| row.get(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(levels)
+                .collect::<Result<Vec<String>, _>>()?;
+            Ok(pods)
+        })
+        .await
+    }
+
+    /// Give the level of the sandbox of the pod `pod` back.
+    pub async fn drop_sandbox_level(&self, pod: &str) -> DbResult<()> {
+        let pod = pod.to_string();
+        self.call(move |conn| {
+            conn.execute("DELETE FROM sandbox_levels WHERE pod_id = ?1", [pod])?;
+            Ok(())
         })
         .await
     }
@@ -578,6 +624,15 @@ pub fn delete_container_then<R>(
     }
 }
 
+fn selinux_levels(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT selinux_level FROM containers WHERE selinux_level IS NOT NULL
+         UNION ALL SELECT level FROM sandbox_levels",
+    )?;
+    let levels = stmt.query_map([], |row| row.get(0))?.collect();
+    levels
+}
+
 /// The SQL of `Database::container_dependents`, for a connection of any kind.
 pub fn container_dependents(
     conn: &mut rusqlite::Connection,
@@ -788,6 +843,33 @@ mod tests {
         assert!(db.get_image("other").await.is_ok());
     }
 
+    /// The pods with a level or ids taken are listed, whether a record names
+    /// them or not.
+    #[tokio::test]
+    async fn the_pods_with_reservations_are_listed() {
+        let db = Database::open_in_memory().await.unwrap();
+        assert!(db.sandbox_reservations().await.unwrap().is_empty());
+        db.take_sandbox_level("podlevel", "s0:c1,c2", None)
+            .await
+            .unwrap();
+        db.insert_userns_allocation(&crate::UsernsAllocation {
+            id: "podids.0".into(),
+            label: Some("pod".into()),
+            uid_start: 1,
+            uid_count: 1,
+            gid_start: 1,
+            gid_count: 1,
+            container_id: None,
+            created_at: "now".into(),
+        })
+        .await
+        .unwrap();
+        db.net_add_sandbox("podnet").await.unwrap();
+        let mut pods = db.sandbox_reservations().await.unwrap();
+        pods.sort();
+        assert_eq!(pods, ["podids", "podlevel", "podnet"]);
+    }
+
     /// Two handles of one file (two processes) that both read the levels in
     /// use and both choose the same one: the insert of the second is
     /// refused and leaves nothing, a level that is not checked (a pod's, the
@@ -821,8 +903,8 @@ mod tests {
             ..Default::default()
         };
         // both have read that nothing is in use
-        assert!(one.container_selinux_levels().await.unwrap().is_empty());
-        assert!(two.container_selinux_levels().await.unwrap().is_empty());
+        assert!(one.selinux_levels().await.unwrap().is_empty());
+        assert!(two.selinux_levels().await.unwrap().is_empty());
         one.insert_container_distinct(&container("a"), same)
             .await
             .unwrap();
@@ -834,7 +916,7 @@ mod tests {
         assert!(two.get_container("b").await.is_err());
         // shared on purpose: not judged
         two.insert_container(&container("c")).await.unwrap();
-        assert_eq!(two.container_selinux_levels().await.unwrap().len(), 2);
+        assert_eq!(two.selinux_levels().await.unwrap().len(), 2);
     }
 
     /// A lookup of a container reads its row, not every container.

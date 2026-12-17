@@ -34,6 +34,23 @@ async fn target(state: &AppState, kind: Kind, name: &str) -> ApiResult<velarx_db
         Kind::Container => lifecycle::resolve(state, name).await,
         Kind::Pod => {
             let pod = super::pods::get(state, name).await?;
+            // (one on the network of the host whose sandbox has no network
+            // namespace: a member that runs is in the one it was started in,
+            // which may not be the engine's)
+            if pod.sandbox.is_some() {
+                for id in &pod.container_ids {
+                    let Ok(rec) = lifecycle::resolve(state, id).await else {
+                        continue;
+                    };
+                    if lifecycle::status(state, &rec).await.has_process() {
+                        return Ok(rec);
+                    }
+                }
+                return Err(ApiError::invalid_state(format!(
+                    "cannot connect to a port of {}: none of its containers runs",
+                    pod.name
+                )));
+            }
             let infra = pod.infra_container_id.ok_or_else(|| {
                 ApiError::invalid_state(format!("pod {} has no infra container", pod.name))
             })?;
@@ -53,6 +70,9 @@ pub(crate) async fn dial(
     let dial = DIALS
         .try_acquire()
         .map_err(|_| too_many("being made", MAX_DIALS))?;
+    if let Some(netns) = sandbox_netns(state, kind, name).await? {
+        return connect(dial, netns, port).await;
+    }
     let rec = target(state, kind, name).await?;
     let status = lifecycle::status(state, &rec).await;
     if !status.alive() || status.pid <= 0 {
@@ -83,6 +103,54 @@ pub(crate) async fn dial(
             netns
         }
     };
+    connect(dial, netns, port).await
+}
+
+/// The network namespace of the sandbox of the pod `name`, when `name` is a
+/// pod without an infra container (none for one in the network of the host:
+/// a member's is dialed).
+async fn sandbox_netns(
+    state: &AppState,
+    kind: Kind,
+    name: &str,
+) -> ApiResult<Option<std::fs::File>> {
+    if !matches!(kind, Kind::Pod) {
+        return Ok(None);
+    }
+    let pod = super::pods::get(state, name).await?;
+    if pod.sandbox.is_none() {
+        return Ok(None);
+    }
+    let failed = |why: String| {
+        ApiError::invalid_state(format!("cannot connect to a port of {}: {why}", pod.name))
+    };
+    // (not into one the engine that starts is holding again: its network
+    // may still be torn down; known once it is held, else retried)
+    (state.pod_service)
+        .sandbox_adopted([pod.id.as_str()])
+        .await
+        .map_err(super::pods::pod_error)?;
+    // (as the adoption left it: a sandbox it could not hold is stopped)
+    let pod = super::pods::get(state, &pod.id).await?;
+    let sandbox = state
+        .pod_service
+        .ready_sandbox(&pod)
+        .ok_or_else(|| failed("it is not running: container state improper".into()))?;
+    // (none on the network of the host: through a member, see `target`)
+    let Some(ns) = sandbox.netns() else {
+        return Ok(None);
+    };
+    ns.duplicate()
+        .map(|fd| Some(std::fs::File::from(fd)))
+        .map_err(|e| failed(e.to_string()))
+}
+
+/// Connect to `port` of the loopback of `netns`, in the place `dial`.
+async fn connect(
+    dial: tokio::sync::SemaphorePermit<'static>,
+    netns: std::fs::File,
+    port: u16,
+) -> ApiResult<OwnedFd> {
     // (the place is the blocking thread's: it holds it when the request is
     // dropped while it connects)
     tokio::task::spawn_blocking(move || {

@@ -124,9 +124,10 @@ impl ContainerNetworks {
         }
         // (a namespace this process holds is looked at, whatever the record
         // says: the container is being started)
+        // (the sandbox of a pod is no container: its namespace is looked for)
         let alive: HashSet<String> = match self.db.get_container(id).await {
-            Ok(c) if c.state.is_alive() => ids.iter().cloned().collect(),
-            _ => HashSet::new(),
+            Ok(c) if !c.state.is_alive() => HashSet::new(),
+            _ => ids.iter().cloned().collect(),
         };
         Ok(self
             .interfaces_of(&ids, &specs, &alive)
@@ -290,7 +291,7 @@ impl ContainerNetworks {
 
     /// The published ports the monitor of the container holds: those of
     /// bridge networks (pasta binds its own).
-    pub(super) async fn held_ports(&self, id: &str) -> NetworkResult<Vec<String>> {
+    pub async fn held_ports(&self, id: &str) -> NetworkResult<Vec<String>> {
         Ok(match self.spec(id).await? {
             // Rootless, the forwarder holds them.
             // A port on ::1 is the forwarder's (see `setup`).
@@ -360,7 +361,7 @@ impl ContainerNetworks {
             .net_attachments_of_network(network_id)
             .await?
             .into_iter()
-            .map(|r| (r.container_id, r.ip))
+            .map(|r| (r.owner, r.ip))
             .collect())
     }
 }

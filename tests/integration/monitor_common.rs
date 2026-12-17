@@ -78,6 +78,14 @@ case "$cmd" in
         echo "$createargs" > "$root/$id.createargs"
         # (what a runtime that closes the descriptors it inherits finds)
         cp "$bundle/config.json" "$root/$id.spec"
+        # (what the /dev/shm the monitor mounted for it holds)
+        shm=$(sed -n 's|.*"source": "\(.*/held-shm\)".*|\1|p' "$bundle/config.json")
+        if [ -n "$shm" ]; then
+            cat "$shm/marker" > "$root/$id.shm" 2>&1 || :
+            # (its own mount table and its monitor's, while it runs)
+            cat /proc/self/mountinfo > "$root/$id.shm-table"
+            cat "/proc/$PPID/mountinfo" > "$root/$id.shm-monitor-table"
+        fi
         mkfifo "$root/$id.fifo"
         echo "$NOTIFY_SOCKET" > "$root/$id.notifyenv"
         cp "$bundle/notify_path" "$root/$id.notify" 2> /dev/null || : > "$root/$id.notify"
@@ -577,6 +585,8 @@ impl Fixture {
             leave_parent: false,
             fds: Default::default(),
             preserve_holes: Vec::new(),
+            pod_ns: Vec::new(),
+            hold: false,
             notify_label: None,
             pid_file: None,
             monitor_pid_file: None,

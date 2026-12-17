@@ -131,6 +131,32 @@ impl Monitor {
             let path = velarx_nsid::path_in(std::process::id(), netns.as_raw_fd());
             crate::network::spec_netns::set_spec_netns(&spec, Path::new(&path))?;
         }
+        if self.restart_spec.is_none() && !self.pod_ns.is_empty() {
+            let paths: Vec<(&str, String)> = cfg
+                .pod_ns
+                .iter()
+                .zip(&self.pod_ns)
+                .map(|(kind, fd)| {
+                    let path = velarx_nsid::path_in(std::process::id(), fd.as_raw_fd());
+                    (kind.as_str(), path)
+                })
+                .collect();
+            crate::network::spec_netns::join_spec_namespaces(&spec, &paths)?;
+        }
+        // The `/dev/shm` the monitor holds is mounted for the runtime only,
+        // on a directory of the run directory the spec binds (`HeldShm`).
+        let held_shm = match &self.shm {
+            Some(shm) => {
+                let held = HeldShm::new(&self.dir_path)?;
+                if self.restart_spec.is_none() {
+                    crate::container::spec_file::bind_shm(&spec, held.source())?;
+                }
+                let (shm, at) = (shm.as_raw_fd(), held.at.clone());
+                velarx_sys::spawn::pre_exec(&mut cmd, move |child| attach_shm(child, shm, &at));
+                Some(held)
+            }
+            None => None,
+        };
         cmd.arg("--bundle")
             .arg(&bundle)
             .arg("--pid-file")
@@ -257,6 +283,7 @@ impl Monitor {
                 break st;
             }
         };
+        drop(held_shm);
         read_some(&err_r, &mut crun_text, 16 * 1024);
         if let Some((_, path)) = &console {
             if pty.is_none() && status == 0 {
@@ -551,6 +578,11 @@ impl Monitor {
         match velarx_nsid::open_of(&pid.to_string(), velarx_nsid::Kind::Net) {
             Ok(fd) => {
                 let fd = Arc::new(fd);
+                // (the engine records it with the monitor as its holder)
+                let at = self.dir_path.join(proto::NETNS_FD_FILE);
+                if let Err(e) = std::fs::write(at, fd.as_raw_fd().to_string()) {
+                    diag(&format!("cannot say which descriptor the network is: {e}"));
+                }
                 self.settler.set_netns(Some(fd.clone()));
                 self.netns = Some(fd);
             }
@@ -722,4 +754,77 @@ impl Monitor {
             let _ = rustix::process::pidfd_send_signal(&init.pidfd, rustix::process::Signal::KILL);
         }
     }
+}
+
+/// The `/dev/shm` of the runtime: a clone of the held tmpfs, mounted on
+/// [`HELD_SHM`] of the run directory in a mount namespace of the runtime's
+/// own (no other process sees it, and it goes away with the runtime, the
+/// container's own namespace leaves it with the old root), which the spec
+/// binds.  A path a runtime and CRIU bind as any directory.
+///
+/// The directory is a mount of its own while the runtime runs, a bind on
+/// itself in the monitor's namespace: the only mount the runtime's
+/// namespace makes a slave, so that the clone stacked on it reaches nobody
+/// while every other mount keeps its peers (the source of a `shared` or
+/// `rshared` volume is one, which the container's mounts reach the host
+/// through).  In the host's namespace (a monitor whose mounts reach the
+/// host) the bind is copied to the namespaces that receive from it, as the
+/// root file system is, and its unmount takes the copies; one a killed
+/// monitor left goes with the run directory's mounts.  Both go once the
+/// runtime exits.
+///
+/// [`HELD_SHM`]: crate::container::spec_file::HELD_SHM
+struct HeldShm {
+    dir: PathBuf,
+    at: std::ffi::CString,
+}
+
+impl HeldShm {
+    fn new(dir_path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::path::absolute(dir_path.join(crate::container::spec_file::HELD_SHM))?;
+        // (one left by a monitor that ended while the runtime ran is taken again)
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let at =
+            std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
+        if let Err(e) = rustix::mount::mount_bind(at.as_c_str(), at.as_c_str()) {
+            let _ = std::fs::remove_dir(&dir);
+            let msg = format!("bind {} on itself: {e}", dir.display());
+            return Err(io::Error::new(io::Error::from(e).kind(), msg));
+        }
+        Ok(Self { dir, at })
+    }
+
+    fn source(&self) -> &str {
+        self.at.to_str().unwrap_or_default()
+    }
+}
+
+impl Drop for HeldShm {
+    fn drop(&mut self) {
+        use rustix::mount::{unmount, UnmountFlags};
+        if let Err(e) = unmount(self.at.as_c_str(), UnmountFlags::empty()) {
+            if let Err(e2) = unmount(self.at.as_c_str(), UnmountFlags::DETACH) {
+                diag(&format!("cannot unmount {}: {e}, {e2}", self.dir.display()));
+            }
+        }
+        if let Err(e) = std::fs::remove_dir(&self.dir) {
+            diag(&format!("cannot remove {}: {e}", self.dir.display()));
+        }
+    }
+}
+
+/// In the child that runs the runtime: a mount namespace of its own, where
+/// the bind on `at` (`HeldShm`), and only it, is made a slave (what is
+/// mounted on it reaches nobody; every other mount keeps its peers), with a
+/// clone of the held tmpfs `shm` on it.  Async-signal-safe: system calls
+/// only.
+fn attach_shm(child: &velarx_sys::spawn::InChild, shm: i32, at: &std::ffi::CStr) -> io::Result<()> {
+    use rustix::mount::{mount_change, MountPropagationFlags};
+    velarx_sys::ns::unshare(rustix::thread::UnshareFlags::NEWNS)?;
+    mount_change(at, MountPropagationFlags::DOWNSTREAM)?;
+    child.mount_clone_at(shm, at)
 }

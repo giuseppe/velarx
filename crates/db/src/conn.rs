@@ -19,6 +19,14 @@ impl Database {
         )
     }
 
+    /// Tell the other processes that something they watch changed, which
+    /// no row says (what is kept in other files of the store).
+    pub fn announce_change(&self) {
+        if let Some(c) = self.conn.changes.as_deref() {
+            c.signal();
+        }
+    }
+
     pub async fn open<P: AsRef<Path>>(path: P) -> DbResult<Self> {
         let path = path.as_ref().to_path_buf();
         trace_open();

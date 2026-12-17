@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The CRI services: each RPC is a mapping to calls of `Engine`.
 
-mod convert;
+pub(crate) mod convert;
 pub use convert::host_name;
 use velarx_base::sync::Locked;
 mod image;

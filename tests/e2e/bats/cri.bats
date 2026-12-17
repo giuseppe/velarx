@@ -31,6 +31,12 @@ setup () {
     PODS_BEFORE=" $(pods_now | tr '\n' ' ') "
 }
 teardown () {
+    # (a process of a test that holds a port, whatever its end)
+    if [ -n "${BINDER:-}" ]; then
+        kill "$BINDER" 2> /dev/null
+        wait "$BINDER" 2> /dev/null
+        BINDER=
+    fi
     [ -n "${BATS_TEST_COMPLETED:-}${BATS_TEST_SKIPPED:-}" ] && return 0
     local p
     for p in $(pods_now); do
@@ -40,6 +46,16 @@ teardown () {
         esac
     done
     return 0
+}
+
+# gone_with_frontend ENGINE: the engine ENGINE, which was told to end, and
+# the frontend on it, the one cri.pid names (a test may have started it
+# again), ended: waited for by their pidfds, bounded.  The socket the
+# frontend leaves goes then, so that the next one is waited for by its own.
+gone_with_frontend () {
+    e2e_wait_exit "$1"
+    CRI_PID=$(cat "$WORKDIR/cri.pid")
+    e2e_wait_exit "$CRI_PID" && rm -f "$CRISOCK"
 }
 
 # the frontend, with the options the tests of the file need (its log is appended to)
@@ -55,6 +71,8 @@ setup_file () {
     # (the CRI is run and tested as root, as a kubelet runs it: docs/CRI.md)
     [ "$(id -u)" = 0 ] || skip "the CRI is tested as root"
     command -v crictl > /dev/null || skip "crictl is not installed"
+    # (the tests wait for the trace points of the engine)
+    export E2E_TRACE=1
     e2e_setup_file
     e2e_need_cri
     export IMAGE=${IMAGE:-$E2E_REGISTRY/alpine:chunked}
@@ -237,13 +255,23 @@ JSON
 @test "an exec without a terminal is killed when its client goes away, over SPDY and WebSocket" {
     need_state ctr
     sleeping () { cc exec -s "$ctr" sh -c "ps | grep -c '[s]leep $1'; true"; }
-    timeout -s KILL 2 crictl -r "unix://$CRISOCK" -i "unix://$CRISOCK" exec -i "$ctr" sleep 771 < /dev/null > /dev/null 2>&1 || true
-    timeout -s KILL 2 crictl -r "unix://$CRISOCK" -i "unix://$CRISOCK" exec --transport websocket -i "$ctr" sleep 773 < /dev/null > /dev/null 2>&1 || true
+    local n transport client pid
     for n in 771 773; do
-        # (the loop runs in the container: what the kill must end is only visible there)
-        cc exec -s "$ctr" timeout 30 sh -c "while ps | grep -q '[s]leep $n'; do :; done" || true
-        left=$(sleeping "$n")
-        check "no sleep $n is left after its client was killed" 0 "$left"
+        transport=spdy
+        [ "$n" = 771 ] || transport=websocket
+        # (the exec says it runs, then becomes the sleep: the same process)
+        crictl -r "unix://$CRISOCK" -i "unix://$CRISOCK" exec --transport "$transport" -i "$ctr" \
+            sh -c "echo up; exec sleep $n" < /dev/null > "$WORKDIR/exec-$n.out" 2>&1 3>&- &
+        client=$!
+        e2e_wait_line "$WORKDIR/exec-$n.out" '^up$' || e2e_die "the exec over $transport does not run"
+        pid=$(pgrep -fx "(sh -c echo up; exec )?sleep $n")
+        check_match "the process of the exec over $transport" '^[0-9]+$' "$pid"
+        kill -KILL "$client"
+        wait "$client" 2> /dev/null
+        # (its end is the event)
+        e2e_wait_exit "$pid" 30
+        check "the exec over $transport ends with its client" 0 $?
+        check "no sleep $n is left after its client was killed" 0 "$(sleeping "$n")"
     done
 }
 
@@ -257,7 +285,7 @@ JSON
     need_state pod
     check_match "the verbose status of the container: its process and sandbox" "^[1-9][0-9]* $pod$" \
         "$(cc inspect "$ctr" | python3 -I -c 'import json, sys; i = json.load(sys.stdin)["info"]; print(i["pid"], i["sandboxID"])')"
-    check_match "the verbose status of the sandbox: its process and its network namespace" "^[1-9][0-9]* /proc/[0-9]+/ns/net crun$" \
+    check_match "the verbose status of the sandbox: its process and its network namespace" "^0 /proc/[0-9]+/fd/[0-9]+ crun$" \
         "$(cc inspectp "$pod" | python3 -I -c 'import json, sys; i = json.load(sys.stdin)["info"]; print(i["pid"], i["netnsPath"], i["runtimeType"])')"
 }
 
@@ -288,15 +316,17 @@ s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
 print(s.makefile().readline().strip())' "$1"
 }
 
-# wait_tcp PORT: the first line the server on 127.0.0.1:PORT says, for 20 seconds at most
+# wait_tcp PORT LOG [N]: the first line the server on 127.0.0.1:PORT says,
+# once LOG (a CRI log) told N (1) times that `nc -lv` listens: it says so
+# after listen(2), the line is the event
 wait_tcp () {
-    local i out
-    # (a poll: a server that listens says nothing, there is no event to wait for)
-    for i in $(seq 100); do
-        out=$(tcp_read "$1" 2> /dev/null) && [ -n "$out" ] && { echo "$out"; return 0; }
-        sleep 0.2
-    done
-    return 1
+    e2e_wait_line "$2" 'listening on ' 20 "${3:-1}" && tcp_read "$1"
+}
+
+# wait_forwarding OUT: until `crictl port-forward`, its output in OUT,
+# listens on its local port (it says so)
+wait_forwarding () {
+    e2e_wait_line "$1" '^Forwarding from ' 20 || e2e_die "port-forward does not listen: $(cat "$1")"
 }
 
 @test "a pod of two containers: host mounts, DNS, a published port, logs, stats, port-forward" {
@@ -312,7 +342,7 @@ wait_tcp () {
 JSON
     cat > "$WORKDIR/srv.json" <<JSON
 {"metadata": {"name": "srv"}, "image": {"image": "$IMAGE"}, "log_path": "srv.log",
- "command": ["sh", "-c", "echo up; while true; do echo served | nc -l -p 8080; done"],
+ "command": ["sh", "-c", "echo up; while true; do echo served | nc -lv -p 8080; done"],
  "mounts": [{"container_path": "/data", "host_path": "$WORKDIR/hostdir", "selinux_relabel": true}]}
 JSON
     cat > "$WORKDIR/side.json" <<JSON
@@ -332,7 +362,7 @@ JSON
     cc start "$side" > /dev/null
     check "start the second container" 0 $?
 
-    check "the published port answers" served "$(wait_tcp "$hp")"
+    check "the published port answers" served "$(wait_tcp "$hp" "$WORKDIR/logs/srv.log")"
     check "the sandbox has the hostname" twohost "$(cc exec -s "$srv" hostname)"
     check "the second container shares the hostname" twohost "$(cc exec -s "$side" hostname)"
     check_match "DNS of the sandbox: server" "nameserver 10.1.1.1" "$(cc exec -s "$srv" cat /etc/resolv.conf)"
@@ -356,7 +386,8 @@ JSON
     # port-forward to the port of the pod: no host port needed
     cc port-forward "$pod" "$lp:8080" > "$WORKDIR/pf.out" 2>&1 3>&- &
     pf=$!
-    check "port-forward" served "$(wait_tcp "$lp")"
+    wait_forwarding "$WORKDIR/pf.out"
+    check "port-forward" served "$(wait_tcp "$lp" "$WORKDIR/logs/srv.log" 2)"
     kill "$pf" 2> /dev/null; wait "$pf" 2> /dev/null
 
     cc stop "$srv" "$side" > /dev/null
@@ -378,17 +409,18 @@ JSON
 JSON
     cat > "$WORKDIR/hsrv.json" <<JSON
 {"metadata": {"name": "hsrv"}, "image": {"image": "$IMAGE"}, "log_path": "hsrv.log",
- "command": ["sh", "-c", "while true; do echo hostnet | nc -l -p $hn; done"]}
+ "command": ["sh", "-c", "while true; do echo hostnet | nc -lv -p $hn; done"]}
 JSON
     pod=$(cc runp "$WORKDIR/hpod.json")
     check "runp on the host network" 0 $?
     ctr=$(cc create "$pod" "$WORKDIR/hsrv.json" "$WORKDIR/hpod.json")
     cc start "$ctr" > /dev/null
     check "start" 0 $?
-    check "the server is on the host's port" hostnet "$(wait_tcp "$hn")"
+    check "the server is on the host's port" hostnet "$(wait_tcp "$hn" "$WORKDIR/logs/hsrv.log")"
     cc port-forward "$pod" "$lp:$hn" > "$WORKDIR/pf2.out" 2>&1 3>&- &
     pf=$!
-    check "port-forward in the host network" hostnet "$(wait_tcp "$lp")"
+    wait_forwarding "$WORKDIR/pf2.out"
+    check "port-forward in the host network" hostnet "$(wait_tcp "$lp" "$WORKDIR/logs/hsrv.log" 2)"
     kill "$pf" 2> /dev/null; wait "$pf" 2> /dev/null
     cc stop "$ctr" > /dev/null
     cc rm "$ctr" > /dev/null
@@ -525,22 +557,29 @@ JSON
     # a profile of the test that denies mkdir (the default profile's denials are
     # not calls a shell makes)
     echo '{"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [{"names": ["mkdir", "mkdirat"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1}]}' > "$WORKDIR/nomkdir.json"
-    local cmd='"command": ["sh", "-c", "sleep 1; mkdir /x 2> /tmp/err; echo $? > /tmp/after; sleep 300"]'
+    # (the denied call is made once the test says go, after the start
+    # returned and the fifo is there: the workload says "ready" then, and
+    # "after" once the call is done, in its log)
+    local cmd='"command": ["sh", "-c", "mkfifo /tmp/go && echo ready; read x < /tmp/go; mkdir /x 2> /tmp/err; echo $? > /tmp/after; echo after; sleep 300"]'
     local sc="\"linux\": {\"security_context\": {\"seccomp\": {\"profile_type\": 2, \"localhost_ref\": \"$WORKDIR/nomkdir.json\"}}}"
-    echo "{\"metadata\": {\"name\": \"n1\"}, \"image\": {\"image\": \"$IMAGE\"}, $cmd, $sc, \"annotations\": {\"io.kubernetes.cri-o.seccompNotifierAction\": \"stop\"}}" > "$WORKDIR/n1.json"
-    echo "{\"metadata\": {\"name\": \"n2\"}, \"image\": {\"image\": \"$IMAGE\"}, $cmd, $sc, \"annotations\": {\"seccomp-notifier-action.crio.io\": \"\"}}" > "$WORKDIR/n2.json"
+    echo "{\"metadata\": {\"name\": \"n1\"}, \"image\": {\"image\": \"$IMAGE\"}, \"log_path\": \"n1.log\", $cmd, $sc, \"annotations\": {\"io.kubernetes.cri-o.seccompNotifierAction\": \"stop\"}}" > "$WORKDIR/n1.json"
+    echo "{\"metadata\": {\"name\": \"n2\"}, \"image\": {\"image\": \"$IMAGE\"}, \"log_path\": \"n2.log\", $cmd, $sc, \"annotations\": {\"seccomp-notifier-action.crio.io\": \"\"}}" > "$WORKDIR/n2.json"
     stopper=$(cc create "$pod" "$WORKDIR/n1.json" "$WORKDIR/npod.json")
     check "a container with the notifier is made" 0 $?
     logger=$(cc create "$pod" "$WORKDIR/n2.json" "$WORKDIR/npod.json")
     cc start "$stopper" > /dev/null
     cc start "$logger" > /dev/null
-    for _ in $(seq 1 40); do
-        [ "$(cc inspect "$stopper" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')" = CONTAINER_EXITED ] && break
-        sleep 0.5
-    done
+    e2e_wait_line "$WORKDIR/logs/n1.log" ' stdout F ready$' 20
+    check "the stopper's fifo is there" 0 $?
+    e2e_wait_line "$WORKDIR/logs/n2.log" ' stdout F ready$' 20
+    check "the logger's fifo is there" 0 $?
+    cc exec -s "$stopper" sh -c 'echo > /tmp/go' > /dev/null
+    cc exec -s "$logger" sh -c 'echo > /tmp/go' > /dev/null
+    e2e_wait_condition "$stopper" exited 20
     check "action stop: the container is stopped" CONTAINER_EXITED "$(cc inspect "$stopper" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')"
     check_match "and its status names the call" "called mkdir" "$(cc inspect "$stopper" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["message"])')"
     check "the log only container goes on after its denied call" CONTAINER_RUNNING "$(cc inspect "$logger" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')"
+    e2e_wait_line "$WORKDIR/logs/n2.log" ' stdout F after$' 20
     check "the call failed (the exit status of mkdir) as the profile says" 1 "$(cc exec -s "$logger" cat /tmp/after)"
     check_match "with the error of the rule, EPERM" "Operation not permitted" "$(cc exec -s "$logger" cat /tmp/err)"
     check_match "and the engine logged the call" "seccomp notifier of .*mkdir, which the profile denies, has been called 1 time" "$(cat "$WORKDIR/daemon.log")"
@@ -558,15 +597,16 @@ JSON
     pod=$(cc runp "$WORKDIR/npod2.json")
     echo '{"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [{"names": ["mkdir", "mkdirat"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1}]}' > "$WORKDIR/nomkdir2.json"
     local sc="\"linux\": {\"security_context\": {\"seccomp\": {\"profile_type\": 2, \"localhost_ref\": \"$WORKDIR/nomkdir2.json\"}}}"
-    echo "{\"metadata\": {\"name\": \"n3\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sh\", \"-c\", \"while ! [ -e /tmp/go ]; do sleep 0.2; done; mkdir /x 2> /tmp/err; echo \$? > /tmp/after; sleep 300\"], $sc, \"annotations\": {\"io.kubernetes.cri-o.seccompNotifierAction\": \"\"}}" > "$WORKDIR/n3.json"
+    echo "{\"metadata\": {\"name\": \"n3\"}, \"image\": {\"image\": \"$IMAGE\"}, \"log_path\": \"n3.log\", \"command\": [\"sh\", \"-c\", \"mkfifo /tmp/go && echo ready; read x < /tmp/go; mkdir /x 2> /tmp/err; echo \$? > /tmp/after; echo after; sleep 300\"], $sc, \"annotations\": {\"io.kubernetes.cri-o.seccompNotifierAction\": \"\"}}" > "$WORKDIR/n3.json"
     ctr=$(cc create "$pod" "$WORKDIR/n3.json" "$WORKDIR/npod2.json")
     cc start "$ctr" > /dev/null
+    e2e_wait_line "$WORKDIR/logs/n3.log" ' stdout F ready$' 20
+    check "its fifo is there" 0 $?
     check "an exec works" hi "$(cc exec -s "$ctr" echo hi)"
     # the engine ends and starts again (the containers go on)
     local engine; engine=$(cat "$WORKDIR/daemon.pid")
     kill -INT "$engine"
-    tail --pid="$engine" -f /dev/null
-    timeout 30 tail --pid="$CRI_PID" -f /dev/null
+    gone_with_frontend "$engine"
     e2e_start_daemon
     start_frontend
     e2e_wait_path_of "$CRISOCK" "$CRI_PID" 60
@@ -575,20 +615,18 @@ JSON
     check_match "and a call the profile denies in it is answered with the profile's error" "Operation not permitted" "$(cc exec -s "$ctr" sh -c 'mkdir /x 2>&1; true')"
     # the container's own process makes its denied call only now, after the
     # engine started again: its listener is the monitor's, not the engine's
-    cc exec -s "$ctr" touch /tmp/go > /dev/null
-    for _ in $(seq 1 40); do
-        [ "$(cc exec -s "$ctr" sh -c 'cat /tmp/after 2> /dev/null; true')" = 1 ] && break
-        sleep 0.25
-    done
+    cc exec -s "$ctr" sh -c 'echo > /tmp/go' > /dev/null
+    e2e_wait_line "$WORKDIR/logs/n3.log" ' stdout F after$' 10
     check "the own call of the container failed" 1 "$(cc exec -s "$ctr" cat /tmp/after)"
     # (ENOSYS would say "Function not implemented": this tells the monitor's answer from the lost listener's)
     check_match "with the error of the rule, EPERM" "Operation not permitted" "$(cc exec -s "$ctr" cat /tmp/err)"
+    local sockets sock
+    sockets=$(ls "$XDG_RUNTIME_DIR"/velarx*/sn-*.sock 2> /dev/null)
     cc stopp "$pod" > /dev/null
     cc rmp "$pod" > /dev/null
     # (the monitor removes the socket when the container ends)
-    for _ in $(seq 1 20); do
-        ls "$XDG_RUNTIME_DIR"/velarx*/sn-*.sock > /dev/null 2>&1 || break
-        sleep 0.25
+    for sock in $sockets; do
+        e2e_wait_gone "$sock" 5
     done
     check "the sockets of the notifiers are gone with the containers" 0 "$(ls "$XDG_RUNTIME_DIR"/velarx*/sn-*.sock 2> /dev/null | wc -l)"
 }
@@ -647,8 +685,7 @@ JSON
     check "memory.oom.group of the container (the kubelet's, the sandbox's accepted)" 1 \
         "$(cc exec -s "$ctr" cat /sys/fs/cgroup/memory.oom.group)"
     # the limits of the sandbox are those of the cgroup of the pod, the parent of the cgroups of
-    # its infra container and its containers (not of the infra container alone): <pod> of the
-    # engine's tree, or the slice of the pod where its containers are scopes (a sandbox with no
+    # its containers: <pod> of the engine's tree, or the slice of the pod where its containers are scopes (a sandbox with no
     # cgroup parent of an engine with --cgroups=scope)
     pcg=$(find /sys/fs/cgroup -maxdepth 14 -type d \( -name "$pod" -o -name "*-velarx_pod_$pod.slice" \) \
         2> /dev/null | head -1)
@@ -662,10 +699,9 @@ JSON
     # (the engine writes the weight of the pod: 512 shares are 59 in the quadratic conversion
     # of limit-core's weight_of_shares, crun's convert_shares_to_weight, where 1024 is 100)
     check "cpu.weight of the cgroup of the pod" 59 "$(cat "$pcg/cpu.weight")"
-    check "the infra container and the container are below the cgroup of the pod" 2 "$(find "$pcg" -mindepth 2 -maxdepth 2 -name container | grep -c .)"
-    # (the directory of a member is <id> in the engine's tree, velarx-<id>.scope in the slice)
-    check "the infra container has no limit of its own" max \
-        "$(cat "$(find "$pcg" -mindepth 2 -maxdepth 2 -name container ! -path "*$ctr*" | head -1)/memory.max")"
+    # (the directory of a member is <id> in the engine's tree, velarx-<id>.scope in the slice;
+    # the pod shares no PID namespace: it has no infra container)
+    check "the container, alone, is below the cgroup of the pod" 1 "$(find "$pcg" -mindepth 2 -maxdepth 2 -name container | grep -c .)"
     # the update of the sandbox replaces the limits of the cgroup of the pod
     varlinkctl call "unix:$ESOCK" org.velarx.Engine.PodUpdate \
         "{\"name\": \"$pod\", \"resources\": {\"memory\": 201326592, \"cpu_quota\": 25000, \"cpu_period\": 100000}}" > /dev/null
@@ -806,7 +842,8 @@ JSON
 {"metadata": {"name": "secure", "namespace": "default", "uid": "u6", "attempt": 0},
  "log_directory": "$WORKDIR/logs",
  "linux": {"resources": {"oom_score_adj": 500},
-           "security_context": {"run_as_user": {"value": 1000}, "run_as_group": {"value": 2000},
+           "security_context": {"namespace_options": {"pid": 0},
+                                "run_as_user": {"value": 1000}, "run_as_group": {"value": 2000},
                                 "supplemental_groups": [3, 4], "readonly_rootfs": true,
                                 "seccomp": {"profile_type": 1}}}}
 JSON
@@ -1210,7 +1247,12 @@ if [ "\$CNI_COMMAND" = STATUS ]; then
         exit 1
     fi
 fi
+if [ "\$CNI_COMMAND" = DEL ] && [ -e "$WORKDIR/cni/faildel" ]; then
+    echo '{"cniVersion":"1.1.0","code":11,"msg":"DEL fails"}'
+    exit 1
+fi
 if [ "\$CNI_COMMAND" = ADD ]; then
+    echo "NETNS_INO \$(stat -L -c %i "\$CNI_NETNS")" >> "$WORKDIR/cni/log"
     nsenter --net="\$CNI_NETNS" ip link add "\$CNI_IFNAME" type dummy || exit 1
     nsenter --net="\$CNI_NETNS" ip addr add 10.99.0.7/24 dev "\$CNI_IFNAME" || exit 1
     nsenter --net="\$CNI_NETNS" ip link set "\$CNI_IFNAME" up || exit 1
@@ -1260,20 +1302,61 @@ JSON
     check_match "the plugin got the pod CIDR" '"ipRanges":\[\[\{"subnet":"10.99.0.0/24"\}\]\]' "$(cat "$WORKDIR/cni/log")"
     check_match "the plugin got the annotations of the pod" '"example.com/note":"hello"' "$(cat "$WORKDIR/cni/log")"
     info=$(cn inspectp "$pod" | python3 -I -c 'import json, sys; i = json.load(sys.stdin)["info"]; print(i["pid"], i["netnsPath"], i["network"], i["runtimeType"])')
-    check_match "the verbose status of the sandbox: its process, namespace, network and runtime" "^[1-9][0-9]* /proc/[0-9]+/ns/net cni:( |$)" "$info"
+    check_match "the verbose status of the sandbox: its process, namespace, network and runtime" "^0 /proc/[0-9]+/fd/[0-9]+ cni:( |$)" "$info"
     ctr=$(cn create "$pod" "$WORKDIR/cctr.json" "$WORKDIR/cpod.json")
     cn start "$ctr" > /dev/null
     check "start" 0 $?
     check_match "the container has the address" "10.99.0.7/24" "$(cn exec -s "$ctr" ip -o addr)"
+    check_match "the host name of the pod is on that address" "^10\\.99\\.0\\.7[[:space:]]" "$(cn exec -s "$ctr" cat /etc/hosts)"
     cn stop "$ctr" > /dev/null
     cn rm "$ctr" > /dev/null
     cn stopp "$pod" > /dev/null
     cn rmp "$pod" > /dev/null
     check_match "the plugin was run for DEL" "^DEL " "$(cat "$WORKDIR/cni/log")"
     check "and the cache of the result is empty" "" "$(ls "$WORKDIR/cni/cache/results" 2> /dev/null)"
+    # a sandbox whose network is not released is let go of with its pod:
+    # nothing keeps its namespace.  (A CNI network publishes the ports of
+    # a pod by its plugins: the engine reserves none)
+    touch "$WORKDIR/cni/faildel"
+    pod=$(cn runp "$WORKDIR/cpod.json")
+    check "runp again" 0 $?
+    ino=$(grep "^NETNS_INO " "$WORKDIR/cni/log" | tail -1 | cut -d' ' -f2)
+    cn stopp "$pod" > /dev/null 2>&1
+    check "its stop fails: the sandbox stays for the next" 1 $(( $? != 0 ? 1 : 0 ))
+    # (half released: not ready, nothing made in it, not started again)
+    check "a sandbox whose stop failed is not ready" SANDBOX_NOTREADY \
+        "$(cn inspectp "$pod" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["status"]["state"])')"
+    cn create "$pod" "$WORKDIR/cctr.json" "$WORKDIR/cpod.json" > /dev/null 2>&1
+    check "no container is made in it" 1 $(( $? != 0 ? 1 : 0 ))
+    local adds; adds=$(grep -c "^ADD " "$WORKDIR/cni/log")
+    out=$(sc pod restart "$pod" 2>&1)
+    check "a restart fails as the stop does" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "and says so" "DEL fails" "$out"
+    check "and sets nothing up again" "$adds" "$(grep -c "^ADD " "$WORKDIR/cni/log")"
+    check "it is still not ready" SANDBOX_NOTREADY \
+        "$(cn inspectp "$pod" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["status"]["state"])')"
+    # (a removal of the engine's, as `pod rm -f`: crictl refuses one that runs)
+    varlinkctl call "unix:$ESOCK" org.velarx.Engine.PodRemove \
+        "{\"name\": \"$pod\", \"force\": true}" > /dev/null
+    check "the pod is removed all the same" 0 $?
+    check "a sandbox whose DEL failed is let go of with its pod" "" \
+        "$(find /proc/[0-9]*/fd -lname "net:\[$ino\]" 2> /dev/null)"
+    check "what it took stays to try again" 1 "$(ls "$WORKDIR/cni/cache/results" | wc -l)"
+    rm "$WORKDIR/cni/faildel"
     kill -INT "$CNI_CRI_PID" 2> /dev/null
-    wait "$CNI_CRI_PID" 2> /dev/null
+    e2e_wait_exit "$CNI_CRI_PID"
     CNI_CRI_PID=
+    # (the engine service sweeps what no pod names as it starts)
+    local dels engine; dels=$(grep -c "^DEL " "$WORKDIR/cni/log")
+    engine=$(cat "$WORKDIR/daemon.pid")
+    kill -INT "$engine"
+    gone_with_frontend "$engine"
+    e2e_start_daemon
+    start_frontend
+    e2e_wait_path_of "$CRISOCK" "$CRI_PID" 60
+    check "the engine that starts again releases it" $((dels + 1)) "$(grep -c "^DEL " "$WORKDIR/cni/log")"
+    check "with its cached result" "" "$(ls "$WORKDIR/cni/cache/results")"
+    check "and the files of its sandbox" "" "$(ls -d "$XDG_DATA_HOME/velarx/bundles/$pod" 2> /dev/null)"
 }
 
 @test "pods on the reference CNI plugins: the pod CIDR is the range, the bandwidth is applied, root only" {
@@ -1314,7 +1397,7 @@ JSON
     check_match "and why" "bandwidth. capability" "$(cat "$WORKDIR/crictl.err") $out"
     ip link del vxcni0 2> /dev/null
     kill -INT "$REF_CRI_PID" 2> /dev/null
-    wait "$REF_CRI_PID" 2> /dev/null
+    e2e_wait_exit "$REF_CRI_PID"
     REF_CRI_PID=
 }
 
@@ -1333,6 +1416,496 @@ JSON
     cc rmp "$pod2" > /dev/null
     check "and it is removed" "" "$(cc pods -q)"
     check "no pods left" "" "$(cc pods -q)"
+}
+
+# A sandbox whose infra container died lost what it held: its members, in
+# PID namespaces of their own, run on, and it is not ready, in its status and
+# the list, and takes no container.  (A runtime that is not crun, runc or
+# youki has an infra container.)
+@test "a sandbox whose infra container died is not ready" {
+    local pod ctr infra pid
+    sed 's/"uid": "u1"/"uid": "udead"/; s/"name": "web"/"name": "dead"/' "$WORKDIR/pod.json" > "$WORKDIR/deadpod.json"
+    pod=$(cc runp --runtime logged "$WORKDIR/deadpod.json")
+    check "runp with an infra container" 0 $?
+    ctr=$(cc create "$pod" "$WORKDIR/ctr.json" "$WORKDIR/deadpod.json")
+    cc start "$ctr" > /dev/null
+    check "its member starts" 0 $?
+    infra=$(cc inspectp "$pod" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["info"]["infra"])')
+    pid=$(cc inspectp "$pod" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["info"]["pid"])')
+    [ -n "$infra" ] && [ "${pid:-0}" -gt 0 ]
+    check "it has an infra container ($infra, $pid)" 0 $?
+    kill -KILL "$pid"
+    e2e_wait_condition "$infra" exited
+    check "the infra container ended" 0 $?
+    check "the member runs on" CONTAINER_RUNNING "$(cc inspect "$ctr" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')"
+    check "the sandbox is not ready" SANDBOX_NOTREADY "$(cc inspectp "$pod" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')"
+    check "nor among the ready ones" "" "$(cc pods --state ready -q | grep -x "$pod")"
+    # (a name of its own: the refusal is of the sandbox, not of a name taken)
+    sed 's/"name": "main"/"name": "late"/' "$WORKDIR/ctr.json" > "$WORKDIR/latectr.json"
+    out=$(cc create "$pod" "$WORKDIR/latectr.json" "$WORKDIR/deadpod.json" 2>&1)
+    check "it takes no container" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "because it is not ready" "sandbox $pod is not ready" "$(cat "$WORKDIR/crictl.err" 2> /dev/null) $out"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+}
+
+# cmds_pod: a sandbox without an infra container with a published port and one
+# running container (its command CMDS_COMMAND, JSON, else a sleep): pod, ctr,
+# its name, the former name of the record of its sandbox (rec) and the port
+# (hp)
+cmds_pod () {
+    hp=$(free_port)
+    echo "{\"metadata\": {\"name\": \"$1\", \"namespace\": \"default\", \"uid\": \"u-$1\", \"attempt\": 0}, \"log_directory\": \"$WORKDIR/logs\", \"port_mappings\": [{\"protocol\": 0, \"container_port\": 8080, \"host_port\": $hp}]}" > "$WORKDIR/$1.json"
+    echo "{\"metadata\": {\"name\": \"k\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": ${CMDS_COMMAND:-[\"sleep\", \"300\"]}, \"log_path\": \"$1.log\"}" > "$WORKDIR/$1-ctr.json"
+    cc pull "$IMAGE" > /dev/null
+    pod=$(cc runp "$WORKDIR/$1.json")
+    check "runp" 0 $?
+    ctr=$(cc create "$pod" "$WORKDIR/$1-ctr.json" "$WORKDIR/$1.json")
+    cc start "$ctr" > /dev/null
+    check "start" 0 $?
+    name=$($SH pod ps --filter "id=$pod" --format '{{.Name}}')
+    rec=${pod:0:12}-sandbox
+}
+pod_state () { cc inspectp "$pod" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["status"]["state"])'; }
+member_links () { cc exec -s "$ctr" ip -o -4 addr | grep -c " eth0 "; }
+cmds_end () { cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null; }
+
+@test "the containers of a sandbox share its /dev/shm, in no mount table, with an infra container and without" {
+    local pid pod c1 c2 m out
+    cc pull "$IMAGE" > /dev/null
+    # (a /dev/shm the engine mounted would be on mon/ID/shm: field 5)
+    shm_mounts () { awk '$5 ~ "/mon/[0-9a-f]+/shm$"' "$1" | wc -l; }
+    # pid 1: the pod shares no PID namespace, it has no infra container
+    for pid in 1 0; do
+        echo "{\"metadata\": {\"name\": \"shm$pid\", \"namespace\": \"default\", \"uid\": \"u-shm$pid\", \"attempt\": 0}, \"log_directory\": \"$WORKDIR/logs\", \"linux\": {\"security_context\": {\"namespace_options\": {\"pid\": $pid}}}}" > "$WORKDIR/shm$pid.json"
+        for c in a b; do
+            echo "{\"metadata\": {\"name\": \"$c\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"log_path\": \"shm$pid-$c.log\"}" > "$WORKDIR/shm$pid-$c.json"
+        done
+        pod=$(cc runp "$WORKDIR/shm$pid.json")
+        check "runp ($pid)" 0 $?
+        c1=$(cc create "$pod" "$WORKDIR/shm$pid-a.json" "$WORKDIR/shm$pid.json")
+        cc start "$c1" > /dev/null
+        cc exec -s "$c1" sh -c 'echo hi > /dev/shm/f'
+        c2=$(cc create "$pod" "$WORKDIR/shm$pid-b.json" "$WORKDIR/shm$pid.json")
+        cc start "$c2" > /dev/null
+        check "the second container has the /dev/shm of the first ($pid)" hi "$(cc exec -s "$c2" cat /dev/shm/f)"
+        check "a tmpfs ($pid)" tmpfs "$(cc exec -s "$c2" stat -f -c %T /dev/shm)"
+        check "in no mount table of the host ($pid)" 0 "$(shm_mounts /proc/self/mountinfo)"
+        for c in "$c1" "$c2"; do
+            m=$($SH inspect "$c" --format '{{.State.ConmonPid}}')
+            check "nor of a monitor ($pid)" 0 "$(shm_mounts "/proc/$m/mountinfo")"
+        done
+        if [ "$pid" = 1 ]; then
+            # (a command of its own gets it from the monitor of a member)
+            out=$($SH run --rm --pod "$($SH pod ps --filter "id=$pod" --format '{{.Name}}')" "$IMAGE" cat /dev/shm/f 2>&1)
+            check "a run of a command of its own has it" hi "$out"
+        fi
+        cc stopp "$pod" > /dev/null
+        cc rmp "$pod" > /dev/null
+    done
+}
+
+@test "a sandbox without infra keeps its /dev/shm past an engine killed and its last member, and gives it to a command of its own" {
+    local pod c1 c2 name engine
+    cc pull "$IMAGE" > /dev/null
+    echo "{\"metadata\": {\"name\": \"shmk\", \"namespace\": \"default\", \"uid\": \"u-shmk\", \"attempt\": 0}, \"log_directory\": \"$WORKDIR/logs\", \"linux\": {\"security_context\": {\"namespace_options\": {\"pid\": 1}}}}" > "$WORKDIR/shmk.json"
+    for c in a b; do
+        echo "{\"metadata\": {\"name\": \"$c\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"log_path\": \"shmk-$c.log\"}" > "$WORKDIR/shmk-$c.json"
+    done
+    pod=$(cc runp "$WORKDIR/shmk.json")
+    check "runp" 0 $?
+    name=$($SH pod ps --filter "id=$pod" --format '{{.Name}}')
+    # (only the engine has it: it gives it, no /dev/shm of its own)
+    $SH run --rm --pod "$name" "$IMAGE" sh -c 'echo hi > /dev/shm/f'
+    check "a command of its own in the empty sandbox" 0 $?
+    c1=$(cc create "$pod" "$WORKDIR/shmk-a.json" "$WORKDIR/shmk.json")
+    cc start "$c1" > /dev/null
+    check "a member has the /dev/shm the command wrote to" hi "$(cc exec -s "$c1" cat /dev/shm/f)"
+    engine=$(cat "$WORKDIR/daemon.pid")
+    kill -KILL "$engine"
+    gone_with_frontend "$engine"
+    e2e_start_daemon
+    start_frontend
+    e2e_wait_path_of "$CRISOCK" "$CRI_PID" 60
+    check "it is ready" SANDBOX_READY "$(pod_state)"
+    cc stop -t 0 "$c1" > /dev/null
+    cc rm "$c1" > /dev/null
+    c2=$(cc create "$pod" "$WORKDIR/shmk-b.json" "$WORKDIR/shmk.json")
+    cc start "$c2" > /dev/null
+    check "a member after the last one has its /dev/shm" hi "$(cc exec -s "$c2" cat /dev/shm/f)"
+    cmds_end
+}
+
+@test "a sandbox without infra keeps the /dev/shm a container that joins a member's IPC namespace has, past an engine killed" {
+    local pod c0 c1 c2 engine
+    cc pull "$IMAGE" > /dev/null
+    echo "{\"metadata\": {\"name\": \"shmj\", \"namespace\": \"default\", \"uid\": \"u-shmj\", \"attempt\": 0}, \"log_directory\": \"$WORKDIR/logs\", \"linux\": {\"security_context\": {\"namespace_options\": {\"pid\": 1}}}}" > "$WORKDIR/shmj.json"
+    for c in a b; do
+        echo "{\"metadata\": {\"name\": \"$c\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"log_path\": \"shmj-$c.log\"}" > "$WORKDIR/shmj-$c.json"
+    done
+    # (a member with a /dev/shm of its own: it keeps the sandbox, and has
+    # no /dev/shm of the sandbox to give)
+    mkdir -p "$WORKDIR/shmj-own"
+    echo "{\"metadata\": {\"name\": \"o\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"log_path\": \"shmj-o.log\", \"mounts\": [{\"container_path\": \"/dev/shm\", \"host_path\": \"$WORKDIR/shmj-own\"}]}" > "$WORKDIR/shmj-o.json"
+    pod=$(cc runp "$WORKDIR/shmj.json")
+    check "runp" 0 $?
+    c0=$(cc create "$pod" "$WORKDIR/shmj-o.json" "$WORKDIR/shmj.json")
+    cc start "$c0" > /dev/null
+    c1=$(cc create "$pod" "$WORKDIR/shmj-a.json" "$WORKDIR/shmj.json")
+    cc start "$c1" > /dev/null
+    cc exec -s "$c1" sh -c 'echo hi > /dev/shm/f'
+    # (one of its own that joins the IPC namespace of the member: the
+    # /dev/shm of the sandbox, through the member)
+    $SH run -d --name shmj-ind --ipc "container:$c1" "$IMAGE" sleep 300 > /dev/null
+    check "a container in the IPC namespace of a member has its /dev/shm" hi "$($SH exec shmj-ind cat /dev/shm/f)"
+    cc stop -t 0 "$c1" > /dev/null
+    engine=$(cat "$WORKDIR/daemon.pid")
+    kill -KILL "$engine"
+    gone_with_frontend "$engine"
+    e2e_start_daemon
+    start_frontend
+    e2e_wait_path_of "$CRISOCK" "$CRI_PID" 60
+    check "it is ready" SANDBOX_READY "$(pod_state)"
+    c2=$(cc create "$pod" "$WORKDIR/shmj-b.json" "$WORKDIR/shmj.json")
+    cc start "$c2" > /dev/null
+    check "a member after the engine has the /dev/shm that container has" hi "$(cc exec -s "$c2" cat /dev/shm/f)"
+    $SH rm -f -t 0 shmj-ind > /dev/null
+    cmds_end
+}
+
+@test "a sandbox without infra: a signal its members outlive leaves it, the kill that ends them ends it" {
+    local hp pod ctr name rec
+    cmds_pod sig
+    # (sleep, the first process of its PID namespace, ignores TERM)
+    sc pod kill -s TERM "$name" > /dev/null
+    check "it is ready" SANDBOX_READY "$(pod_state)"
+    check "the member keeps its network" 1 "$(member_links)"
+    sc pod kill -s KILL "$name" > /dev/null
+    check "a kill no member outlives ends the sandbox" SANDBOX_NOTREADY "$(pod_state)"
+    sc pod start "$name" > /dev/null
+    check "pod start" 0 $?
+    check "which opens it again" SANDBOX_READY "$(pod_state)"
+    check "with its network" 1 "$(member_links)"
+    cmds_end
+}
+
+# A member that handles the signal of a pod kill and ends later: the sandbox
+# stays while it runs, and is stopped when it ends (the end is the event).
+@test "a sandbox without infra: a kill its member ends after ends it when it does" {
+    local hp pod ctr name rec
+    CMDS_COMMAND='["sh", "-c", "mkfifo /tmp/go; trap \"echo got-term\" TERM; echo up; until read x < /tmp/go; do :; done; echo bye"]' \
+        cmds_pod late
+    e2e_wait_line "$WORKDIR/logs/late.log" ' stdout F up$' || e2e_die "the member does not run"
+    sc pod kill -s TERM "$name" > /dev/null
+    check "pod kill" 0 $?
+    check "it is ready while the member runs" SANDBOX_READY "$(pod_state)"
+    cc exec -s "$ctr" sh -c 'echo > /tmp/go' > /dev/null
+    e2e_wait_line "$VELARX_TRACE_FILE" " sandbox closed after its members $pod\$" 30
+    check "the end of the member ends it" 0 $?
+    check "it is not ready" SANDBOX_NOTREADY "$(pod_state)"
+    cmds_end
+}
+
+@test "a sandbox without infra: limits updated between the create and the start of a member are its own" {
+    local hp pod ctr name rec second
+    cmds_pod upd
+    echo "{\"metadata\": {\"name\": \"u2\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"log_path\": \"upd2.log\"}" > "$WORKDIR/upd-ctr2.json"
+    # (made in the runtime with the create: its monitor keeps the namespaces)
+    second=$(cc create "$pod" "$WORKDIR/upd-ctr2.json" "$WORKDIR/upd.json")
+    check "create" 0 $?
+    cc update --memory 67108864 "$second" > /dev/null
+    check "an update before the start" 0 $?
+    cc start "$second" > /dev/null
+    check "start" 0 $?
+    check "memory.max of the container is the update's" 67108864 "$(cc exec -s "$second" cat /sys/fs/cgroup/memory.max)"
+    cmds_end
+}
+
+@test "a sandbox without infra: a sysctl of an interface of its network is set once it is attached" {
+    local hp pod ctr
+    hp=$(free_port)
+    echo "{\"metadata\": {\"name\": \"ifsys\", \"namespace\": \"default\", \"uid\": \"u-ifsys\", \"attempt\": 0}, \"log_directory\": \"$WORKDIR/logs\", \"port_mappings\": [{\"protocol\": 0, \"container_port\": 8080, \"host_port\": $hp}], \"linux\": {\"sysctls\": {\"net.ipv4.conf.eth0.rp_filter\": \"2\"}}}" > "$WORKDIR/ifsys.json"
+    echo "{\"metadata\": {\"name\": \"k\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"log_path\": \"ifsys.log\"}" > "$WORKDIR/ifsys-ctr.json"
+    cc pull "$IMAGE" > /dev/null
+    pod=$(cc runp "$WORKDIR/ifsys.json")
+    check "runp" 0 $?
+    ctr=$(cc create "$pod" "$WORKDIR/ifsys-ctr.json" "$WORKDIR/ifsys.json")
+    cc start "$ctr" > /dev/null
+    check "start" 0 $?
+    check "the interface has it" 2 "$(cc exec -s "$ctr" cat /proc/sys/net/ipv4/conf/eth0/rp_filter)"
+    cmds_end
+}
+
+@test "a sandbox without infra: a command of its own leaves the network the engine holds" {
+    local hp pod ctr name rec ip second
+    cmds_pod keep
+    echo "{\"metadata\": {\"name\": \"k2\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"true\"], \"log_path\": \"keep2.log\"}" > "$WORKDIR/keep-ctr2.json"
+    second=$(cc create "$pod" "$WORKDIR/keep-ctr2.json" "$WORKDIR/keep.json")
+    cc start "$second" > /dev/null
+    ip=$(cc inspectp "$pod" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["status"]["network"]["ip"])')
+    # (one member runs and the other ended: the pod is not whole)
+    $SH pod start "$name" > "$WORKDIR/podstart.out" 2>&1
+    check "pod start says nothing of a sandbox that is not held again" 0 "$(grep -c 'not held again' "$WORKDIR/podstart.out")"
+    check "it is ready" SANDBOX_READY "$(pod_state)"
+    check "the member keeps its network" 1 "$(member_links)"
+    check "its port is forwarded" yes "$(nft list ruleset | grep -qw "$ip" && echo yes)"
+    cmds_end
+}
+
+@test "a sandbox without infra: a command of its own leaves the reservation of its host ports to the engine" {
+    local hp pod ctr name rec
+    cmds_pod rst
+    # (the engine reserves them: what a command of its own would reserve
+    # ends with it)
+    check_match "pod restart" "engine service" "$($SH pod restart "$name" 2>&1)"
+    check "it is ready, as it was" SANDBOX_READY "$(pod_state)"
+    check "the member keeps its network" 1 "$(member_links)"
+    $SH pod stop "$name" > /dev/null
+    check "pod stop" 0 $?
+    check_match "pod start" "engine service" "$($SH pod start "$name" 2>&1)"
+    check "it stays stopped" SANDBOX_NOTREADY "$(pod_state)"
+    sc pod start "$name" > /dev/null
+    check "the engine service starts it" SANDBOX_READY "$(pod_state)"
+    check "the member has its network" 1 "$(member_links)"
+    cmds_end
+}
+
+@test "a sandbox without infra: a command of its own removes it and its port is free" {
+    local hp pod ctr name rec
+    cmds_pod rmf
+    $SH pod rm -f "$name" > /dev/null
+    check "pod rm" 0 $?
+    sed 's/"rmf"/"rmf2"/; s/u-rmf/u-rmf2/' "$WORKDIR/rmf.json" > "$WORKDIR/rmf2.json"
+    pod=$(cc runp "$WORKDIR/rmf2.json")
+    check "a pod publishes the same host port" 0 $?
+    check "it is ready" SANDBOX_READY "$(pod_state)"
+    cmds_end
+}
+
+@test "a sandbox without infra: a command of its own stops one with no port and the engine lets its namespaces go" {
+    local pod name engine base
+    engine=$(cat "$WORKDIR/daemon.pid")
+    nets () { ls -l /proc/"$engine"/fd | grep -c 'net:\[' || true; }
+    base=$(nets)
+    echo "{\"metadata\": {\"name\": \"noport\", \"namespace\": \"default\", \"uid\": \"u-noport\", \"attempt\": 0}, \"log_directory\": \"$WORKDIR/logs\"}" > "$WORKDIR/noport.json"
+    pod=$(cc runp "$WORKDIR/noport.json")
+    check "runp" 0 $?
+    check "the engine holds its network namespace" 1 $(( $(nets) > base ? 1 : 0 ))
+    name=$($SH pod ps --filter "id=$pod" --format '{{.Name}}')
+    local released="^$engine [0-9]+ sandbox released\$" before
+    before=$(grep -cE "$released" "$VELARX_TRACE_FILE" || true)
+    $SH pod stop "$name" > /dev/null
+    check "pod stop" 0 $?
+    # (the engine's trace point, once it closed what it held)
+    e2e_wait_line "$VELARX_TRACE_FILE" "$released" 5 $(( before + 1 ))
+    check "the engine lets it go" "$base" "$(nets)"
+    cc rmp "$pod" > /dev/null
+}
+
+@test "a sandbox without infra: a command of its own stops it and the engine lets its port go" {
+    local hp pod ctr name rec
+    cmds_pod frp
+    local engine released before
+    engine=$(cat "$WORKDIR/daemon.pid")
+    released="^$engine [0-9]+ sandbox released\$"
+    before=$(grep -cE "$released" "$VELARX_TRACE_FILE" || true)
+    $SH pod stop "$name" > /dev/null
+    check "pod stop" 0 $?
+    # (the engine, which reserved the port, lets it go when it sees the
+    # stop: its trace point once it closed what it held)
+    port_binds () { python3 -I -c 'import socket, sys; socket.socket().bind(("127.0.0.1", int(sys.argv[1])))' "$1"; }
+    e2e_wait_line "$VELARX_TRACE_FILE" "$released" 5 $(( before + 1 ))
+    check "a process of the host binds the port" "" "$(port_binds "$hp" 2>&1)"
+    cmds_end
+}
+
+# held_rows POD [PID]: how many descriptors the holders of the namespaces of
+# POD are recorded at that are not the namespaces recorded for POD (a process
+# that holds them is there, the number is what the descriptor is); "missing"
+# when the process PID is recorded at none
+held_rows () {
+    python3 -I - "$XDG_DATA_HOME/velarx/db.sqlite" "container/$1" "${2:-0}" << 'EOT'
+import os, sqlite3, sys
+bad = 0
+db = sqlite3.connect(sys.argv[1], timeout=30)
+ns = dict(db.execute("select kind, ino from namespaces where scope = ?", (sys.argv[2],)).fetchall())
+rows = db.execute("select pid, kind, fd from holder_fds where scope = ?", (sys.argv[2],)).fetchall()
+for pid, kind, fd in rows:
+    try:
+        link = os.readlink("/proc/%d/fd/%d" % (pid, fd))
+    except OSError:
+        link = ""
+    # (a holder that ended has no descriptors: it is no holder)
+    if os.path.exists("/proc/%d" % pid):
+        bad += link != "%s:[%s]" % (kind, ns.get(kind))
+want = int(sys.argv[3])
+if want and not any(pid == want for pid, _, _ in rows):
+    print("missing")
+else:
+    print(bad if rows else "none")
+EOT
+}
+
+@test "a sandbox without infra: the monitor of a run in process is recorded at the descriptors it has" {
+    local hp pod ctr name rec nm
+    cmds_pod nom
+    check "the monitors are recorded at their descriptors" 0 "$(held_rows "$pod")"
+    # (its start event, replayed and followed by a command of its own: the
+    # stream of the engine service has the events of the service alone)
+    $SH events --since 5m --stream --filter type=container --filter event=start > "$WORKDIR/nm.events" 2>&1 3>&- &
+    local events=$!
+    $SH run --no-monitor --name nm --pod "$name" "$IMAGE" sleep 300 > "$WORKDIR/nm.out" 2>&1 3>&- &
+    nm=$!
+    e2e_wait_line "$WORKDIR/nm.events" 'container start .*name=nm[,)]' 60
+    check "the run in process starts" 0 $?
+    kill "$events" 2> /dev/null
+    wait "$events" 2> /dev/null
+    check "it runs" true "$($SH inspect nm --format '{{.State.Running}}')"
+    check "a member that is its own monitor is recorded at the descriptors it has" 0 "$(held_rows "$pod" "$nm")"
+    $SH stop -t 0 nm > /dev/null 2>&1
+    e2e_wait_exit "$nm"
+    cmds_end
+}
+
+@test "a sandbox without infra: its namespaces lost while a member runs are not made again" {
+    local hp pod ctr name rec
+    cmds_pod lost
+    python3 -I - "$XDG_DATA_HOME/velarx/db.sqlite" "container/$pod" << 'EOT'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], timeout=30)
+for t in ("namespaces", "holders", "holder_fds"):
+    c.execute("delete from %s where scope = ?" % t, (sys.argv[2],))
+c.commit()
+EOT
+    sc pod start "$name" > "$WORKDIR/lost.out" 2>&1
+    check "pod start is refused" 1 $(( $? != 0 ? 1 : 0 ))
+    check "it says why" 1 "$(grep -c "depends on them" "$WORKDIR/lost.out")"
+    check "the member keeps its network" 1 "$(member_links)"
+    cmds_end
+}
+
+@test "a sandbox without infra: a kill ends the members that were made and not started" {
+    local hp pod ctr name rec second
+    cmds_pod ini
+    echo "{\"metadata\": {\"name\": \"k2\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"log_path\": \"ini2.log\"}" > "$WORKDIR/ini-ctr2.json"
+    second=$(cc create "$pod" "$WORKDIR/ini-ctr2.json" "$WORKDIR/ini.json")
+    $SH pod kill -s KILL "$name" > /dev/null
+    check "pod kill" 0 $?
+    check "the sandbox is gone" SANDBOX_NOTREADY "$(pod_state)"
+    sc pod start "$name" > /dev/null
+    check "pod start" 0 $?
+    cc start "$second" > /dev/null
+    check "start of the member that was made before" 0 $?
+    check "it is in the network of the sandbox it starts in" 1 "$(cc exec -s "$second" ip -o -4 addr | grep -c ' eth0 ')"
+    cmds_end
+}
+
+@test "a sandbox without infra is no container: the pod alone has its network and files" {
+    local hp pod ctr name rec
+    cmds_pod rec
+    check "only the member is a container" 1 "$($SH ps -a -q | wc -l)"
+    run $SH inspect "$rec"
+    check "the pod has no record of a container" 125 "$status"
+    check "the pod has no infra container" "" "$($SH pod inspect "$name" --format '{{.InfraContainerID}}')"
+    check "the member keeps its network" 1 "$(member_links)"
+    cc stopp "$pod" > /dev/null
+    check "stopp" 0 $?
+    check "its published port is released with its stop" 0 "$(nft list ruleset | grep -cw "$hp")"
+    cc rmp "$pod" > /dev/null
+    check "the pod is removed" 1 "$($SH pod exists "$name" > /dev/null 2>&1; echo $?)"
+}
+
+@test "a sandbox without infra: a command of its own does not start one no member holds" {
+    local hp pod ctr name rec
+    cmds_pod own
+    sc pod stop -t 0 "$name" > /dev/null
+    cc rm "$ctr" > /dev/null
+    check_match "pod start" "engine service" "$($SH pod start "$name" 2>&1)"
+    check "it stays stopped" SANDBOX_NOTREADY "$(pod_state)"
+    sc pod start "$name" > /dev/null
+    check "the engine service starts it" SANDBOX_READY "$(pod_state)"
+    cmds_end
+}
+
+@test "a sandbox without infra and no member is released by the engine that follows a killed one" {
+    local hp pod ctr name rec ip
+    cmds_pod killed
+    cc stop -t 0 "$ctr" > /dev/null
+    cc rm "$ctr" > /dev/null
+    ip=$(cc inspectp "$pod" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["status"]["network"]["ip"])')
+    check "its port is forwarded" yes "$(nft list ruleset | grep -qw "$ip" && echo yes)"
+    local engine; engine=$(cat "$WORKDIR/daemon.pid")
+    kill -KILL "$engine"
+    gone_with_frontend "$engine"
+    e2e_start_daemon
+    start_frontend
+    e2e_wait_path_of "$CRISOCK" "$CRI_PID" 60
+    check "nothing keeps it" SANDBOX_NOTREADY "$(pod_state)"
+    check "its network is released" 0 "$(nft list ruleset | grep -cw "$ip")"
+    sed 's/killed/again/g' "$WORKDIR/killed.json" > "$WORKDIR/again.json"
+    local next
+    next=$(cc runp "$WORKDIR/again.json")
+    check "the port is free for another sandbox" 0 $?
+    cmds_end
+    pod=$next
+    cmds_end
+    check "no pods left" "" "$(cc pods -q)"
+}
+
+@test "a sandbox without infra whose namespaces cannot be opened again is not ready, though a member runs" {
+    local hp pod ctr name rec engine monitor away
+    cmds_pod lost
+    # (a member that leaves the network namespace of the pod runs on)
+    echo "{\"metadata\": {\"name\": \"away\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"unshare\", \"-n\", \"sh\", \"-c\", \"echo away; exec sleep 300\"], \"linux\": {\"security_context\": {\"capabilities\": {\"add_capabilities\": [\"SYS_ADMIN\"]}}}, \"log_path\": \"away.log\"}" > "$WORKDIR/away.json"
+    away=$(cc create "$pod" "$WORKDIR/away.json" "$WORKDIR/lost.json")
+    cc start "$away" > /dev/null
+    check "start" 0 $?
+    # (it says so once it left)
+    e2e_wait_line "$WORKDIR/logs/away.log" ' stdout F away'
+    check "it left the network namespace of the pod" 0 $?
+    cc stop -t 0 "$ctr" > /dev/null
+    cc rm "$ctr" > /dev/null
+    monitor=$(pgrep -f "^velarx-monitor: ${away:0:12} ")
+    engine=$(cat "$WORKDIR/daemon.pid")
+    # (nothing that keeps the namespace is left)
+    kill -KILL "$engine" "$monitor"
+    gone_with_frontend "$engine"
+    e2e_start_daemon
+    start_frontend
+    e2e_wait_path_of "$CRISOCK" "$CRI_PID" 60
+    check "the member runs on" CONTAINER_RUNNING "$(cc inspect "$away" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')"
+    check "the sandbox is not ready" SANDBOX_NOTREADY "$(pod_state)"
+    cmds_end
+    check "and is removed with its container" "" "$(cc pods -q)"
+}
+
+@test "a sandbox without infra whose published port a process took while the engine was gone is not ready" {
+    local hp pod ctr name rec engine ip
+    cmds_pod taken
+    ip=$(cc inspectp "$pod" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["status"]["network"]["ip"])')
+    engine=$(cat "$WORKDIR/daemon.pid")
+    kill -KILL "$engine"
+    gone_with_frontend "$engine"
+    # (the member keeps the namespaces; nothing reserves the port now)
+    python3 -I -c '
+import socket, sys, time
+s = socket.socket()
+s.bind(("0.0.0.0", int(sys.argv[1])))
+s.listen()
+open(sys.argv[2], "w").write("bound")
+time.sleep(600)' "$hp" "$WORKDIR/taken.bound" 3>&- &
+    BINDER=$!
+    e2e_wait_path_of "$WORKDIR/taken.bound" "$BINDER" 30
+    e2e_start_daemon
+    start_frontend
+    e2e_wait_path_of "$CRISOCK" "$CRI_PID" 60
+    # (the port stays taken until the engine decided: the inspect of the
+    # sandbox waits for its adoption; the checks do not end the test)
+    check "the member runs on" CONTAINER_RUNNING "$(cc inspect "$ctr" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')"
+    check "the sandbox, whose port is not its own, is not ready" SANDBOX_NOTREADY "$(pod_state)"
+    check "its forwarding rules are released" 0 "$(nft list ruleset | grep -cw "$ip")"
+    # (the teardown ends the binder, also after a failure before this)
+    cmds_end
 }
 
 @test "remove the image" {
@@ -1565,8 +2138,7 @@ JSON
     # the engine again, without the option
     local engine; engine=$(cat "$WORKDIR/daemon.pid")
     kill -INT "$engine"
-    tail --pid="$engine" -f /dev/null
-    timeout 30 tail --pid="$CRI_PID" -f /dev/null
+    gone_with_frontend "$engine"
     sed -i '/^device_ownership_from_security_context/d' "$XDG_CONFIG_HOME/velarx/config.toml"
     # (an earlier test opened the directory for another user)
     chmod 700 "$WORKDIR"
@@ -1577,6 +2149,11 @@ JSON
     echo "$CRI_PID" > "$WORKDIR/cri.pid"
     export CRI_PID
     e2e_wait_path_of "$CRISOCK" "$CRI_PID" 60
+    # (a sandbox with no container and no infra container does not outlive its engine)
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    pod=$(cc runp "$WORKDIR/dpod.json")
+    check "runp after the restart" 0 $?
     devctr '"run_as_user": {"value": 1000}, "run_as_group": {"value": 2000}'
     for d in /dev/owned /blk/out; do
         check "without the option $d keeps the host node's owner" "4242:4343" "$(owner $d)"
@@ -1594,10 +2171,10 @@ JSON
     . "$E2E_DIR/cleanup.sh"
     local engine; engine=$(cat "$WORKDIR/daemon.pid")
     kill -INT "$engine" 2> /dev/null
-    tail --pid="$engine" -f /dev/null
+    e2e_wait_exit "$engine"
     cc pods > /dev/null 2>&1
     check "the call fails" 1 $(( $? != 0 ? 1 : 0 ))
-    timeout 30 tail --pid="$CRI_PID" -f /dev/null
+    e2e_wait_exit "$(cat "$WORKDIR/cri.pid")"
     check "the frontend ended" 0 $?
     check "it said why" yes "$(grep -q 'engine is gone\|can no longer be reached' "$WORKDIR/cri.log" && echo yes)"
 }

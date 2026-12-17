@@ -649,6 +649,9 @@ async fn run_daemon(
     if let Err(e) = container_service.adopt_containers().await {
         warn!("Failed to adopt the running containers: {}", e);
     }
+    // (before a member of theirs exits: the engine holds them again)
+    state.pod_service.adopt_sandboxes().await;
+    container_service.release_ports_of_closed_sandboxes();
     if let Err(e) = api::podman::forget_removed_records(&state).await {
         warn!(
             "Cannot remove the requests kept of removed containers: {}",
@@ -944,6 +947,8 @@ async fn run_daemon(
     // descriptors it passes on at fixed numbers, where such a close would
     // take one away, the hold of another frontend)
     engine_server.ended().await;
+    // (their namespaces go with this process)
+    state.pod_service.close_memberless_sandboxes().await;
 
     if let Some(handle) = gc_handle {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The end of a container for good: its network released, its `/dev/shm`
-//! given up and the exit recorded with its `died` event.
+//! The end of a container for good: its network released and the exit
+//! recorded with its `died` event.
 //!
 //! The caller holds the lock of the container's start (`lock::exclusive`):
 //! the engine's `monitor_lost` does, the monitor's exit job takes it.
@@ -9,7 +9,7 @@
 //! mount, the exec of the CNI plugins); [`finish`] the rest.
 
 use super::record::{announce_exit, row, update_ext, write_later};
-use super::{mounts, rfc3339, SettlePlan, SettleResult};
+use super::{rfc3339, SettlePlan, SettleResult};
 use velarx_db::sync::Access;
 use velarx_db::ContainerRecord;
 use velarx_netdetach::teardown::Begun;
@@ -36,7 +36,7 @@ enum NetworkBegun {
 }
 
 /// The container exited for good with `info`: the row's extras, the pool
-/// and the CNI plugins, the `/dev/shm`.  `netns`: the namespace as the caller
+/// and the CNI plugins.  `netns`: the namespace as the caller
 /// holds it.
 pub fn begin(
     a: &impl Access,
@@ -45,7 +45,6 @@ pub fn begin(
     netns: Option<Netns>,
 ) -> SettleResult<Exiting> {
     let container = row(a, &plan.id)?;
-    let shm = plan.removal.mon_dir.join("shm");
     let mut begun = None;
     if container.is_some() {
         // Before the state: who sees it stopped sees why.
@@ -61,9 +60,6 @@ pub fn begin(
             Err(e) => NetworkBegun::Failed(e),
         });
     }
-    // (its /dev/shm goes all the same when the row is gone: the remover may
-    // be in another mount namespace, or of another store)
-    mounts::release_shm_dir(&shm);
     Ok(Exiting {
         container,
         begun,

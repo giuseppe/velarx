@@ -239,6 +239,8 @@ pub use velarx_base::etchosts::{hosts_add_if_exists, hosts_remove_address};
 pub struct HostsConfig {
     user: Vec<(String, String)>,
     generated: Vec<(String, String)>,
+    /// That of the container among them
+    container: Option<usize>,
 }
 
 impl HostsConfig {
@@ -250,6 +252,7 @@ impl HostsConfig {
                 ("127.0.0.1".to_string(), "localhost".to_string()),
                 ("::1".to_string(), "localhost".to_string()),
             ],
+            container: None,
         }
     }
 
@@ -261,6 +264,7 @@ impl HostsConfig {
             names.push(' ');
             names.push_str(n);
         }
+        self.container = Some(self.generated.len());
         self.generated.push((ip.to_string(), names));
     }
 
@@ -341,6 +345,45 @@ impl HostsConfig {
         done.then_some(out)
     }
 
+    /// The names [`Self::generate_hosts`] puts on the address of the
+    /// container (those that no entry of the user has): no other line has
+    /// them all, alone, after it.
+    pub fn container_names(&self) -> Option<String> {
+        let taken: HashSet<&str> = self.user.iter().flat_map(|(_, n)| n.split(' ')).collect();
+        let (_, names) = &self.generated[self.container?];
+        let free: Vec<&str> = names.split(' ').filter(|n| !taken.contains(n)).collect();
+        (!free.is_empty()).then(|| free.join(" "))
+    }
+
+    /// CONTENT (an /etc/hosts) with the address of the last entry of NAMES
+    /// (those, alone, in that order) replaced by IP; None when there is no
+    /// such entry or it has IP already.
+    pub fn with_names_on(content: &str, names: &str, ip: &str) -> Option<String> {
+        let mut lines: Vec<&str> = content.split_inclusive('\n').collect();
+        let at = lines.iter().rposition(|l| Self::names_line(l, names))?;
+        let old = lines[at];
+        let addr = old.split_whitespace().next()?;
+        if addr == ip {
+            return None;
+        }
+        let start = old.find(addr)?;
+        let new = format!("{}{ip}{}", &old[..start], &old[start + addr.len()..]);
+        lines[at] = &new;
+        Some(lines.concat())
+    }
+
+    /// The address of the last entry of NAMES (those, alone, in that order)
+    /// in CONTENT (an /etc/hosts).
+    pub fn address_of(content: &str, names: &str) -> Option<String> {
+        let line = content.lines().rfind(|l| Self::names_line(l, names))?;
+        line.split_whitespace().next().map(str::to_string)
+    }
+
+    fn names_line(line: &str, names: &str) -> bool {
+        let mut words = line.split_whitespace();
+        words.next().is_some_and(|a| !a.starts_with('#')) && words.eq(names.split(' '))
+    }
+
     /// Generate /etc/hosts content
     pub fn generate_hosts(&self) -> String {
         let mut taken: HashSet<&str> = HashSet::new();
@@ -388,6 +431,62 @@ mod tests {
         let lo = lo.generate_hosts();
         assert_eq!(HostsConfig::with_new_address(&lo, "web", "10.0.0.7"), None);
         assert_eq!(HostsConfig::with_new_address("", "web", "10.0.0.7"), None);
+    }
+
+    /// The address a sandbox's network gives as it attaches goes on the line
+    /// generated for the names of the pod, not on one of the base file that
+    /// has them on the loopback.
+    #[test]
+    fn the_names_of_a_sandbox_get_its_address() {
+        let on = |base: &str, hostname: &str, name: Option<&str>| {
+            let mut h = HostsConfig::new();
+            h.add_container("127.0.0.1", hostname, name);
+            h.add_base(base);
+            let content = h.generate_hosts();
+            let names = h.container_names();
+            let new = names
+                .as_deref()
+                .and_then(|n| HostsConfig::with_names_on(&content, n, "10.0.0.7"));
+            (content, new)
+        };
+        let (_, new) = on("127.0.0.1 localhost\n", "web", Some("w1"));
+        assert_eq!(
+            new.as_deref(),
+            Some("127.0.0.1\tlocalhost\n10.0.0.7\tweb w1\n")
+        );
+        // (again, as the pod starts again with another)
+        let again = HostsConfig::with_names_on(&new.unwrap(), "web w1", "10.0.0.8").unwrap();
+        assert!(again.ends_with("\n10.0.0.8\tweb w1\n"), "{again}");
+        // (and back on the loopback, as one starts with no IPv4 address)
+        let lo = HostsConfig::with_names_on(&again, "web w1", "127.0.0.1").unwrap();
+        assert!(lo.ends_with("\n127.0.0.1\tweb w1\n"), "{lo}");
+        // what the base file says of the names stays
+        for (base, hostname) in [
+            ("127.0.0.1 web localhost\n", "web"),
+            ("127.0.0.1 localhost\n127.0.1.1 host\n", "host"),
+            ("127.0.0.1 localhost localhost.localdomain\n", "localhost"),
+        ] {
+            assert_eq!(on(base, hostname, None).1, None, "{base}");
+        }
+        let (_, new) = on("127.0.0.1 web localhost\n", "web", Some("w1"));
+        assert_eq!(
+            new.as_deref(),
+            Some("127.0.0.1\tweb localhost\n10.0.0.7\tw1\n")
+        );
+        // a pod named localhost with no base file: localhost is the loopback
+        // first
+        let (content, new) = on("", "localhost", None);
+        let new = new.unwrap();
+        assert!(content.starts_with("127.0.0.1\tlocalhost\n"), "{content}");
+        assert!(new.starts_with("127.0.0.1\tlocalhost\n"), "{new}");
+        assert!(new.ends_with("\n10.0.0.7\tlocalhost\n"), "{new}");
+        assert_eq!(HostsConfig::with_names_on("", "web", "10.0.0.7"), None);
+        let text = "127.0.0.1\tlocalhost\n10.0.0.7\tweb w1\n";
+        assert_eq!(
+            HostsConfig::address_of(text, "web w1").as_deref(),
+            Some("10.0.0.7")
+        );
+        assert_eq!(HostsConfig::address_of(text, "web"), None);
     }
 
     #[test]

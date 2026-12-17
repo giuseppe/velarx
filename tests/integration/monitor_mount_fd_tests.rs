@@ -1216,3 +1216,101 @@ fn a_server_that_is_not_one_is_refused() {
         assert!(!m.child.wait().unwrap().success());
     });
 }
+
+/// The `/dev/shm` the engine hands the monitor is mounted for the runtime
+/// only, on a directory of the run directory the spec binds, in a mount
+/// namespace of the runtime's own: the monitor's table never has it, the
+/// directory goes with the runtime, the descriptors the runtime inherits are
+/// only those for the container, and the monitor gives a copy to who asks
+/// (`HeldFd`).
+#[test]
+fn the_runtime_binds_the_dev_shm_mounted_for_it_alone() {
+    use velarx_wire::monitor::{client, iface::HELD_SHM};
+    velarx_base::testing::in_child(|| {
+        if !namespace() {
+            return;
+        }
+        // (every mount a peer of its copies, as in the host's namespace: the
+        // runtime's keep their peers, the bind of the run directory alone is
+        // a slave there)
+        rustix::mount::mount_change(
+            "/",
+            rustix::mount::MountPropagationFlags::SHARED
+                | rustix::mount::MountPropagationFlags::REC,
+        )
+        .unwrap();
+        for preserved in [0, 1] {
+            let mut fx = Fixture::new("sleep 30");
+            std::fs::write(
+                fx.bundle.join("config.json"),
+                r#"{"process": {}, "mounts": [{"destination": "/dev/shm", "type": "tmpfs", "source": "shm"}]}"#,
+            )
+            .unwrap();
+            let shm = detached_tmpfs_with(b"held\n");
+            let kept = std::fs::File::open("/dev/null").unwrap();
+            let mut fds = vec![shm.as_fd()];
+            if preserved == 1 {
+                fds.insert(0, kept.as_fd());
+            }
+            fx.config.fds = velarx_base::spawn::InheritedFds::layout(
+                preserved, 0, false, false, false, 0, true,
+            );
+            let m = fx.start_monitor_with(&fds);
+            assert!(m.first.ok, "{:?}", m.first.error);
+            let spec = std::fs::read(fx.root.join("abcdef123456.spec")).unwrap();
+            let spec: serde_json::Value = serde_json::from_slice(&spec).unwrap();
+            let mount = &spec["mounts"][0];
+            assert_eq!(mount["type"], "bind", "{spec}");
+            let source = std::path::PathBuf::from(mount["source"].as_str().unwrap());
+            assert!(source.ends_with("held-shm"), "{spec}");
+            let got = std::fs::read_to_string(fx.root.join("abcdef123456.shm")).unwrap();
+            assert_eq!(got, "held\n");
+            let table = std::fs::read_to_string(fx.root.join("abcdef123456.shm-table")).unwrap();
+            let at = |t: &str| -> Vec<String> {
+                t.lines()
+                    .filter(|l| l.split(' ').nth(4) == Some(source.to_str().unwrap()))
+                    .map(str::to_string)
+                    .collect()
+            };
+            let here = at(&table);
+            assert_eq!(here.len(), 2, "the bind and the clone on it: {table}");
+            assert!(here.iter().all(|l| !l.contains(" shared:")), "{table}");
+            assert!(here[0].contains(" master:"), "the bind is a slave: {table}");
+            // (the root of the bind is the directory, the clone's its tmpfs's)
+            let root_of = |l: &str| l.split(' ').nth(3).unwrap().to_string();
+            assert!(root_of(&here[0]).ends_with("/held-shm"), "{table}");
+            assert_eq!(root_of(&here[1]), "/", "{table}");
+            let root = table
+                .lines()
+                .find(|l| l.split(' ').nth(4) == Some("/"))
+                .unwrap();
+            assert!(
+                root.contains(" shared:"),
+                "the others keep their peers: {table}"
+            );
+            let monitor =
+                std::fs::read_to_string(fx.root.join("abcdef123456.shm-monitor-table")).unwrap();
+            let there = at(&monitor);
+            assert_eq!(there.len(), 1, "the bind alone: {monitor}");
+            assert!(root_of(&there[0]).ends_with("/held-shm"), "{monitor}");
+            assert!(!source.exists(), "the directory stays");
+            let table =
+                std::fs::read_to_string(format!("/proc/{}/mountinfo", m.child.id())).unwrap();
+            assert!(!table.contains("held-shm"), "{table}");
+            let args = std::fs::read_to_string(fx.root.join("abcdef123456.createargs")).unwrap();
+            assert_eq!(args.contains("--preserve-fds 1"), preserved == 1, "{args}");
+            let copy = client::held_fd(&fx.run_dir, HELD_SHM).unwrap();
+            let fs = rustix::fs::fstatfs(&copy).unwrap();
+            assert_eq!(fs.f_type as u64, 0x0102_1994, "not a tmpfs");
+            assert_eq!(
+                rustix::fs::fstat(&copy).unwrap().st_ino,
+                rustix::fs::fstat(&shm).unwrap().st_ino
+            );
+            assert!(client::held_fd(&fx.run_dir, "nope").is_err());
+            let mut m = m;
+            let pid = ctl(&fx.run_dir, &Ctl::Status).status.unwrap().pid.unwrap();
+            kill(pid, libc::SIGKILL);
+            fx.wait_for_exit(&mut m);
+        }
+    });
+}

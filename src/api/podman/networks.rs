@@ -24,7 +24,7 @@ use velarx_proto::workload::{
     NetworkSubnet,
 };
 use velarx_runtime::container::ContainerConfig;
-use velarx_runtime::network::CreateNetworkRequest;
+use velarx_runtime::network::{CreateNetworkRequest, SpecRead};
 use velarx_wire::request::NetworkMode;
 
 const LABEL: &str = "label.";
@@ -279,9 +279,81 @@ async fn find(state: &AppState, key: &str) -> ApiResult<Net> {
     }
 }
 
+/// The pods whose sandbox is on the network: no container is, to be listed
+/// or removed as one.
+async fn sandboxes_on(state: &AppState, net: &Net) -> ApiResult<Vec<String>> {
+    let attached = state.network_service.members(&net.id).await?;
+    let pods = state
+        .pod_service
+        .list()
+        .await
+        .map_err(super::pods::pod_error)?;
+    let specs = sandbox_specs(state, &pods).await?;
+    sandboxes_among(&pods, &specs, &attached, net).map_err(|pod| {
+        ApiError::invalid_state(format!(
+            "the network setup of the pod {pod} cannot be read: whether it is on \"{}\" is not known",
+            net.name
+        ))
+    })
+}
+
+/// The setups of the sandboxes of `pods`, by pod.
+async fn sandbox_specs(
+    state: &AppState,
+    pods: &[velarx_core::services::Pod],
+) -> ApiResult<HashMap<String, SpecRead>> {
+    let ids: Vec<String> = (pods.iter())
+        .filter(|p| p.sandbox.is_some())
+        .map(|p| p.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(state.network_service.specs(&ids).await?)
+}
+
+/// The pods of `pods` whose sandbox is on the network, `attached` being what
+/// the network has attached and `specs` the setups of the sandboxes: the
+/// network of a driver of its own that gives no address has no attachment,
+/// and the setup names it as the plan resolved it (by a prefix of its id,
+/// too).  Not what the pod asked for, which may name another network (one
+/// whose id is the name of this one).  The name of a pod whose setup cannot
+/// be read is the error: it may be on it.
+fn sandboxes_among(
+    pods: &[velarx_core::services::Pod],
+    specs: &HashMap<String, SpecRead>,
+    attached: &[(String, Option<std::net::Ipv4Addr>)],
+    net: &Net,
+) -> Result<Vec<String>, String> {
+    // (looked up once for all: a network may have many attached)
+    let attached: std::collections::HashSet<&str> =
+        attached.iter().map(|(id, _)| id.as_str()).collect();
+    let mut on = Vec::new();
+    for p in pods.iter().filter(|p| p.sandbox.is_some()) {
+        let named = match specs.get(&p.id) {
+            Some(Ok(s)) => s.remote.iter().any(|r| r.network == net.name),
+            Some(Err(_)) => return Err(p.name.clone()),
+            None => false,
+        };
+        if named || attached.contains(p.id.as_str()) {
+            on.push(p.id.clone());
+        }
+    }
+    Ok(on)
+}
+
 /// The containers on the network, with their interfaces on it.
 async fn members(state: &AppState, net: &Net) -> ApiResult<Vec<NetworkMember>> {
     let attached = state.network_service.members(&net.id).await?;
+    members_of(state, net, attached).await
+}
+
+/// [`members`], the attachments of the network read already.
+async fn members_of(
+    state: &AppState,
+    net: &Net,
+    attached: Vec<(String, Option<std::net::Ipv4Addr>)>,
+) -> ApiResult<Vec<NetworkMember>> {
     let mut out = Vec::new();
     for (id, _) in attached {
         if let Ok(c) = state.db.get_container(&id).await {
@@ -421,9 +493,24 @@ fn filter_match(filters: &Filters, n: &Net, dangling: bool) -> bool {
 pub(crate) async fn list_of(state: &AppState, filters: &Filters) -> ApiResult<Vec<NetworkRecord>> {
     check_filters(filters, false)?;
     let mut out = Vec::new();
+    // (the pods are read once, for the filter that needs them)
+    let pods = if filters.get("dangling").is_empty() {
+        Vec::new()
+    } else {
+        state
+            .pod_service
+            .list()
+            .await
+            .map_err(super::pods::pod_error)?
+    };
+    let specs = sandbox_specs(state, &pods).await?;
     for n in all_networks(state).await? {
-        let m = members(state, &n).await?;
-        if filter_match(filters, &n, m.is_empty()) {
+        let attached = state.network_service.members(&n.id).await?;
+        // (one a sandbox whose setup cannot be read may be on is used too)
+        let unused = sandboxes_among(&pods, &specs, &attached, &n).is_ok_and(|on| on.is_empty());
+        let m = members_of(state, &n, attached).await?;
+        // (a network only a sandbox is on is used: removal refuses it)
+        if filter_match(filters, &n, m.is_empty() && unused) {
             out.push(n.record(m));
         }
     }
@@ -574,7 +661,8 @@ async fn remove_net(
     // network goes once none is left, counted where it is removed)
     for round in 1.. {
         let users = members(state, n).await?;
-        if !users.is_empty() {
+        let pods = sandboxes_on(state, n).await?;
+        if !users.is_empty() || !pods.is_empty() {
             if !force {
                 return Err(ApiError::invalid_state(format!(
                     "\"{}\" has associated containers with it. Use -f to forcibly delete containers and pods: network is being used",
@@ -589,6 +677,10 @@ async fn remove_net(
                     super::lifecycle::remove_with_timeout(state, &rec, true, false, timeout)
                         .await?,
                 );
+            }
+            for id in &pods {
+                let (.., more) = super::pods::remove_named(state, id, true, timeout).await?;
+                warnings.extend(more);
             }
         }
         // (bounded: whatever still counts after that goes with the network)
@@ -773,7 +865,36 @@ pub(crate) async fn reload_of(
     container: &str,
     if_configured: bool,
 ) -> ApiResult<String> {
-    let c = state.container_service.inspect(container).await?;
+    let c = match state.container_service.inspect(container).await {
+        Ok(c) => c,
+        // (the sandbox of a pod with no infra container: the network is the
+        // pod's)
+        Err(e) => match super::pods::get(state, container).await {
+            Ok(p) if p.sandbox.is_some() => {
+                // (one the engine that starts has yet to hold again: whether
+                // it is up is known once it did)
+                (state.pod_service)
+                    .sandbox_adopted([p.id.as_str()])
+                    .await
+                    .map_err(super::pods::pod_error)?;
+                let done = (state.pod_service)
+                    .with_ready_sandbox(&p.id, state.network_service.reload(&p.id))
+                    .await
+                    .map_err(super::pods::pod_error)?
+                    .transpose()?
+                    .unwrap_or(false);
+                return match (done, if_configured) {
+                    (true, _) => Ok(p.id),
+                    (false, true) => Ok(String::new()),
+                    (false, false) => Err(ApiError::invalid_state(format!(
+                        "pod {} network is not configured, refusing to reload: pod state improper",
+                        p.id
+                    ))),
+                };
+            }
+            _ => return Err(e.into()),
+        },
+    };
     if c.state != RecordState::Running {
         if if_configured {
             return Ok(String::new());
@@ -919,5 +1040,89 @@ mod tests {
         assert_eq!(r.created_ns, 1_767_323_045_000_000_000);
         assert_eq!(r.options["mtu"], "1400");
         assert_eq!(r.ipam_options["driver"], "host-local");
+    }
+
+    /// A sandbox on the network of a driver of its own that gives no
+    /// address (no attachment), asked for by a prefix of its id, is on it:
+    /// its setup names the network the plan resolved.
+    #[test]
+    fn a_sandbox_on_a_network_by_a_prefix_of_its_id_is_on_it() {
+        use velarx_netdetach::spec::{NetSpec, RemoteNet};
+        let mut n = Net::from_row(&row("{}")).unwrap();
+        n.driver = "vendor".into();
+        let pod = velarx_core::services::Pod {
+            id: "p".into(),
+            name: "p".into(),
+            state: velarx_runtime::pods::store::PodState::Running,
+            infra_container_id: None,
+            sandbox: Some(Box::new(ContainerConfig {
+                networks: vec!["012345".into()],
+                ..Default::default()
+            })),
+            container_ids: Vec::new(),
+            spec: Default::default(),
+            created_at: String::new(),
+            started_at: None,
+            exit_code: None,
+            removing: false,
+            closing: false,
+            paused: false,
+            close_on_exit: false,
+        };
+        let spec = NetSpec {
+            remote: vec![RemoteNet {
+                network: n.name.clone(),
+                driver: n.driver.clone(),
+                options: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let specs = [("p".to_string(), Ok(spec))].into();
+        let pods = [pod];
+        assert_eq!(sandboxes_among(&pods, &specs, &[], &n).unwrap(), ["p"]);
+        assert!(sandboxes_among(&pods, &HashMap::new(), &[], &n)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// What a sandbox asked for does not tell the network it is on: a name
+    /// that is the id of another network is not that one.  Its attachments
+    /// and its setup do; one whose setup cannot be read may be on any.
+    #[test]
+    fn a_sandbox_is_on_the_networks_its_attachments_and_setup_say() {
+        let n = Net::from_row(&row("{}")).unwrap();
+        let pod = velarx_core::services::Pod {
+            id: "p".into(),
+            name: "pname".into(),
+            state: velarx_runtime::pods::store::PodState::Running,
+            infra_container_id: None,
+            sandbox: Some(Box::new(ContainerConfig {
+                networks: vec![n.id.clone()],
+                ..Default::default()
+            })),
+            container_ids: Vec::new(),
+            spec: Default::default(),
+            created_at: String::new(),
+            started_at: None,
+            exit_code: None,
+            removing: false,
+            closing: false,
+            paused: false,
+            close_on_exit: false,
+        };
+        // (the network asked for is another, whose name is the id of this one)
+        let specs = [("p".to_string(), Ok(Default::default()))].into();
+        let pods = [pod.clone()];
+        assert!(sandboxes_among(&pods, &specs, &[], &n).unwrap().is_empty());
+        let attached = [("p".to_string(), None)];
+        assert_eq!(
+            sandboxes_among(&pods, &specs, &attached, &n).unwrap(),
+            ["p"]
+        );
+        let specs = [("p".to_string(), Err("unreadable".to_string()))].into();
+        assert_eq!(
+            sandboxes_among(&[pod], &specs, &[], &n).unwrap_err(),
+            "pname"
+        );
     }
 }

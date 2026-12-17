@@ -180,6 +180,7 @@ mod resource_conversion_tests {
 /// `img` is in the database.  The records `record` makes use that runtime.
 struct WithRuntime {
     containers: std::sync::Arc<velarx_core::services::ContainerService>,
+    network: std::sync::Arc<velarx_runtime::network::engine::ContainerNetworks>,
     volumes: std::sync::Arc<velarx_core::services::VolumeService>,
     asked: std::path::PathBuf,
     runtime: std::path::PathBuf,
@@ -257,7 +258,7 @@ impl WithRuntime {
                 root_dir: tmp.join("root"),
                 state_dir: tmp.join("state"),
                 cgroup_manager: None,
-                network: net,
+                network: net.clone(),
                 volume_service: volumes.clone(),
             })
             .unwrap()
@@ -265,6 +266,7 @@ impl WithRuntime {
         );
         Self {
             containers,
+            network: net,
             volumes,
             asked,
             runtime,
@@ -1464,4 +1466,597 @@ async fn test_a_rename_to_a_taken_name_is_refused() {
         e.db.get_container("a").await.unwrap().name.as_deref(),
         Some("a")
     );
+}
+
+/// A pod `name` whose id is `id` with a held sandbox, running, written as its
+/// start writes it, with the members `members`.
+fn held_pod(root: &std::path::Path, id: &str, members: &[&str]) {
+    use velarx_runtime::pods::store::{Pod, PodState, PodStore};
+    let pod = Pod {
+        id: id.into(),
+        name: format!("held-{}", &id[..4]),
+        state: PodState::Running,
+        infra_container_id: None,
+        sandbox: Some(Box::default()),
+        container_ids: members.iter().map(|m| m.to_string()).collect(),
+        spec: Default::default(),
+        created_at: "2024-01-01T00:00:00Z".into(),
+        started_at: None,
+        exit_code: None,
+        removing: false,
+        closing: false,
+        paused: false,
+        close_on_exit: false,
+    };
+    PodStore {
+        dir: root.join("pods"),
+    }
+    .add(&pod)
+    .unwrap();
+}
+
+/// The record of the container `id` of `with`, in the state `state`, that
+/// joins the IPC namespace of the pod `pod`.
+fn joining(
+    with: &WithRuntime,
+    id: &str,
+    state: velarx_db::RecordState,
+    pod: &str,
+) -> velarx_db::ContainerRecord {
+    use velarx_runtime::container::ContainerConfig;
+    let mut rec = with.record(id, state);
+    let mut config: ContainerConfig = serde_json::from_str(&rec.config).unwrap();
+    config.options.ipc_ns = format!("container:{pod}");
+    rec.config = serde_json::to_string(&config).unwrap();
+    rec
+}
+
+/// Make the record of the container `id` one that cannot be read.
+async fn spoil_record(db: &velarx_db::Database, id: &'static str) {
+    db.call(move |c| {
+        c.execute("UPDATE containers SET state = x'00' WHERE id = ?1", [id])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(!matches!(
+        db.get_container(id).await,
+        Ok(_) | Err(velarx_types::DbError::NotFound(_))
+    ));
+}
+
+/// What depends on a held sandbox keeps it: a stop of the pod does not take
+/// it from under a member that was initialized (its monitor holds the
+/// namespaces and starts it in them, as an init that ends after the stop of
+/// the members passed it leaves it), nor from under a container whose
+/// record cannot be read; and the removal of the pod stops before it gives
+/// back what the sandbox took when one of its members could not be removed.
+#[tokio::test]
+async fn a_held_sandbox_stays_while_a_container_depends_on_it() {
+    use velarx_core::services::PodService;
+    use velarx_db::RecordState;
+    use velarx_runtime::pods::store::PodState;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let root = tmp.path().join("root");
+    let pods = PodService::new(with.containers.clone(), root.clone());
+    let pod = "5a".repeat(32);
+    held_pod(&root, &pod, &["member"]);
+    e.db.insert_container(&joining(&with, "member", RecordState::Initialized, &pod))
+        .await
+        .unwrap();
+    let err = pods.close_sandbox(&pod).await.unwrap_err().to_string();
+    assert!(err.contains("member"), "{err}");
+    assert_eq!(pods.get(&pod).await.unwrap().state, PodState::Running);
+
+    // (a container of its own that joins it, whose record is not read)
+    e.db.delete_container("member").await.unwrap();
+    e.db.insert_container(&joining(&with, "joiner", RecordState::Exited, &pod))
+        .await
+        .unwrap();
+    spoil_record(&e.db, "joiner").await;
+    let err = pods.close_sandbox(&pod).await.unwrap_err().to_string();
+    assert!(err.contains("joiner"), "{err}");
+    assert_eq!(pods.get(&pod).await.unwrap().state, PodState::Running);
+
+    // a member that the removal could not remove
+    let other = "5c".repeat(32);
+    held_pod(&root, &other, &["stuck"]);
+    e.db.insert_container(&joining(&with, "stuck", RecordState::Exited, &other))
+        .await
+        .unwrap();
+    spoil_record(&e.db, "stuck").await;
+    let err = pods.remove(&other, true).await.unwrap_err().to_string();
+    assert!(err.contains("stuck"), "{err}");
+    assert!(pods.get(&other).await.is_ok(), "the pod is not removed");
+}
+
+/// A held sandbox whose stop did not end (its network may be released in
+/// part, its descriptors are kept to try again) is not made again, so a
+/// restart of its pod starts no member in it, and no container joins it,
+/// until a stop ends it.
+#[tokio::test]
+async fn a_held_sandbox_whose_stop_did_not_end_is_neither_made_again_nor_joined() {
+    use velarx_core::services::PodService;
+    use velarx_db::RecordState;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let root = tmp.path().join("root");
+    let pods = PodService::new(with.containers.clone(), root.clone());
+    let pod = "5e".repeat(32);
+    held_pod(&root, &pod, &["halfway"]);
+    velarx_runtime::pods::store::PodStore {
+        dir: root.join("pods"),
+    }
+    .modify(&pod, |p| p.closing = true)
+    .unwrap();
+    e.db.insert_container(&joining(&with, "halfway", RecordState::Created, &pod))
+        .await
+        .unwrap();
+    let err = pods.open_sandbox(&pod).await.unwrap_err().to_string();
+    assert!(err.contains("not stopped whole"), "{err}");
+    let err = with
+        .containers
+        .init("halfway")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not stopped whole"), "{err}");
+}
+
+/// An engine that starts serves while the lock of a held sandbox is taken
+/// (a start, an init or a restore of a container in it holds it for as long
+/// as it makes its monitor): the adoption of that sandbox goes on in the
+/// background.
+#[tokio::test]
+async fn the_adoption_of_a_held_sandbox_does_not_wait_for_its_lock() {
+    use velarx_core::services::PodService;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let root = tmp.path().join("root");
+    let pods = std::sync::Arc::new(PodService::new(with.containers.clone(), root.clone()));
+    let pod = "5b".repeat(32);
+    held_pod(&root, &pod, &[]);
+    let store = velarx_runtime::pods::store::PodStore {
+        dir: root.join("pods"),
+    };
+    let gate = store.lock_file(&pod, "sandbox.lock").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), pods.adopt_sandboxes())
+        .await
+        .expect("the adoption waits for the lock of the sandbox");
+    // (one without published ports, which no other process can have taken,
+    // is up while its namespaces are: a list or an inspect does not wait
+    // for its adoption)
+    assert!(!pods.sandbox_adopting(&pod));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        pods.sandbox_adopted([pod.as_str()]),
+    )
+    .await
+    .expect("known at once")
+    .unwrap();
+    drop(gate);
+}
+
+/// A held sandbox whose stop the end of the engine cut short, its
+/// namespaces still held (by a restore's monitor, here this process), is
+/// stopped by the engine that starts: not held again as one that runs.
+#[tokio::test]
+async fn the_stop_of_a_held_sandbox_cut_short_ends_at_adoption() {
+    use std::os::fd::{AsFd, AsRawFd};
+    use velarx_core::services::PodService;
+    use velarx_nsid::Kind;
+    use velarx_runtime::pods::store::{PodState, PodStore};
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let root = tmp.path().join("root");
+    let pods = std::sync::Arc::new(PodService::new(with.containers.clone(), root.clone()));
+    let pod = "5f".repeat(32);
+    held_pod(&root, &pod, &[]);
+    let ipc = velarx_nsid::open_file("/proc/self/ns/ipc").unwrap();
+    let records = with.network.records();
+    let ns = velarx_nsid::id_of(ipc.as_fd()).unwrap();
+    records.record_pod(&pod, &[(Kind::Ipc, ns)]).unwrap();
+    let held = [(Kind::Ipc, ipc.as_raw_fd())];
+    let me = std::process::id() as i32;
+    records.add_pod_holder(&pod, me, &held, "monitor").unwrap();
+    PodStore {
+        dir: root.join("pods"),
+    }
+    .modify(&pod, |p| p.closing = true)
+    .unwrap();
+    pods.adopt_sandboxes().await;
+    pods.sandbox_adopted([pod.as_str()]).await.unwrap();
+    let after = pods.get(&pod).await.unwrap();
+    assert!(!after.closing, "its stop ended");
+    assert_eq!(after.state, PodState::Stopped);
+}
+
+/// The network namespace of a held sandbox that only the engine service
+/// keeps (no member's monitor) is found by a command of its own process too:
+/// through the descriptor of that engine (here: this process, as another).
+#[tokio::test]
+async fn the_netns_of_a_sandbox_only_the_engine_keeps_is_found_by_a_command() {
+    use std::os::fd::{AsFd, AsRawFd};
+    use velarx_nsid::Kind;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let pod = "60".repeat(32);
+    let net = velarx_nsid::open_file("/proc/self/ns/net").unwrap();
+    let records = with.network.records();
+    let id = velarx_nsid::id_of(net.as_fd()).unwrap();
+    records
+        .record_pod(&pod, &[(Kind::Net, id.clone())])
+        .unwrap();
+    let me = std::process::id() as i32;
+    records
+        .add_pod_holder(&pod, me, &[(Kind::Net, net.as_raw_fd())], "engine")
+        .unwrap();
+    let path = with
+        .containers
+        .sandbox_netns_path(&pod)
+        .expect("the path of the engine's descriptor");
+    let at = velarx_nsid::open_file(path.to_str().unwrap()).unwrap();
+    assert_eq!(velarx_nsid::id_of(at.as_fd()).unwrap(), id);
+}
+
+/// The namespaces a start left that was not recorded (the engine ended in
+/// it: the pod is not running) may be half set up: the engine that starts
+/// closes them, it does not hold them as those of a pod that runs.
+#[tokio::test]
+async fn the_namespaces_of_a_start_that_was_not_recorded_are_closed() {
+    use std::os::fd::{AsFd, AsRawFd};
+    use velarx_core::services::PodService;
+    use velarx_nsid::Kind;
+    use velarx_runtime::pods::store::{PodState, PodStore};
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let root = tmp.path().join("root");
+    let pods = std::sync::Arc::new(PodService::new(with.containers.clone(), root.clone()));
+    let pod = "61".repeat(32);
+    held_pod(&root, &pod, &[]);
+    PodStore {
+        dir: root.join("pods"),
+    }
+    .modify(&pod, |p| p.state = PodState::Created)
+    .unwrap();
+    let ipc = velarx_nsid::open_file("/proc/self/ns/ipc").unwrap();
+    let records = with.network.records();
+    let ns = velarx_nsid::id_of(ipc.as_fd()).unwrap();
+    records.record_pod(&pod, &[(Kind::Ipc, ns)]).unwrap();
+    let me = std::process::id() as i32;
+    records
+        .add_pod_holder(&pod, me, &[(Kind::Ipc, ipc.as_raw_fd())], "monitor")
+        .unwrap();
+    pods.adopt_sandboxes().await;
+    pods.sandbox_adopted([pod.as_str()]).await.unwrap();
+    assert!(!records.pod_recorded(&pod), "its namespaces are closed");
+    assert_eq!(pods.get(&pod).await.unwrap().state, PodState::Created);
+}
+
+/// A member does not join the namespaces a start of its pod left that was
+/// not recorded (the engine ended in it: they may be half set up), even
+/// while they open (here: those of this process, held as a member's monitor
+/// holds them).
+#[tokio::test]
+async fn a_member_does_not_join_the_namespaces_of_a_start_that_was_not_recorded() {
+    use std::os::fd::{AsFd, AsRawFd};
+    use velarx_db::RecordState;
+    use velarx_nsid::Kind;
+    use velarx_runtime::pods::store::{PodState, PodStore};
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let root = tmp.path().join("root");
+    let pod = "62".repeat(32);
+    held_pod(&root, &pod, &["early"]);
+    PodStore {
+        dir: root.join("pods"),
+    }
+    .modify(&pod, |p| p.state = PodState::Created)
+    .unwrap();
+    let ipc = velarx_nsid::open_file("/proc/self/ns/ipc").unwrap();
+    let records = with.network.records();
+    let ns = velarx_nsid::id_of(ipc.as_fd()).unwrap();
+    records.record_pod(&pod, &[(Kind::Ipc, ns)]).unwrap();
+    let me = std::process::id() as i32;
+    records
+        .add_pod_holder(&pod, me, &[(Kind::Ipc, ipc.as_raw_fd())], "monitor")
+        .unwrap();
+    assert!(
+        with.containers.sandbox(&pod).is_some(),
+        "its namespaces open"
+    );
+    e.db.insert_container(&joining(&with, "early", RecordState::Created, &pod))
+        .await
+        .unwrap();
+    // (its bundle, as its create left it)
+    let bundle = root.join("bundles").join("early");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(bundle.join("config.json"), "{}").unwrap();
+    let err = with.containers.init("early").await.unwrap_err();
+    assert!(
+        matches!(err, velarx_core::services::ContainerError::NotRunning(_)),
+        "{err:?}"
+    );
+}
+
+/// A held sandbox is there for a dial into it only while its pod runs: one
+/// that was stopped, or whose stop did not end, may still have descriptors
+/// of its namespaces that open (here: those of this process, held as a
+/// member's monitor holds them).
+#[tokio::test]
+async fn a_held_sandbox_is_ready_only_while_its_pod_runs() {
+    use std::os::fd::{AsFd, AsRawFd};
+    use velarx_core::services::PodService;
+    use velarx_nsid::Kind;
+    use velarx_runtime::pods::store::{PodState, PodStore};
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let root = tmp.path().join("root");
+    let pods = PodService::new(with.containers.clone(), root.clone());
+    let pod = "5d".repeat(32);
+    held_pod(&root, &pod, &[]);
+    let ipc = velarx_nsid::open_file("/proc/self/ns/ipc").unwrap();
+    let records = with.network.records();
+    let ns = velarx_nsid::id_of(ipc.as_fd()).unwrap();
+    records.record_pod(&pod, &[(Kind::Ipc, ns)]).unwrap();
+    let held = [(Kind::Ipc, ipc.as_raw_fd())];
+    let me = std::process::id() as i32;
+    records.add_pod_holder(&pod, me, &held, "monitor").unwrap();
+    assert!(
+        with.containers.sandbox(&pod).is_some(),
+        "its namespaces open"
+    );
+    assert!(pods.ready_sandbox(&pods.get(&pod).await.unwrap()).is_some());
+
+    let store = PodStore {
+        dir: root.join("pods"),
+    };
+    store.modify(&pod, |p| p.closing = true).unwrap();
+    assert!(pods.ready_sandbox(&pods.get(&pod).await.unwrap()).is_none());
+    store
+        .modify(&pod, |p| {
+            p.closing = false;
+            p.state = PodState::Stopped;
+        })
+        .unwrap();
+    assert!(
+        with.containers.sandbox(&pod).is_some(),
+        "its namespaces open"
+    );
+    assert!(pods.ready_sandbox(&pods.get(&pod).await.unwrap()).is_none());
+}
+
+/// What the sandbox of a pod took before its pod was written (the engine
+/// ended in between) is given back by the sweep of what no record names;
+/// what that of a pod that is there took stays.
+#[tokio::test]
+async fn what_a_sandbox_took_before_its_pod_was_written_is_given_back() {
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let (lost, kept) = ("6b".repeat(32), "6c".repeat(32));
+    held_pod(&tmp.path().join("root"), &kept, &[]);
+    for pod in [&lost, &kept] {
+        e.db.net_add_sandbox(pod).await.unwrap();
+    }
+    with.containers.sweep_unowned().await.unwrap();
+    assert_eq!(e.db.sandbox_reservations().await.unwrap(), [kept]);
+}
+
+/// Wait (10 s at most) until a thread is about to wait for the lock of
+/// the file `TOLD` was made for ([`velarx_sys::flock::on_wait`], made before
+/// what waits starts: none is missed).
+async fn until_lock_waited(told: std::sync::mpsc::Receiver<()>) {
+    let waited = tokio::task::spawn_blocking(move || {
+        told.recv_timeout(std::time::Duration::from_secs(10))
+            .is_ok()
+    })
+    .await
+    .unwrap();
+    assert!(waited, "nothing waits for the lock");
+}
+
+/// The staging of a checkpoint in a container (root: CRIU's) takes the
+/// lock of its start before it changes its files and holds it until the
+/// staging is recorded: a start meanwhile finds it staged whole or not at
+/// all, and one that came first leaves a container the staging refuses.
+#[tokio::test]
+async fn the_staging_of_a_checkpoint_holds_the_start_lock_of_the_container() {
+    use velarx_db::RecordState;
+    if velarx_base::ids::host_uid().unwrap() != 0 {
+        eprintln!("skipped: the staging of a checkpoint is root's");
+        return;
+    }
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let made = tmp.path().join("archive");
+    std::fs::create_dir_all(made.join("checkpoint")).unwrap();
+    std::fs::write(made.join("checkpoint/core.img"), b"x").unwrap();
+    let dump = serde_json::json!({
+        "version": 1,
+        "request": velarx_wire::request::CreateContainerRequest::default(),
+    });
+    std::fs::write(made.join("config.dump"), dump.to_string()).unwrap();
+    let archive = tmp.path().join("archive.tar");
+    let tarred = std::process::Command::new("tar")
+        .arg("-cf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&made)
+        .args(["config.dump", "checkpoint"])
+        .status()
+        .unwrap();
+    assert!(tarred.success());
+    let open = || std::fs::File::open(&archive).unwrap();
+    // (whether the start restores, whether the images are there)
+    let staged_dir = |id: &str| {
+        let r = with.containers.checkpoint_record(id);
+        let images = with.containers.checkpoint_dir(id).join("core.img");
+        (r.restore_on_start, images.exists())
+    };
+
+    // (what a create made of them: their bundles)
+    for id in ["staged", "started"] {
+        std::fs::create_dir_all(with.containers.bundle_dir(id)).unwrap();
+    }
+    e.db.insert_container(&with.record("staged", RecordState::Created))
+        .await
+        .unwrap();
+    let start = with.containers.change_lock("staged").await.unwrap();
+    let told = velarx_sys::flock::on_wait(&tmp.path().join("state/mon/staged.lock"));
+    let staging = tokio::spawn({
+        let svc = with.containers.clone();
+        let file = open();
+        async move { svc.stage_restore("staged", file, false).await }
+    });
+    until_lock_waited(told).await;
+    assert!(!staging.is_finished());
+    assert_eq!(staged_dir("staged"), (false, false), "nothing is changed");
+    drop(start);
+    staging.await.unwrap().unwrap();
+    assert_eq!(staged_dir("staged"), (true, true));
+
+    // a staging that fails once it changed the files of the container (here
+    // the diff of its root file system, which has no upper directory): a
+    // start restores, with no images, and never runs the command on them
+    std::fs::write(made.join("rootfs-diff.tar"), b"not a tar").unwrap();
+    let tarred = std::process::Command::new("tar")
+        .arg("-cf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&made)
+        .args(["config.dump", "checkpoint", "rootfs-diff.tar"])
+        .status()
+        .unwrap();
+    assert!(tarred.success());
+    assert!(with
+        .containers
+        .stage_restore("staged", open(), false)
+        .await
+        .is_err());
+    assert_eq!(staged_dir("staged"), (true, false));
+    std::fs::remove_file(made.join("rootfs-diff.tar")).unwrap();
+    let tarred = std::process::Command::new("tar")
+        .arg("-cf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&made)
+        .args(["config.dump", "checkpoint"])
+        .status()
+        .unwrap();
+    assert!(tarred.success());
+
+    // a staging that fails before it changes any file (no directory for
+    // its images) keeps what a staging before asked: a start restores
+    let images = with.containers.checkpoint_dir("staged");
+    std::fs::write(&images, b"").unwrap();
+    assert!(with
+        .containers
+        .stage_restore("staged", open(), false)
+        .await
+        .is_err());
+    assert_eq!(staged_dir("staged"), (true, false));
+    let _ = std::fs::remove_file(&images);
+
+    // a start that came first: the staging finds it started
+    e.db.insert_container(&with.record("started", RecordState::Created))
+        .await
+        .unwrap();
+    let start = with.containers.change_lock("started").await.unwrap();
+    let told = velarx_sys::flock::on_wait(&tmp.path().join("state/mon/started.lock"));
+    let staging = tokio::spawn({
+        let svc = with.containers.clone();
+        let file = open();
+        async move { svc.stage_restore("started", file, false).await }
+    });
+    until_lock_waited(told).await;
+    e.db.update_container_state("started", RecordState::Running, Some(1), None, None, None)
+        .await
+        .unwrap();
+    drop(start);
+    assert!(staging.await.unwrap().is_err());
+    assert_eq!(staged_dir("started"), (false, false));
+}
+
+/// A monitor that keeps the namespaces for a container that was never
+/// started is ended when the engine starts, unless a restore is staged in
+/// the container: an engine that ended while it staged one left it.
+#[tokio::test]
+async fn a_holder_left_by_a_staging_that_did_not_end_is_ended() {
+    use velarx_db::RecordState;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let hold = |id: &str| with.containers.mon_dir(id).join("hold");
+    for id in ["unstaged", "halfway", "staged"] {
+        e.db.insert_container(&with.record(id, RecordState::Created))
+            .await
+            .unwrap();
+        std::fs::create_dir_all(hold(id)).unwrap();
+    }
+    // (one whose staging ended has its images; one that ended half way has
+    // only the flag)
+    let bundle = with.containers.bundle_dir("staged");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let record = serde_json::json!({
+        "checkpointed": true,
+        "restore_on_start": true,
+        "path": bundle.join("checkpoint"),
+    });
+    std::fs::write(bundle.join("checkpoint.json"), record.to_string()).unwrap();
+    let halfway = with.containers.bundle_dir("halfway");
+    std::fs::create_dir_all(&halfway).unwrap();
+    std::fs::write(
+        halfway.join("checkpoint.json"),
+        r#"{"restore_on_start": true}"#,
+    )
+    .unwrap();
+    // (one whose start lock a command holds keeps the start of the engine
+    // waiting a moment at most, and is ended once the lock is free)
+    e.db.insert_container(&with.record("busy", RecordState::Created))
+        .await
+        .unwrap();
+    std::fs::create_dir_all(hold("busy")).unwrap();
+    let busy = with.containers.change_lock("busy").await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        with.containers.adopt_containers(),
+    )
+    .await
+    .expect("the start of the engine waits for the lock of busy")
+    .unwrap();
+    assert!(!hold("unstaged").exists(), "its staging did not end");
+    assert!(!hold("halfway").exists(), "its staging ended half way");
+    assert!(halfway.join("checkpoint.json").exists(), "its record stays");
+    assert!(hold("staged").exists(), "its start restores in it");
+    assert!(hold("busy").exists(), "its lock is held");
+    drop(busy);
+    // (off the async workers: the task that ends it runs meanwhile)
+    let path = hold("busy");
+    let gone = tokio::task::spawn_blocking(move || {
+        velarx_sys::watch::wait_removed(&path, std::time::Duration::from_secs(10))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(gone, "busy is not ended");
 }

@@ -581,6 +581,10 @@ uuid=0" --systemd=false -- sh -c "$SDMOUNTS"
     id=$(sc container run -d --conmon-pidfile "$WORKDIR/mon.pid" -v "$WORKDIR/shared:/m:rshared" "$IMAGE" sleep 100)
     check "the root of an rshared container is in the host's namespace" 1 \
         "$(grep -c "/bundles/$id/rootfs " /proc/self/mountinfo)"
+    # (its /dev/shm was mounted for its runtime alone, on a bind of the run
+    # directory that went once the runtime exited)
+    check "its /dev/shm is a tmpfs" tmpfs "$(sc container exec "$id" stat -f -c %T /dev/shm)"
+    check "nothing of it is left mounted in the host's namespace" 0 "$(grep -c "/held-shm " /proc/self/mountinfo)"
     mon=$(cat "$WORKDIR/mon.pid")
     kill -9 "$mon"
     e2e_wait_exit "$mon"

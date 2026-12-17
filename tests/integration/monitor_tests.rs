@@ -241,6 +241,36 @@ fn a_failing_create_reports_the_message_of_the_runtime() {
 }
 
 #[test]
+fn a_holding_monitor_is_never_started() {
+    let mut fx = Fixture::new("true");
+    fx.config.hold = true;
+    let mut m = fx.start_monitor();
+    assert!(m.first.ok);
+    let started = ctl(&fx.run_dir, &Ctl::Start { attach_wait_ms: 0 });
+    assert!(!started.ok, "no container to start");
+    assert!(ctl(&fx.run_dir, &Ctl::Quit).ok);
+    m.child.wait().unwrap();
+}
+
+/// A monitor that holds namespaces ends on SIGTERM, as on `Quit` (a stop of
+/// its scope does not wait for a kill).
+#[test]
+fn a_holding_monitor_ends_on_sigterm() {
+    let mut fx = Fixture::new("true");
+    fx.config.hold = true;
+    let mut m = fx.start_monitor();
+    assert!(m.first.ok);
+    kill(m.child.id() as i32, libc::SIGTERM);
+    // (its end, by a descriptor of the process: no look at intervals)
+    let ten = std::time::Duration::from_secs(10);
+    assert!(
+        velarx_base::testing::wait_exit(m.child.id() as i32, ten),
+        "it did not end"
+    );
+    m.child.wait().unwrap();
+}
+
+#[test]
 fn an_attached_client_gets_the_output_and_the_exit_status() {
     let fx = Fixture::new("echo hello; echo oops >&2; exit 5");
     let mut m = fx.start_monitor();
@@ -745,7 +775,7 @@ fn the_spec_joins_the_network_namespace_by_the_descriptor_of_the_monitor() {
     )
     .unwrap();
     let netns = std::fs::File::open("/proc/self/ns/net").unwrap();
-    fx.config.fds = velarx_base::spawn::InheritedFds::layout(0, 0, true, false, false);
+    fx.config.fds = velarx_base::spawn::InheritedFds::layout(0, 0, true, false, false, 0, false);
     let m = fx.start_monitor_with(&[netns.as_fd()]);
     assert!(m.first.ok, "{:?}", m.first.error);
     let spec = std::fs::read(fx.root.join("abcdef123456.spec")).unwrap();
@@ -2134,6 +2164,43 @@ fn the_resources_of_an_update_go_to_the_runtime() {
     stop(&fx, m);
 }
 
+/// A container made and not started takes the limits of an update; a
+/// monitor that only holds namespaces has none to give them to (the
+/// container of its id is another monitor's).
+#[test]
+fn the_resources_of_an_update_go_to_a_created_container_only() {
+    use std::os::fd::AsFd;
+    let update = |fx: &Fixture| {
+        let file = velarx_base::sealed::sealed_memory(br#"{"memory":{"limit":1048576}}"#).unwrap();
+        client::update(
+            &fx.run_dir,
+            &velarx_wire::monitor::proto::MonitorUpdate::default(),
+            Some(file.as_fd()),
+            None,
+        )
+    };
+    let fx = Fixture::new("sleep 30");
+    let mut m = fx.start_monitor();
+    assert!(m.first.ok, "{:?}", m.first.error);
+    update(&fx).unwrap();
+    assert!(fx.root.join("abcdef123456.resources").exists());
+    assert!(ctl(&fx.run_dir, &Ctl::Quit).ok);
+    m.child.wait().unwrap();
+
+    let mut fx = Fixture::new("sleep 30");
+    fx.config.hold = true;
+    let mut m = fx.start_monitor();
+    assert!(m.first.ok, "{:?}", m.first.error);
+    let e = update(&fx).unwrap_err();
+    assert!(
+        client::is_error(&e, velarx_wire::monitor::iface::error::NOT_RUNNING),
+        "{e:?}"
+    );
+    assert!(!fx.root.join("abcdef123456.resources").exists());
+    assert!(ctl(&fx.run_dir, &Ctl::Quit).ok);
+    m.child.wait().unwrap();
+}
+
 /// The first call of the boot connection is `Create`: the container is made
 /// by it, and not by anything else the connection asks.
 #[test]
@@ -2210,6 +2277,64 @@ fn create_is_called_once() {
     let e = again.expect_err("created twice");
     assert!(client::is_error(&e, iface::error::INVALID_STATE), "{e}");
     assert!(ctl(&fx.run_dir, &Ctl::Quit).ok);
+}
+
+/// A monitor that only holds namespaces makes no container, and does not
+/// delete the one of its id (another monitor of it is there) when it quits.
+#[test]
+fn a_monitor_that_holds_namespaces_makes_no_container_and_deletes_none() {
+    let mut fx = Fixture::new("sleep 30");
+    fx.config.hold = true;
+    let mut m = fx.start_monitor();
+    assert!(m.first.ok, "{:?}", m.first.error);
+    let status = ctl(&fx.run_dir, &Ctl::Status).status.unwrap();
+    assert_eq!(status.state, RunState::Created);
+    assert!(status.pid.is_none());
+    assert!(!fx.root.join("abcdef123456.createargs").exists());
+    assert!(ctl(&fx.run_dir, &Ctl::Quit).ok);
+    m.child.wait().unwrap();
+    assert!(!fx.root.join("deleted").exists());
+}
+
+/// A monitor that only holds namespaces ends when it is told to stop (a
+/// service manager that stops its unit): it has no container to stop.
+#[test]
+fn a_monitor_that_holds_namespaces_ends_on_sigterm() {
+    let mut fx = Fixture::new("sleep 30");
+    fx.config.hold = true;
+    let mut m = fx.start_monitor();
+    assert!(m.first.ok, "{:?}", m.first.error);
+    let pid = rustix::process::Pid::from_raw(m.child.id() as i32).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let ten = std::time::Duration::from_secs(10);
+    assert!(
+        velarx_base::testing::wait_exit(m.child.id() as i32, ten),
+        "the monitor did not end"
+    );
+    m.child.wait().unwrap();
+    assert!(!fx.root.join("deleted").exists());
+}
+
+/// A monitor that keeps the namespaces of a pod for a restore keeps its
+/// `/dev/shm` too, and gives a copy to who asks (the monitor of the restore),
+/// until it quits.
+#[test]
+fn a_monitor_that_holds_namespaces_gives_the_dev_shm_it_holds() {
+    use velarx_wire::monitor::{client, iface::HELD_SHM};
+    let mut fx = Fixture::new("sleep 30");
+    fx.config.hold = true;
+    fx.config.fds = velarx_base::spawn::InheritedFds::layout(0, 0, false, false, false, 0, true);
+    let shm = tempfile::tempdir().unwrap();
+    let shm_fd = std::fs::File::open(shm.path()).unwrap();
+    let mut m = fx.start_monitor_with(&[shm_fd.as_fd()]);
+    drop(shm_fd);
+    assert!(m.first.ok, "{:?}", m.first.error);
+    let copy = client::held_fd(&fx.run_dir, HELD_SHM).unwrap();
+    let path = std::fs::read_link(format!("/proc/self/fd/{}", copy.as_raw_fd())).unwrap();
+    assert_eq!(path, shm.path());
+    assert!(ctl(&fx.run_dir, &Ctl::Quit).ok);
+    m.child.wait().unwrap();
+    assert!(client::held_fd(&fx.run_dir, HELD_SHM).is_err());
 }
 
 #[test]

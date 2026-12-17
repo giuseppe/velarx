@@ -11,11 +11,91 @@ use std::os::fd::AsFd;
 /// a stop) would otherwise end a blocking lock with `EINTR`, which is no
 /// failure of the lock.
 pub fn flock_retrying(file: impl AsFd, op: FlockOperation) -> io::Result<()> {
+    waiting(file.as_fd(), op);
     loop {
         match flock(&file, op) {
             Err(rustix::io::Errno::INTR) => {}
             r => return r.map_err(io::Error::from),
         }
+    }
+}
+
+/// The hooks of [`on_wait`]: the file each one is for, and whom to tell.
+type Hooks = Vec<(std::path::PathBuf, std::sync::mpsc::Sender<()>)>;
+static HOOKS: std::sync::Mutex<Hooks> = std::sync::Mutex::new(Vec::new());
+static HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For tests: a receiver told each time a thread of this process is about
+/// to wait in `flock` for the lock of the file at `path` (held elsewhere),
+/// the proof that it reached the lock.  With `VELARX_TRACE_FILE` set (the
+/// trace points of `velarx_base::trace`, which this crate is below), each
+/// such wait of any process is the point `lock wait <path>` too.  Without
+/// either, a lock is taken as it is.
+pub fn on_wait(path: &std::path::Path) -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((path, tx));
+    HOOKED.store(true, std::sync::atomic::Ordering::Release);
+    rx
+}
+
+/// The file of the trace points (`VELARX_TRACE_FILE`), opened once.
+fn trace_file() -> Option<&'static std::fs::File> {
+    static FILE: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = std::env::var_os("VELARX_TRACE_FILE").filter(|p| !p.is_empty())?;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Before the blocking `op` on `file`: when a test or a trace asks, whether
+/// it waits, said before it does.
+fn waiting(file: std::os::fd::BorrowedFd<'_>, op: FlockOperation) {
+    let blocking = matches!(
+        op,
+        FlockOperation::LockExclusive | FlockOperation::LockShared
+    );
+    let hooked = HOOKED.load(std::sync::atomic::Ordering::Acquire);
+    if !blocking || !(hooked || trace_file().is_some()) {
+        return;
+    }
+    let free = match op {
+        FlockOperation::LockShared => FlockOperation::NonBlockingLockShared,
+        _ => FlockOperation::NonBlockingLockExclusive,
+    };
+    // (taken at once: the blocking lock that follows has it already; one
+    // that would wait is said, then waited for)
+    if flock(file, free) != Err(rustix::io::Errno::WOULDBLOCK) {
+        return;
+    }
+    let Ok(path) = std::fs::read_link(crate::fd::proc_path(&file)) else {
+        return;
+    };
+    if let Some(mut f) = trace_file() {
+        use std::io::Write;
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` lives for the call
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        let ns = (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64;
+        // (one write of one line, as `velarx_base::trace::point`; a path
+        // has no line break that would cut it)
+        let label = path.display().to_string().replace('\n', " ");
+        let _ = f.write_all(format!("{} {ns} lock wait {label}\n", std::process::id()).as_bytes());
+    }
+    if hooked {
+        let mut hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.retain(|(p, tx)| *p != path || tx.send(()).is_ok());
     }
 }
 
@@ -109,6 +189,31 @@ mod tests {
                 let f: Vec<&str> = l.split_whitespace().collect();
                 f.get(1) == Some(&"->") && f.windows(2).any(|w| w[0] == pid && w[1].ends_with(&ino))
             })
+    }
+
+    /// A test is told when a thread is about to wait for the lock of a
+    /// file, and not when it takes one that is free.
+    #[test]
+    fn a_wait_for_a_lock_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let told = on_wait(&path);
+        let held = std::fs::File::create(&path).unwrap();
+        flock_retrying(&held, FlockOperation::LockExclusive).unwrap();
+        assert!(told.try_recv().is_err(), "a free lock is no wait");
+        let waiter = std::thread::spawn({
+            let path = path.clone();
+            move || {
+                flock_retrying(
+                    std::fs::File::open(path).unwrap(),
+                    FlockOperation::LockShared,
+                )
+            }
+        });
+        told.recv_timeout(Duration::from_secs(10))
+            .expect("the wait is told");
+        flock(&held, FlockOperation::Unlock).unwrap();
+        waiter.join().unwrap().unwrap();
     }
 
     /// A signal that reaches the thread asleep in the lock does not end the

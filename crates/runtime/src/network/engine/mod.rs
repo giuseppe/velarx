@@ -127,7 +127,7 @@ pub struct ContainerNetworks {
     /// The monitors of the containers this process is starting, by
     /// container (`monitor_started`): each holds the namespace of its
     /// container, and is recorded as its holder once it is recorded.
-    monitors: std::sync::Mutex<HashMap<String, i32>>,
+    monitors: std::sync::Mutex<HashMap<String, (i32, Option<i32>)>>,
     /// The namespaces of the containers, who they are and who holds them.
     pub(super) records: Records,
 }

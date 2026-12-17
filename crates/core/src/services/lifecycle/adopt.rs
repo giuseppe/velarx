@@ -12,7 +12,18 @@ impl ContainerService {
     /// The service starts: observe the monitors that outlived the previous
     /// one, and look after the containers that ended without a word.
     pub async fn adopt_containers(self: &Arc<Self>) -> ContainerResult<()> {
-        let adopted = self.adopt_all().await;
+        // (what waits for a lock is waited for once for all, as long as one
+        // of them may be)
+        let adopted = LATER
+            .scope(Default::default(), async {
+                let adopted = self.adopt_all().await;
+                let deadline = tokio::time::Instant::now() + ADOPT_LOCK_WAIT;
+                for task in LATER.with(|l| std::mem::take(&mut *l.borrow_mut())) {
+                    let _ = tokio::time::timeout_at(deadline, task).await;
+                }
+                adopted
+            })
+            .await;
         // (the process ends: the store is closed, nothing is left to look
         // after, and what failed is not a fault)
         if self.db.is_closed() {
@@ -50,11 +61,17 @@ impl ContainerService {
     async fn adopt_one(self: &Arc<Self>, container: &ContainerRecord) -> ContainerResult<()> {
         let dir = self.mon_dir(&container.id);
         match container.state {
+            // (the sandbox of a pod is never run: it has no monitor)
             RecordState::Running
             | RecordState::Created
             | RecordState::Initialized
             | RecordState::Paused => self.adopt(container, &dir).await,
             _ => {
+                // (a restore whose container ended before an engine saw it
+                // leaves the monitor that kept its namespaces: it keeps a
+                // sandbox no member runs in; one that may still run keeps
+                // its row and its run directory, for a removal to find)
+                self.try_end_holding_monitor(&container.id).await?;
                 // (an `--rm` container whose removal was interrupted is
                 // marked in its row: `finish_removals` did it when the
                 // services were built)
@@ -174,9 +191,14 @@ impl ContainerService {
                                 )
                                 .await?;
                         }
+                        self.retire_holding_monitor_soon(container).await;
                     }
                     // (the monitor itself is on it)
-                    RunState::Exited | RunState::Removing | RunState::Removed => {}
+                    RunState::Exited | RunState::Removing | RunState::Removed => {
+                        // (one that ended while no engine looked leaves
+                        // nothing for the monitor that kept its namespaces)
+                        self.retire_holding_monitor_soon(container).await;
+                    }
                 }
                 let (stream, rest) = conn.into_parts();
                 match MonitorConn::new(stream, rest) {
@@ -200,13 +222,36 @@ impl ContainerService {
             }
             _ if container.state == RecordState::Created => {
                 // Never started.
+                let svc = Arc::clone(self);
+                let id = container.id.clone();
+                soon_or_later(async move {
+                    if let Err(e) = svc.end_unstaged_holder(&id).await {
+                        warn!("Cannot end the monitor that keeps the namespaces for {id}: {e}");
+                    }
+                })
+                .await;
             }
             _ => {
                 // No monitor: it went away with the service, or after it.
                 self.monitor_lost(container).await?;
+                self.end_holding_monitor(&container.id).await;
             }
         }
         Ok(())
+    }
+
+    /// [`Self::retire_holding_monitor`] as [`soon_or_later`] runs it.
+    async fn retire_holding_monitor_soon(self: &Arc<Self>, container: &ContainerRecord) {
+        if !self
+            .mon_dir(&container.id)
+            .join(super::start::HOLD_DIR)
+            .exists()
+        {
+            return;
+        }
+        let svc = Arc::clone(self);
+        let container = container.clone();
+        soon_or_later(async move { svc.retire_holding_monitor(&container).await }).await;
     }
 
     /// Observe the monitor of a running container: its events become
@@ -232,5 +277,27 @@ impl ContainerService {
             }
         }
         Ok(())
+    }
+}
+
+/// How long the start of the engine waits for a lock a command holds (of a
+/// sandbox, of the start of a container) to end a monitor that keeps
+/// namespaces.
+const ADOPT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+tokio::task_local! {
+    /// The tasks [`soon_or_later`] started in an adoption of the containers.
+    static LATER: std::cell::RefCell<Vec<tokio::task::JoinHandle<()>>>;
+}
+
+/// Run `work`, which waits for such a lock: the start of the engine waits
+/// [`ADOPT_LOCK_WAIT`] at most for all of them (in
+/// [`ContainerService::adopt_containers`], else for this one), and what is
+/// not done by then is done once the lock is free.
+async fn soon_or_later(work: impl std::future::Future<Output = ()> + Send + 'static) {
+    let mut task = Some(tokio::spawn(work));
+    let _ = LATER.try_with(|l| l.borrow_mut().extend(task.take()));
+    if let Some(task) = task {
+        let _ = tokio::time::timeout(ADOPT_LOCK_WAIT, task).await;
     }
 }

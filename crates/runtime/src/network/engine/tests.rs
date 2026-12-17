@@ -35,13 +35,30 @@ fn an_attachment_with_a_namespace_is_not_stale() {
     let records = Records::new(&dir.path().join("db.sqlite"));
     let mine = velarx_nsid::own(velarx_nsid::Kind::Net).unwrap();
     records.record("starting", &mine).unwrap();
+    records.record("removed", &mine).unwrap();
+    records.record("stopped", &mine).unwrap();
+    records.release_failed("stopped").unwrap();
+    records.record("pod", &mine).unwrap();
+    records.release_failed("pod").unwrap();
     let running: std::collections::HashSet<String> = ["up".to_string()].into();
-    assert!(cni_attachment_live(&running, &records, "up"));
+    let containers = ["up", "starting", "stopped"].map(String::from).into();
+    let sandboxes = ["pod".to_string()].into();
+    let live = |id| cni_attachment_live(&running, &containers, &sandboxes, &records, id);
+    assert!(live("up"));
     // (made, its record not running yet: another process's GC leaves it)
-    assert!(cni_attachment_live(&running, &records, "starting"));
-    assert!(!cni_attachment_live(&running, &records, "gone"));
+    assert!(live("starting"));
+    assert!(!live("gone"));
+    // (removed after a release that failed kept its namespace's record)
+    assert!(!live("removed"));
+    // (stopped, its release failed: the GC tries again; until it is set up
+    // again)
+    assert!(!live("stopped"));
+    // (a sandbox's: the start of the engine tries again itself)
+    assert!(live("pod"));
+    records.record("stopped", &mine).unwrap();
+    assert!(live("stopped"));
     records.forget("starting").unwrap();
-    assert!(!cni_attachment_live(&running, &records, "starting"));
+    assert!(!live("starting"));
 }
 
 /// A container disconnected from its only network has none left: it
@@ -641,7 +658,7 @@ async fn a_network_of_a_driver_on_a_socket_is_the_drivers() {
         .unwrap();
     assert!(prepared.devices.is_empty() && prepared.dns.is_none());
     nets.commit("c1", &planned).await.unwrap();
-    nets.attach_remote("c1", std::process::id() as i32)
+    nets.attach_remote("c1", format!("/proc/{}/ns/net", std::process::id()).into())
         .await
         .unwrap();
     let err = nets
@@ -962,7 +979,7 @@ fn a_live_attachment_is_named_by_the_engine_with_a_free_name() {
     let rows = |idx: &[u32]| -> Vec<AttachmentRow> {
         idx.iter()
             .map(|i| AttachmentRow {
-                container_id: "c".into(),
+                owner: "c".into(),
                 network_id: format!("n{i}"),
                 idx: *i,
                 ip: None,
@@ -1030,9 +1047,9 @@ async fn the_interfaces_a_driver_gives_are_checked() {
 
     // a name the engine's own network of the container has, and invalid ones
     for (host, container, own) in [
-        ("veth1", "eth0", vec!["eth0".to_string()]),
-        ("veth1", "a/b", vec![]),
-        ("veth1", "", vec![]),
+        ("velarx-t-nodev", "eth0", vec!["eth0".to_string()]),
+        ("velarx-t-nodev", "a/b", vec![]),
+        ("velarx-t-nodev", "", vec![]),
         ("a b", "eth1", vec![]),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -1056,7 +1073,8 @@ async fn the_interfaces_a_driver_gives_are_checked() {
 
     // new names are the driver's to give
     let dir = tempfile::tempdir().unwrap();
-    let (nets, seen) = engine_with_a_driver(dir.path(), prepared(device("veth1", "eth1"))).await;
+    let (nets, seen) =
+        engine_with_a_driver(dir.path(), prepared(device("velarx-t-nodev", "eth1"))).await;
     let planned = nets
         .plan(&NetRequest {
             name: "web".into(),
@@ -1069,7 +1087,7 @@ async fn the_interfaces_a_driver_gives_are_checked() {
         .prepare_remote("c1", &planned.spec, planned.own_ifnames())
         .await
         .unwrap();
-    assert_eq!(got.devices, [device("veth1", "eth1")]);
+    assert_eq!(got.devices, [device("velarx-t-nodev", "eth1")]);
     assert!(seen.lock().unwrap().is_empty());
 }
 
@@ -1148,4 +1166,123 @@ async fn a_failed_prepare_detaches_the_drivers_before_it() {
         .await
         .unwrap_err();
     assert_eq!(*seen.lock().unwrap(), ["detach c1"]);
+}
+
+/// An in-memory database with the image `i`, and the networks of an engine
+/// on it.
+async fn engine_on(dir: &std::path::Path) -> (Database, ContainerNetworks) {
+    let db = Database::open_in_memory().await.unwrap();
+    db.conn()
+        .call(|c| {
+            c.execute_batch(
+                "INSERT INTO images (id, manifest_digest, config_digest, manifest, config, created_at) VALUES ('i','m','c','{}','{}','now');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let nets = ContainerNetworks::new(
+        db.clone(),
+        EngineOptions {
+            state_dir: dir.to_path_buf(),
+            db_path: dir.join("db.sqlite"),
+            bridge: BridgeConfig::default(),
+            table: "t".into(),
+            helper_exe: "velarx".into(),
+            cni: velarx_config::CniConfig::default(),
+            remote: Default::default(),
+        },
+    )
+    .unwrap();
+    (db, nets)
+}
+
+/// The names the engine's own networks give the interfaces of a container
+/// are those of its attachments: one renamed is that name alone, not also
+/// the `eth<idx>` it would have had.
+#[tokio::test]
+async fn the_own_interface_names_are_those_of_the_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, nets) = engine_on(dir.path()).await;
+    db.net_add_sandbox("p").await.unwrap();
+    let mut spec = NetSpec {
+        mode: Some(NetworkDriver::Bridge),
+        ..Default::default()
+    };
+    for (i, name) in ["n1", "n2"].into_iter().enumerate() {
+        db.insert_network(&NetworkRecord {
+            id: name.repeat(32),
+            name: name.into(),
+            driver: "bridge".into(),
+            subnet: Some(format!("10.213.6{i}.0/24")),
+            gateway: None,
+            options: None,
+            created_at: "now".into(),
+            subnet6: None,
+            gateway6: None,
+        })
+        .await
+        .unwrap();
+        let def = nets.lookup(name).await.unwrap();
+        db.net_attach("p", &def.id, i as u32, &[], choice(&def, None, None))
+            .await
+            .unwrap();
+        if name == "n1" {
+            spec.ifnames.insert(def.id.clone(), "lan".into());
+        }
+    }
+    assert_eq!(nets.own_ifnames("p", &spec).await.unwrap(), ["lan", "eth1"]);
+}
+
+/// The network namespace a container on the host's network has is that of
+/// its process, the namespace it was made in, not that of the engine that
+/// asks.
+#[tokio::test]
+async fn the_host_network_of_a_container_is_that_of_its_process() {
+    use crate::container::ContainerConfig;
+    use velarx_wire::request::NetworkMode;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, nets) = engine_on(dir.path()).await;
+    // (its process, in a network namespace of its own: it says so once it
+    // is there, or ends, which closes its output)
+    let mut init = std::process::Command::new("unshare")
+        .args(["-rn", "sh", "-c", "echo in && exec sleep 60"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = String::new();
+    let read = std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(init.stdout.take().unwrap()),
+        &mut said,
+    );
+    if !matches!(read, Ok(n) if n > 0) {
+        // (no user and network namespaces for this user here)
+        let ended = init.wait();
+        eprintln!("skipped: unshare -rn is not available: {read:?} {ended:?}");
+        return;
+    }
+    let pid = init.id() as i32;
+    db.insert_container(&velarx_db::ContainerRecord {
+        id: "c1".into(),
+        image_id: "i".into(),
+        config: serde_json::to_string(&ContainerConfig {
+            network_mode: NetworkMode::Host,
+            ..Default::default()
+        })
+        .unwrap(),
+        state: velarx_db::RecordState::Running,
+        pid: Some(pid),
+        created_at: "now".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let theirs = velarx_nsid::open_file(&format!("/proc/{pid}/ns/net"))
+        .and_then(|f| velarx_nsid::id_of(std::os::fd::AsFd::as_fd(&f)))
+        .unwrap();
+    let found = nets.live_netns("c1").await.unwrap();
+    assert!(found.id().unwrap().is_same(&theirs));
+    init.kill().unwrap();
+    init.wait().unwrap();
 }

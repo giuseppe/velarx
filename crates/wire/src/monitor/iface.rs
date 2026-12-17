@@ -292,6 +292,33 @@ pub struct InitReply {
     pub pidfd: u32,
 }
 
+/// Which descriptor the monitor holds: `shm`, the `/dev/shm` of its
+/// container (a detached tmpfs).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(
+    test,
+    derive(zlink_core::introspect::CustomType),
+    zlink(crate = "zlink_core")
+)]
+pub struct HeldFdParams {
+    pub role: String,
+}
+
+/// A descriptor the monitor holds.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(
+    test,
+    derive(zlink_core::introspect::CustomType),
+    zlink(crate = "zlink_core")
+)]
+pub struct HeldFdReply {
+    /// Its position among the descriptors of the reply.
+    pub fd: u32,
+}
+
+/// The role of the `/dev/shm` of the container in `HeldFd`.
+pub const HELD_SHM: &str = "shm";
+
 /// Where a session (an attach, an exec) is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -649,6 +676,7 @@ call!(Attach, "Attach", AttachReply, more);
 call!(ExecRequest, "Exec", ExecReply, more);
 call!(ResizeParams, "Resize", Empty);
 call!(SignalParams, "Signal", Empty);
+call!(HeldFdParams, "HeldFd", HeldFdReply);
 
 /// A call to the monitor, its parameters parsed.
 #[derive(Debug)]
@@ -677,6 +705,7 @@ pub enum Request {
     CloseStdin,
     Detach,
     OpenInit,
+    HeldFd(HeldFdParams),
     ServiceGetInfo,
     ServiceGetInterfaceDescription(InterfaceParams),
 }
@@ -762,6 +791,7 @@ fn request_of(name: &str, bytes: &[u8]) -> Result<Request, Refusal> {
         (_, Some(CloseStdin::NAME)) => Request::CloseStdin,
         (_, Some(Detach::NAME)) => Request::Detach,
         (_, Some(OpenInit::NAME)) => Request::OpenInit,
+        (_, Some(HeldFdParams::NAME)) => Request::HeldFd(params(bytes)?),
         _ => {
             return Err(Refusal::MethodNotFound(
                 name.chars().take(256).collect::<String>(),
@@ -1038,6 +1068,12 @@ mod tests {
                  what is done to its process (its network namespace) is done to it,\n\
                  not to a process that got its number.",
             ),
+            method::<HeldFdParams, HeldFdReply>(
+                "HeldFd",
+                "A copy of a descriptor the monitor holds for the containers that join its\n\
+                 container (`NotRunning` once it exited for good): `shm`, its `/dev/shm`,\n\
+                 a tmpfs in no mount table, which the copy keeps.",
+            ),
             method::<Empty, Empty>(
                 "Detach",
                 "`oneway` on the connection of an `Exec`: its output is dropped from now\n\
@@ -1130,7 +1166,7 @@ mod tests {
             let parsed = parse_request(call.as_bytes()).unwrap().request;
             match name {
                 // (parameters without a default)
-                "Kill" | "Checkpoint" | "Exec" | "Resize" | "Signal" => {
+                "Kill" | "Checkpoint" | "Exec" | "Resize" | "Signal" | "HeldFd" => {
                     assert!(
                         matches!(parsed, Err(Refusal::InvalidParameter(_))),
                         "{name}: {parsed:?}"
@@ -1173,6 +1209,10 @@ mod tests {
                 .unwrap();
         assert!(call.oneway);
         assert!(matches!(call.request, Ok(Request::Resize(r)) if (r.rows, r.cols) == (24, 80)));
+        let call =
+            parse_request(br#"{"method":"org.velarx.Monitor.HeldFd","parameters":{"role":"shm"}}"#)
+                .unwrap();
+        assert!(matches!(call.request, Ok(Request::HeldFd(p)) if p.role == HELD_SHM));
     }
 
     /// Every method the interface defines has exactly one request type, with
@@ -1227,6 +1267,7 @@ mod tests {
             of(&SignalParams::default()),
             of(&CloseStdin {}),
             of(&OpenInit {}),
+            of(&HeldFdParams::default()),
             of(&Detach {}),
         ];
         let described = described_methods(DEFINITION);

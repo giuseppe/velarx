@@ -358,7 +358,8 @@ mod tests {
                         c.execute_batch(
                             "INSERT INTO images (id, manifest_digest, config_digest, manifest, config, created_at) VALUES ('i','m','c','{}','{}','now');
                              INSERT INTO containers (id, image_id, config, created_at) VALUES ('c1','i','{}','now');
-                             INSERT INTO network_attachments (container_id, network_id, idx, ip, remote) VALUES ('c1','n',0,'10.0.0.2','fake');",
+                             INSERT INTO network_owners (id, spec) VALUES ('c1','{}');
+                             INSERT INTO network_attachments (owner, network_id, idx, ip, remote) VALUES ('c1','n',0,'10.0.0.2','fake');",
                         )?;
                         Ok(())
                     })

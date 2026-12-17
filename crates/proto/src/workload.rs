@@ -68,6 +68,13 @@ pub struct PodRecord {
     pub name: String,
     pub created_ns: i64,
     pub status: PodStatus,
+    /// It has no infra container and its sandbox is not up: its namespaces
+    /// cannot be joined, whatever of it still runs
+    pub sandbox_down: bool,
+    /// The engine that starts has yet to hold its sandbox again: it is not
+    /// up until then, though its namespaces may be there (`sandbox_down`
+    /// says)
+    pub sandbox_pending: bool,
     pub infra_id: String,
     /// Its containers, the infra container first
     pub members: Vec<PodMember>,
