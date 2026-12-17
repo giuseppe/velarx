@@ -239,6 +239,14 @@ teardown_file () {
     FOO=fromenv sc secret create --env -l a=b sec2 FOO > /dev/null
     check "secret create --env" fromenv "$(sc secret inspect --showsecret sec2 | python3 -I -c 'import json,sys; print(json.load(sys.stdin)[0]["SecretData"])')"
     check "secret labels" b "$(sc secret inspect sec2 | python3 -I -c 'import json,sys; print(json.load(sys.stdin)[0]["Spec"]["Labels"]["a"])')"
+    id=$(sc container create --name usesec --secret sec2 $IMG /bin/true)
+    printf 'x' | sc secret create sx - > /dev/null
+    sc container create --name usesec --secret sx $IMG /bin/true > /dev/null 2>&1
+    check "a create of a name in use fails" 1 "$([ $? -ne 0 ] && echo 1)"
+    check "a failed create leaves its secret free" sx "$(sc secret rm sx)"
+    sc secret rm sec2 > /dev/null 2>&1
+    check "secret rm of a secret a container uses fails" 125 $?
+    sc container rm "$id" > /dev/null
     sc secret rm nosuch > /dev/null 2>&1
     check "secret rm of a missing secret fails" 125 $?
     sc secret rm -i nosuch > /dev/null 2>&1
@@ -272,6 +280,17 @@ teardown_file () {
     check "shell driver: inspect shows the driver" shell "$(sc secret ls --format '{{.Driver}}')"
     sc secret rm ssh > /dev/null
     check "shell driver: rm deletes the data" 0 "$(ls "$SH_STORE" | wc -l)"
+    # (a delete that fails while the file shfail is there)
+    printf 'x' | sc secret create --driver shell \
+        --driver-opts "list=ls $SH_STORE,lookup=cat $SH_STORE/\$SECRET_ID" \
+        --driver-opts "store=cat > $SH_STORE/\$SECRET_ID,delete=test ! -e $WORKDIR/shfail && rm $SH_STORE/\$SECRET_ID" sfail - > /dev/null
+    touch "$WORKDIR/shfail"
+    sc secret rm --all > /dev/null 2>&1
+    check "secret rm --all whose driver fails fails" 1 "$([ $? -ne 0 ] && echo 1)"
+    check "a secret whose rm failed is not listed" "" "$(sc secret ls -q)"
+    rm "$WORKDIR/shfail"
+    sc secret rm --all > /dev/null
+    check "secret rm --all again deletes its data" 0 "$(ls "$SH_STORE" | wc -l)"
     printf 'x' | sc secret create --driver shell --driver-opts "list=true" sbad - > /dev/null 2>&1
     check "shell driver without its commands fails" 125 $?
 }

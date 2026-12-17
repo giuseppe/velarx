@@ -15,16 +15,20 @@ impl Database {
     /// its image mounts) must still be a row of the store (one that is being
     /// removed with `--force` is not seen by the create that has resolved
     /// it): [`DbError::NotFound`] naming the first that is gone, nothing
-    /// recorded.  `distinct` is as in
+    /// recorded.  The container is recorded as a user of each of
+    /// `secrets` (their ids) in the same transaction: a `secret rm` sees the
+    /// use with the row or neither; one removed is [`DbError::NotFound`]
+    /// (`secret ID`), nothing recorded.  `distinct` is as in
     /// [`Database::insert_container_distinct`].
     pub async fn insert_new_container(
         &self,
         container: &ContainerRecord,
         layers: Vec<LayerKey>,
         images: Vec<String>,
+        secrets: Vec<String>,
         distinct: Option<fn(&str, &str) -> bool>,
     ) -> DbResult<()> {
-        self.insert_container_in(container, Some((layers, images)), distinct)
+        self.insert_container_in(container, Some((layers, images, secrets)), distinct)
             .await
     }
 
@@ -47,7 +51,7 @@ impl Database {
     async fn insert_container_in(
         &self,
         container: &ContainerRecord,
-        new: Option<(Vec<LayerKey>, Vec<String>)>,
+        new: Option<(Vec<LayerKey>, Vec<String>, Vec<String>)>,
         distinct: Option<fn(&str, &str) -> bool>,
     ) -> DbResult<()> {
         // the image of a container is an image of this store
@@ -73,14 +77,14 @@ impl Database {
                         ))));
                     }
                 }
-                if let Some((_, images)) = &new {
+                if let Some((_, images, _)) = &new {
                     for image in images {
                         if !tx
                             .prepare_cached("SELECT 1 FROM images WHERE id = ?1")?
                             .exists([image])?
                         {
-                            return Err(velarx_types::SqlError::Other(Box::new(MissingImage(
-                                image.clone(),
+                            return Err(velarx_types::SqlError::Other(Box::new(Missing(
+                                format!("image {image}"),
                             ))));
                         }
                     }
@@ -108,8 +112,25 @@ impl Database {
                         rusqlite::params![container.id, target],
                     )?;
                 }
-                if let Some((layers, _)) = &new {
+                if let Some((layers, _, secrets)) = &new {
                     container_ext::write_container_layers(&tx, &container.id, layers)?;
+                    for secret in secrets {
+                        // (a secret removed, or taken by a secret rm, since
+                        // the create resolved it: the rm decides in a
+                        // transaction of its own, before or after this one)
+                        if !tx
+                            .prepare_cached("SELECT 1 FROM secrets WHERE id = ?1 AND NOT deleting")?
+                            .exists([secret])?
+                        {
+                            return Err(velarx_types::SqlError::Other(Box::new(Missing(
+                                format!("secret {secret}"),
+                            ))));
+                        }
+                        tx.execute(
+                            "INSERT OR IGNORE INTO secret_users (secret_id, container_id) VALUES (?1, ?2)",
+                            rusqlite::params![secret, container.id],
+                        )?;
+                    }
                 }
                 tx.commit()?;
                 Ok(())

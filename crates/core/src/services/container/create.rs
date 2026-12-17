@@ -1651,7 +1651,7 @@ impl ContainerService {
         let ids = rows.iter().map(|(id, _)| id.clone()).collect();
         match self
             .db
-            .insert_new_container(&record, used, ids, distinct)
+            .insert_new_container(&record, used, ids, req.secret_ids.clone(), distinct)
             .await
         {
             Ok(()) => {
@@ -1666,6 +1666,9 @@ impl ContainerService {
                 if config.mounts.iter().any(|m| m.volume.is_some()) {
                     velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::InsertUser));
                 }
+            }
+            Err(velarx_types::DbError::NotFound(what)) if what.starts_with("secret ") => {
+                return Err(ContainerError::InvalidArgument(format!("no such {what}")));
             }
             Err(velarx_types::DbError::NotFound(what)) => {
                 let gone = rows
@@ -1731,6 +1734,46 @@ impl ContainerService {
             }
         }
 
+        // (what finds its files after a crash of the machine is the row: a
+        // container that stays is made durable, its files first, one thrown
+        // away is not)
+        if !(config.throw_away() || req.build_owner.is_some()) {
+            let synced = async {
+                // (a directory, and the sub path of a volume in it)
+                let mut dirs: Vec<(PathBuf, Option<String>)> = vec![
+                    (bundle_path.clone(), None),
+                    (self.secrets_dir_of(&container_id), None),
+                    // (the engine's own directory, which a link may name:
+                    // no link is followed only inside a volume)
+                    (
+                        std::fs::canonicalize(self.volume_service.volumes_dir())?,
+                        None,
+                    ),
+                ];
+                // (the driver says where the writable layer is, also the
+                // one over a directory, and a volume's data or a sub path
+                // of it may be a file system of its own)
+                if rootfs_dir.as_ref().is_none_or(|d| d.overlay) {
+                    let w = self.writable_paths(&container_id)?;
+                    dirs.extend(std::iter::once(w.upper).chain(w.work).map(|p| (p, None)));
+                }
+                for m in config.mounts.iter() {
+                    if let Some(name) = &m.volume {
+                        let data = self.volume_service.get(name).await?.mountpoint;
+                        dirs.push((data.clone(), None));
+                        dirs.extend(m.subpath.clone().map(|sub| (data, Some(sub))));
+                    }
+                }
+                let opened = tokio::task::spawn_blocking(move || open_to_sync(dirs))
+                    .await
+                    .map_err(|e| ContainerError::Io(std::io::Error::other(e)))??;
+                Ok::<_, ContainerError>(self.db.sync_log(opened).await?)
+            };
+            if let Err(e) = synced.await {
+                let _ = self.delete(&container_id, true).await;
+                return Err(e);
+            }
+        }
         info!("Created container {}", container_id);
         Ok(container_id)
     }
@@ -2038,6 +2081,32 @@ fn process_args(
         e => e.to_vec(),
     };
     (entrypoint, command)
+}
+
+/// The directories of `dirs` opened as the copy-up opened them (a volume
+/// with no link followed at its end, its sub path looked up inside it), for
+/// the syncs of a create; one that is not there holds nothing of it.
+fn open_to_sync(
+    dirs: Vec<(PathBuf, Option<String>)>,
+) -> std::io::Result<Vec<(PathBuf, std::os::fd::OwnedFd)>> {
+    use crate::services::volcopy::{open_dir, open_dir_in_root};
+    use std::os::fd::AsFd;
+    let mut opened = Vec::new();
+    for (dir, sub) in dirs {
+        let fd = match open_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            fd => fd?,
+        };
+        match sub {
+            None => opened.push((dir, fd)),
+            Some(sub) => {
+                if let Some(fd) = open_dir_in_root(fd.as_fd(), &sub)? {
+                    opened.push((dir.join(sub.trim_start_matches('/')), fd));
+                }
+            }
+        }
+    }
+    Ok(opened)
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! Secrets: the data in files (0600) of a private directory, the metadata
 //! in the database.
 
+use rusqlite::OptionalExtension;
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -106,6 +107,7 @@ enum Driver {
         homedir: Option<String>,
     },
     Shell {
+        list: String,
         lookup: String,
         store: String,
         delete: String,
@@ -166,7 +168,8 @@ impl Driver {
                     return invalid(format!("invalid shell driver option `{k}`"));
                 }
                 match (get("list"), get("lookup"), get("store"), get("delete")) {
-                    (Some(_), Some(lookup), Some(store), Some(delete)) => Ok(Driver::Shell {
+                    (Some(list), Some(lookup), Some(store), Some(delete)) => Ok(Driver::Shell {
+                        list,
                         lookup,
                         store,
                         delete,
@@ -362,7 +365,8 @@ impl SecretStore {
         Ok(data)
     }
 
-    /// Remove the data of the secret `id`; data already gone is fine.
+    /// Remove the data of the secret `id`; data already gone is fine (a
+    /// secret rm done again after one that deleted it and stopped).
     async fn driver_delete(&self, d: &Driver, id: &str) -> SecretResult<()> {
         let gone = |r: std::io::Result<()>| match r {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(SecretError::Io(e)),
@@ -371,10 +375,22 @@ impl SecretStore {
         match d {
             Driver::File => gone(std::fs::remove_file(self.data_path(id))),
             Driver::Pass { root, .. } => gone(std::fs::remove_file(root.join(format!("{id}.gpg")))),
-            Driver::Shell { delete, .. } => {
-                run_driver(shell(delete, id), None, "the delete command")
-                    .await
-                    .map(|_| ())
+            Driver::Shell { list, delete, .. } => {
+                let Err(e) = run_driver(shell(delete, id), None, "the delete command").await else {
+                    return Ok(());
+                };
+                // (a delete that fails on data that is not there: the list,
+                // one id a line, does not have it)
+                match run_driver(shell(list, id), None, "the list command").await {
+                    Ok(ids)
+                        if !String::from_utf8_lossy(&ids)
+                            .lines()
+                            .any(|l| l.trim() == id) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(e),
+                }
             }
         }
     }
@@ -407,7 +423,7 @@ impl SecretStore {
         if data.len() > SECRET_MAX_SIZE {
             return Err(SecretError::TooLarge);
         }
-        let old = self.lookup_exact(name).await?;
+        let old = self.lookup_exact(name, false).await?;
         match &old {
             Some(o) if opts.ignore => return Ok(o.id.clone()),
             Some(_) if !opts.replace => return Err(SecretError::AlreadyExists(name.to_string())),
@@ -494,24 +510,35 @@ impl SecretStore {
         Ok(id)
     }
 
-    async fn lookup_exact(&self, name_or_id: &str) -> SecretResult<Option<SecretInfo>> {
+    /// (`deleting`: also a secret a secret rm took and did not finish)
+    async fn lookup_exact(
+        &self,
+        name_or_id: &str,
+        deleting: bool,
+    ) -> SecretResult<Option<SecretInfo>> {
         let key = name_or_id.to_string();
         self.db
             .conn()
             .call(move |conn| {
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT {COLUMNS} FROM secrets WHERE name = ?1 OR id = ?1"
+                    "SELECT {COLUMNS} FROM secrets WHERE (name = ?1 OR id = ?1) AND (?2 OR NOT deleting)"
                 ))?;
-                let mut rows = stmt.query_map([&key], row_info)?;
+                let mut rows = stmt.query_map(rusqlite::params![key, deleting], row_info)?;
                 Ok(rows.next().transpose()?)
             })
             .await
             .map_err(db_err)
     }
 
-    /// By name, id or unique id prefix.
+    /// By name, id or unique id prefix.  A secret a secret rm took and did
+    /// not finish is not found.
     pub async fn lookup(&self, name_or_id: &str) -> SecretResult<SecretInfo> {
-        if let Some(s) = self.lookup_exact(name_or_id).await? {
+        self.find(name_or_id, false).await
+    }
+
+    /// [`Self::lookup`], also of a secret being deleted when `deleting`.
+    async fn find(&self, name_or_id: &str, deleting: bool) -> SecretResult<SecretInfo> {
+        if let Some(s) = self.lookup_exact(name_or_id, deleting).await? {
             return Ok(s);
         }
         if name_or_id.is_empty() || !name_or_id.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -523,10 +550,10 @@ impl SecretStore {
             .conn()
             .call(move |conn| {
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT {COLUMNS} FROM secrets WHERE id LIKE ?1 LIMIT 2"
+                    "SELECT {COLUMNS} FROM secrets WHERE id LIKE ?1 AND (?2 OR NOT deleting) LIMIT 2"
                 ))?;
                 let rows = stmt
-                    .query_map([&prefix], row_info)?
+                    .query_map(rusqlite::params![prefix, deleting], row_info)?
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(rows)
             })
@@ -541,14 +568,26 @@ impl SecretStore {
         }
     }
 
+    /// The secrets, not those a secret rm took and did not finish.
     pub async fn list(&self) -> SecretResult<Vec<SecretInfo>> {
+        self.rows(false).await
+    }
+
+    /// The secrets, also those a secret rm took and did not finish: what a
+    /// removal of all of them goes through (it finishes those).
+    pub async fn list_all(&self) -> SecretResult<Vec<SecretInfo>> {
+        self.rows(true).await
+    }
+
+    async fn rows(&self, deleting: bool) -> SecretResult<Vec<SecretInfo>> {
         self.db
             .conn()
-            .call(|conn| {
-                let mut stmt =
-                    conn.prepare(&format!("SELECT {COLUMNS} FROM secrets ORDER BY created"))?;
+            .call(move |conn| {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {COLUMNS} FROM secrets WHERE ?1 OR NOT deleting ORDER BY created"
+                ))?;
                 let rows = stmt
-                    .query_map([], row_info)?
+                    .query_map([deleting], row_info)?
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(rows)
             })
@@ -564,22 +603,6 @@ impl SecretStore {
         Ok((info, data))
     }
 
-    /// Record that the container uses the secret: it cannot be removed.
-    pub async fn mark_use(&self, secret_id: &str, container_id: &str) -> SecretResult<()> {
-        let (s, c) = (secret_id.to_string(), container_id.to_string());
-        self.db
-            .conn()
-            .call(move |conn| {
-                conn.execute(
-                    "INSERT OR IGNORE INTO secret_users (secret_id, container_id) VALUES (?1, ?2)",
-                    [&s, &c],
-                )?;
-                Ok(())
-            })
-            .await
-            .map_err(db_err)
-    }
-
     /// The container is gone (or does not use secrets any more).
     pub async fn release(&self, container_id: &str) -> SecretResult<()> {
         let c = container_id.to_string();
@@ -593,48 +616,59 @@ impl SecretStore {
             .map_err(db_err)
     }
 
-    /// A container that still exists and uses the secret.
-    async fn user_of(&self, secret_id: &str) -> SecretResult<Option<String>> {
-        let s = secret_id.to_string();
-        self.db
-            .conn()
-            .call(move |conn| {
-                // containers removed behind our back do not count
-                conn.execute(
-                    "DELETE FROM secret_users WHERE container_id NOT IN (SELECT id FROM containers)",
-                    [],
-                )?;
-                let mut stmt = conn.prepare(
-                    "SELECT container_id FROM secret_users WHERE secret_id = ?1 LIMIT 1",
-                )?;
-                let mut rows = stmt.query_map([&s], |r| r.get::<_, String>(0))?;
-                Ok(rows.next().transpose()?)
-            })
-            .await
-            .map_err(db_err)
-    }
-
+    /// Remove the secret, unless a container uses it.  Its row is taken
+    /// first (no new container may use it), then its data is deleted, then
+    /// the row: a driver that fails leaves the row taken, not found by
+    /// anything but a secret rm again, which deletes the rest.
     pub async fn remove(&self, name_or_id: &str) -> SecretResult<SecretInfo> {
-        let info = self.lookup(name_or_id).await?;
-        if let Some(container) = self.user_of(&info.id).await? {
+        let info = self.find(name_or_id, true).await?;
+        let driver = Driver::new(&info.driver, &info.driver_opts)?;
+        if let Some(container) = self.take(&info.id).await? {
             return Err(SecretError::InUse {
                 name: info.name,
                 container,
             });
         }
-        // as podman: the data first, a driver that fails keeps the secret
-        let driver = Driver::new(&info.driver, &info.driver_opts)?;
         self.driver_delete(&driver, &info.id).await?;
         let id = info.id.clone();
         self.db
             .conn()
-            .call(move |conn| {
-                conn.execute("DELETE FROM secrets WHERE id = ?1", [&id])?;
-                Ok(())
-            })
+            .call(move |conn| Ok(conn.execute("DELETE FROM secrets WHERE id = ?1", [&id])?))
             .await
             .map_err(db_err)?;
         Ok(info)
+    }
+
+    /// Mark the secret deleting unless a container that exists uses it
+    /// (that container then), in one step with the check: the insert of a
+    /// container records the users of its secrets in its own, and refuses
+    /// one that is deleting.
+    async fn take(&self, secret_id: &str) -> SecretResult<Option<String>> {
+        let s = secret_id.to_string();
+        self.db
+            .conn()
+            .call(move |conn| {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                // containers removed behind our back do not count
+                tx.execute(
+                    "DELETE FROM secret_users WHERE container_id NOT IN (SELECT id FROM containers)",
+                    [],
+                )?;
+                let user = tx
+                    .query_row(
+                        "SELECT container_id FROM secret_users WHERE secret_id = ?1 LIMIT 1",
+                        [&s],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+                if user.is_none() {
+                    tx.execute("UPDATE secrets SET deleting = 1 WHERE id = ?1", [&s])?;
+                }
+                tx.commit()?;
+                Ok(user)
+            })
+            .await
+            .map_err(db_err)
     }
 }
 
@@ -773,15 +807,58 @@ mod tests {
             .create("sec", CreateSecretOptions::default(), b"x")
             .await
             .unwrap();
-        velarx_db::testing::insert_container(&s.db, &velarx_db::testing::container("c1", "i"))
-            .await;
-        s.mark_use(&id, "c1").await.unwrap();
+        s.db.insert_image(&velarx_db::testing::image("i"))
+            .await
+            .unwrap();
+        let c1 = velarx_db::testing::container("c1", "i");
+        (s.db
+            .insert_new_container(&c1, vec![], vec![], vec![id], None))
+        .await
+        .unwrap();
         assert!(matches!(
             s.remove("sec").await,
             Err(SecretError::InUse { .. })
         ));
         s.release("c1").await.unwrap();
         s.remove("sec").await.unwrap();
+    }
+
+    /// The use a container records with its row and the removal of the
+    /// secret are each one step, whatever their order: a secret in use is
+    /// refused with its data kept, one removed first refuses the container.
+    #[tokio::test]
+    async fn a_secret_and_the_container_that_uses_it_go_one_after_the_other() {
+        let (s, _d) = store().await;
+        let opts = CreateSecretOptions::default;
+        let (used, gone) = (
+            s.create("used", opts(), b"x").await.unwrap(),
+            s.create("gone", opts(), b"y").await.unwrap(),
+        );
+        s.db.insert_image(&velarx_db::testing::image("i"))
+            .await
+            .unwrap();
+        let c = |id: &str| velarx_db::testing::container(id, "i");
+        (s.db
+            .insert_new_container(&c("c1"), vec![], vec![], vec![used], None))
+        .await
+        .unwrap();
+        let refused = s.remove("used").await;
+        assert!(
+            matches!(refused, Err(SecretError::InUse { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(s.data("used").await.unwrap().1, b"x");
+        s.remove("gone").await.unwrap();
+        let err = (s
+            .db
+            .insert_new_container(&c("c2"), vec![], vec![], vec![gone.clone()], None))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, velarx_types::DbError::NotFound(w) if *w == format!("secret {gone}")),
+            "{err}"
+        );
+        assert!(s.db.get_container("c2").await.is_err());
     }
 
     #[tokio::test]
@@ -857,6 +934,73 @@ mod tests {
         );
         assert_eq!(s.list().await.unwrap().len(), 1);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// A secret rm whose driver fails to delete the data leaves the secret
+    /// taken: not found, refused to a new container, and deleted by a
+    /// secret rm again.
+    #[tokio::test]
+    async fn a_secret_rm_that_fails_is_done_again() {
+        let (s, d) = store().await;
+        let dir = d.path().join("shell");
+        std::fs::create_dir(&dir).unwrap();
+        let p = dir.display();
+        let opts = HashMap::from([
+            ("list".to_string(), format!("ls {p}")),
+            ("lookup".to_string(), format!("cat {p}/$SECRET_ID")),
+            ("store".to_string(), format!("cat > {p}/$SECRET_ID")),
+            // (fails while the file `fail` is there)
+            (
+                "delete".to_string(),
+                format!("! test -e {p}/fail && rm {p}/$SECRET_ID"),
+            ),
+        ]);
+        let o = CreateSecretOptions {
+            driver: Some("shell".into()),
+            driver_opts: opts,
+            ..Default::default()
+        };
+        let id = s.create("sh", o, b"data").await.unwrap();
+        std::fs::write(dir.join("fail"), b"").unwrap();
+        s.remove("sh").await.unwrap_err();
+        assert!(dir.join(&id).exists());
+        assert!(matches!(
+            s.lookup("sh").await,
+            Err(SecretError::NotFound(_))
+        ));
+        assert!(matches!(s.data(&id).await, Err(SecretError::NotFound(_))));
+        assert!(s.list().await.unwrap().is_empty());
+        assert_eq!(s.list_all().await.unwrap()[0].id, id);
+        // (its name is still its own)
+        let again = s.create("sh", CreateSecretOptions::default(), b"x").await;
+        assert!(
+            matches!(again, Err(SecretError::AlreadyExists(_))),
+            "{again:?}"
+        );
+        s.db.insert_image(&velarx_db::testing::image("i"))
+            .await
+            .unwrap();
+        let c1 = velarx_db::testing::container("c1", "i");
+        let err = (s
+            .db
+            .insert_new_container(&c1, vec![], vec![], vec![id.clone()], None))
+        .await
+        .unwrap_err();
+        assert!(matches!(err, velarx_types::DbError::NotFound(_)), "{err}");
+        // (a secret rm that deleted the data and stopped before the row:
+        // the delete of data that is not there fails, the list has not it)
+        std::fs::remove_file(dir.join("fail")).unwrap();
+        std::fs::remove_file(dir.join(&id)).unwrap();
+        s.remove("sh").await.unwrap();
+        assert!(!dir.join(&id).exists());
+        assert!(matches!(
+            s.remove("sh").await,
+            Err(SecretError::NotFound(_))
+        ));
+        assert!(s.list_all().await.unwrap().is_empty());
+        s.create("sh", CreateSecretOptions::default(), b"x")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

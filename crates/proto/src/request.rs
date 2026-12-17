@@ -483,6 +483,10 @@ pub struct CreateContainerRequest {
     /// into `env` and `mounts` (the request kept in the bundle has none)
     #[serde(skip)]
     pub resolved_secrets: Vec<SecretRef>,
+    /// Set by the engine, never by a client: the ids of those secrets, of
+    /// which the container is recorded a user with its row
+    #[serde(skip)]
+    pub secret_ids: Vec<String>,
     /// Set by the engine, never by a client: the variables the API added for
     /// the secrets (the request kept in the bundle has none)
     #[serde(skip)]

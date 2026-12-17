@@ -1447,6 +1447,7 @@ pub async fn resolve_secrets(
     }
     req.id = Some(id);
     req.resolved_secrets = refs.to_vec();
+    req.secret_ids = used.clone();
     Ok(used)
 }
 

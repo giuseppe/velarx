@@ -144,18 +144,18 @@ impl std::fmt::Display for LevelTaken {
 
 impl std::error::Error for LevelTaken {}
 
-/// The refusal of a container whose image (or the image of a mount) is not
-/// a row any more (its text is the id).
+/// The refusal of a container whose image (or the image of a mount) or
+/// secret is not a row any more (its text names it: `image ID`).
 #[derive(Debug)]
-struct MissingImage(String);
+struct Missing(String);
 
-impl std::fmt::Display for MissingImage {
+impl std::fmt::Display for Missing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for MissingImage {}
+impl std::error::Error for Missing {}
 
 fn already_exists(why: String) -> velarx_types::SqlError {
     velarx_types::SqlError::Other(Box::new(AlreadyExists(why)))
@@ -187,8 +187,8 @@ fn refusal(e: velarx_types::SqlError, what: impl FnOnce() -> String) -> DbError 
         if let Some(AlreadyExists(why)) = inner.downcast_ref::<AlreadyExists>() {
             return DbError::AlreadyExists(why.clone());
         }
-        if let Some(MissingImage(id)) = inner.downcast_ref::<MissingImage>() {
-            return DbError::NotFound(format!("image {id}"));
+        if let Some(Missing(what)) = inner.downcast_ref::<Missing>() {
+            return DbError::NotFound(what.clone());
         }
         if let Some(LevelTaken(level)) = inner.downcast_ref::<LevelTaken>() {
             return DbError::LevelTaken(level.clone());

@@ -2946,6 +2946,9 @@ type CreateContainerRequest (
 	# Set by the engine, never by a client: the secrets the API resolved
 	# into `env` and `mounts` (the request kept in the bundle has none)
 	resolved_secrets: []RequestSecret,
+	# Set by the engine, never by a client: the ids of those secrets, of
+	# which the container is recorded a user with its row
+	secret_ids: []string,
 	# Set by the engine, never by a client: the variables the API added for
 	# the secrets (the request kept in the bundle has none)
 	secret_env: []string,

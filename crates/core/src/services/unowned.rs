@@ -8,7 +8,11 @@
 //! anonymous volumes its create made (their state names the container: a
 //! volume that `rm` without `-v` kept is not one of them, its container left
 //! no file).  A process killed between the first of those files and the
-//! insertion of the row leaves the same.
+//! insertion of the row leaves the same.  The row of a container that stays
+//! is not volatile: its create syncs the file systems of its bundle, its
+//! secrets and its volumes, then the log, before it returns, so what the
+//! sweep finds unowned is only of a container thrown away or of a create
+//! that did not finish.
 //!
 //! [`ContainerService::sweep_unowned`] removes them, with the steps of the
 //! removal of a container (`velarx_runtime::settle::remove::files`), under the

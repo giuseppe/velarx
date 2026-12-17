@@ -3,6 +3,8 @@
 //! keeps its log small: checkpoint, compaction and shrink.
 
 use super::*;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
 
 impl Database {
     pub(super) async fn init_pragmas(&self) -> DbResult<()> {
@@ -56,6 +58,32 @@ impl Database {
         }
         self.checkpoint().await?;
         Ok(true)
+    }
+
+    /// Make the files under `dirs` durable (a `syncfs` of each file system
+    /// they are on), then every commit so far (see `volatile`): what a row
+    /// names is on disk before the row.  Each directory comes opened, with
+    /// its path for the errors (the caller resolves it as it wrote into it).
+    /// The log is synced, no checkpoint is made; a database in memory has
+    /// no log.
+    pub async fn sync_log(&self, dirs: Vec<(PathBuf, OwnedFd)>) -> DbResult<()> {
+        // (the name SQLite gives the log; nothing else needs the connection:
+        // its thread is not held for the syncs)
+        let log = self.conn.call(|c| Ok(volatile::log_path(c))).await?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::testing::LOG_SYNCS.with(|s| {
+            let paths = dirs.iter().map(|(p, _)| p.clone()).collect();
+            s.borrow_mut().push((paths, log.clone()))
+        });
+        tokio::task::spawn_blocking(move || {
+            let dev = |fd: &OwnedFd| Ok(rustix::fs::fstat(fd)?.st_dev);
+            for (dir, fd) in one_per_file_system(&dirs, dev)? {
+                rustix::fs::syncfs(fd).map_err(|e| io_error(dir, e.into()))?;
+            }
+            log.map_or(Ok(()), |log| volatile::sync_log(&log))
+        })
+        .await
+        .map_err(|e| velarx_types::SqlError::Other(Box::new(e)))?
     }
 
     /// Checkpoint the WAL file to main database (call periodically or at clean shutdown)
@@ -178,6 +206,24 @@ const AUTOCHECKPOINT: u32 = 1000;
 /// The page cache of the connections of the engine, in KiB.
 const CACHE_KIB: u32 = 64000;
 
+/// The first of `dirs` on each file system, as `dev` (the device of one)
+/// tells them apart.
+fn one_per_file_system<T>(
+    dirs: &[(PathBuf, T)],
+    dev: impl Fn(&T) -> std::io::Result<u64>,
+) -> DbResult<Vec<(&Path, &T)>> {
+    let mut seen = Vec::new();
+    let mut first = Vec::new();
+    for (dir, t) in dirs {
+        let d = dev(t).map_err(|e| io_error(dir, e))?;
+        if !seen.contains(&d) {
+            seen.push(d);
+            first.push((dir.as_path(), t));
+        }
+    }
+    Ok(first)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +321,45 @@ mod tests {
         assert!(set_wal(&conn).is_ok());
         // (a database in memory cannot be in WAL)
         assert!(set_wal(&rusqlite::Connection::open_in_memory().unwrap()).is_err());
+    }
+
+    /// The sync of a store in a file syncs its log, the one SQLite names
+    /// after the target of a link to the database, and fails without it.
+    #[tokio::test]
+    async fn the_log_of_a_store_syncs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real.sqlite"), dir.path().join("db.sqlite"));
+        Database::open(&real).await.unwrap().close().await.unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let db = Database::open(&link).await.unwrap();
+        db.conn
+            .call(|c| Ok(c.execute("DELETE FROM containers", [])?))
+            .await
+            .unwrap();
+        let opened = || vec![(dir.path().to_path_buf(), open(dir.path()))];
+        db.sync_log(opened()).await.unwrap();
+        let wal = dir.path().join("real.sqlite-wal");
+        assert!(wal.is_file());
+        let synced = crate::testing::LOG_SYNCS.with(|s| s.take());
+        assert_eq!(synced, [(vec![dir.path().into()], Some(wal.clone()))]);
+        std::fs::remove_file(&wal).unwrap();
+        assert!(db.sync_log(opened()).await.is_err());
+    }
+
+    fn open(dir: &Path) -> OwnedFd {
+        std::fs::File::open(dir).unwrap().into()
+    }
+
+    /// Each file system is synced once, through the first directory on it.
+    #[test]
+    fn one_directory_per_file_system_is_synced() {
+        let dirs: Vec<(PathBuf, u64)> = [("/a", 1), ("/b", 2), ("/c", 1), ("/d", 2)]
+            .map(|(p, d)| (p.into(), d))
+            .into();
+        let first = one_per_file_system(&dirs, |d| Ok(*d)).unwrap();
+        assert_eq!(first, [(Path::new("/a"), &1), (Path::new("/b"), &2)]);
+        let denied = |_: &u64| Err(std::io::ErrorKind::PermissionDenied.into());
+        assert!(one_per_file_system(&dirs, denied).is_err());
     }
 
     /// The open of a store writes nothing (no commit, which syncs): the

@@ -108,19 +108,6 @@ pub async fn asked_request(
     Some(asked)
 }
 
-pub async fn mark_secrets_used(state: &AppState, ids: &[String], container: &str) {
-    if ids.is_empty() {
-        return;
-    }
-    if let Ok(store) = secrets::store(state).await {
-        for s in ids {
-            if let Err(e) = store.mark_use(s, container).await {
-                tracing::warn!("cannot record the use of secret {s}: {e}");
-            }
-        }
-    }
-}
-
 use crate::api::AppState;
 
 async fn name_of(state: &AppState, id: &str) -> String {
