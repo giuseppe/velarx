@@ -151,6 +151,28 @@ impl Database {
             })
     }
 
+    /// The container of this exact ID, never one of that name: what the
+    /// engine looks up by an ID it keeps (the owner of a network row, the
+    /// pod a member joins), which a name may be too.
+    pub async fn get_container_by_id(&self, id: &str) -> DbResult<ContainerRecord> {
+        let owned = id.to_string();
+        self.conn
+            .call(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, image_id, config, state, pid, created_at, started_at, finished_at, exit_code
+                     FROM containers WHERE id = ?1",
+                )?;
+                Ok(stmt.query_row([&owned], ContainerRecord::from_row)?)
+            })
+            .await
+            .map_err(|e| match e {
+                velarx_types::SqlError::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
+                    DbError::NotFound(format!("container {}", id))
+                }
+                _ => DbError::Sqlite(e),
+            })
+    }
+
     pub async fn list_containers(&self, all: bool) -> DbResult<Vec<ContainerRecord>> {
         self.call(move |conn| list_containers(conn, all)).await
     }
@@ -825,6 +847,23 @@ mod tests {
             .unwrap()
             .contains_key("mounted"));
         db.delete_image("mounted").await.unwrap();
+    }
+
+    /// A lookup by an exact ID finds no container of that name: the name of
+    /// one may be the ID of something else (a pod).
+    #[tokio::test]
+    async fn a_name_is_not_an_exact_id() {
+        let db = Database::open_in_memory().await.unwrap();
+        let pod = "ab".repeat(32);
+        let mut named = crate::testing::container("c", "base");
+        named.name = Some(pod.clone());
+        crate::testing::insert_container(&db, &named).await;
+        assert_eq!(db.get_container(&pod).await.unwrap().id, "c");
+        assert!(matches!(
+            db.get_container_by_id(&pod).await,
+            Err(DbError::NotFound(_))
+        ));
+        assert_eq!(db.get_container_by_id("c").await.unwrap().id, "c");
     }
 
     /// A container whose config cannot be read may mount any image: the

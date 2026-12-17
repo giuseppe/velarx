@@ -320,6 +320,21 @@ impl Database {
     }
 
     /// Remove the sandbox `pod` as an owner, with its addresses and ports.
+    /// Whether `id` owns network rows: a container, or the sandbox of a pod
+    /// from its create to its removal.
+    pub async fn net_is_owner(&self, id: &str) -> DbResult<bool> {
+        let id = id.to_string();
+        self.call(move |conn| {
+            Ok(conn
+                .query_row("SELECT 1 FROM network_owners WHERE id = ?1", [id], |_| {
+                    Ok(())
+                })
+                .optional()?
+                .is_some())
+        })
+        .await
+    }
+
     pub async fn net_remove_sandbox(&self, pod: &str) -> DbResult<()> {
         let pod = pod.to_string();
         self.call(move |conn| {

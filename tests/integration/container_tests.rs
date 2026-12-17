@@ -1794,6 +1794,53 @@ async fn a_member_does_not_join_the_namespaces_of_a_start_that_was_not_recorded(
     );
 }
 
+/// A container named as the id of a pod is not that pod: one made to share
+/// the IPC namespace of the pod shares that of its sandbox, not that of the
+/// container of the name.
+#[tokio::test]
+async fn a_container_named_as_a_pod_is_not_the_pod_it_shares_with() {
+    use velarx_db::RecordState;
+    use velarx_runtime::pods::store::PodStore;
+    use velarx_wire::request::NsMode;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let root = tmp.path().join("root");
+    let pod = "63".repeat(32);
+    held_pod(&root, &pod, &[]);
+    PodStore {
+        dir: root.join("pods"),
+    }
+    .modify(&pod, |p| {
+        let mut config = velarx_runtime::container::ContainerConfig {
+            id: p.id.clone(),
+            ..Default::default()
+        };
+        config.options.shm_shareable = true;
+        p.sandbox = Some(Box::new(config));
+    })
+    .unwrap();
+    let mut named = with.record("other", RecordState::Created);
+    named.name = Some(pod.clone());
+    e.db.insert_container(&named).await.unwrap();
+    let rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir_all(&rootfs).unwrap();
+    let id = with
+        .containers
+        .create(velarx_wire::request::CreateContainerRequest {
+            image: rootfs.display().to_string(),
+            rootfs: true,
+            ipc_mode: NsMode::Container(pod.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let config: velarx_runtime::container::ContainerConfig =
+        serde_json::from_str(&e.db.get_container_by_id(&id).await.unwrap().config).unwrap();
+    assert_eq!(config.options.ipc_ns, format!("container:{pod}"));
+}
+
 /// A held sandbox is there for a dial into it only while its pod runs: one
 /// that was stopped, or whose stop did not end, may still have descriptors
 /// of its namespaces that open (here: those of this process, held as a

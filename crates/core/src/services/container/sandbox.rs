@@ -405,7 +405,7 @@ impl ContainerService {
         let theirs = NetworkMode::Container(pod.to_string());
         let mut found = Vec::new();
         for id in members {
-            let Ok(rec) = self.db.get_container(&id).await else {
+            let Ok(rec) = self.db.get_container_by_id(&id).await else {
                 continue;
             };
             match serde_json::from_str::<ContainerConfig>(&rec.config) {
@@ -532,7 +532,7 @@ impl ContainerService {
             if found.contains(&id) {
                 continue;
             }
-            let rec = match self.db.get_container(&id).await {
+            let rec = match self.db.get_container_by_id(&id).await {
                 Ok(rec) => rec,
                 // (removed: it is in no namespace)
                 Err(velarx_types::DbError::NotFound(_)) => continue,
@@ -689,7 +689,7 @@ impl ContainerService {
         ids.sort();
         ids.dedup();
         for id in ids {
-            let state = match self.db.get_container(&id).await {
+            let state = match self.db.get_container_by_id(&id).await {
                 Ok(rec) => rec.state,
                 // (removed: it is in no namespace)
                 Err(velarx_types::DbError::NotFound(_)) => continue,
@@ -810,12 +810,13 @@ impl ContainerService {
         &self,
         target: &str,
     ) -> ContainerResult<ContainerRecord> {
-        let missing = match self.db.get_container(target).await {
-            Ok(rec) => return Ok(rec),
-            Err(e) => e,
-        };
+        // (an exact id first, a container's then a pod's, and a name last: a
+        // container may be named as the id of a pod)
+        if let Ok(rec) = self.db.get_container_by_id(target).await {
+            return Ok(rec);
+        }
         let Some(config) = self.sandbox_config_of(target).await else {
-            return Err(match missing {
+            return self.db.get_container(target).await.map_err(|e| match e {
                 velarx_types::DbError::NotFound(_) => ContainerError::NotFound(target.to_string()),
                 e => e.into(),
             });

@@ -138,8 +138,10 @@ impl ContainerNetworks {
         let NetworkMode::Container(target) = mode else {
             return Ok(None);
         };
-        // (the sandbox of a pod is no container: its namespace is looked for)
-        let found = self.db.get_container(target).await.ok();
+        // (the sandbox of a pod is no container: its namespace is looked for.
+        // An exact id first, a container's then a pod's, and a name last: a
+        // container may be named as the id of a pod)
+        let found = self.container_named(target).await;
         // (one that does not run, or stops, may still have its namespace,
         // held by another: it is not joined)
         if found.as_ref().is_some_and(|c| !c.state.is_alive()) {
@@ -176,7 +178,7 @@ impl ContainerNetworks {
             }
             // (none for the sandbox of a pod, which has a record of its
             // namespace and nothing else here)
-            let c = self.db.get_container(&id).await.ok();
+            let c = self.container_named(&id).await;
             let records = self.records.clone();
             let who = c.as_ref().map_or_else(|| id.clone(), |c| c.id.clone());
             let pids: Vec<i32> = (c.as_ref())
@@ -207,6 +209,21 @@ impl ContainerNetworks {
             }
         }
         None
+    }
+
+    /// The container `target` names: the one of that exact id, else none
+    /// when it is the id of a pod (the owner of network rows that is not a
+    /// container: its sandbox, from the create of the pod to its removal,
+    /// whether its namespaces live or not), else the one of that name (a
+    /// container may be named as the id of a pod).
+    async fn container_named(&self, target: &str) -> Option<velarx_db::ContainerRecord> {
+        if let Ok(c) = self.db.get_container_by_id(target).await {
+            return Some(c);
+        }
+        match self.db.net_is_owner(target).await {
+            Ok(false) => self.db.get_container(target).await.ok(),
+            _ => None,
+        }
     }
 
     /// The records of the namespaces.
