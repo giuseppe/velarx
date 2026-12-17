@@ -718,7 +718,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 .is_err()
             {
                 self.engine
-                    .image_pull(&self.sandbox_image, None, Some(access))
+                    .image_pull(&self.sandbox_image, None, Some(access), Default::default())
                     .await
                     .map_err(status)?;
             }
@@ -934,6 +934,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             .is_some_and(|r| !r.hugepage_limits.is_empty());
         let hugetlb = huge && self.has_controller("hugetlb").await?;
         let (mut spec, _) = container_create_of(&pod.id, cfg, &log_dir, &sm.name, &sm, hugetlb)?;
+        spec.lazy = self.lazy;
         keep_labels_of_spc(&mut spec, cfg, r.sandbox_config.as_ref());
         // (the annotation of the container, else of its pod)
         let class_of = |key: &str| {
@@ -1125,8 +1126,15 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let c = self.cri_container(&req.get_ref().container_id).await?;
         let mut cs = container_status_of(&c)?;
         cs.user = container_user_of(c.process.resolved_user.as_ref());
-        // (an image removed since keeps the names of the record)
-        if let Ok(image) = self.engine.image_inspect(&c.image_id).await {
+        // (an image removed since keeps the names of the record; the image
+        // is the one of the manifest the container was made on: another may
+        // have its id, the same configuration)
+        let made_on = if c.image_digest.is_empty() {
+            &c.image_id
+        } else {
+            &c.image_digest
+        };
+        if let Ok(Some(image)) = self.find_image(made_on).await {
             name_the_image(&mut cs, &c, &image);
         }
         let mut info = HashMap::new();

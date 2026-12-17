@@ -75,6 +75,19 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   image whose name, digest or id matches the pattern (`*`, `?`, `[a-z]`; a
   name is matched whole, so `registry.k8s.io/*` or `*pause*`) is reported as
   pinned and the kubelet's image garbage collection leaves it.
+* `--lazy[=POLICY]` pulls the images of the pods as `velarx image pull
+  --lazy[=POLICY]` does (docs/STORAGE.md; `progressive` when no policy is
+  given, `on-demand`, or `full`, the default: the whole image, as without
+  the option): `PullImage` answers when the metadata of a zstd:chunked image
+  is there, and the containers run on the pull in progress, their files
+  fetched as they are read.  An image that cannot be lazy (a gzip layer, a
+  registry without ranges) is pulled whole.  The sandbox image is always
+  pulled whole.  A pull in progress is an image for the kubelet
+  (`ListImages`, `ImageStatus`, `RemoveImage`), but for one that failed,
+  which the next `PullImage` starts over and `RemoveImage` removes; it does
+  not survive a reboot, after which the kubelet pulls it again.  The
+  registry must stay reachable while a container runs on a pull that is not
+  complete: with `on-demand` that is for as long as the image is used.
 * `--metrics-address ADDRESS` serves `GET /metrics` (Prometheus text format) there:
   `velarx_cri_calls_total{operation,code}` counts the calls of the CRI by RPC
   and gRPC code, and `velarx_cri_call_duration_seconds` is the histogram of the

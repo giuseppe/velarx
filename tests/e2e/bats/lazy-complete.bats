@@ -524,3 +524,26 @@ PY
         "$(grep -rl 's3cr3t-of-the-pull' "$WORKDIR/store" "$WORKDIR/state" "$WORKDIR/root" "$WORKDIR/sh.log" 2> /dev/null)"
     kill "$authreg" 2> /dev/null
 }
+
+# The infra image of a pod that is a pull made with `--creds`: the pod
+# completes that pull, which has the credentials; a pull again has none.
+
+@test "a pod whose infra image is a lazy pull made with --creds completes it" {
+    local port authreg ref
+    command -v python3 > /dev/null || skip "no python3"
+    python3 -I "$E2E_DIR/auth_registry.py" "$E2E_REGISTRY" e2e:s3cr3t-of-the-pull > "$WORKDIR/auth.port" 2> "$WORKDIR/auth.log" &
+    authreg=$!
+    echo "$authreg" >> "$WORKDIR/auth.pids"
+    e2e_wait_content "$WORKDIR/auth.port" '[0-9]' 10
+    port=$(head -1 "$WORKDIR/auth.port")
+    ref=127.0.0.1:$port/${IMAGE#*/}
+    fresh_store
+    sh_ image pull --lazy=on-demand --tls-verify=false --creds e2e:s3cr3t-of-the-pull "$ref" > /dev/null 2>&1
+    check "a lazy pull with --creds" 0 $?
+    sh_ pod create --network none --infra-image "$ref" credpod > /dev/null 2>&1
+    check "the pod" 0 $?
+    check "no pull is left" "" "$(sh_ image pulls -q)"
+    check "the image is in the store" 1 "$(db 'SELECT count(*) FROM images')"
+    sh_ pod rm -f credpod > /dev/null 2>&1
+    kill "$authreg" 2> /dev/null
+}

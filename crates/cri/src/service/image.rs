@@ -4,19 +4,32 @@
 use super::convert::*;
 use super::{once, status, Cri, Stream};
 use crate::api::*;
-use crate::engine::{found, Engine};
+use crate::engine::{found, Engine, EngineError};
 use tonic::{Request, Response, Status};
 
 impl<E: Engine> Cri<E> {
-    /// The engine resolves the name (short names, IDs, digests).
-    async fn find_image(
+    /// The engine resolves the name (short names, IDs, digests).  An image
+    /// that is a pull in progress is found too, by its id or a name as the
+    /// engine lists it (no short name): the kubelet asks for the image it
+    /// pulled, and its containers run on it.  A pull that started after
+    /// the image of the store came has the name, as for a container.
+    pub(crate) async fn find_image(
         &self,
         want: &str,
     ) -> Result<Option<velarx_proto::workload::ImageRecord>, Status> {
         if want.is_empty() {
             return Err(Status::invalid_argument("no image"));
         }
-        found(self.engine.image_inspect(want).await).map_err(status)
+        // (the pulls before the store: one that is completed in between is
+        // in the store by the time the store is asked)
+        let pulls = self.engine.image_pulls(false).await.map_err(status)?;
+        let pull = pull_named(&pulls, want).cloned();
+        let stored = found(self.engine.image_inspect(want).await).map_err(status)?;
+        Ok(match (stored, pull) {
+            (Some(image), Some(pull)) if pull.stored_ns > image.stored_ns => Some(pull),
+            (Some(image), _) => Some(image),
+            (None, pull) => pull,
+        })
     }
 
     /// The artifact of the store `want` names (a name, a digest, or a name
@@ -93,10 +106,18 @@ impl<E: Engine> Cri<E> {
                 _ => Vec::new(),
             });
         }
+        // (the pulls before the store: one that is completed in between is
+        // in both lists, not in neither)
+        let pulls = self.engine.image_pulls(false).await.map_err(status)?;
         let all = self.engine.image_list().await.map_err(status)?;
         let artifacts = self.engine.artifact_list().await.map_err(status)?;
         Ok(all
             .iter()
+            .chain(
+                pulls
+                    .iter()
+                    .filter(|p| !all.iter().any(|i| completed(i, p))),
+            )
             .map(|i| image_of(i, &pinned))
             .chain(artifact_images_of(&artifacts))
             .collect())
@@ -192,11 +213,18 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
             .and_then(|s| s.metadata.as_ref())
             .map(|m| m.namespace.as_str())
             .filter(|n| !n.is_empty());
-        let id = self
-            .engine
-            .image_pull(&reference, namespace, access.as_ref())
-            .await
-            .map_err(status)?;
+        let pull = |lazy| {
+            self.engine
+                .image_pull(&reference, namespace, access.as_ref(), lazy)
+        };
+        let id = match pull(self.lazy).await {
+            Err(EngineError::NotLazy(why)) => {
+                tracing::info!("{reference} is pulled whole: {why}");
+                pull(Default::default()).await
+            }
+            pulled => pulled,
+        }
+        .map_err(status)?;
         // (an artifact is answered by its digest: its id is the hex of it)
         Ok(Response::new(PullImageResponse {
             image_ref: artifact_id(&id).to_string(),
@@ -213,9 +241,24 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
         } else {
             &spec.image
         };
-        if let Some(i) = self.find_image(want).await? {
+        // (a pull that failed is no image of the node, and is removed as
+        // one: its staging goes with it)
+        let image = match self.find_image(want).await? {
+            Some(i) => Some(i),
+            None => {
+                let pulls = self.engine.image_pulls(true).await.map_err(status)?;
+                pull_named(&pulls, want).cloned()
+            }
+        };
+        if let Some(i) = image {
+            // (a pull in progress goes by the digest of its manifest, which
+            // is its alone: its id is also the id of an image of the store
+            // with the same configuration, and its tag may be a newer pull's.
+            // The digest without a repository removes the image too when the
+            // pull was completed since)
+            let image = if i.lazy { &i.digest } else { &i.id };
             // (an image that a call at the same time removed is gone: done)
-            found(self.engine.image_remove(&i.id).await).map_err(status)?;
+            found(self.engine.image_remove(image).await).map_err(status)?;
         } else {
             // (a name removes that name, a digest every name of the manifest
             // that is still of it: one that a pull moved to another manifest

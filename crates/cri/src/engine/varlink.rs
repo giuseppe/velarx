@@ -104,8 +104,8 @@ pub(super) fn refused(e: wire::EngineError) -> EngineError {
         }
         E::InvalidState { message, .. }
         | E::NoCheckpoint { message, .. }
-        | E::NoPasta { message, .. }
-        | E::ImageNotLazy { message, .. } => EngineError::Precondition(message),
+        | E::NoPasta { message, .. } => EngineError::Precondition(message),
+        E::ImageNotLazy { message, .. } => EngineError::NotLazy(message),
         E::InvalidArgument { message, .. }
         | E::InvalidName { message, .. }
         | E::InvalidArchive { message, .. }
@@ -795,13 +795,35 @@ impl Engine for Varlink {
         Ok(call!(self.image_inspect(id))?.image)
     }
 
+    async fn image_pulls(&self, failed: bool) -> Result<Vec<ImageRecord>> {
+        // (the list reads every image of the store before the filter: not
+        // for a node without a pull in progress, which is most of the time)
+        let pulls = raw_call!(self.image_pulls())?.pulls;
+        if pulls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lazy = || wire::Filter {
+            key: "lazy".into(),
+            values: vec!["true".into()],
+        };
+        let listed: Vec<ImageRecord> = list_call!(
+            self.image_list(vec![lazy()], false, false),
+            |r: records::ImageListed| r.image
+        )?;
+        Ok((listed.into_iter())
+            .filter(|i| failed || !pull_failed(&pulls, i))
+            .collect())
+    }
+
     async fn image_pull(
         &self,
         reference: &str,
         namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
+        lazy: velarx_proto::lazy::LazyPolicy,
     ) -> Result<String> {
         let spec = wire::PullSpec {
+            lazy,
             source: reference.to_string(),
             policy_namespace: namespace.map(str::to_string),
             or_artifact: true,
@@ -952,9 +974,49 @@ impl Varlink {
     }
 }
 
+/// Whether `image`, a pull in progress as the list of the images shows it,
+/// is one of `pulls` that failed.  No container is made on such a pull: it
+/// is not an image of the node, and the pull the kubelet asks for then
+/// starts it over.
+fn pull_failed(pulls: &[records::PullListed], image: &ImageRecord) -> bool {
+    let manifest = image.digest.split_once(':').map(|(_, hex)| hex);
+    pulls
+        .iter()
+        .any(|p| p.state == records::PullState::Failed && manifest == Some(p.id.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pull_that_failed_is_told_from_the_others() {
+        let pull = |id: &str, state| records::PullListed {
+            id: id.into(),
+            names: Vec::new(),
+            state,
+            error: String::new(),
+            percent: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            layers_done: 0,
+            layers_total: 0,
+            containers: 0,
+            started_at: String::new(),
+        };
+        let pulls = [
+            pull("abc", records::PullState::Failed),
+            pull("def", records::PullState::OnDemand),
+        ];
+        let image = |digest: &str| ImageRecord {
+            digest: digest.into(),
+            ..Default::default()
+        };
+        assert!(pull_failed(&pulls, &image("sha256:abc")));
+        assert!(!pull_failed(&pulls, &image("sha256:def")));
+        assert!(!pull_failed(&pulls, &image("sha256:123")));
+        assert!(!pull_failed(&pulls, &image("")));
+    }
 
     #[test]
     fn the_memory_files_of_a_pod_reach_its_resources() {

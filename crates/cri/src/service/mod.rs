@@ -35,6 +35,8 @@ pub struct Cri<E: Engine> {
     /// The patterns of the images the kubelet's garbage collection leaves
     /// (`--pinned-image`)
     pub(crate) pinned_images: Vec<String>,
+    /// How the images of the pods are pulled and run (`--lazy`)
+    pub(crate) lazy: velarx_proto::lazy::LazyPolicy,
     /// The credentials the sandbox image is pulled with when it is missing
     /// (`--sandbox-image-auth-file`)
     pub(crate) sandbox_image_access: Option<velarx_registry::auth::RegistryAccess>,
@@ -85,6 +87,7 @@ impl<E: Engine> Cri<E> {
             pod_network: String::new(),
             sandbox_image: String::new(),
             pinned_images: Vec::new(),
+            lazy: Default::default(),
             sandbox_image_access: None,
             included_pod_metrics: Vec::new(),
             cni_grace: std::time::Duration::ZERO,
@@ -235,6 +238,13 @@ impl<E: Engine> Cri<E> {
         format!("{scheme}://{}/{kind}/{token}", self.stream_addr)
     }
 
+    /// The images of the pods are pulled as `policy` says when they can be,
+    /// and their containers run on a pull in progress.
+    pub fn with_lazy(mut self, policy: velarx_proto::lazy::LazyPolicy) -> Self {
+        self.lazy = policy;
+        self
+    }
+
     /// The images whose name or id matches one of PATTERNS are pinned: the
     /// kubelet's garbage collection leaves them.
     pub fn with_pinned_images(mut self, patterns: Vec<String>) -> Self {
@@ -336,7 +346,7 @@ pub(crate) fn status(e: EngineError) -> Status {
         EngineError::Conflict(m) => Status::already_exists(m),
         EngineError::Invalid(m) => Status::invalid_argument(m),
         EngineError::Unsupported(m) => Status::unimplemented(format!("velarx: {m}")),
-        EngineError::Precondition(m) => Status::failed_precondition(m),
+        EngineError::Precondition(m) | EngineError::NotLazy(m) => Status::failed_precondition(m),
         EngineError::Denied(m) => Status::permission_denied(m),
         EngineError::Unauthenticated(m) => Status::unauthenticated(m),
         EngineError::Exhausted(m) => Status::resource_exhausted(m),

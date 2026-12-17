@@ -891,10 +891,20 @@ impl PodService {
                 .await
                 .map_err(|e| PodError::Container(format!("the pause image: {e}")));
         }
-        // (an image that is not there is pulled; a store that cannot be
-        // read is an error, not a missing image)
+        // (an image that is not there is pulled; a lazy pull of it is
+        // completed, with the credentials it was pulled with; a store that
+        // cannot be read is an error, not a missing image)
         match images.get(&image).await {
             Ok(_) => return Ok(image),
+            Err(velarx_types::ImageError::Pulling(_)) => {
+                info!("Completing the pull of the infra image {}", image);
+                return match images.complete_image(&image).await {
+                    Ok(_) => Ok(image),
+                    Err(e) => Err(PodError::Container(format!(
+                        "complete the pull of the infra image {image}: {e}"
+                    ))),
+                };
+            }
             Err(velarx_types::ImageError::NotFound(_)) => {}
             Err(e) => return Err(PodError::Container(format!("the infra image {image}: {e}"))),
         }

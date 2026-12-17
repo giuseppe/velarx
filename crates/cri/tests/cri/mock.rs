@@ -51,6 +51,12 @@ pub struct State {
     pub pods: Vec<PodRecord>,
     pub containers: Vec<ContainerRecord>,
     pub images: Vec<ImageRecord>,
+    /// The pulls in progress (`image_pulls`), the oldest first
+    pub image_pulls: Vec<ImageRecord>,
+    /// The pulls that failed, which `image_pulls` lists when asked
+    pub failed_pulls: Vec<ImageRecord>,
+    /// What each `image_remove` named
+    pub image_removes: Vec<String>,
     pub artifacts: Vec<velarx_proto::workload::ArtifactRecord>,
     /// `artifact_list` answers nothing (a pull finishes after it)
     pub artifact_list_misses: bool,
@@ -65,6 +71,12 @@ pub struct State {
     pub pulls: Vec<(String, Option<velarx_registry::auth::RegistryAccess>)>,
     /// The namespace each of the pulls was for
     pub pull_namespaces: Vec<Option<String>>,
+    /// The policy of each `image_pull`
+    pub pull_policies: Vec<velarx_proto::lazy::LazyPolicy>,
+    /// A lazy `image_pull` is refused: the image cannot be lazy
+    pub pull_not_lazy: bool,
+    /// `image_pull` fails with this
+    pub pull_fails: Option<Fail>,
     pub exec_exit: i32,
     pub next: u32,
     /// `pod_dial` gives a connection (of 64 bytes of buffer) whose other
@@ -625,12 +637,19 @@ impl Engine for Mock {
         Ok(self.st.lock().unwrap().images.clone())
     }
 
+    async fn image_pulls(&self, failed: bool) -> Result<Vec<ImageRecord>> {
+        let s = self.st.lock().unwrap();
+        let failed = s.failed_pulls.iter().filter(|_| failed);
+        Ok(s.image_pulls.iter().chain(failed).cloned().collect())
+    }
+
     async fn image_inspect(&self, id: &str) -> Result<ImageRecord> {
         let s = self.st.lock().unwrap();
         s.images
             .iter()
             .find(|i| {
                 i.id.starts_with(id)
+                    || (!id.is_empty() && i.digest == id)
                     || i.names
                         .iter()
                         .any(|n| n == id || n.ends_with(&format!("/{id}:latest")))
@@ -644,10 +663,20 @@ impl Engine for Mock {
         reference: &str,
         namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
+        lazy: velarx_proto::lazy::LazyPolicy,
     ) -> Result<String> {
         let mut s = self.st.lock().unwrap();
         s.pulls.push((reference.into(), access.cloned()));
         s.pull_namespaces.push(namespace.map(str::to_string));
+        s.pull_policies.push(lazy);
+        if let Some(f) = &s.pull_fails {
+            return Err(f.error());
+        }
+        if s.pull_not_lazy && lazy.is_lazy() {
+            return Err(EngineError::NotLazy(format!(
+                "{reference} cannot be pulled lazily"
+            )));
+        }
         if let Some(answer) = &s.pull_answer {
             return Ok(answer.clone());
         }
@@ -670,6 +699,9 @@ impl Engine for Mock {
     async fn image_remove(&self, id: &str) -> Result<()> {
         let mut s = self.st.lock().unwrap();
         s.images.retain(|i| i.id != id);
+        s.image_removes.push(id.to_string());
+        s.image_pulls.retain(|i| i.digest != id);
+        s.failed_pulls.retain(|i| i.digest != id);
         match &s.image_remove_fails {
             Some(f) => Err(f.error()),
             None => Ok(()),

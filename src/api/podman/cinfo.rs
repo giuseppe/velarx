@@ -172,14 +172,28 @@ impl Shared {
             .unwrap_or_default();
         let mut images = HashMap::new();
         let mut names = HashMap::new();
+        let mut pulls = None;
         for id in of.iter().chain(&mounted) {
             if images.contains_key(id) {
                 continue;
             }
-            // (a container whose image is gone has none)
+            // (a container whose image is gone has none; one made on a lazy
+            // pull has the image of the pull, which has no row yet)
             let image = match state.db.get_image(id).await {
                 Ok(i) => Some(i),
-                Err(e) if e.is_not_found() => None,
+                Err(e) if e.is_not_found() => {
+                    let staged = pulls
+                        .get_or_insert_with(|| state.image_service.staged_pulls())
+                        .iter()
+                        .find(|p| p.id == *id)
+                        .map(|p| p.image_record());
+                    match staged {
+                        Some(i) => Some(i),
+                        // (a pull that was completed between the two has
+                        // its row now)
+                        None => state.db.get_image(id).await.ok(),
+                    }
+                }
                 Err(e) => {
                     return Err(super::error::ApiError::db(
                         "reading the image of a container",

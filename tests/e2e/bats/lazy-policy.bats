@@ -244,6 +244,15 @@ waits_for_the_completion () {
     check "and is not lazy" "false" "$(sh_ image list --format '{{.Lazy}}')"
 }
 
+@test "a pod whose infra image is an on-demand pull completes it" {
+    fresh_store
+    sh_ image pull --lazy=on-demand --tls-verify=false "$IMAGE" > /dev/null 2>&1
+    sh_ pod create --network none --infra-image "$IMAGE" odp > /dev/null 2>&1
+    check "the pod" 0 $?
+    check "no pull is left" "" "$(sh_ image pulls -q)"
+    sh_ pod rm -f odp > /dev/null 2>&1
+}
+
 @test "a run with --lazy=full completes an on-demand pull first, rmi cancels one" {
     local out
     fresh_store
