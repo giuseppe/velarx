@@ -83,6 +83,8 @@ pub struct Cluster {
     pub cert_data: Option<Vec<u8>>,
     pub key_data: Option<Vec<u8>>,
     pub token: Option<String>,
+    /// The file of the token, which wins over `token`
+    pub token_file: Option<String>,
 }
 
 impl std::fmt::Debug for Cluster {
@@ -96,6 +98,7 @@ impl std::fmt::Debug for Cluster {
             .field("cert_data", &self.cert_data.as_ref().map(Vec::len))
             .field("key_data", &self.key_data.as_ref().map(|_| "<redacted>"))
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("token_file", &self.token_file)
             .finish()
     }
 }
@@ -170,6 +173,7 @@ pub fn parse_kubeconfig(text: &str) -> Result<Cluster, String> {
         cert_data: data(user, "/user/client-certificate-data")?,
         key_data: data(user, "/user/client-key-data")?,
         token: s(user, "/user/token").map(str::to_string),
+        token_file: s(user, "/user/tokenFile").map(str::to_string),
     })
 }
 
@@ -242,6 +246,15 @@ fn beside(kubeconfig: &str, file: &str) -> Result<Vec<u8>, String> {
     std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The directory of the file `kubeconfig`: `.` for a bare name (a path the
+/// confinement keeps readable, which an empty one is not).
+fn dir_of(kubeconfig: &str) -> &Path {
+    match Path::new(kubeconfig).parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
 fn text(pem: Vec<u8>) -> String {
     String::from_utf8_lossy(&pem).into_owned()
 }
@@ -263,6 +276,15 @@ pub struct Server {
 /// kubeconfig and the files it names say to trust and who to be;
 /// `ca_cert_file` is a CA file over the kubeconfig's, or `insecure`.
 pub fn server(kubeconfig: &str, ca_cert_file: &str) -> Result<Server, String> {
+    Ok(server_and_token_file(kubeconfig, ca_cert_file)?.0)
+}
+
+/// [`server`], and the file of the bearer token the kubeconfig names, of
+/// one read of it.
+pub fn server_and_token_file(
+    kubeconfig: &str,
+    ca_cert_file: &str,
+) -> Result<(Server, Option<std::path::PathBuf>), String> {
     let cluster = parse_kubeconfig(&String::from_utf8_lossy(&read(kubeconfig)?))?;
     let server = url::Url::parse(&cluster.server)
         .map_err(|e| format!("kubeconfig: the server {:?}: {e}", cluster.server))?;
@@ -294,7 +316,11 @@ pub fn server(kubeconfig: &str, ca_cert_file: &str) -> Result<Server, String> {
         _ => None,
     };
     let (cert, key) = identity.map_or((None, None), |(c, k)| (Some(text(c)), Some(text(k))));
-    Ok(Server {
+    let token = match &cluster.token_file {
+        Some(f) => Some(text(beside(kubeconfig, f)?).trim().to_string()),
+        None => cluster.token,
+    };
+    let server = Server {
         url: cluster.server,
         port,
         insecure,
@@ -302,9 +328,13 @@ pub fn server(kubeconfig: &str, ca_cert_file: &str) -> Result<Server, String> {
             ca: ca.map(text),
             cert,
             key,
-            token: cluster.token,
+            token,
         },
-    })
+    };
+    Ok((
+        server,
+        cluster.token_file.map(|f| dir_of(kubeconfig).join(f)),
+    ))
 }
 
 /// What `kube apply` sends, read and checked here: the documents of
@@ -508,12 +538,13 @@ mod tests {
         std::fs::write(dir.path().join("pki/ca.pem"), "the ca").unwrap();
         std::fs::write(dir.path().join("client.pem"), "the certificate").unwrap();
         std::fs::write(far.path().join("client.key"), "the key").unwrap();
+        std::fs::write(dir.path().join("token"), "the token\n").unwrap();
         let kubeconfig = dir.path().join("config");
         let write = |ca: &str| {
             std::fs::write(
                 &kubeconfig,
                 format!(
-                    "apiVersion: v1\nclusters:\n- name: c\n  cluster:\n    server: https://k:6443\n    certificate-authority: {ca}\nusers:\n- name: u\n  user:\n    client-certificate: client.pem\n    client-key: {}\n",
+                    "apiVersion: v1\nclusters:\n- name: c\n  cluster:\n    server: https://k:6443\n    certificate-authority: {ca}\nusers:\n- name: u\n  user:\n    client-certificate: client.pem\n    client-key: {}\n    token: inline\n    tokenFile: token\n",
                     far.path().join("client.key").display()
                 ),
             )
@@ -527,6 +558,10 @@ mod tests {
         assert_eq!(got.secrets.cert.as_deref(), Some("the certificate"));
         // an absolute path is the file it says
         assert_eq!(got.secrets.key.as_deref(), Some("the key"));
+        // the file of the token wins over the token, and is read again
+        assert_eq!(got.secrets.token.as_deref(), Some("the token"));
+        let peers = crate::peers::Cluster::of_kubeconfig(kubeconfig.to_str().unwrap(), None);
+        assert_eq!(peers.unwrap().token_file, Some(dir.path().join("token")));
         // a file that is not there is named by where it was looked for
         write("pki/other.pem");
         let refused = server(kubeconfig.to_str().unwrap(), "").unwrap_err();
@@ -535,6 +570,56 @@ mod tests {
             refused.starts_with(&format!("{}: ", looked.display())),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn the_token_file_of_a_kubeconfig_in_the_working_directory_has_a_directory() {
+        assert_eq!(dir_of("config"), Path::new("."));
+        assert_eq!(dir_of("kube/config"), Path::new("kube"));
+        assert_eq!(dir_of("/config"), Path::new("/"));
+        // (what stays readable once confined is its directory)
+        let cluster = crate::peers::Cluster {
+            server: Server {
+                url: "https://k:6443".into(),
+                port: 6443,
+                insecure: false,
+                secrets: Secrets::default(),
+            },
+            token_file: Some(dir_of("config").join("token")),
+            namespace: "default".into(),
+        };
+        assert_eq!(cluster.service_account(), [Path::new(".")]);
+    }
+
+    /// The server and the file of the token are of one read of the
+    /// kubeconfig: one that changes between two reads does not send the
+    /// token of a context to the server of another.
+    #[test]
+    fn the_server_and_the_token_file_are_of_one_kubeconfig() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("config");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::from(0o600)).unwrap();
+        for t in ["a", "b"] {
+            std::fs::write(dir.path().join(t), t).unwrap();
+        }
+        let config = |t: &str| {
+            format!("apiVersion: v1\nclusters:\n- name: c\n  cluster:\n    server: https://{t}:6443\nusers:\n- name: u\n  user:\n    tokenFile: {t}\n")
+        };
+        // (each read of the FIFO, until its reader closes it, gets the next
+        // one; a second read is not answered and its writer is left waiting)
+        use rustix::fs::inotify;
+        let closed = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(&closed, &fifo, inotify::WatchFlags::CLOSE_NOWRITE).unwrap();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            for t in ["a", "b"] {
+                std::fs::write(&path, config(t)).unwrap();
+                rustix::io::read(&closed, &mut [0u8; 256]).unwrap();
+            }
+        });
+        let cluster = crate::peers::Cluster::of_kubeconfig(fifo.to_str().unwrap(), None).unwrap();
+        assert_eq!(cluster.server.url, "https://a:6443");
+        assert_eq!(cluster.token_file, Some(dir.path().join("a")));
     }
 
     #[test]
