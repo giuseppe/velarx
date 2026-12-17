@@ -1012,10 +1012,14 @@ fn image_spec(name: &str) -> Option<cri::ImageSpec> {
 /// pod's status): the name by digest it was made with (that of an index, for
 /// one), else its repository at the digest of its manifest, as containerd
 /// and CRI-O give it, else (an image with no name or no digest) its ID.
+/// A container whose image is gone (a pull in progress that a reboot
+/// discarded) has what it was asked with: the kubelet refuses a status
+/// with no reference, and then never starts the container again.
 pub fn image_ref_of(c: &ContainerRecord) -> String {
     let repository = |name: &str| velarx_base::reference::split(name).repository.to_string();
     match c.image.split_once('@') {
         Some((name, digest)) => format!("{}@{digest}", repository(name)),
+        None if c.image_id.is_empty() => c.image.clone(),
         None if c.image_digest.is_empty() || c.image.is_empty() || c.image == c.image_id => {
             c.image_id.clone()
         }
@@ -2806,6 +2810,12 @@ mod tests {
         );
         assert_eq!(image_ref_of(&c("quay.io/x/y:latest", "")), "abc");
         assert_eq!(image_ref_of(&c("abc", "sha256:1")), "abc");
+        // (the image is gone: what the container was asked with)
+        let gone = ContainerRecord {
+            image: "abc".into(),
+            ..Default::default()
+        };
+        assert_eq!(image_ref_of(&gone), "abc");
     }
 
     /// A container of the type `spc_t`, its own or its sandbox's, has its
