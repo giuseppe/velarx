@@ -26,6 +26,12 @@ impl<E: Engine> Cri<E> {
         let pull = pull_named(&pulls, want).cloned();
         let stored = found(self.engine.image_inspect(want).await).map_err(status)?;
         Ok(match (stored, pull) {
+            // (the engine and the list of the pulls each found one image)
+            (Some(image), Some(pull)) if starts_both(want, &image, &pull) => {
+                return Err(Status::invalid_argument(format!(
+                    "{want}: the start of the id of several images"
+                )));
+            }
             (Some(image), Some(pull)) if pull.stored_ns > image.stored_ns => Some(pull),
             (Some(image), _) => Some(image),
             (None, pull) => pull,

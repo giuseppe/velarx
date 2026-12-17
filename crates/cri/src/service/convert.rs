@@ -1610,6 +1610,13 @@ pub fn pull_named<'a>(pulls: &'a [ImageRecord], want: &str) -> Option<&'a ImageR
     hits.all(|p| p.id == newest.id).then_some(newest)
 }
 
+/// Whether `want` is the start of the ids of both `a` and `b`, which are
+/// two images: it names neither.
+pub fn starts_both(want: &str, a: &ImageRecord, b: &ImageRecord) -> bool {
+    id_digits(want)
+        .is_some_and(|hex| a.id != b.id && a.id.starts_with(hex) && b.id.starts_with(hex))
+}
+
 /// Whether the image `stored` of the store is the pull `pull`, completed
 /// between the two lists: the same id with every name of the pull.  An image
 /// of that id without them is another image (the same configuration under

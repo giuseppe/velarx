@@ -597,6 +597,46 @@ async fn a_pull_in_progress_is_an_image_of_the_node() {
     assert_eq!(s.images.len(), 1);
 }
 
+/// The start of the ids of an image of the store and of a pull in progress
+/// names neither: nothing is removed.
+#[tokio::test]
+async fn the_start_of_the_ids_of_an_image_and_a_pull_names_neither() {
+    let (mock, cri) = Mock::cri();
+    let image = |id: &str, stored_ns, lazy| velarx_proto::workload::ImageRecord {
+        id: id.into(),
+        digest: format!("sha256:{id}"),
+        stored_ns,
+        lazy,
+        ..Default::default()
+    };
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.images = vec![image("abc1", 5, false)];
+        s.image_pulls = vec![image("abc2", 9, true)];
+    }
+    let spec = |id: &str| {
+        Some(ImageSpec {
+            image: id.into(),
+            ..Default::default()
+        })
+    };
+    let refused = cri
+        .remove_image(Request::new(RemoveImageRequest { image: spec("abc") }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert!(mock.st.lock().unwrap().image_removes.is_empty());
+    let found = cri
+        .image_status(Request::new(ImageStatusRequest {
+            image: spec("abc2"),
+            verbose: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(found.image.unwrap().id, "abc2");
+}
+
 /// A pull that failed is no image of the node, and RemoveImage removes it
 /// by the id the kubelet has of it.
 #[tokio::test]
