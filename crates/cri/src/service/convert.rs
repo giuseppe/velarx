@@ -1610,6 +1610,11 @@ pub fn pull_named<'a>(pulls: &'a [ImageRecord], want: &str) -> Option<&'a ImageR
     hits.all(|p| p.id == newest.id).then_some(newest)
 }
 
+/// Whether `want` is the id of `image` in full (with or without `sha256:`).
+pub fn is_id_of(want: &str, image: &ImageRecord) -> bool {
+    id_digits(want) == Some(image.id.as_str())
+}
+
 /// Whether `want` is a name with no registry, which the engine makes a
 /// full name of (its aliases, its search registries); not an id in full or
 /// a digest (the start of an id may be a name too, as `cafe`).

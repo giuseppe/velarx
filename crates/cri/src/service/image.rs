@@ -61,6 +61,20 @@ impl<E: Engine> Cri<E> {
         Ok(names.iter().find_map(|n| pull_named(pulls, n)).cloned())
     }
 
+    /// The image RemoveImage removes for `want`: the one ImageStatus finds,
+    /// else a pull that failed, which is no image of the node and is removed
+    /// as one (its staging goes with it).
+    async fn image_to_remove(
+        &self,
+        want: &str,
+    ) -> Result<Option<velarx_proto::workload::ImageRecord>, Status> {
+        if let Some(image) = self.find_image(want).await? {
+            return Ok(Some(image));
+        }
+        let pulls = self.engine.image_pulls(true).await.map_err(status)?;
+        self.pull_of(&pulls, want).await
+    }
+
     /// The artifact of the store `want` names (a name, a digest, or a name
     /// with the digest, as `repoDigests` says it), when it is not an image:
     /// the lookup is in the store's list; the engine makes a name of a short
@@ -270,16 +284,7 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
         } else {
             &spec.image
         };
-        // (a pull that failed is no image of the node, and is removed as
-        // one: its staging goes with it)
-        let image = match self.find_image(want).await? {
-            Some(i) => Some(i),
-            None => {
-                let pulls = self.engine.image_pulls(true).await.map_err(status)?;
-                self.pull_of(&pulls, want).await?
-            }
-        };
-        if let Some(i) = image {
+        if let Some(i) = self.image_to_remove(want).await? {
             // (a pull in progress goes by the digest of its manifest, which
             // is its alone: its id is also the id of an image of the store
             // with the same configuration, and its tag may be a newer pull's.
@@ -288,6 +293,21 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
             let image = if i.lazy { &i.digest } else { &i.id };
             // (an image that a call at the same time removed is gone: done)
             found(self.engine.image_remove(image).await).map_err(status)?;
+            // (an id in full is of every image of that configuration, an
+            // image of the store and the pulls that have it, those that
+            // failed too: the kubelet removes an image by its id, once, and
+            // each goes)
+            let mut gone = vec![i.digest.clone()];
+            while is_id_of(want, &i) {
+                match self.image_to_remove(want).await? {
+                    Some(next) if !gone.contains(&next.digest) => {
+                        let image = if next.lazy { &next.digest } else { &next.id };
+                        found(self.engine.image_remove(image).await).map_err(status)?;
+                        gone.push(next.digest);
+                    }
+                    _ => break,
+                }
+            }
         } else {
             // (a name removes that name, a digest every name of the manifest
             // that is still of it: one that a pull moved to another manifest

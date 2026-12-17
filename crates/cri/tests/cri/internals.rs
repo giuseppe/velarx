@@ -597,6 +597,51 @@ async fn a_pull_in_progress_is_an_image_of_the_node() {
     assert_eq!(s.images.len(), 1);
 }
 
+/// An id in full removes every image of that configuration: the image of
+/// the store and the pull in progress that has the id too.
+#[tokio::test]
+async fn an_id_removes_the_image_of_the_store_and_the_pull_that_has_it() {
+    let (mock, cri) = Mock::cri();
+    let id = "c0ffee".repeat(8);
+    let image = |tag: &str, digest: &str, lazy| velarx_proto::workload::ImageRecord {
+        id: id.clone(),
+        names: vec![format!("registry.example/app:{tag}")],
+        digest: digest.into(),
+        lazy,
+        ..Default::default()
+    };
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.images = vec![image("gzip", "sha256:aaa", false)];
+        s.image_pulls = vec![image("chunked", "sha256:abc", true)];
+        s.failed_pulls = vec![image("failed", "sha256:fff", true)];
+    }
+    let remove = |want: &str| {
+        Request::new(RemoveImageRequest {
+            image: Some(ImageSpec {
+                image: want.into(),
+                ..Default::default()
+            }),
+        })
+    };
+    cri.remove_image(remove(&id)).await.unwrap();
+    {
+        let mut s = mock.st.lock().unwrap();
+        assert_eq!(s.image_removes, [id.as_str(), "sha256:abc", "sha256:fff"]);
+        assert!(s.images.is_empty() && s.image_pulls.is_empty() && s.failed_pulls.is_empty());
+        // a name removes the image it names alone
+        s.images = vec![image("gzip", "sha256:aaa", false)];
+        s.image_pulls = vec![image("chunked", "sha256:abc", true)];
+        s.image_removes.clear();
+    }
+    cri.remove_image(remove("registry.example/app:chunked"))
+        .await
+        .unwrap();
+    let s = mock.st.lock().unwrap();
+    assert_eq!(s.image_removes, ["sha256:abc"]);
+    assert_eq!(s.images.len(), 1);
+}
+
 /// A short name names the pull in progress of the first of its full names
 /// that a pull has, as the engine pulls it.
 #[tokio::test]
