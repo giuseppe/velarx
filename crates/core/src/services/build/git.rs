@@ -32,6 +32,8 @@ const MAX_REQUEST: u64 = 64 * 1024;
 const NOBODY: u32 = 65534;
 /// The system profile: a link into `/nix/store`.
 const SYSTEM_PROFILE: &str = "/run/current-system";
+/// The link of NixOS to the files of /etc in the store
+const ETC_STATIC: &str = "/etc/static";
 /// git: the one of `/usr`, else the one of the system profile.
 const GIT: [&str; 2] = ["/usr/bin/git", "/run/current-system/sw/bin/git"];
 
@@ -398,6 +400,13 @@ fn isolate(req: &Request, dest_given: OwnedFd) -> Result<(), String> {
         "alternatives",
     ] {
         bind(&format!("/etc/{d}"), &format!("{root}/etc/{d}"), false)?;
+    }
+    // (NixOS: the links of /etc/ssl go through /etc/static, a link to the
+    // store, which is there already)
+    if let Ok(target) = std::fs::read_link(ETC_STATIC) {
+        std::fs::create_dir_all(format!("{root}/etc")).map_err(|e| format!("mkdir /etc: {e}"))?;
+        std::os::unix::fs::symlink(&target, format!("{root}{ETC_STATIC}"))
+            .map_err(|e| format!("link {ETC_STATIC}: {e}"))?;
     }
     for n in ["null", "zero", "urandom", "random"] {
         bind(&format!("/dev/{n}"), &format!("{root}/dev/{n}"), true)?;
