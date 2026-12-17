@@ -206,6 +206,16 @@ impl WithRuntime {
         tmp: &std::path::Path,
         supervision: velarx_core::services::Supervision,
     ) -> Self {
+        Self::with_drivers(e, tmp, supervision, Default::default()).await
+    }
+
+    /// The same, with the drivers on sockets of `remote` (name, socket).
+    async fn with_drivers(
+        e: &super::common::Env,
+        tmp: &std::path::Path,
+        supervision: velarx_core::services::Supervision,
+        remote: std::collections::BTreeMap<String, std::path::PathBuf>,
+    ) -> Self {
         use std::sync::Arc;
         use velarx_core::services::{ContainerParts, ContainerService, VolumeService};
         use velarx_db::ImageRecord;
@@ -245,7 +255,7 @@ impl WithRuntime {
                     table: "velarx".into(),
                     helper_exe: "velarx".into(),
                     cni: Default::default(),
-                    remote: Default::default(),
+                    remote: remote.into_iter().collect(),
                 },
             )
             .unwrap(),
@@ -2195,4 +2205,115 @@ async fn a_replace_that_is_refused_leaves_the_container() {
         "{two_pods:?}"
     );
     assert_eq!(e.db.get_container("keep").await.unwrap().id, "old");
+}
+
+/// A driver on a socket that records the containers it is asked to detach.
+struct Detaches(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl velarx_netkernel::driver::NetDriver for Detaches {
+    fn words(&self) -> velarx_netkernel::error::NetworkResult<velarx_netkernel::driver::Words> {
+        Ok(Default::default())
+    }
+
+    fn attach(
+        &self,
+        _netns: &std::path::Path,
+        _a: &velarx_netkernel::driver::Attachment,
+    ) -> velarx_netkernel::error::NetworkResult<()> {
+        Ok(())
+    }
+
+    fn begin_detach(
+        &self,
+        _netns: Option<&std::path::Path>,
+        a: &velarx_netkernel::driver::Attachment,
+        _fate: velarx_netkernel::bridge::NetnsFate,
+    ) -> velarx_netkernel::error::NetworkResult<velarx_netkernel::driver::Rest> {
+        self.0.lock().unwrap().push(a.container.clone());
+        Ok(Box::new(|| Ok(())))
+    }
+}
+
+/// The removal of a sandbox releases its network only when its setup
+/// began (and was not released since): the driver of its network is not
+/// asked to detach what it never prepared, and is for one it did.
+#[tokio::test]
+async fn the_removal_of_a_sandbox_detaches_only_a_network_set_up() {
+    use velarx_runtime::network::engine::NetRequest;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("fake.sock");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    velarx_netkernel::remote::testing::serve(
+        &socket,
+        Box::new(Detaches(std::sync::Arc::clone(&seen))),
+    )
+    .unwrap();
+    let with = WithRuntime::with_drivers(
+        &e,
+        tmp.path(),
+        Default::default(),
+        [("fake".to_string(), socket)].into(),
+    )
+    .await;
+    e.db.insert_network(&velarx_db::NetworkRecord {
+        id: "f1".repeat(32),
+        name: "fnet".into(),
+        driver: "fake".into(),
+        subnet: None,
+        gateway: None,
+        options: None,
+        created_at: "now".into(),
+        subnet6: None,
+        gateway6: None,
+    })
+    .await
+    .unwrap();
+    // (the network of a sandbox as the create of its pod plans it)
+    let sandbox = |pod: String| {
+        let net = with.network.clone();
+        let db = e.db.clone();
+        async move {
+            db.net_add_sandbox(&pod).await.unwrap();
+            let planned = net
+                .plan(&NetRequest {
+                    name: "p".into(),
+                    networks: vec!["fnet".into()],
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            net.commit(&pod, &planned).await.unwrap();
+        }
+    };
+    let never = "4a".repeat(32);
+    sandbox(never.clone()).await;
+    with.containers.sandbox_remove(&never).await;
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "detached: {:?}",
+        seen.lock().unwrap()
+    );
+    assert!(
+        !e.db.net_is_owner(&never).await.unwrap(),
+        "its network is forgotten"
+    );
+    // (one whose setup began: its mark)
+    let began = "4b".repeat(32);
+    sandbox(began.clone()).await;
+    let bundle = with.containers.bundle_dir(&began);
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(bundle.join("network-setup"), "").unwrap();
+    // (what a reboot, or the cleanup of a container whose id begins as the
+    // pod's, leaves of the directory of its monitor)
+    let mon = with.containers.mon_dir(&began);
+    let _ = std::fs::remove_dir_all(&mon);
+    with.containers.sandbox_remove(&began).await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        std::slice::from_ref(&began),
+        "the one set up is detached"
+    );
+    assert!(!bundle.exists(), "its mark goes with it");
 }

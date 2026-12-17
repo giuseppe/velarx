@@ -551,6 +551,17 @@ impl ContainerService {
             devices: Vec::new(),
         };
         wanted.set_from_spec(&self.bundle_dir(pod).join("config.json"))?;
+        // (before anything of the network is made, the drivers asked to
+        // prepare it included: what a close releases; on disk first, or a
+        // crash would leave a network no recovery detaches)
+        let marker = self.sandbox_setup_marker(pod);
+        crate::off_thread(move || {
+            let dir = marker.parent().unwrap_or(Path::new("/"));
+            std::fs::create_dir_all(dir)?;
+            std::fs::File::create(&marker)?.sync_all()?;
+            std::fs::File::open(dir)?.sync_all()
+        })
+        .await?;
         // (the drivers of the networks that are processes of their own make
         // the interfaces of this start: the ones of the last were released)
         if let (true, Some(spec)) = (wanted.net, self.network.spec(pod).await?) {
@@ -1110,11 +1121,26 @@ impl ContainerService {
         gate: &SandboxGate,
     ) -> ContainerResult<()> {
         let pod = gate.pod();
-        // (kept until the network is released in them: when that fails, they
-        // and their records stay for a retry)
-        self.network.teardown(pod).await?;
+        // (a sandbox whose setup never began has no network to release: its
+        // drivers were never asked to prepare one, nor are they asked to
+        // detach it)
+        // (an error is no answer: the sandbox is kept for a retry)
+        let marker = self.sandbox_setup_marker(pod);
+        if crate::off_thread(move || marker.try_exists()).await? {
+            // (kept until the network is released in them: when that fails,
+            // they and their records stay for a retry)
+            self.network.teardown(pod).await?;
+        }
         self.sandbox_drop(pod);
         Ok(())
+    }
+
+    /// The file that says that the setup of the network of the sandbox of
+    /// `pod` began, until it is released: in its bundle, named by the whole
+    /// id, which a reboot keeps (the network of a driver of its own may
+    /// outlive one).
+    pub(in crate::services) fn sandbox_setup_marker(&self, pod: &str) -> PathBuf {
+        self.bundle_dir(pod).join("network-setup")
     }
 
     /// Let go of the sandbox of `pod` whatever became of its network: its
@@ -1125,6 +1151,11 @@ impl ContainerService {
             warn!("Cannot forget the namespaces of the pod {pod}: {e}");
         }
         self.sandbox_let_go(pod);
+        if let Err(e) = std::fs::remove_file(self.sandbox_setup_marker(pod)) {
+            if e.kind() != io::ErrorKind::NotFound {
+                warn!("Cannot remove the setup mark of the sandbox of the pod {pod}: {e}");
+            }
+        }
     }
 
     /// Let go of the descriptors and the published ports of the sandbox of
