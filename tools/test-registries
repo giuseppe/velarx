@@ -54,7 +54,7 @@ tlsport=${VELARX_TEST_TLS_PORT:-5001}
 # alpine:3.22, the index of every architecture
 alpine=${VELARX_TEST_ALPINE:-docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f}
 velarx=${VELARX_BINDIR:-${CARGO_TARGET_DIR:-$top_srcdir/target}/debug}/velarx
-registry=$(which registry)
+registry=$(command -v registry) || registry=
 oci=application/vnd.oci.image.manifest.v1+json
 
 die() {
@@ -182,7 +182,7 @@ start)
   for t in openssl curl skopeo; do
     command -v $t >/dev/null || die "$t is needed"
   done
-  [ -x "$registry" ] || die "$registry (the distribution registry) is needed"
+  [ -x "$registry" ] || die "registry (the distribution registry) is needed"
   mkdir -p "$dir/certs"
   make_certs
   # skopeo wants a directory of certificates
