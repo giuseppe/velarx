@@ -1544,6 +1544,22 @@ impl PodService {
         Ok(())
     }
 
+    /// A start of the pod `id`, whose sandbox is up: a kill before it is
+    /// done with, its sandbox is not stopped when its members end.  Under
+    /// the lock of the sandbox, which the stop after a kill takes: false
+    /// when that stop came first (the sandbox is not up: it is started).
+    pub async fn keep_sandbox(&self, id: &str) -> PodResult<bool> {
+        let _gate = self.gate(id).await?;
+        let pod = self.get_pod_by_id(id).await?;
+        if !self.sandbox_ready(&pod) {
+            return Ok(false);
+        }
+        self.store
+            .modify_blocking(id, |p| p.close_on_exit = false)
+            .await?;
+        Ok(true)
+    }
+
     /// [`Self::close_after_members`] of the pod `id`: the engine service
     /// looks again at each change of the records (the end of a container
     /// is one) until none keeps the sandbox, in the background; a command
@@ -1566,6 +1582,7 @@ impl PodService {
                     return;
                 };
                 if !pod.close_on_exit || pod.closing {
+                    velarx_base::trace::point(&format!("sandbox kept after its members {id}"));
                     return;
                 }
                 if (svc.container_service)

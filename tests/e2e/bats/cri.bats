@@ -1606,6 +1606,27 @@ cmds_end () { cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null; }
     cmds_end
 }
 
+# A start of the pod after a kill its member outlived keeps the sandbox: it is
+# not stopped when the member ends later.
+@test "a sandbox without infra: a start after a kill its member outlives keeps it" {
+    local hp pod ctr name rec
+    CMDS_COMMAND='["sh", "-c", "mkfifo /tmp/go; trap \"echo got-term\" TERM; echo up; until read x < /tmp/go; do :; done; echo bye"]' \
+        cmds_pod keep
+    e2e_wait_line "$WORKDIR/logs/keep.log" ' stdout F up$' || e2e_die "the member does not run"
+    sc pod kill -s TERM "$name" > /dev/null
+    check "pod kill" 0 $?
+    sc pod start "$name" > /dev/null
+    check "pod start" 0 $?
+    cc exec -s "$ctr" sh -c 'echo > /tmp/go' > /dev/null
+    e2e_wait_line "$VELARX_TRACE_FILE" " sandbox kept after its members $pod\$" 30
+    check "the end of the member is seen" 0 $?
+    # (the trace comes when the close is called off, the member may run yet)
+    e2e_wait_condition "$ctr" exited 30
+    check "the member ended" 0 $?
+    check "it stays ready" SANDBOX_READY "$(pod_state)"
+    cmds_end
+}
+
 @test "a sandbox without infra: limits updated between the create and the start of a member are its own" {
     local hp pod ctr name rec second
     cmds_pod upd
