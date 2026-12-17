@@ -518,7 +518,7 @@ impl ContainerService {
             }
         }
         self.sandbox_give_back(pod).await;
-        self.sandbox_drop(pod);
+        self.sandbox_drop(pod).await;
         let dirs = [self.bundle_dir(pod), self.mon_dir(pod)];
         let removed = crate::off_thread(move || {
             dirs.iter()

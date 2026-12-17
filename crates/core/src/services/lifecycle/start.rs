@@ -1464,7 +1464,7 @@ impl ContainerService {
     /// other containers only: its monitor holds them too, and is a holder of
     /// the sandbox once those ended; it joins nothing more.
     async fn sandbox_join_all(
-        &self,
+        self: &Arc<Self>,
         gate: &SandboxGate,
         config: &ContainerConfig,
     ) -> ContainerResult<Option<SandboxJoin>> {
@@ -1591,7 +1591,7 @@ impl ContainerService {
 
     /// The sandbox of `gate` as the container of `config` joins it.
     async fn sandbox_join(
-        &self,
+        self: &Arc<Self>,
         gate: &SandboxGate,
         config: &ContainerConfig,
     ) -> ContainerResult<SandboxJoin> {
@@ -2294,7 +2294,7 @@ impl ContainerService {
     /// A restored container was left running by an engine that did not get
     /// to end the monitor that kept the namespaces for it: record the one
     /// it runs under as their holder, then end that monitor.
-    pub(super) async fn retire_holding_monitor(&self, container: &ContainerRecord) {
+    pub(super) async fn retire_holding_monitor(self: &Arc<Self>, container: &ContainerRecord) {
         let dir = self.mon_dir(&container.id);
         if !dir.join(HOLD_DIR).exists() {
             return;

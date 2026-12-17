@@ -2317,3 +2317,53 @@ async fn the_removal_of_a_sandbox_detaches_only_a_network_set_up() {
     );
     assert!(!bundle.exists(), "its mark goes with it");
 }
+
+/// The adoption of a held sandbox, here one whose stop did not end, which
+/// it ends: its records (a database that another process may be writing
+/// to, which a call waits for) are read and written off the async thread.
+#[tokio::test(flavor = "current_thread")]
+async fn the_adoption_of_a_sandbox_calls_its_records_off_the_async_thread() {
+    use std::os::fd::{AsFd, AsRawFd};
+    use velarx_core::services::PodService;
+    use velarx_nsid::Kind;
+    use velarx_runtime::pods::store::PodStore;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let root = tmp.path().join("root");
+    let pods = std::sync::Arc::new(PodService::new(with.containers.clone(), root.clone()));
+    let pod = "5f".repeat(32);
+    held_pod(&root, &pod, &[]);
+    let ipc = velarx_nsid::open_file("/proc/self/ns/ipc").unwrap();
+    let records = with.network.records();
+    let ns = velarx_nsid::id_of(ipc.as_fd()).unwrap();
+    records.record_pod(&pod, &[(Kind::Ipc, ns)]).unwrap();
+    let held = [(Kind::Ipc, ipc.as_raw_fd())];
+    records
+        .add_pod_holder(&pod, std::process::id() as i32, &held, "monitor")
+        .unwrap();
+    PodStore {
+        dir: root.join("pods"),
+    }
+    .modify(&pod, |p| p.closing = true)
+    .unwrap();
+    let db = tmp.path().join("db.sqlite");
+    velarx_netkernel::netns::testing::watch(&db);
+    // (no published ports: its adoption is waited for by its end)
+    for going in pods.adopt_sandboxes().await {
+        going.await.unwrap();
+    }
+    let after = pods.get(&pod).await.unwrap();
+    assert!(!after.closing, "the stop that did not end is ended");
+    let threads = velarx_netkernel::netns::testing::threads(&db);
+    assert!(!records.pod_recorded(&pod), "its records are forgotten");
+    assert!(!threads.is_empty(), "no call of the records");
+    let me = std::thread::current().id();
+    assert!(
+        threads.iter().all(|t| *t != me),
+        "{} of {} calls on the async thread",
+        threads.iter().filter(|t| **t == me).count(),
+        threads.len()
+    );
+}

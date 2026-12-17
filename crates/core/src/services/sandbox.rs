@@ -522,7 +522,7 @@ impl ContainerService {
                 let net = self.network.held(pod);
                 if let Err(c) = self.sandbox_close(gate).await {
                     warn!("The sandbox of the pod {pod} was not removed: {c}");
-                    self.sandbox_strand_kept(pod, ports, net.as_ref());
+                    self.sandbox_strand_kept(pod, ports, net).await;
                 }
                 Err(e)
             }
@@ -636,14 +636,20 @@ impl ContainerService {
     /// reserves them: what a command of its own reserves ends with it, and
     /// what the engine holds of a sandbox that command closed is let go
     /// here.
-    async fn sandbox_hold_ports(&self, pod: &str) -> ContainerResult<Vec<OwnedFd>> {
+    async fn sandbox_hold_ports(self: &Arc<Self>, pod: &str) -> ContainerResult<Vec<OwnedFd>> {
         if !self.outlives_the_call() {
             return Ok(Vec::new());
         }
         let wanted = self.network.held_ports(pod).await?;
         // (only a sandbox that holds ports may keep another's)
         if !wanted.is_empty() {
-            self.sandbox_prune();
+            // (the records and the files it looks at, off the async threads)
+            let svc = Arc::clone(self);
+            let _ = crate::off_thread(move || {
+                svc.sandbox_prune();
+                Ok(())
+            })
+            .await;
         }
         wanted
             .iter()
@@ -677,12 +683,15 @@ impl ContainerService {
             }
         }
         sandbox.shm = shm;
-        self.network.records().add_pod_holder(
-            pod,
-            std::process::id() as i32,
-            &sandbox.numbers(),
-            "engine",
-        )?;
+        let (records, owned, numbers) = (
+            self.network.records().clone(),
+            pod.to_string(),
+            sandbox.numbers(),
+        );
+        crate::off_thread(move || {
+            records.add_pod_holder(&owned, std::process::id() as i32, &numbers, "engine")
+        })
+        .await?;
         sandbox.ports = Mutex::new(std::mem::take(ports));
         self.sandboxes
             .held
@@ -696,19 +705,28 @@ impl ContainerService {
     /// it holds it now: false when no holder lives, an error when the
     /// namespaces open and cannot be held.
     pub(in crate::services) async fn sandbox_adopt(
-        &self,
+        self: &Arc<Self>,
         gate: &SandboxGate,
     ) -> ContainerResult<bool> {
         let pod = gate.pod();
-        if self.sandbox_kept(pod).is_some() {
+        if self.sandbox_kept_checked(pod).await.is_some() {
             return Ok(true);
         }
-        let records = self.network.records();
-        let open = match records.open_pod(pod, &[]) {
+        // (the records are a database another process may be writing to:
+        // read and written off the async threads, as is all of this)
+        let records = self.network.records().clone();
+        let owned = pod.to_string();
+        let open = crate::off_thread(move || Ok(records.open_pod(&owned, &[]))).await?;
+        let open = match open {
             Some(open) => Some(open),
             // (no holder lives and the kernel has no handles: the members
             // whose processes are still in them)
-            None => records.open_pod(pod, &self.sandbox_member_pids(pod).await),
+            None => {
+                let pids = self.sandbox_member_pids(pod).await;
+                let records = self.network.records().clone();
+                let owned = pod.to_string();
+                crate::off_thread(move || Ok(records.open_pod(&owned, &pids))).await?
+            }
         };
         let Some(open) = open else {
             return Ok(false);
@@ -735,7 +753,12 @@ impl ContainerService {
             None => None,
         };
         if let Some(net) = &net {
-            self.network.hold_again(pod, net);
+            let (network, owned, ns) = (Arc::clone(&self.network), pod.to_string(), net.clone());
+            crate::off_thread(move || {
+                network.hold_again(&owned, &ns);
+                Ok(())
+            })
+            .await?;
             // (its pasta was watched by the engine before; only the engine
             // service watches it: a command of its own that ends would
             // leave it, and two would restart it both)
@@ -752,7 +775,7 @@ impl ContainerService {
             // (the rules of the engine before may send what comes to them
             // to it: its ports stay reserved until it is closed)
             Err(e) => {
-                self.sandbox_strand_kept(pod, ports, None);
+                self.sandbox_strand_kept(pod, ports, None).await;
                 Err(e)
             }
         }
@@ -782,18 +805,30 @@ impl ContainerService {
     /// (none recorded: none were made, nor its rules); and `net`, its
     /// network namespace, which only this process held: a release tried
     /// again, by any process, opens it through the copy kept with them.
-    fn sandbox_strand_kept(&self, pod: &str, mut ports: Vec<OwnedFd>, net: Option<&Netns>) {
-        let records = self.network.records();
-        let Some(s) = records.load(pod).ok().filter(|s| !s.namespaces.is_empty()) else {
+    async fn sandbox_strand_kept(&self, pod: &str, mut ports: Vec<OwnedFd>, net: Option<Netns>) {
+        let (records, owned) = (self.network.records().clone(), pod.to_string());
+        // (the records, off the async threads)
+        let looked = crate::off_thread(move || {
+            let Some(s) = records
+                .load(&owned)
+                .ok()
+                .filter(|s| !s.namespaces.is_empty())
+            else {
+                return Ok(None);
+            };
+            let kept = net.map(|net| records.keep_pod_net(&owned, &net, "engine"));
+            Ok(Some((s.namespaces, kept)))
+        })
+        .await;
+        let Ok(Some((namespaces, kept))) = looked else {
             return;
         };
-        if let Some(net) = net {
-            match records.keep_pod_net(pod, net, "engine") {
-                Ok(kept) => ports.push(kept),
-                Err(e) => warn!("The network namespace of the pod {pod} is not kept: {e}"),
-            }
+        match kept {
+            Some(Ok(kept)) => ports.push(kept),
+            Some(Err(e)) => warn!("The network namespace of the pod {pod} is not kept: {e}"),
+            None => {}
         }
-        let stranded = (pod.to_string(), s.namespaces, ports);
+        let stranded = (pod.to_string(), namespaces, ports);
         self.sandboxes.stranded.locked().push(stranded);
     }
 
@@ -1001,6 +1036,22 @@ impl ContainerService {
         }
     }
 
+    /// [`Self::sandbox_kept`], its records read off the async threads.
+    async fn sandbox_kept_checked(&self, pod: &str) -> Option<Arc<Sandbox>> {
+        let held = Arc::clone(self.sandboxes.held.locked().get(pod)?);
+        let (records, owned, ids) = (
+            self.network.records().clone(),
+            pod.to_string(),
+            held.ids.clone(),
+        );
+        let same = crate::off_thread(move || records.pod_is(&owned, &ids)).await;
+        if matches!(same, Ok(false)) {
+            self.sandbox_evict(pod, &held, None);
+            return None;
+        }
+        Some(held)
+    }
+
     fn sandbox_is_stale(&self, pod: &str, held: &Sandbox) -> bool {
         matches!(self.network.records().pod_is(pod, &held.ids), Ok(false))
     }
@@ -1071,6 +1122,7 @@ impl ContainerService {
             // (one that stopped before the watch was there is let go first)
             loop {
                 let svc = Arc::clone(&svc);
+                let svc = Arc::clone(&svc);
                 let _ = tokio::task::spawn_blocking(move || svc.sandbox_prune()).await;
                 if watch.changed().await.is_err() {
                     break;
@@ -1131,7 +1183,7 @@ impl ContainerService {
             // they and their records stay for a retry)
             self.network.teardown(pod).await?;
         }
-        self.sandbox_drop(pod);
+        self.sandbox_drop(pod).await;
         Ok(())
     }
 
@@ -1146,16 +1198,25 @@ impl ContainerService {
     /// Let go of the sandbox of `pod` whatever became of its network: its
     /// descriptors, its published ports, its records.  A stop that could not
     /// release the network keeps them to try again.
-    pub(crate) fn sandbox_drop(&self, pod: &str) {
-        if let Err(e) = self.network.records().forget(pod) {
+    pub(crate) async fn sandbox_drop(&self, pod: &str) {
+        // (the records, a write, and the mark off the async threads)
+        let (records, owned) = (self.network.records().clone(), pod.to_string());
+        let marker = self.sandbox_setup_marker(pod);
+        let forgot = crate::off_thread(move || {
+            let forgot = records.forget(&owned);
+            match std::fs::remove_file(&marker) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    warn!("Cannot remove the setup mark of the sandbox of the pod {owned}: {e}");
+                }
+                _ => {}
+            }
+            forgot
+        })
+        .await;
+        if let Err(e) = forgot {
             warn!("Cannot forget the namespaces of the pod {pod}: {e}");
         }
         self.sandbox_let_go(pod);
-        if let Err(e) = std::fs::remove_file(self.sandbox_setup_marker(pod)) {
-            if e.kind() != io::ErrorKind::NotFound {
-                warn!("Cannot remove the setup mark of the sandbox of the pod {pod}: {e}");
-            }
-        }
     }
 
     /// Let go of the descriptors and the published ports of the sandbox of
