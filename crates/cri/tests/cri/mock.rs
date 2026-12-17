@@ -778,6 +778,8 @@ impl Engine for Mock {
                     || i.names
                         .iter()
                         .any(|n| n == id || n.ends_with(&format!("/{id}:latest")))
+                    // (`NAME:TAG` with a short name)
+                    || (id.contains(':') && i.names.iter().any(|n| n.ends_with(&format!("/{id}"))))
             })
             .cloned()
             .map_or_else(|| nf("image", id), Ok)

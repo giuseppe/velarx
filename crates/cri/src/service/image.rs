@@ -7,6 +7,17 @@ use crate::api::*;
 use crate::engine::{found, Engine, EngineError};
 use tonic::{Request, Response, Status};
 
+/// How a pull in progress is found for a name.
+enum Pull {
+    /// By one of its names
+    Named(velarx_proto::workload::ImageRecord),
+    /// By its id or the start of it
+    Id(velarx_proto::workload::ImageRecord),
+    /// `want` starts the ids of several pulls
+    Several,
+    None,
+}
+
 impl<E: Engine> Cri<E> {
     /// The engine resolves the name (short names, IDs, digests).  An image
     /// that is a pull in progress is found too, by its id or a name: the
@@ -25,40 +36,77 @@ impl<E: Engine> Cri<E> {
         let pulls = self.engine.image_pulls(false).await.map_err(status)?;
         let pull = self.pull_of(&pulls, want).await?;
         let stored = found(self.engine.image_inspect(want).await).map_err(status)?;
-        Ok(match (stored, pull) {
-            // (the engine and the list of the pulls each found one image)
-            (Some(image), Some(pull)) if starts_both(want, &image, &pull) => {
-                return Err(Status::invalid_argument(format!(
-                    "{want}: the start of the id of several images"
-                )));
+        // (whether the store found it by a name, which it looks at before
+        // the starts of the ids: one the short name resolves to, an alias
+        // with its own tag, or a local one, which `cafe:latest` is and no id)
+        let stored = match stored {
+            Some(image) if starts_id(want, &image) && !matches!(pull, Pull::None) => {
+                let one = std::slice::from_ref(&image);
+                let named = is_short_name(want)
+                    && (matches!(self.engine.image_resolve(want).await,
+                        Ok(names) if names.iter().any(|n| pull_named(one, n).is_some()))
+                        || matches!(self.engine.image_inspect(&format!("{want}:latest")).await,
+                            Ok(n) if n.id == image.id));
+                Some((image, named))
             }
-            (Some(image), Some(pull)) if pull.stored_ns > image.stored_ns => Some(pull),
-            (Some(image), _) => Some(image),
-            (None, pull) => pull,
+            Some(image) => Some((image, true)),
+            None => None,
+        };
+        let several = || {
+            Err(Status::invalid_argument(format!(
+                "{want}: the start of the id of several images"
+            )))
+        };
+        Ok(match (stored, pull) {
+            (None, Pull::Several) => return several(),
+            (None, Pull::Named(pull) | Pull::Id(pull)) => Some(pull),
+            (None, Pull::None) => None,
+            // a name before the start of an id
+            (Some((image, true)), Pull::Id(_) | Pull::Several) => Some(image),
+            (Some((_, false)), Pull::Named(pull)) => Some(pull),
+            // the starts of the ids of two images name neither
+            (Some((_, false)), Pull::Several) => return several(),
+            (Some((image, false)), Pull::Id(pull)) if pull.id != image.id => return several(),
+            // of one kind: the newer
+            (Some((image, _)), Pull::Named(pull) | Pull::Id(pull))
+                if pull.stored_ns > image.stored_ns =>
+            {
+                Some(pull)
+            }
+            (Some((image, _)), _) => Some(image),
         })
     }
 
     /// The pull `want` names among `pulls`, as the engine lists them (full
-    /// names); a short name is the first of the names the engine pulls it by
-    /// that a pull has.
+    /// names): one with the name, else for a short name the first of the
+    /// names the engine pulls it by that a pull has, else by its id.
     async fn pull_of(
         &self,
         pulls: &[velarx_proto::workload::ImageRecord],
         want: &str,
-    ) -> Result<Option<velarx_proto::workload::ImageRecord>, Status> {
+    ) -> Result<Pull, Status> {
         if let Some(pull) = pull_named(pulls, want) {
-            return Ok(Some(pull.clone()));
+            return Ok(Pull::Named(pull.clone()));
         }
-        if pulls.is_empty() || !is_short_name(want) {
-            return Ok(None);
+        if pulls.is_empty() {
+            return Ok(Pull::None);
         }
-        let names = match self.engine.image_resolve(want).await {
-            Ok(names) => names,
-            // (what the engine takes for no name names no pull)
-            Err(EngineError::Invalid(_)) => return Ok(None),
-            Err(e) => return Err(status(e)),
-        };
-        Ok(names.iter().find_map(|n| pull_named(pulls, n)).cloned())
+        if is_short_name(want) {
+            let names = match self.engine.image_resolve(want).await {
+                Ok(names) => names,
+                // (what the engine takes for no name names no pull)
+                Err(EngineError::Invalid(_)) => vec![],
+                Err(e) => return Err(status(e)),
+            };
+            if let Some(pull) = names.iter().find_map(|n| pull_named(pulls, n)) {
+                return Ok(Pull::Named(pull.clone()));
+            }
+        }
+        Ok(match pull_with_id(pulls, want) {
+            Ok(Some(pull)) => Pull::Id(pull.clone()),
+            Ok(None) => Pull::None,
+            Err(_) => Pull::Several,
+        })
     }
 
     /// The image RemoveImage removes for `want`: the one ImageStatus finds,
@@ -72,7 +120,13 @@ impl<E: Engine> Cri<E> {
             return Ok(Some(image));
         }
         let pulls = self.engine.image_pulls(true).await.map_err(status)?;
-        self.pull_of(&pulls, want).await
+        match self.pull_of(&pulls, want).await? {
+            Pull::Named(pull) | Pull::Id(pull) => Ok(Some(pull)),
+            Pull::None => Ok(None),
+            Pull::Several => Err(Status::invalid_argument(format!(
+                "{want}: the start of the id of several images"
+            ))),
+        }
     }
 
     /// The artifact of the store `want` names (a name, a digest, or a name
