@@ -21,6 +21,7 @@ pub mod names;
 pub mod push_path;
 pub mod random;
 pub mod reference;
+pub mod sdnotify;
 pub mod sealed;
 pub mod spawn;
 pub mod sync;

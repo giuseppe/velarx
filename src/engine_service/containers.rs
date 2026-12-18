@@ -434,6 +434,26 @@ pub(super) async fn clone(
         .await
 }
 
+pub(super) async fn request(
+    engine: &Engine,
+    name: String,
+) -> (Result<ContainerRequested, EngineError>, Vec<OwnedFd>) {
+    let request = engine
+        .api(ErrorKind::Container, |state| async move {
+            crate::api::ops::container::request(&state, &name)
+                .await
+                .map_err(|e| ApiError::new(e.status.as_u16(), e.message))
+        })
+        .await
+        .and_then(|req| {
+            serde_json::to_vec(&req)
+                .map_err(|e| EngineError::failed(format!("cannot encode the document: {e}")))
+        })
+        .and_then(document_of_bytes)
+        .map(|(request, fds)| (ContainerRequested { request }, fds));
+    with_fds(request)
+}
+
 pub(super) async fn inspect(
     engine: &Engine,
     name: String,

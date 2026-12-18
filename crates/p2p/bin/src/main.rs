@@ -4,6 +4,7 @@
 //! is `velarx_p2p::cli` (shared with the man pages, `make man`).
 
 use clap::Parser;
+use velarx_base::sdnotify::Notifier;
 use velarx_config::Config;
 use velarx_p2p::cli::{Args, CaCommand, Command};
 use velarx_p2p::settings::Settings;
@@ -16,7 +17,28 @@ mod signer;
 /// file, whose directory the relative paths in them are relative to.
 fn load_settings(config: &Config, args: &Args) -> anyhow::Result<Settings> {
     let dir = args.config.parent().unwrap_or(std::path::Path::new(""));
-    Settings::load(config, &args.source, dir)
+    let mut settings = Settings::load(config, &args.source, dir)?;
+    let overlay = matches!(args.command, Some(Command::Overlay));
+    if !args.listen.is_empty() {
+        settings
+            .listen_on(args.listen.clone(), overlay)
+            .map_err(|e| anyhow::anyhow!("--listen: {e}"))?;
+    }
+    if !args.add_peer.is_empty() {
+        settings
+            .add_peers(args.add_peer.clone(), overlay)
+            .map_err(|e| anyhow::anyhow!("--add-peer: {e}"))?;
+    }
+    if let Some(path) = &args.swarm_key_file {
+        // (the node would take the key of the environment first)
+        if std::env::var_os("VELARX_P2P_SWARM_KEY").is_some() {
+            anyhow::bail!("--swarm-key-file and VELARX_P2P_SWARM_KEY both give a swarm key");
+        }
+        settings
+            .swarm_key_file(path)
+            .map_err(|e| anyhow::anyhow!("--swarm-key-file: {e}"))?;
+    }
+    Ok(settings)
 }
 
 /// Ask the running service on its control socket and print the answer.
@@ -158,6 +180,7 @@ fn run_overlay(
     config: Config,
     settings: Settings,
     config_path: &std::path::Path,
+    ready: Option<Notifier>,
 ) -> anyhow::Result<()> {
     let settings = settings.of_overlay(&config)?;
     let helper = overlay_service::start_overlay_helper(&settings)?;
@@ -175,7 +198,7 @@ fn run_overlay(
         .enable_all()
         .build()?;
     let result = runtime.block_on(overlay_service::run_overlay(
-        config, settings, helper, listener, identity, authority,
+        config, settings, helper, listener, identity, authority, ready,
     ));
     runtime.shutdown_background();
     result
@@ -190,6 +213,7 @@ fn main() -> anyhow::Result<()> {
         overlay_helper::main(&argv[2..])?;
         return Ok(());
     }
+    let startup = velarx_sys::fd::Startup::take().expect("main is the first to take it");
     let args = Args::parse();
     if let Some(Command::GenerateKey { path }) = &args.command {
         if let Some(parent) = path.parent() {
@@ -202,6 +226,10 @@ fn main() -> anyhow::Result<()> {
             "Copy it to the other nodes (keep it private) and set in [sources.external.settings]:"
         );
         println!("  private_key_path = \"{}\"", path.display());
+        println!(
+            "or start velarx-p2p with --swarm-key-file {}",
+            path.display()
+        );
         return Ok(());
     }
     // (libp2p walks the DHT when a node starts listening with no peer, and
@@ -216,8 +244,10 @@ fn main() -> anyhow::Result<()> {
     }
     let config = Config::load_or_default(&args.config)?;
     config.validate()?;
-    let settings = load_settings(&config, &args)?;
+    let mut settings = load_settings(&config, &args)?;
     if let Some(Command::Serve { dir }) = &args.command {
+        settings.read_swarm_key()?;
+        startup.close_from(3);
         let identity = velarx_p2p::identity::load_or_create(&settings.identity_file(&config))
             .map_err(|e| anyhow::anyhow!("the identity of the node: {e}"))?;
         let authority = settings.authority(&identity)?;
@@ -226,11 +256,21 @@ fn main() -> anyhow::Result<()> {
             .build()?;
         return runtime.block_on(service::serve_dir(settings, dir, identity, authority));
     }
-    if let Some(Command::Overlay) = &args.command {
-        return run_overlay(config, settings, &args.config);
-    }
-    if let Some(command) = args.command {
-        return ask(&config, &settings, command);
+    let overlay = match args.command {
+        None => false,
+        Some(Command::Overlay) => true,
+        Some(command) => return ask(&config, &settings, command),
+    };
+    // (once: the confined service reads no file of it)
+    settings.read_swarm_key()?;
+    // (what it was passed beyond the standard streams, the memory file of
+    // the key among them, goes to none of the processes it starts)
+    startup.close_from(3);
+    // (taken before a process is started: none of them speaks for this one;
+    // connected before the confinement, which reaches no socket by name)
+    let ready = Notifier::take().map_err(|e| anyhow::anyhow!("NOTIFY_SOCKET: {e}"))?;
+    if overlay {
+        return run_overlay(config, settings, &args.config, ready);
     }
 
     // The store service first (no process is started once confined), then
@@ -257,7 +297,7 @@ fn main() -> anyhow::Result<()> {
         if let Some(mut store) = store {
             tokio::task::spawn_blocking(move || store.wait());
         }
-        service::run_with(config, settings, sockets, identity, authority).await
+        service::run_with(config, settings, sockets, identity, authority, ready).await
     });
     // (not waiting for the store service: it leaves with this process)
     runtime.shutdown_background();

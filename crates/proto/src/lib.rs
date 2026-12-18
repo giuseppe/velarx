@@ -33,8 +33,12 @@ pub fn trusted_uid(uid: u32) -> bool {
 
 #[cfg(feature = "service")]
 pub mod bearer;
+#[cfg(feature = "proxy")]
+pub mod broadcast;
 pub mod build;
 pub mod buildspec;
+#[cfg(feature = "proxy")]
+pub mod byte_stream;
 #[cfg(feature = "service")]
 pub mod confine;
 #[cfg(feature = "service")]

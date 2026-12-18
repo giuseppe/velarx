@@ -14,8 +14,9 @@ use velarx_config::Config;
 #[serde(deny_unknown_fields)]
 #[serde(default)]
 pub struct Settings {
-    /// Control socket; the sockets of the fetcher, of the bootstrap peers
-    /// and of the overlay network are next to it
+    /// Control socket; the sockets of the fetcher, of the bootstrap peers,
+    /// of the broadcasts, of the streams and of the overlay network are
+    /// next to it
     pub socket: Option<PathBuf>,
     /// Where the node listens (multiaddr); loopback by default, so that
     /// starting the service opens nothing to the network until the file
@@ -45,6 +46,9 @@ pub struct Settings {
     pub mdns: bool,
     /// The private network (swarm) key file
     pub private_key_path: Option<PathBuf>,
+    /// The swarm key, read before the confinement ([`Self::read_swarm_key`])
+    #[serde(skip)]
+    pub swarm_key: Option<crate::SwarmKey>,
     /// The certificate authority of the swarm (`velarx-p2p ca init`): the
     /// PEM file with the certificate of one or more authorities, and the
     /// certificate of this node (`ca sign`).  Both set, the peers are
@@ -112,6 +116,125 @@ pub struct Settings {
     /// What the node serves to the peers, at most
     pub serving: crate::Serving,
     pub overlay: Overlay,
+    pub broadcast: Broadcast,
+    pub stream: Stream,
+}
+
+/// The byte streams between members (`org.velarx.Stream` on
+/// `p2p-stream.sock`, [`crate::stream`]); on by default: a stream reaches
+/// only a service a program of the node listens on
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(default)]
+pub struct Stream {
+    /// Whether the node opens and takes streams; off: neither
+    pub enabled: bool,
+    /// The streams open at once on the node, both ways (1 to 65536)
+    pub max_streams: usize,
+    /// The streams open at once with one member, both ways (1 to 1024, at
+    /// most `max_streams`)
+    pub max_per_peer: usize,
+    /// The time an open may take, from the connection to the answer of the
+    /// peer (1 to 300)
+    pub open_timeout_secs: u64,
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        let limits = crate::stream::Limits::default();
+        Self {
+            enabled: true,
+            max_streams: limits.max_streams,
+            max_per_peer: limits.max_per_peer,
+            open_timeout_secs: limits.open_timeout.as_secs(),
+        }
+    }
+}
+
+impl Stream {
+    fn validate(&self) -> anyhow::Result<()> {
+        if !(1..=65536).contains(&self.max_streams) {
+            anyhow::bail!("stream.max_streams must be 1 to 65536");
+        }
+        if !(1..=1024).contains(&self.max_per_peer) || self.max_per_peer > self.max_streams {
+            anyhow::bail!("stream.max_per_peer must be 1 to 1024, and at most max_streams");
+        }
+        if !(1..=300).contains(&self.open_timeout_secs) {
+            anyhow::bail!("stream.open_timeout_secs must be 1 to 300");
+        }
+        Ok(())
+    }
+
+    /// What the node takes.
+    pub fn limits(&self) -> crate::stream::Limits {
+        crate::stream::Limits {
+            max_streams: self.max_streams,
+            max_per_peer: self.max_per_peer,
+            open_timeout: std::time::Duration::from_secs(self.open_timeout_secs),
+        }
+    }
+}
+
+/// The messages to every member of the swarm (`org.velarx.Broadcast` on
+/// `p2p-broadcast.sock`, [`crate::broadcast`]), on any topic; on by
+/// default, since a node that is off passes nothing on
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(default)]
+pub struct Broadcast {
+    /// Whether the node sends, takes and passes on broadcasts; off: none
+    pub enabled: bool,
+    /// The longest payload, in bytes (1 to 1 MiB)
+    pub max_size: usize,
+    /// How old, or ahead of the node's clock, a message may be (10 to
+    /// 86400): the clocks of the members must agree that well
+    pub max_age_secs: u64,
+    /// Messages a second of one origin (1 to 10000)
+    pub rate: u32,
+    /// The messages a subscriber may be behind before it is cut off (1 to
+    /// 65536)
+    pub queue: usize,
+}
+
+impl Default for Broadcast {
+    fn default() -> Self {
+        let limits = crate::broadcast::Limits::default();
+        Self {
+            enabled: true,
+            max_size: limits.max_size,
+            max_age_secs: limits.max_age.as_secs(),
+            rate: limits.rate,
+            queue: limits.queue,
+        }
+    }
+}
+
+impl Broadcast {
+    fn validate(&self) -> anyhow::Result<()> {
+        if !(1..=1 << 20).contains(&self.max_size) {
+            anyhow::bail!("broadcast.max_size must be 1 to 1048576");
+        }
+        if !(10..=86400).contains(&self.max_age_secs) {
+            anyhow::bail!("broadcast.max_age_secs must be 10 to 86400");
+        }
+        if !(1..=10000).contains(&self.rate) {
+            anyhow::bail!("broadcast.rate must be 1 to 10000");
+        }
+        if !(1..=65536).contains(&self.queue) || !self.queue.is_power_of_two() {
+            anyhow::bail!("broadcast.queue must be a power of two, 1 to 65536");
+        }
+        Ok(())
+    }
+
+    /// What the node takes.
+    pub fn limits(&self) -> crate::broadcast::Limits {
+        crate::broadcast::Limits {
+            max_size: self.max_size,
+            max_age: std::time::Duration::from_secs(self.max_age_secs),
+            rate: self.rate,
+            queue: self.queue,
+        }
+    }
 }
 
 /// The overlay network of the containers: the networks of the driver of a
@@ -178,6 +301,7 @@ impl Default for Settings {
             idle_timeout_secs: 24 * 3600,
             mdns: false,
             private_key_path: None,
+            swarm_key: None,
             ca_path: None,
             certificate_path: None,
             revocation_path: None,
@@ -200,6 +324,8 @@ impl Default for Settings {
             query_peers: 8,
             serving: crate::Serving::default(),
             overlay: Overlay::default(),
+            broadcast: Broadcast::default(),
+            stream: Stream::default(),
         }
     }
 }
@@ -240,6 +366,65 @@ impl Settings {
         Ok(settings)
     }
 
+    /// Listen on `addresses` in place of `listen_addresses` (of the
+    /// overlay's with `overlay`), refused as the settings would be.
+    pub fn listen_on(&mut self, addresses: Vec<String>, overlay: bool) -> anyhow::Result<()> {
+        if overlay {
+            self.overlay.listen_addresses = addresses;
+        } else {
+            self.listen_addresses = addresses;
+        }
+        self.validate()
+    }
+
+    /// Add the peers at `addresses` to `bootstrap_peers` (to the overlay's
+    /// with `overlay`), refused as the settings would be.
+    pub fn add_peers(&mut self, addresses: Vec<String>, overlay: bool) -> anyhow::Result<()> {
+        let peers = if overlay {
+            &mut self.overlay.bootstrap_peers
+        } else {
+            &mut self.bootstrap_peers
+        };
+        for address in addresses {
+            if !peers.contains(&address) {
+                peers.push(address);
+            }
+        }
+        self.validate()
+    }
+
+    /// The swarm key in the file `path` in place of `private_key_path`,
+    /// read now (`/proc/self/fd/N` names an inherited descriptor).
+    pub fn swarm_key_file(&mut self, path: &Path) -> anyhow::Result<()> {
+        let path = std::path::absolute(path)?;
+        self.swarm_key = Some(crate::SwarmKey::read(&path)?);
+        self.private_key_path = Some(path);
+        Ok(())
+    }
+
+    /// Read the swarm key now, before the confinement, which reads no file
+    /// of it: the one of `--swarm-key-file`, else `VELARX_P2P_SWARM_KEY`,
+    /// else the file `private_key_path`; none with neither.
+    pub fn read_swarm_key(&mut self) -> anyhow::Result<()> {
+        if self.swarm_key.is_some() {
+            return Ok(());
+        }
+        if let Some(content) = std::env::var("VELARX_P2P_SWARM_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+        {
+            self.swarm_key = Some(crate::SwarmKey {
+                content,
+                origin: "VELARX_P2P_SWARM_KEY".to_string(),
+            });
+        } else if let Some(path) = &self.private_key_path {
+            let key = crate::SwarmKey::read(path)
+                .map_err(|e| anyhow::anyhow!("private_key_path: {e}"))?;
+            self.swarm_key = Some(key);
+        }
+        Ok(())
+    }
+
     /// Refuse settings that do not mean what they say.
     pub fn validate(&self) -> anyhow::Result<()> {
         if !(1..=8).contains(&self.quic_streams) {
@@ -273,6 +458,8 @@ impl Settings {
             anyhow::bail!("ca_sweep_secs must be 1 to 3600");
         }
         self.serving.validate().map_err(|e| anyhow::anyhow!(e))?;
+        self.broadcast.validate()?;
+        self.stream.validate()?;
         for (key, addresses) in [
             ("listen_addresses", &self.listen_addresses),
             ("bootstrap_peers", &self.bootstrap_peers),
@@ -401,6 +588,16 @@ impl Settings {
         self.sibling_socket(config, "p2p-peers.sock")
     }
 
+    /// The socket of the messages to every member (`org.velarx.Broadcast`).
+    pub fn broadcast_socket(&self, config: &Config) -> PathBuf {
+        self.sibling_socket(config, "p2p-broadcast.sock")
+    }
+
+    /// The socket of the byte streams between members (`org.velarx.Stream`).
+    pub fn stream_socket(&self, config: &Config) -> PathBuf {
+        self.sibling_socket(config, "p2p-stream.sock")
+    }
+
     /// The socket of the overlay network (`org.velarx.Network`): a network
     /// provider of the engine names it.
     pub fn network_socket(&self, config: &Config) -> PathBuf {
@@ -418,6 +615,41 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_streams_of_a_member_are_at_most_those_of_the_node() {
+        for (max_streams, max_per_peer, ok) in [
+            (256, 32, true),
+            (8, 8, true),
+            (8, 9, false),
+            (256, 0, false),
+            (0, 0, false),
+        ] {
+            let s = Stream {
+                max_streams,
+                max_per_peer,
+                ..Stream::default()
+            };
+            assert_eq!(s.validate().is_ok(), ok, "{max_streams} {max_per_peer}");
+        }
+    }
+
+    #[test]
+    fn the_broadcast_queue_is_a_power_of_two() {
+        for (queue, ok) in [
+            (1, true),
+            (1024, true),
+            (65536, true),
+            (3, false),
+            (0, false),
+        ] {
+            let b = Broadcast {
+                queue,
+                ..Broadcast::default()
+            };
+            assert_eq!(b.validate().is_ok(), ok, "{queue}");
+        }
+    }
 
     /// The header of the overlay's settings.
     const OVERLAY: &str = "[sources.external.settings.overlay]\n";
@@ -486,6 +718,55 @@ mod tests {
             "listen_addresses = [\"/ip4/127.0.0.1/tcp/4001\"]\nbootstrap_peers = [\"/ip4/10.0.0.1/tcp/4001\"]\n"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn the_addresses_of_the_command_line_replace_those_of_the_settings() {
+        let mut s = Settings::default();
+        let lan = vec!["/ip4/192.0.2.7/tcp/4001".to_string()];
+        s.listen_on(lan.clone(), false).unwrap();
+        assert_eq!(s.listen_addresses, lan);
+        assert_eq!(s.overlay.listen_addresses, ["/ip4/127.0.0.1/tcp/4002"]);
+        s.listen_on(vec!["/ip4/192.0.2.7/tcp/4002".into()], true)
+            .unwrap();
+        assert_eq!(s.overlay.listen_addresses, ["/ip4/192.0.2.7/tcp/4002"]);
+        assert!(s.listen_on(vec!["192.0.2.7:4001".into()], false).is_err());
+        assert!(s.listen_on(Vec::new(), false).is_err());
+    }
+
+    #[test]
+    fn the_peers_of_the_command_line_are_added_to_those_of_the_settings() {
+        let mut s = parse("bootstrap_peers = [\"/ip4/192.0.2.7/tcp/4001\"]\n").unwrap();
+        let other = "/ip4/192.0.2.8/tcp/4001".to_string();
+        s.add_peers(vec![other.clone(), "/ip4/192.0.2.7/tcp/4001".into()], false)
+            .unwrap();
+        assert_eq!(s.bootstrap_peers, ["/ip4/192.0.2.7/tcp/4001", &other]);
+        assert!(s.overlay.bootstrap_peers.is_empty());
+        s.add_peers(vec!["/ip4/192.0.2.8/tcp/4002".into()], true)
+            .unwrap();
+        assert_eq!(s.overlay.bootstrap_peers, ["/ip4/192.0.2.8/tcp/4002"]);
+        assert!(s.add_peers(vec!["192.0.2.9:4001".into()], false).is_err());
+    }
+
+    #[test]
+    fn the_key_file_of_the_command_line_is_checked_and_replaces_that_of_the_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("swarm.key");
+        std::fs::write(&key, "key").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut s = parse("private_key_path = \"swarm.key\"\n").unwrap();
+        assert!(s.swarm_key_file(&key).is_err());
+        assert_eq!(s.private_key_path, Some("/etc/velarx/swarm.key".into()));
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        s.swarm_key_file(&key).unwrap();
+        assert_eq!(s.private_key_path, Some(key.clone()));
+        assert_eq!(s.swarm_key.as_ref().unwrap().content, "key");
+        assert_eq!(
+            s.of_overlay(&Config::default()).unwrap().private_key_path,
+            Some(key)
+        );
+        assert!(s.swarm_key_file(&dir.path().join("none")).is_err());
     }
 
     #[test]

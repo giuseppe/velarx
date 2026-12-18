@@ -776,6 +776,63 @@ async fn a_wait_is_armed_then_met_and_ends_with_its_caller() {
         .await;
 }
 
+/// `ContainerRequest` answers the request that made a container, and
+/// refuses one whose request was not kept.
+#[tokio::test]
+async fn the_request_that_made_a_container_is_answered() {
+    use velarx_proto::request::CreateContainerRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_in(dir.path()).await;
+    let state = engine.state.clone();
+    for (id, name) in [("c1", "kept"), ("c2", "not-kept")] {
+        velarx_db::testing::insert_container(
+            &state.db,
+            &velarx_db::ContainerRecord {
+                name: Some(name.into()),
+                config: serde_json::to_string(&velarx_runtime::container::ContainerConfig {
+                    id: id.into(),
+                    ..Default::default()
+                })
+                .unwrap(),
+                ..velarx_db::testing::container(id, "i")
+            },
+        )
+        .await;
+    }
+    let asked = CreateContainerRequest {
+        name: Some("kept".into()),
+        image: "localhost/i:1".into(),
+        command: vec!["sleep".into(), "inf".into()],
+        labels: [("a".to_string(), "b".to_string())].into(),
+        ..Default::default()
+    };
+    crate::api::podman::keep_native_request(&state, "c1", asked.clone(), asked.clone()).await;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let socket = dir.path().join("engine.sock");
+            serve(&socket, engine);
+            let mut conn = connect_checked(&socket).await.unwrap();
+            let (reply, fds) = conn.container_request("kept").await.unwrap();
+            let doc = reply.unwrap().request;
+            assert!(fds.is_empty(), "a small request is inline");
+            assert_eq!(doc.inline, Some(serde_json::to_value(&asked).unwrap()));
+            let (reply, _) = conn.container_request("not-kept").await.unwrap();
+            match reply {
+                Err(EngineError::InvalidArgument { message, .. }) => {
+                    assert!(message.contains("was not kept"), "{message}")
+                }
+                other => panic!("{other:?}"),
+            }
+            let (reply, _) = conn.container_request("nosuch").await.unwrap();
+            assert!(
+                matches!(reply, Err(EngineError::NoSuchContainer { .. })),
+                "{reply:?}"
+            );
+        })
+        .await;
+}
+
 /// The engine of this process is not served to the users the check
 /// refuses: a rootless engine trusts its own user and root.
 #[test]

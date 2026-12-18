@@ -44,9 +44,9 @@ use velarx_proto::descriptors::Descriptors;
 use velarx_proto::engine::{
     Ack, ArtifactAddSpec, AttachOptions, ChangeKind, Changed, Changes, CheckpointFlags,
     CheckpointShared, Checkpointed, CniStatus, CommitSpec, Compression, Condition,
-    ContainerCreated, ContainersPruned, DiffType, Document, EngineError, FileChange, Filter, Id,
-    ImportSpec, InfoReply, InstanceSpec, LayerCompression, LogOptions, LoginReply,
-    ManifestArtifactSpec, ManifestFormat, Mounted, MountedList, Names, NetworkRemoved,
+    ContainerCreated, ContainerRequested, ContainersPruned, DiffType, Document, EngineError,
+    FileChange, Filter, Id, ImportSpec, InfoReply, InstanceSpec, LayerCompression, LogOptions,
+    LoginReply, ManifestArtifactSpec, ManifestFormat, Mounted, MountedList, Names, NetworkRemoved,
     NotLazyLayer, PathStat, PlatformSpec, PodLogOptions, PodRan, PodRemoved, Preview, Processes,
     PullPolicy, PullSpec, PushSpec, Removed, RemovedContainer, Restarted, RestoreFlags, Restored,
     RuntimeInfo, SearchHit, SearchHits, SessionOpened, SessionPhase, SessionReply, SessionStreams,

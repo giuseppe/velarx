@@ -28,11 +28,17 @@ fn version() -> &'static str {
     about = "The velarx P2P service",
     after_long_help = "NETWORK\n\
         libp2p (TCP) keeps the members together; all the data (chunks, files, layer \
-        indexes, startup profiles) goes over QUIC (UDP) and over nothing else.  The UDP \
+        indexes, startup profiles, the byte streams of org.velarx.Stream) goes over QUIC \
+        (UDP) and over nothing else.  The UDP \
         port must be reachable between the nodes: by default it is the port of the first \
         TCP address of listen_addresses (4001; quic_port sets another).  A peer that \
         cannot be reached over UDP stays a member and is not asked for data; `status` \
         counts such peers and `peers` says why.\n\n\
+        READINESS\n\
+        Started with NOTIFY_SOCKET (systemd's Type=notify, or a supervisor that speaks its \
+        protocol: a datagram socket, `@` for an abstract one), the service sends READY=1 \
+        once the node listens and its sockets (control, fetcher, peers, broadcast, stream) \
+        are served; `overlay` once the overlay is up and its socket is served.\n\n\
         ADMISSION\n\
         A swarm is joined with its key (`generate-key`; every holder is a full member) or \
         with a certificate of the swarm's authority (`ca`): each node has one, for the key \
@@ -55,6 +61,26 @@ pub struct Args {
     /// the config file: its `settings` are the settings of the service
     #[arg(long, default_value = "p2p")]
     pub source: String,
+
+    /// Listen on ADDR, a multiaddress (`/ip4/192.0.2.7/tcp/4001`), in place
+    /// of `listen_addresses` of the settings (of the overlay's for
+    /// `overlay`); give it again for more addresses
+    #[arg(long = "listen", value_name = "ADDR")]
+    pub listen: Vec<String>,
+
+    /// Add the peer at ADDR, a multiaddress (`/ip4/192.0.2.7/tcp/4001`,
+    /// followed by the id of the peer or not), to `bootstrap_peers` of the
+    /// settings (to the overlay's for `overlay`); give it again for more
+    /// peers
+    #[arg(long = "add-peer", value_name = "ADDR")]
+    pub add_peer: Vec<String>,
+
+    /// The swarm key file, in place of `private_key_path` of the settings
+    /// (for `overlay` too): checked as that one is (a regular file of this
+    /// user or root, readable by its owner only); `/proc/self/fd/N` names an
+    /// inherited memory file.  Read once, before the confinement
+    #[arg(long = "swarm-key-file", value_name = "PATH")]
+    pub swarm_key_file: Option<PathBuf>,
 
     #[arg(long, default_value = "info")]
     pub log_level: String,

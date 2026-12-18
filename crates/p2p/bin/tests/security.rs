@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The P2P service refuses to run in an unsafe configuration, and its socket
-//! is private.  Runs the real `velarx-p2p` binary.
+//! The P2P service refuses to run in an unsafe configuration, its socket
+//! is private, and it says when it is ready, confined.  Runs the real
+//! `velarx-p2p` binary.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -200,8 +201,13 @@ fn test_the_socket_is_private_and_answers_its_owner() {
         std::fs::metadata(node.services_dir()).unwrap().mode() & 0o777,
         0o700
     );
-    // (and the one of org.velarx.Peers, which changes whom the node dials)
-    for socket in [node.socket(), node.services_dir().join("p2p-peers.sock")] {
+    // (and the one of org.velarx.Peers, which changes whom the node dials,
+    // and the one of org.velarx.Stream, which reaches the members)
+    for socket in [
+        node.socket(),
+        node.services_dir().join("p2p-peers.sock"),
+        node.services_dir().join("p2p-stream.sock"),
+    ] {
         let meta = std::fs::metadata(&socket).unwrap();
         assert_eq!(meta.mode() & 0o777, 0o600, "{}", socket.display());
         assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
@@ -350,24 +356,102 @@ fn test_the_store_service_ends_with_a_node_that_fails_to_start() {
 /// What `org.velarx.Peers` answers to the call of `method` with
 /// `parameters`: the one message of its reply.
 fn call(node: &Node, method: &str, parameters: serde_json::Value) -> serde_json::Value {
+    let (_, answer) = call_on(
+        node,
+        "p2p-peers.sock",
+        &format!("org.velarx.Peers.{method}"),
+        parameters,
+        false,
+    );
+    answer
+}
+
+/// The first message of the reply of `socket` to the call of `method`
+/// with `parameters` (and `more`), and the connection, which a call with
+/// `more` holds.
+fn call_on(
+    node: &Node,
+    socket: &str,
+    method: &str,
+    parameters: serde_json::Value,
+    more: bool,
+) -> (
+    std::io::BufReader<std::os::unix::net::UnixStream>,
+    serde_json::Value,
+) {
     use std::io::BufRead;
-    let socket = node.services_dir().join("p2p-peers.sock");
+    let socket = node.services_dir().join(socket);
     let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let request = serde_json::json!({
-        "method": format!("org.velarx.Peers.{method}"),
+    let mut request = serde_json::json!({
+        "method": method,
         "parameters": parameters,
     });
+    if more {
+        request["more"] = true.into();
+    }
     stream.write_all(request.to_string().as_bytes()).unwrap();
     stream.write_all(b"\0").unwrap();
     let mut answer = Vec::new();
-    std::io::BufReader::new(stream)
-        .read_until(0, &mut answer)
-        .unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+    reader.read_until(0, &mut answer).unwrap();
     assert_eq!(answer.pop(), Some(0), "no whole message");
-    serde_json::from_slice(&answer).unwrap()
+    (reader, serde_json::from_slice(&answer).unwrap())
+}
+
+/// The streams of the settings are what GetInfo says, a service has one
+/// listener, and a stream to a peer the node has no connection to is
+/// refused.
+#[test]
+fn test_the_streams_of_the_socket_follow_the_settings() {
+    use serde_json::json;
+    let mut node = Node::new();
+    let key = node.key(0o600);
+    let config = node.config(&format!(
+        "private_key_path = \"{}\"\n[sources.external.settings.stream]\nmax_per_peer = 4\n",
+        key.display()
+    ));
+    node.start(&config);
+    let answer = ask(&node, b"status\n");
+    assert!(answer.starts_with("ok\n"), "{answer}");
+    let stream = |method: &str, parameters, more| {
+        call_on(
+            &node,
+            "p2p-stream.sock",
+            &format!("org.velarx.Stream.{method}"),
+            parameters,
+            more,
+        )
+    };
+    let (_, info) = stream("GetInfo", json!({}), false);
+    assert_eq!(
+        info["parameters"]["limits"],
+        json!({"max_streams": 256, "max_per_peer": 4, "open_timeout_secs": 10})
+    );
+    assert!(answer.contains(info["parameters"]["peer"].as_str().unwrap()));
+
+    let (_listening, armed) = stream("Listen", json!({"service": "svc"}), true);
+    assert_eq!(armed["continues"], true, "{armed}");
+    let (_, taken) = stream("Listen", json!({"service": "svc"}), true);
+    assert_eq!(taken["error"], "org.velarx.Stream.ServiceTaken", "{taken}");
+
+    let stranger = "12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";
+    let (_, refused) = stream(
+        "Connect",
+        json!({"peer": stranger, "service": "svc"}),
+        false,
+    );
+    assert_eq!(
+        refused["error"], "org.velarx.Stream.Unreachable",
+        "{refused}"
+    );
+    let (_, invalid) = stream("Connect", json!({"peer": "x", "service": "svc"}), false);
+    assert_eq!(
+        invalid["error"], "org.velarx.Stream.Unreachable",
+        "{invalid}"
+    );
 }
 
 /// The owner of the socket adds bootstrap peers, is told those it added
@@ -411,4 +495,137 @@ fn test_the_peers_added_on_the_socket_are_listed_and_removed() {
     let removed = call(&node, "RemovePeer", json!({"address": first}));
     assert_eq!(removed.get("error"), None, "{removed}");
     assert_eq!(listed(&node)["parameters"]["addresses"], json!([second]));
+}
+
+/// The service tells whoever started it (`NOTIFY_SOCKET`, an abstract
+/// socket here, which the confined service may not name) that it is ready
+/// once it serves its sockets: each answers at once.
+#[test]
+fn test_the_service_says_it_is_ready_once_its_sockets_are_served() {
+    use serde_json::json;
+    use std::os::linux::net::SocketAddrExt;
+    let mut node = Node::new();
+    let key = node.key(0o600);
+    let config = node.config(&format!("private_key_path = \"{}\"\n", key.display()));
+    let name = format!("velarx-p2p-test-ready-{}", std::process::id());
+    let manager = std::os::unix::net::UnixDatagram::bind_addr(
+        &std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap(),
+    )
+    .unwrap();
+    manager
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let child = node
+        .command(&config)
+        .env("NOTIFY_SOCKET", format!("@{name}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    node.child = Some(child);
+    let mut told = [0u8; 64];
+    let n = manager.recv(&mut told).expect("READY=1 from the service");
+    assert_eq!(&told[..n], b"READY=1");
+    for (socket, interface) in [
+        ("p2p-fetcher.sock", "org.velarx.Fetcher"),
+        ("p2p-peers.sock", "org.velarx.Peers"),
+        ("p2p-broadcast.sock", "org.velarx.Broadcast"),
+        ("p2p-stream.sock", "org.velarx.Stream"),
+    ] {
+        let (_, info) = call_on(
+            &node,
+            socket,
+            &format!("{interface}.GetInfo"),
+            json!({}),
+            false,
+        );
+        assert!(
+            info["parameters"]["version"].is_string(),
+            "{socket}: {info}"
+        );
+    }
+    let answer = ask(&node, b"status\n");
+    assert!(answer.starts_with("ok\n"), "{answer}");
+}
+
+/// The swarm key in a sealed memory file the service inherits, named
+/// `/proc/self/fd/N`: read once, before the confinement (which could not
+/// grant a path of it), the service is ready, its sockets answer, and
+/// neither it nor what it starts keeps a descriptor it was passed.
+#[test]
+fn test_the_swarm_key_may_be_an_inherited_memory_file() {
+    use rustix::fs::{MemfdFlags, Mode, SealFlags};
+    use serde_json::json;
+    use std::os::fd::AsRawFd;
+    use std::os::linux::net::SocketAddrExt;
+    let mut node = Node::new();
+    let file = node.key(0o600);
+    let content = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let memfd =
+        rustix::fs::memfd_create("swarm-key", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)
+            .unwrap();
+    rustix::fs::fchmod(&memfd, Mode::from_raw_mode(0o600)).unwrap();
+    let mut memory = std::fs::File::from(memfd);
+    memory.write_all(&content).unwrap();
+    rustix::fs::fcntl_add_seals(
+        &memory,
+        SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+    )
+    .unwrap();
+    let config = node.config("");
+    let name = format!("velarx-p2p-test-memfd-{}", std::process::id());
+    let manager = std::os::unix::net::UnixDatagram::bind_addr(
+        &std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap(),
+    )
+    .unwrap();
+    manager
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let mut cmd = node.command(&config);
+    cmd.args(["--swarm-key-file", "/proc/self/fd/3"])
+        .env("NOTIFY_SOCKET", format!("@{name}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let (passed_read, passed_write) =
+        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+    velarx_sys::exec::place_fds(
+        &mut cmd,
+        vec![(memory.as_raw_fd(), 3), (passed_write.as_raw_fd(), 4)],
+    );
+    node.child = Some(cmd.spawn().unwrap());
+    drop(memory);
+    drop(passed_write);
+    let mut told = [0u8; 64];
+    let Ok(n) = manager.recv(&mut told) else {
+        let mut child = node.child.take().unwrap();
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        panic!("no READY=1: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    assert_eq!(&told[..n], b"READY=1");
+    let (_, info) = call_on(
+        &node,
+        "p2p-broadcast.sock",
+        "org.velarx.Broadcast.GetInfo",
+        json!({}),
+        false,
+    );
+    assert!(info["parameters"]["version"].is_string(), "{info}");
+    // (a pipe passed with the key: its other end reads the end of it once
+    // the service and what it started hold no descriptor it was passed)
+    let mut wait = [rustix::event::PollFd::new(
+        &passed_read,
+        rustix::event::PollFlags::IN,
+    )];
+    let timeout = rustix::event::Timespec {
+        tv_sec: 60,
+        tv_nsec: 0,
+    };
+    let ready = rustix::event::poll(&mut wait, Some(&timeout)).unwrap();
+    assert_eq!(ready, 1, "the service keeps a descriptor it was passed");
+    let mut passed = std::fs::File::from(passed_read);
+    let mut rest = Vec::new();
+    passed.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty());
 }

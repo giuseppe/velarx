@@ -4715,6 +4715,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "rustix",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -5424,6 +5425,7 @@ dependencies = [
  "velarx-p2p",
  "velarx-proto",
  "velarx-sandbox",
+ "velarx-sys",
  "velarx-wire",
 ]
 

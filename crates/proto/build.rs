@@ -14,13 +14,15 @@ const SOURCE: &str = "../../interfaces/org.velarx.Engine.varlink";
 /// compressed: the one of the engine is, and only the engine has the
 /// decompression in its binary already; the small ones are served by
 /// binaries that would grow by it.
-const SERVED: [(&str, bool); 6] = [
+const SERVED: [(&str, bool); 8] = [
+    ("org.velarx.Broadcast", false),
     ("org.velarx.Engine", true),
     ("org.velarx.Fetcher", false),
     ("org.velarx.Peers", false),
     ("org.velarx.Pusher", false),
     ("org.velarx.Registry", false),
     ("org.velarx.Store", false),
+    ("org.velarx.Stream", false),
 ];
 
 fn main() {

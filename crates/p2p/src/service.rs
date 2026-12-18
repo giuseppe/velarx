@@ -480,6 +480,8 @@ pub struct Sockets {
     control: std::os::unix::net::UnixListener,
     fetcher: std::os::unix::net::UnixListener,
     peers: std::os::unix::net::UnixListener,
+    broadcast: std::os::unix::net::UnixListener,
+    stream: std::os::unix::net::UnixListener,
     /// Their paths
     pub paths: Vec<PathBuf>,
 }
@@ -504,12 +506,29 @@ pub fn bind_sockets(config: &Config, settings: &Settings) -> anyhow::Result<Sock
     let fetcher = bind(settings.fetcher_socket(config), true)?;
     // And the one on which the bootstrap peers are added and removed
     let peers = bind(settings.peers_socket(config), true)?;
+    // And the one of the messages to every member
+    let broadcast = bind(settings.broadcast_socket(config), true)?;
+    // And the one of the streams between members
+    let stream = bind(settings.stream_socket(config), true)?;
     Ok(Sockets {
         control,
         fetcher,
         peers,
+        broadcast,
+        stream,
         paths,
     })
+}
+
+/// Tell the service manager that `what` is ready, if one waits for it.
+pub(crate) fn tell_ready(ready: Option<&velarx_base::sdnotify::Notifier>, what: &str) {
+    let Some(ready) = ready else {
+        return;
+    };
+    match ready.notify("READY=1") {
+        Ok(()) => info!("{what} is ready: told {}", ready.path().to_string_lossy()),
+        Err(e) => warn!("{what} is ready, and cannot say so: {e}"),
+    }
 }
 
 /// The node of the settings: its transports, its swarm and its limits.
@@ -519,12 +538,6 @@ pub(crate) async fn start_node(
     identity: libp2p::identity::Keypair,
     authority: Option<Arc<crate::authority::Authority>>,
 ) -> anyhow::Result<Arc<P2PNode>> {
-    // (the swarm key, or the authority: the node refuses to start with
-    // neither)
-    let private_key = std::env::var("VELARX_P2P_SWARM_KEY")
-        .ok()
-        .filter(|k| !k.trim().is_empty());
-
     Ok(Arc::new(
         P2PNode::with_config(NodeConfig {
             role,
@@ -536,8 +549,10 @@ pub(crate) async fn start_node(
             enable_mdns: p2p.mdns,
             identity: Some(identity),
             authority,
-            private_key,
-            private_key_path: p2p.private_key_path.clone(),
+            // (the swarm key, read before the confinement, or the
+            // authority: the node refuses to start with neither)
+            private_key: p2p.swarm_key.clone(),
+            private_key_path: None,
             quic_port: p2p.quic_port,
             quic_streams: p2p.quic_streams,
             announce_images: p2p.announce_images,
@@ -556,6 +571,10 @@ pub(crate) async fn start_node(
                 std::time::Duration::from_secs(p2p.bootstrap_retry_max_secs.max(1)),
             ),
             serving: p2p.serving,
+            broadcast: (role == super::Role::Content && p2p.broadcast.enabled)
+                .then(|| p2p.broadcast.limits()),
+            stream: (role == super::Role::Content && p2p.stream.enabled)
+                .then(|| p2p.stream.limits()),
         })
         .await?,
     ))
@@ -586,13 +605,15 @@ pub async fn serve_dir(
 }
 
 /// `run` with the sockets bound (`bind_sockets`) before the service
-/// confined itself.
+/// confined itself; `ready` is told `READY=1` once the node listens and
+/// every socket is served.
 pub async fn run_with(
     config: Config,
     settings: Settings,
     sockets: Sockets,
     identity: libp2p::identity::Keypair,
     authority: Option<Arc<crate::authority::Authority>>,
+    ready: Option<velarx_base::sdnotify::Notifier>,
 ) -> anyhow::Result<()> {
     let p2p = &settings;
     let limits = velarx_content::activation::Limits::of(&config.services);
@@ -600,6 +621,8 @@ pub async fn run_with(
         control: listener,
         fetcher: fetcher_listener,
         peers: peers_listener,
+        broadcast: broadcast_listener,
+        stream: stream_listener,
         ..
     } = sockets;
 
@@ -666,6 +689,22 @@ pub async fn run_with(
         )
         .service(),
     )?;
+    let _broadcast = serve_on_thread(
+        broadcast_listener,
+        "p2p-broadcast",
+        limits,
+        crate::broadcast_service::Backend(Arc::clone(&node)).service(),
+    )?;
+    let _stream = serve_on_thread(
+        stream_listener,
+        "p2p-stream",
+        limits,
+        crate::stream_service::Backend {
+            node: Arc::clone(&node),
+            runtime: tokio::runtime::Handle::current(),
+        }
+        .service(),
+    )?;
 
     let svc = Arc::new(Service {
         node: Arc::clone(&node),
@@ -679,6 +718,7 @@ pub async fn run_with(
         limits,
         svc,
     ));
+    tell_ready(ready.as_ref(), "the P2P service");
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {

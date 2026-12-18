@@ -3806,6 +3806,12 @@ method ContainerPreview(spec: int) -> (
 # `image` and `pod` when given.  Its id.
 method ContainerClone(name: string, new_name: ?string, image: ?string, pod: ?string) -> (id: string)
 
+# The request that made a container, as it was asked (with what
+# `update` changed since): an error when it was not kept.
+# The request is in `request.inline`, or when it is large the content
+# of the pipe the reply carries (descriptor `request.fd`).
+method ContainerRequest(name: string) -> (request: (inline: ?object, fd: ?int))
+
 # A container; with `size`, the size of its changes, and of them
 # and its image.
 method ContainerInspect(name: string, size: bool) -> (container: ContainerRecord)

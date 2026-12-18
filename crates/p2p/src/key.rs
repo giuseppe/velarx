@@ -3,14 +3,40 @@
 //!
 //! Whoever holds the key can join the network, so the file has to be the
 //! owner's: it is refused when group or others can access it, when it is
-//! not a regular file or when another user owns it.
+//! not a regular file or when another user owns it.  It is read once,
+//! before the confinement: the confined service reads no file of it.
 
+use std::fmt;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// A key file is a few dozen bytes.
 const MAX_KEY_FILE: u64 = 4096;
+
+/// The swarm key, read before the confinement, and where it was read
+/// (its `Debug` shows only that).
+#[derive(Clone)]
+pub struct SwarmKey {
+    pub content: String,
+    pub origin: String,
+}
+
+impl SwarmKey {
+    /// The key of the file `path`, with the checks of `read_key_file`.
+    pub fn read(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            content: read_key_file(path)?,
+            origin: path.display().to_string(),
+        })
+    }
+}
+
+impl fmt::Debug for SwarmKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SwarmKey(read from {})", self.origin)
+    }
+}
 
 pub fn read_key_file(path: &Path) -> io::Result<String> {
     // The checks are on the descriptor that is read: no race with a rename.
@@ -71,6 +97,19 @@ mod tests {
         // Read only for the owner is fine too.
         let path = key_file(dir.path(), 0o400);
         assert!(read_key_file(&path).is_ok());
+    }
+
+    #[test]
+    fn the_debug_of_a_swarm_key_has_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = key_file(dir.path(), 0o600);
+        let key = SwarmKey::read(&path).unwrap();
+        let debug = format!("{key:?}");
+        assert!(debug.contains(&path.display().to_string()), "{debug}");
+        assert!(
+            !debug.contains(key.content.trim().lines().last().unwrap()),
+            "{debug}"
+        );
     }
 
     #[test]

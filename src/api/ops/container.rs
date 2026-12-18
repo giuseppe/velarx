@@ -197,6 +197,27 @@ fn forget_the_original(req: &mut CreateContainerRequest) {
     req.build_owner = None;
 }
 
+/// The request that made CONTAINER, as it was asked (with what `update`
+/// changed since).
+pub(crate) async fn request(state: &AppState, container: &str) -> Result<CreateContainerRequest> {
+    let rec = state
+        .container_service
+        .inspect(container)
+        .await
+        .map_err(|e| container_error(e, container))?;
+    asked_of(state, &rec.id).await
+}
+
+async fn asked_of(state: &AppState, id: &str) -> Result<CreateContainerRequest> {
+    crate::api::podman::asked_request(state, id)
+        .await
+        .ok_or_else(|| {
+            Error::bad_request(format!(
+                "the request that made the container {id} was not kept"
+            ))
+        })
+}
+
 /// A container made as CONTAINER was asked for, as podman's `container
 /// clone`: with a new name (podman's `NAME-clone`, `NAME-clone1`... by
 /// default), and the image and the pod given.  Its id.
@@ -212,14 +233,10 @@ pub(crate) async fn clone(
         .inspect(container)
         .await
         .map_err(|e| container_error(e, container))?;
-    let mut req = crate::api::podman::asked_request(state, &rec.id)
-        .await
-        .ok_or_else(|| {
-            Error::bad_request(format!(
-                "the request that made the container {} was not kept: it cannot be cloned",
-                rec.id
-            ))
-        })?;
+    let mut req = asked_of(state, &rec.id).await.map_err(|mut e| {
+        e.message.push_str(": it cannot be cloned");
+        e
+    })?;
     forget_the_original(&mut req);
     // As podman: the anonymous volumes are the original's, as the named ones.
     let config: velarx_runtime::container::ContainerConfig =

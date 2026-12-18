@@ -5,6 +5,9 @@ Documentation=man:velarx-p2p(8) man:velarx.conf(5)
 After=network.target
 
 [Service]
+# READY=1 once the overlay is up and its socket served (from the main process,
+# not from its helper)
+Type=notify
 ExecStart=/usr/bin/velarx-p2p overlay
 Restart=on-failure
 RestartSec=5

@@ -19,6 +19,12 @@ pub fn engine() -> String {
     inflate(ENGINE)
 }
 
+/// The description of `org.velarx.Broadcast`, as [`engine`] gives the one
+/// of the engine.
+pub fn broadcast() -> String {
+    BROADCAST.to_string()
+}
+
 /// The description of `org.velarx.Fetcher`, as [`engine`] gives
 /// the one of the engine.
 pub fn fetcher() -> String {
@@ -47,6 +53,12 @@ pub fn registry() -> String {
 /// the engine.
 pub fn store() -> String {
     STORE.to_string()
+}
+
+/// The description of `org.velarx.Stream`, as [`engine`] gives the one of
+/// the engine.
+pub fn stream() -> String {
+    STREAM.to_string()
 }
 
 fn inflate(compressed: &[u8]) -> String {

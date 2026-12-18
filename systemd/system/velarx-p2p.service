@@ -7,6 +7,9 @@ Wants=velarx-store.socket
 After=network.target velarx-store.socket
 
 [Service]
+# READY=1 once its sockets are served (from the main process, not from the
+# store service it starts)
+Type=notify
 ExecStart=/usr/bin/velarx-p2p
 Restart=on-failure
 RestartSec=5

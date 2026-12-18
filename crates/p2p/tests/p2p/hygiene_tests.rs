@@ -29,7 +29,7 @@ fn no_memory_file_carries_data() {
 /// options is caught here, not in a review.
 #[test]
 fn the_units_are_hardened() {
-    const WANTED: [&str; 14] = [
+    const WANTED: [&str; 15] = [
         "NoNewPrivileges=yes",
         "ProtectSystem=strict",
         "PrivateDevices=yes",
@@ -44,6 +44,7 @@ fn the_units_are_hardened() {
         "RestrictNamespaces=yes",
         "RestrictSUIDSGID=yes",
         "SystemCallFilter=@system-service",
+        "Type=notify",
     ];
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../systemd");
     let mut missing = Vec::new();
@@ -87,6 +88,7 @@ fn the_overlay_unit_has_the_capabilities_of_its_helper_and_the_service_none() {
         "MemoryDenyWriteExecute=yes",
         "SystemCallFilter=@system-service",
         "ExecStart=/usr/bin/velarx-p2p overlay",
+        "Type=notify",
     ] {
         assert!(has(&overlay, option), "{option}");
     }

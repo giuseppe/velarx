@@ -8,7 +8,9 @@
 //! `[api] listen` name others.  TCP only when named (the loopback
 //! addresses unless an address is), with a bearer token.  Everything the process needs from the system is
 //! done before it confines itself: the configuration is read, the sockets
-//! are bound, the engine is started if nothing activates it.
+//! are bound, the engine is started if nothing activates it.  `READY=1`
+//! goes to `NOTIFY_SOCKET` once the sockets are served and the engine it
+//! started answers.
 
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -127,21 +129,6 @@ fn activated(startup: &velarx_sys::fd::Startup) -> Vec<OwnedFd> {
         .collect()
 }
 
-/// `READY=1` to the notification socket of whoever started this process, if
-/// it named one.
-fn notify_ready() {
-    let Some(path) = std::env::var_os("NOTIFY_SOCKET").filter(|p| !p.is_empty()) else {
-        return;
-    };
-    std::env::remove_var("NOTIFY_SOCKET");
-    // (an abstract socket, '@', is not one a process can name here)
-    if path.as_encoded_bytes().first() == Some(&b'/') {
-        if let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() {
-            let _ = socket.send_to(b"READY=1", &path);
-        }
-    }
-}
-
 fn bind_unix(path: &Path, rootful: bool) -> anyhow::Result<std::os::unix::net::UnixListener> {
     if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         // (private, like the directory of the engine's socket next to it)
@@ -190,6 +177,11 @@ fn main() -> anyhow::Result<()> {
     // (the ids are read before the process confines itself: it cannot
     // read /proc then)
     velarx_base::ids::settle()?;
+    // (taken before a process is started, the engine or the connector: none
+    // of them speaks for this one; connected before the confinement, which
+    // reaches no socket by name)
+    let ready = velarx_base::sdnotify::Notifier::take()
+        .map_err(|e| anyhow::anyhow!("NOTIFY_SOCKET: {e}"))?;
     let rootful = velarx_base::ids::rootful()?;
     let mut config = Config::load(&args.config).map_err(anyhow::Error::msg)?;
     if let Some(socket) = args.engine_socket {
@@ -315,6 +307,10 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
+    let started_engine = engine_kept
+        .as_ref()
+        .is_some_and(|kept| kept.started.is_some());
+
     // (podman's spec of its API is a file it reads after)
     velarx_api::podman::system::open_swagger();
     // Before the threads of the runtime: Landlock and seccomp apply to the
@@ -327,10 +323,6 @@ fn main() -> anyhow::Result<()> {
     if !enforced.full {
         debug!("confined, not every Landlock right is enforced by this kernel");
     }
-
-    // Whoever started this frontend by hand and waits for it (the CRI
-    // frontend) is told that the sockets are bound and the engine is up.
-    notify_ready();
 
     let idle = activated_by_systemd
         .then(|| args.idle_exit.or(config.api.idle_exit).unwrap_or(30))
@@ -357,6 +349,21 @@ fn main() -> anyhow::Result<()> {
                 tokio::net::TcpListener::from_std(l)?,
                 tls.clone(),
             ));
+        }
+        // (the engine this process started answers before it is said to be
+        // ready; one that serves already, or that its socket starts, is not
+        // asked)
+        if started_engine {
+            engine
+                .ping()
+                .await
+                .map_err(|e| anyhow::anyhow!("the engine started does not answer: {e}"))?;
+        }
+        if let Some(ready) = &ready {
+            match ready.notify("READY=1") {
+                Ok(()) => debug!("ready: told {}", ready.path().to_string_lossy()),
+                Err(e) => warn!("ready, and cannot say so: {e}"),
+            }
         }
         Ok::<_, anyhow::Error>(serve::serve(listeners, engine, peers, idle, token).await)
     })?;

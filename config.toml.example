@@ -841,8 +841,9 @@ idle_timeout_secs = 30
 
 # Control socket of the service, which `velarx-p2p status` asks (default:
 # p2p.sock in the services directory of the engine).  The sockets of the
-# fetcher (p2p-fetcher.sock), of the bootstrap peers (p2p-peers.sock) and of
-# the overlay network (p2p-network.sock) are next to it.
+# fetcher (p2p-fetcher.sock), of the bootstrap peers (p2p-peers.sock), of the
+# broadcasts (p2p-broadcast.sock), of the streams (p2p-stream.sock) and of the
+# overlay network (p2p-network.sock) are next to it.
 # socket = "/run/velarx/services/p2p.sock"
 # Listen addresses (multiaddr format).  The default is the loopback address, so
 # that starting the service opens nothing to the network until this is edited:
@@ -850,6 +851,7 @@ idle_timeout_secs = 30
 # every interface.  One address keeps the QUIC endpoint there too.  The port
 # of the first TCP address is also the UDP port of the QUIC endpoint (see
 # `quic_port`): UDP and TCP must be reachable between the nodes.
+# `velarx-p2p --listen ADDR` (again for more) replaces it.
 listen_addresses = ["/ip4/127.0.0.1/tcp/4001"]
 # Bootstrap peer addresses: "/ip4/192.0.2.7/tcp/4001", or with the peer id
 # (".../p2p/12D3KooW...") to take only that node at the address.  More are
@@ -857,7 +859,8 @@ listen_addresses = ["/ip4/127.0.0.1/tcp/4001"]
 # p2p-peers.sock (AddPeer, RemovePeer, ListPeers: what discovers the nodes of a
 # cluster; `velarx-kube peers` does for a Kubernetes cluster, in the DaemonSet
 # of contrib/velarx-kube-peers.yaml, with twice `min_peers` of the nodes);
-# they are dialed again like these, and forgotten when the service stops
+# they are dialed again like these, and forgotten when the service stops.
+# `velarx-p2p --add-peer ADDR` (again for more) adds to these.
 bootstrap_peers = []
 # The connections the node keeps up.  With fewer the bootstrap peers are dialed
 # again (a peer that is full refuses a node, one that is down comes back): the
@@ -907,6 +910,10 @@ mdns = false
 # variable VELARX_P2P_SWARM_KEY.  The file must be readable by its owner
 # only (mode 0600).  Generate it once and copy it to every node:
 #   velarx-p2p generate-key /etc/velarx/swarm.key
+# `velarx-p2p --swarm-key-file PATH` names another file in place of this one
+# (for the overlay node too), checked the same way; `/proc/self/fd/N` names a
+# memory file velarx-p2p inherits.  The key is read once, at the start, before
+# the confinement.
 private_key_path = "/etc/velarx/swarm.key"
 # A certificate authority instead of one key shared by every node (the swarm
 # key above is then optional).  The operator makes the authority once, on a
@@ -1058,7 +1065,7 @@ query_peers = 8
 #
 # Requests answered at the same time, for all peers
 quic_slots = 64
-# QUIC connections open
+# QUIC connections open (the connection of streams of a member is one)
 quic_connections = 256
 # The window of a QUIC connection, in MiB (1 to 1024): what the node sends a
 # peer and has no acknowledgement of yet, at most, and what a peer may send it
@@ -1096,6 +1103,8 @@ upload_limit_mbit = 0
 # Where the overlay node listens (loopback by default, as above) and the
 # overlay addresses of the nodes it joins (the port of this node, 4002, as
 # they are named): the swarm of the overlay is not the one of the content.
+# `velarx-p2p --listen ADDR overlay` replaces the first, `velarx-p2p
+# --add-peer ADDR overlay` adds to the second.
 listen_addresses = ["/ip4/127.0.0.1/tcp/4002"]
 # bootstrap_peers = ["/ip4/192.0.2.7/tcp/4002/p2p/12D3KooW..."]
 # The identity of the overlay node (its peer id, and the subnet it takes):
@@ -1126,6 +1135,51 @@ cidr = "10.192.0.0/10"
 # 32765).
 # dns_table = 53053
 # dns_rule_priority = 5353
+
+[sources.external.settings.broadcast]
+# Messages to every member of the swarm, for the programs of the node: they
+# send and subscribe with `org.velarx.Broadcast` on p2p-broadcast.sock
+# (interfaces/org.velarx.Broadcast.varlink).  A message is signed by the key
+# of the node that sent it, and every node that takes it passes it on to its
+# peers, once.  Best effort: no order, no history, a member that is away
+# misses what is sent meanwhile.  A topic is any name of 1 to 128 letters,
+# digits, `-`, `_` and `.`: a node takes and passes on every topic, whether a
+# program of its own subscribes to it or not.  Off: the node neither sends
+# nor passes on anything (a member that is off is a gap where they stop).
+enabled = true
+# The longest payload, in bytes (1 to 1048576)
+max_size = 65536
+# How old a message may be, or ahead of the node's clock, in seconds (10 to
+# 86400): an older one is not taken, so the clocks of the members must agree
+# that well.  What was taken is remembered for twice as long (at most 65536
+# messages), so that a message is taken once.
+max_age_secs = 300
+# Messages a second of one member, and as many at once (1 to 10000): more are
+# not taken, nor passed on
+rate = 20
+# The messages a subscriber may be behind, a power of two (1 to 65536): one
+# further behind is told Lagged, and its subscription ends
+queue = 1024
+
+[sources.external.settings.stream]
+# Byte streams between two members of the swarm, to a named service, for the
+# programs of the node: they listen and connect with `org.velarx.Stream` on
+# p2p-stream.sock (interfaces/org.velarx.Stream.varlink), and each end is a
+# unix socket.  A stream goes over QUIC, admitted as the chunks are, and each
+# end proves its peer id by the key of its node: the listener is told who
+# opened it and decides what it serves.  A node takes a stream only from a
+# member connected to it, to a service a program of its own listens on.
+# Off: the node opens and takes none.
+enabled = true
+# The streams open at once on the node, both ways (1 to 65536): one more is
+# refused (Limited)
+max_streams = 256
+# The streams open at once with one member, both ways (1 to 1024, at most
+# max_streams)
+max_per_peer = 32
+# The time an open may take, from the connection to the answer of the peer,
+# in seconds (1 to 300)
+open_timeout_secs = 10
 #
 # A directory of files named by the hex of their SHA-256, read in the
 # process that pulls (no daemon, no socket):

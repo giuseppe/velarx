@@ -89,6 +89,10 @@ const EXEMPT: &[(&str, &str)] = &[
     ),
     ("CniStatus", "the CRI frontend, not this one, calls it"),
     (
+        "ContainerRequest",
+        "a client of the engine, not this frontend, calls it",
+    ),
+    (
         "ImageBuildAnswer",
         "the command line answers its build, not a frontend",
     ),

@@ -912,6 +912,18 @@ impl Engine {
         containers::clone(self, name, new_name, image, pod).await
     }
 
+    /// The request that made a container, as it was asked (with what
+    /// `update` changed since): an error when it was not kept.
+    /// The request is in `request.inline`, or when it is large the content
+    /// of the pipe the reply carries (descriptor `request.fd`).
+    #[zlink(return_fds)]
+    async fn container_request(
+        &self,
+        name: String,
+    ) -> (Result<ContainerRequested, EngineError>, Vec<OwnedFd>) {
+        containers::request(self, name).await
+    }
+
     /// A container; with `size`, the size of its changes, and of them
     /// and its image.
     async fn container_inspect(
