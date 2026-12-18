@@ -37,6 +37,8 @@ pub mod bearer;
 pub mod broadcast;
 pub mod build;
 pub mod buildspec;
+#[cfg(feature = "proxy")]
+pub mod byte_stream;
 #[cfg(feature = "service")]
 pub mod confine;
 #[cfg(feature = "service")]

@@ -55,6 +55,12 @@ pub fn store() -> String {
     STORE.to_string()
 }
 
+/// The description of `org.velarx.Stream`, as [`engine`] gives the one of
+/// the engine.
+pub fn stream() -> String {
+    STREAM.to_string()
+}
+
 fn inflate(compressed: &[u8]) -> String {
     use std::io::Read;
 

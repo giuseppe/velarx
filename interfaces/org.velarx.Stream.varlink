@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The interface org.velarx.Stream: byte streams between two members of
+# the swarm of a peer-to-peer service, to a named service, carried
+# over the authenticated transport of the members.  The service knows
+# nothing of what flows in a stream: the listener decides what it
+# serves, by the peer id of the member that opened it (proved by the
+# key of that member).  A service is any name of 1 to 128 letters,
+# digits, `-`, `_` and `.`.  A client calls GetInfo on each
+# connection and refuses a `proto` other than its own (1).
+# Generated from the Rust types (crates/proto/src/byte_stream.rs) by
+# the test `byte_stream::tests::the_interface_file_is_current`:
+# VELARX_WRITE_INTERFACES=1 cargo test -p velarx-proto --lib byte_stream
+# writes it.
+# Who may call: a peer of the same user or root (SO_PEERCRED); any
+# accepted peer may make every call.
+
+interface org.velarx.Stream
+
+# Who serves the interface and what it can do, and the peer id of the
+# node.  The limits are `max_streams`, the streams open at once on the
+# node, `max_per_peer`, those with one member, and `open_timeout_secs`,
+# the time an open may take.
+method GetInfo() -> (
+	name: string,
+	# The version of the package
+	version: string,
+	# The version of the protocol (1): compared for equality, it changes
+	# only for a deliberate break
+	proto: int,
+	# Words; a client ignores those it does not know
+	capabilities: []string,
+	# Named limits (`max_streams`, `max_per_peer`, `open_timeout_secs`); a
+	# client ignores those it does not know
+	limits: [string]int,
+	# The peer id of this node: what the members connect to
+	peer: string
+)
+
+# Take the streams the members open to `service` on this node, called
+# with `more`: the first reply has neither peer nor stream and says
+# the listener is armed; then one reply a stream, the peer id of the
+# member that opened it and the descriptor `stream`, a connected unix
+# stream socket.  Bytes go both ways; shutdown(SHUT_WR) on either side
+# is the end of what it sends, carried to the other end, which reads
+# the end of the file, and can still send.  An end that goes away (a
+# close with bytes left unread, the node that stops, the connection
+# lost) closes the other one both ways: its reads end, its writes fail.
+# It ends when the client closes the connection.  One listener per
+# service at a time: another is refused with ServiceTaken.
+method Listen(service: string) -> (
+	# The peer id of the member that opened the stream; none in the first
+	# reply, which says the listener is armed
+	peer: ?string,
+	# The descriptor of the stream (its position among the descriptors of
+	# the reply): a connected unix stream socket
+	stream: ?int
+)
+
+# Open a stream to `service` on the member `peer` (a peer id): the
+# reply carries the descriptor `stream`, a connected unix stream socket,
+# as Listen gives one.
+method Connect(peer: string, service: string) -> (
+	# The descriptor of the stream (its position among the descriptors of
+	# the reply): a connected unix stream socket
+	stream: int
+)
+
+# Not a service: 1 to 128 letters, digits, `-`, `_` and `.`
+error InvalidService (service: string)
+
+# Another client listens on this service on this node
+error ServiceTaken (service: string)
+
+# Nothing listens on `service` on `peer`
+error NoListener (peer: string, service: string)
+
+# No stream could be made to `peer`: not a member connected to this
+# node, no path to it, no answer within the time to open
+error Unreachable (peer: string, reason: string)
+
+# More streams than the limits of this node or of the peer allow, or a
+# listener that is behind: again later
+error Limited (reason: string)
+
+# The call was not made as it must be (Listen without `more`), or the
+# node is stopping
+error Failed (reason: string)
+
+# The node has no streams (off in its settings), or the service is at
+# its limit of connections and refuses this one, as the answer to its
+# first call
+error Unavailable (reason: string)
