@@ -1439,6 +1439,7 @@ JSON
     check "the infra container ended" 0 $?
     check "the member runs on" CONTAINER_RUNNING "$(cc inspect "$ctr" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')"
     check "the sandbox is not ready" SANDBOX_NOTREADY "$(cc inspectp "$pod" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')"
+    check "it reports no address" "" "$(cc inspectp "$pod" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["network"].get("ip", ""))')"
     check "nor among the ready ones" "" "$(cc pods --state ready -q | grep -x "$pod")"
     # (a name of its own: the refusal is of the sandbox, not of a name taken)
     sed 's/"name": "main"/"name": "late"/' "$WORKDIR/ctr.json" > "$WORKDIR/latectr.json"
