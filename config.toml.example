@@ -910,6 +910,8 @@ mdns = false
 # variable VELARX_P2P_SWARM_KEY.  The file must be readable by its owner
 # only (mode 0600).  Generate it once and copy it to every node:
 #   velarx-p2p generate-key /etc/velarx/swarm.key
+# `velarx-p2p --swarm-key-file PATH` names another file in place of this one
+# (for the overlay node too), checked the same way.
 private_key_path = "/etc/velarx/swarm.key"
 # A certificate authority instead of one key shared by every node (the swarm
 # key above is then optional).  The operator makes the authority once, on a

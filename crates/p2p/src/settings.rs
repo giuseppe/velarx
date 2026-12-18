@@ -389,6 +389,15 @@ impl Settings {
         self.validate()
     }
 
+    /// The swarm key in the file `path` in place of `private_key_path`,
+    /// refused now if the node would refuse it.
+    pub fn swarm_key_file(&mut self, path: &Path) -> anyhow::Result<()> {
+        let path = std::path::absolute(path)?;
+        crate::key::read_key_file(&path)?;
+        self.private_key_path = Some(path);
+        Ok(())
+    }
+
     /// Refuse settings that do not mean what they say.
     pub fn validate(&self) -> anyhow::Result<()> {
         if !(1..=8).contains(&self.quic_streams) {
@@ -710,6 +719,26 @@ mod tests {
             .unwrap();
         assert_eq!(s.overlay.bootstrap_peers, ["/ip4/192.0.2.8/tcp/4002"]);
         assert!(s.add_peers(vec!["192.0.2.9:4001".into()], false).is_err());
+    }
+
+    #[test]
+    fn the_key_file_of_the_command_line_is_checked_and_replaces_that_of_the_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("swarm.key");
+        std::fs::write(&key, "key").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut s = parse("private_key_path = \"swarm.key\"\n").unwrap();
+        assert!(s.swarm_key_file(&key).is_err());
+        assert_eq!(s.private_key_path, Some("/etc/velarx/swarm.key".into()));
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        s.swarm_key_file(&key).unwrap();
+        assert_eq!(s.private_key_path, Some(key.clone()));
+        assert_eq!(
+            s.of_overlay(&Config::default()).unwrap().private_key_path,
+            Some(key)
+        );
+        assert!(s.swarm_key_file(&dir.path().join("none")).is_err());
     }
 
     #[test]

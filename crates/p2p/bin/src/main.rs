@@ -28,6 +28,15 @@ fn load_settings(config: &Config, args: &Args) -> anyhow::Result<Settings> {
             .add_peers(args.add_peer.clone(), overlay)
             .map_err(|e| anyhow::anyhow!("--add-peer: {e}"))?;
     }
+    if let Some(path) = &args.swarm_key_file {
+        // (the node would take the key of the environment first)
+        if std::env::var_os("VELARX_P2P_SWARM_KEY").is_some() {
+            anyhow::bail!("--swarm-key-file and VELARX_P2P_SWARM_KEY both give a swarm key");
+        }
+        settings
+            .swarm_key_file(path)
+            .map_err(|e| anyhow::anyhow!("--swarm-key-file: {e}"))?;
+    }
     Ok(settings)
 }
 
@@ -214,6 +223,7 @@ fn main() -> anyhow::Result<()> {
             "Copy it to the other nodes (keep it private) and set in [sources.external.settings]:"
         );
         println!("  private_key_path = \"{}\"", path.display());
+        println!("or start velarx-p2p with --swarm-key-file {}", path.display());
         return Ok(());
     }
     // (libp2p walks the DHT when a node starts listening with no peer, and
