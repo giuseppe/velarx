@@ -637,11 +637,13 @@ v2" "$out"
     out=$(sh_ container create --health-on-failure=kill "$IMAGE" 2>&1)
     check "--health-on-failure without a check" 125 $?
     check "says it as podman" "Error: cannot set on-failure action to kill without a health check" "$out"
-    sh_ container run -d --name hcs --network none --health-cmd 'touch /tmp/abc; sleep 20; echo msg' --health-interval=disable "$IMAGE" sleep 300 > /dev/null
+    # (the check says nothing before its end: its first command leaves a
+    # file in a directory of the host, which is waited for)
+    mkdir -p "$WORKDIR/hcs"
+    sh_ container run -d --name hcs --network none -v "$WORKDIR/hcs:/w" --health-cmd 'touch /w/abc; sleep 20; echo msg' --health-interval=disable "$IMAGE" sleep 300 > /dev/null
     sh_ healthcheck run hcs > "$WORKDIR/hcs.out" 2>&1 &
     pid=$!
-    # (a poll: the check says nothing before its end; its first command leaves a file in the container)
-    wait_for 10 sh_ container exec hcs cat /tmp/abc
+    e2e_wait_path "$WORKDIR/hcs/abc" 10
     sh_ container stop -t 0 hcs > /dev/null
     wait $pid
     check "the check that the stop ended" 1 $?

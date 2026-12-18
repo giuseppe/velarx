@@ -22,6 +22,16 @@
   wait.py content FILE REGEX LIMIT
                                until FILE, read as a whole, matches REGEX
                                (cgroup.events: its changes are notified)
+  wait.py signals [--user] LIMIT
+                               print "subscribed" once subscribed to the
+                               signals of the manager, then a line for each
+                               batch of them (a unit changed, was removed),
+                               until LIMIT
+  wait.py unit [--user] UNIT STATE LIMIT
+                               until the ActiveState of the systemd unit
+                               UNIT is STATE (a connection to the private
+                               socket of the manager, as systemctl's, which
+                               is sent every change of a unit)
 
 LIMIT is an upper bound, not a delay; the exit status is 0 when the event
 came and 1 when the limit passed (with what was waited for, and what was
@@ -260,6 +270,96 @@ def content(file, regex, limit):
         drain(fd)
 
 
+def manager(user):
+    """A connection to the private socket of the manager (that of the user
+    with USER), subscribed to its signals: the library, the connection and
+    the destination and path of the manager; None when there is none."""
+    sd = ctypes.CDLL(ctypes.util.find_library("systemd"), use_errno=True)
+    for f in ("sd_bus_new", "sd_bus_set_address", "sd_bus_start", "sd_bus_path_encode",
+              "sd_bus_get_property_string", "sd_bus_wait", "sd_bus_process", "sd_bus_call_method"):
+        getattr(sd, f).restype = ctypes.c_int
+    sd.sd_bus_wait.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    sd.sd_bus_process.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    run = os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid()) if user else "/run"
+    bus = ctypes.c_void_p()
+    if (sd.sd_bus_new(ctypes.byref(bus)) < 0
+            or sd.sd_bus_set_address(bus, b"unix:path=" + os.fsencode(run) + b"/systemd/private") < 0
+            or sd.sd_bus_start(bus) < 0):
+        print("wait.py: no connection to the manager of %s" % run, file=sys.stderr)
+        return None
+    dest, mgr = b"org.freedesktop.systemd1", b"/org/freedesktop/systemd1"
+    # (the manager sends a direct connection every change; this one asks
+    # for them all the same)
+    if sd.sd_bus_call_method(bus, dest, mgr, b"org.freedesktop.systemd1.Manager",
+                             b"Subscribe", None, None, b"") < 0:
+        print("wait.py: the manager of %s refused a subscription" % run, file=sys.stderr)
+        return None
+    return sd, bus, dest, mgr
+
+
+def signals(args):
+    user = args[0] == "--user"
+    limit = float(args[-1])
+    m = manager(user)
+    if m is None:
+        return 2
+    sd, bus, _, _ = m
+    print("subscribed", flush=True)
+    deadline = time.monotonic() + limit
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return 1
+        # (0 is no error: what came during the Subscribe is queued already)
+        if sd.sd_bus_wait(bus, int(left * 1e6)) < 0:
+            print("wait.py: no message from the manager", file=sys.stderr)
+            return 2
+        n = 0
+        while sd.sd_bus_process(bus, None) > 0:
+            n += 1
+        if n:
+            try:
+                print("signal", flush=True)
+            except BrokenPipeError:
+                return 0
+
+
+def unit(args):
+    user = args[0] == "--user"
+    name, state, limit = args[1:] if user else args
+    limit = float(limit)
+    # (a name of no unit type is a service's, as for systemctl)
+    types = ("service", "socket", "target", "device", "mount", "automount", "swap",
+             "timer", "path", "slice", "scope")
+    if name.rsplit(".", 1)[-1] not in types:
+        name += ".service"
+    m = manager(user)
+    if m is None:
+        return 2
+    sd, bus, dest, mgr = m
+    libc.free.argtypes = [ctypes.c_void_p]
+    path = ctypes.c_char_p()
+    if sd.sd_bus_path_encode(mgr + b"/unit", name.encode(), ctypes.byref(path)) < 0:
+        return 2
+    deadline = time.monotonic() + limit
+    seen = ""
+    while True:
+        out = ctypes.c_void_p()
+        if sd.sd_bus_get_property_string(bus, dest, path, b"org.freedesktop.systemd1.Unit",
+                                         b"ActiveState", None, ctypes.byref(out)) >= 0:
+            seen = ctypes.cast(out, ctypes.c_char_p).value.decode()
+            libc.free(out)
+            if seen == state:
+                return 0
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return timed_out("the unit %s is %s, not %s," % (name, seen, state), limit)
+        # (until a message comes: a signal of a change, then each is taken)
+        sd.sd_bus_wait(bus, int(left * 1e6))
+        while sd.sd_bus_process(bus, None) > 0:
+            pass
+
+
 def main(argv):
     cmd = argv[1]
     if cmd == "ready":
@@ -278,6 +378,10 @@ def main(argv):
         return line(argv[2], argv[3], float(argv[4]), int(argv[5]) if len(argv) > 5 else 1)
     if cmd == "content":
         return content(argv[2], argv[3], float(argv[4]))
+    if cmd == "unit":
+        return unit(argv[2:])
+    if cmd == "signals":
+        return signals(argv[2:])
     sys.exit(__doc__)
 
 

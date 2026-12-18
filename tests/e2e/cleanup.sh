@@ -22,9 +22,13 @@ e2e_detach_mounts () {
 # live, from their pid files (the command line of a monitor says its
 # container, not where its store is).
 e2e_monitors () {
-    local f p
+    local f p st
     for f in $(find "$1" -path '*/mon/*/monitor.pid' 2> /dev/null); do
         p=$(cat "$f" 2> /dev/null)
+        # (an exited one not reaped yet is no monitor: its state is Z)
+        st=$(cat "/proc/${p:-0}/stat" 2> /dev/null)
+        st=${st##*) }
+        [ "${st%% *}" = Z ] && continue
         case "$(cat "/proc/${p:-0}/comm" 2> /dev/null)" in
         velarx-monitor*) echo "$p" ;;
         esac

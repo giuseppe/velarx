@@ -36,8 +36,10 @@ teardown () {
     check "healthy once it passed and the regular check ran" 0 $?
     id=$(sh_ container inspect hs1 | sed -n 's/.*"id": "\([0-9a-f]*\)".*/\1/p' | head -1)
     check "the health log is in the directory" 1 "$(ls "$WORKDIR/hlog" | grep -c "^$id-healthcheck.log$")"
-    wait_for 15 sh -c "test \$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))[\"log\"]))' '$WORKDIR/hlog/$id-healthcheck.log') -eq 3"
-    check "with at most --health-max-log-count results" 0 $?
+    # (the file is written again at each result: its third)
+    e2e_wait_content "$WORKDIR/hlog/$id-healthcheck.log" '(?s)("start_ns".*){3}' 15
+    check "with at most --health-max-log-count results" 3 \
+        "$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["log"]))' "$WORKDIR/hlog/$id-healthcheck.log")"
     sh_ container rm -t 0 -f hs1 > /dev/null
     # a startup check that always fails, with retries: the container restarts
     sh_ container run -d --name hs2 --network none --health-cmd true \

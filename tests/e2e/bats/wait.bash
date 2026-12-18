@@ -15,6 +15,8 @@
 #   e2e_wait_unit_state UNIT STATE [LIMIT]
 #                                       until the ActiveState of the systemd unit is STATE (SCTL is
 #                                       the systemctl command of the file)
+#   e2e_wait_manager LIMIT CHECK...     until CHECK succeeds, run again at each signal of the
+#                                       manager of SCTL (a unit changed, was removed)
 #   e2e_wait_listening CTR [PORT]       until the container listens on the port
 #   lock_waits FILE                     the waits for the lock of FILE so far
 #   wait_lock_waiter FILE BEFORE [LIMIT]
@@ -79,15 +81,49 @@ e2e_wait_no_containers () {
 }
 
 # e2e_wait_unit_state UNIT STATE [LIMIT]: until the ActiveState of the unit is
-# STATE.  (A poll, the only one: the state of a unit is the manager's, which
-# sends no notification to a shell that is not on its bus.)
+# STATE: the signals of the manager SCTL talks to (its environment and
+# --user), on a connection of wait.py.
 e2e_wait_unit_state () {
-    local i
-    for ((i = 0; i < ${3:-30} * 10; i++)); do
-        [ "$("${SCTL[@]}" show -P ActiveState "$1")" = "$2" ] && return 0
-        sleep 0.1
+    local cmd=() a
+    for a in "${SCTL[@]}"; do
+        case $a in
+        systemctl) cmd+=(python3 -I "$E2E_WAIT" unit) ;;
+        *) cmd+=("$a") ;;
+        esac
     done
-    return 1
+    "${cmd[@]}" "$1" "$2" "${3:-30}"
+}
+
+# e2e_wait_manager LIMIT CHECK...: until the command CHECK succeeds: run
+# once subscribed to the signals of the manager SCTL talks to, then again at
+# each of them, LIMIT seconds at most.
+e2e_wait_manager () {
+    local limit=$1 cmd=() a line rc=1 pid fd
+    shift
+    for a in "${SCTL[@]}"; do
+        case $a in
+        systemctl) cmd+=(python3 -I "$E2E_WAIT" signals) ;;
+        *) cmd+=("$a") ;;
+        esac
+    done
+    coproc SIGNALS { exec "${cmd[@]}" "$limit"; }
+    # (bash closes the descriptors of a coprocess that ended: what it wrote
+    # before is read from a copy)
+    pid=$SIGNALS_PID
+    exec {fd}<&"${SIGNALS[0]}" || return 1
+    if read -r line <&"$fd" && [ "$line" = subscribed ]; then
+        while true; do
+            if "$@"; then
+                rc=0
+                break
+            fi
+            read -r line <&"$fd" || break
+        done
+    fi
+    exec {fd}<&-
+    kill "$pid" 2> /dev/null
+    wait "$pid" 2> /dev/null
+    return $rc
 }
 
 # e2e_re TEXT: TEXT as a regular expression that matches it alone

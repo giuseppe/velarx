@@ -34,20 +34,14 @@ stubborn () { sh_ container run -d --name "$1" --network none --stop-timeout 1 "
 
 @test "events of a restart by the restart policy" {
     sh_ container run -d --name ev2 --network none --restart on-failure:1 "$IMAGE" sh -c 'exit 3' > /dev/null
-    for _ in $(seq 100); do
-        case $(evs ev2) in *"died cleanup") break ;; esac
-        sleep 0.1
-    done
+    wait_event ev2 cleanup
     check "died, restart, init, start; then died and cleanup" \
         "create init start died restart init start died cleanup" "$(evs ev2)"
 }
 
 @test "an --rm container has no cleanup" {
     sh_ container run -d --rm --name ev3 --network none "$IMAGE" true > /dev/null
-    for _ in $(seq 100); do
-        case $(evs ev3) in *remove) break ;; esac
-        sleep 0.1
-    done
+    wait_event ev3 remove
     check "run --rm" "create init start died remove" "$(evs ev3)"
 }
 
@@ -55,8 +49,7 @@ stubborn () { sh_ container run -d --name "$1" --network none --stop-timeout 1 "
     stubborn ev4 --stop-timeout 3
     sh_ container restart ev4 > /dev/null 2>&1 3>&- &
     local restarting=$!
-    restart_under_way () { [ "$(evs ev4)" != "create init start" ]; }
-    wait_for 30 restart_under_way || e2e_die "the restart of ev4 did not begin"
+    wait_event ev4 restart || e2e_die "the restart of ev4 did not begin"
     sh_ container stop -t 0 ev4 > /dev/null
     check "stop succeeds" 0 $?
     wait "$restarting"

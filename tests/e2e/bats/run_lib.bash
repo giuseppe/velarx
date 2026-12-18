@@ -285,21 +285,42 @@ wait_health () {
     test "$(field status "$1")" = "$2"
 }
 
-# wait_restarts CONTAINER N [LIMIT]: until the container was restarted N times
-# in all, by its restart events (--since replays the earlier ones, so the
-# stream may begin after them; the id: a name may have been used before).
-wait_restarts () {
-    local id out rc evp
-    id=$(inspect_of "$1" id)
-    out=$(mktemp "${E2E_TMPDIR:-${WORKDIR:-/var/tmp}}/restarts.XXXXXX")
-    "$SH" events --since 10m --stream --filter container="$id" --filter event=restart > "$out" 2>&1 3>&- &
+# wait_event CONTAINER EVENT [LIMIT [COUNT]]: until the container (a name
+# or an id) had COUNT (1) EVENT events in all, by the stream of its events
+# (--since replays the earlier ones, so the stream may begin after them).
+wait_event () {
+    local out rc evp
+    out=$(mktemp "${E2E_TMPDIR:-${WORKDIR:-/var/tmp}}/events.XXXXXX")
+    "$SH" events --since 10m --stream --filter container="$1" --filter event="$2" > "$out" 2>&1 3>&- &
     evp=$!
-    e2e_wait_line "$out" 'container restart ' "${3:-30}" "$2"
+    e2e_wait_line "$out" "container $2 " "${3:-30}" "${4:-1}"
     rc=$?
     kill "$evp" 2> /dev/null
     wait "$evp" 2> /dev/null
     rm -f "$out"
     return $rc
+}
+
+# wait_restarts CONTAINER N [LIMIT]: until the container was restarted N times
+# in all (the id: a name may have been used before).
+wait_restarts () {
+    wait_event "$(inspect_of "$1" id)" restart "${3:-30}" "$2"
+}
+
+# wait_running CONTAINER FILE REGEX [LIMIT]: until the container runs, once
+# its command printed a line that matches REGEX to FILE (the container
+# exists then) and the wait of the engine, which follows its events, ends.
+wait_running () {
+    e2e_wait_line "$2" "$3" "${4:-15}" && wait_state "$1" running "${4:-15}"
+}
+
+# wait_monitors_gone DIR [LIMIT]: until no monitor of the store in DIR runs
+# (the end of each, by a pidfd).
+wait_monitors_gone () {
+    local p
+    for p in $(e2e_monitors "$1"); do
+        e2e_wait_exit "$p" "${2:-30}" || return 1
+    done
 }
 
 # wait_log CONTAINER REGEX [LIMIT [COUNT]]: until COUNT (1) lines of the
@@ -373,16 +394,6 @@ wait_journal () {
     wait "$jpid" 2> /dev/null || :
 }
 
-# wait_for SECONDS COMMAND...: until the command succeeds.
-wait_for () {
-    local limit=$(( $(now_ms) + $1 * 1000 ))
-    shift
-    while ! "$@" > /dev/null 2>&1; do
-        test "$(now_ms)" -lt "$limit" || return 1
-        sleep 0.1
-    done
-}
-
 # field NAME CONTAINER: a number or word of the inspect output.
 field () {
     sh_ container inspect "$2" | sed -n "s/.*\"$1\": \"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" | head -1
@@ -390,10 +401,6 @@ field () {
 
 field_is () {
     test "$(field "$1" "$2")" = "$3"
-}
-
-state_is () {
-    test "$(state_of "$1")" = "$2"
 }
 
 restarts_at_least () {
