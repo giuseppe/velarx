@@ -481,6 +481,7 @@ pub struct Sockets {
     fetcher: std::os::unix::net::UnixListener,
     peers: std::os::unix::net::UnixListener,
     broadcast: std::os::unix::net::UnixListener,
+    stream: std::os::unix::net::UnixListener,
     /// Their paths
     pub paths: Vec<PathBuf>,
 }
@@ -507,11 +508,14 @@ pub fn bind_sockets(config: &Config, settings: &Settings) -> anyhow::Result<Sock
     let peers = bind(settings.peers_socket(config), true)?;
     // And the one of the messages to every member
     let broadcast = bind(settings.broadcast_socket(config), true)?;
+    // And the one of the streams between members
+    let stream = bind(settings.stream_socket(config), true)?;
     Ok(Sockets {
         control,
         fetcher,
         peers,
         broadcast,
+        stream,
         paths,
     })
 }
@@ -562,7 +566,8 @@ pub(crate) async fn start_node(
             serving: p2p.serving,
             broadcast: (role == super::Role::Content && p2p.broadcast.enabled)
                 .then(|| p2p.broadcast.limits()),
-            stream: None,
+            stream: (role == super::Role::Content && p2p.stream.enabled)
+                .then(|| p2p.stream.limits()),
         })
         .await?,
     ))
@@ -608,6 +613,7 @@ pub async fn run_with(
         fetcher: fetcher_listener,
         peers: peers_listener,
         broadcast: broadcast_listener,
+        stream: stream_listener,
         ..
     } = sockets;
 
@@ -679,6 +685,16 @@ pub async fn run_with(
         "p2p-broadcast",
         limits,
         crate::broadcast_service::Backend(Arc::clone(&node)).service(),
+    )?;
+    let _stream = serve_on_thread(
+        stream_listener,
+        "p2p-stream",
+        limits,
+        crate::stream_service::Backend {
+            node: Arc::clone(&node),
+            runtime: tokio::runtime::Handle::current(),
+        }
+        .service(),
     )?;
 
     let svc = Arc::new(Service {

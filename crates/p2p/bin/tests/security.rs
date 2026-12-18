@@ -200,8 +200,13 @@ fn test_the_socket_is_private_and_answers_its_owner() {
         std::fs::metadata(node.services_dir()).unwrap().mode() & 0o777,
         0o700
     );
-    // (and the one of org.velarx.Peers, which changes whom the node dials)
-    for socket in [node.socket(), node.services_dir().join("p2p-peers.sock")] {
+    // (and the one of org.velarx.Peers, which changes whom the node dials,
+    // and the one of org.velarx.Stream, which reaches the members)
+    for socket in [
+        node.socket(),
+        node.services_dir().join("p2p-peers.sock"),
+        node.services_dir().join("p2p-stream.sock"),
+    ] {
         let meta = std::fs::metadata(&socket).unwrap();
         assert_eq!(meta.mode() & 0o777, 0o600, "{}", socket.display());
         assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
@@ -350,24 +355,102 @@ fn test_the_store_service_ends_with_a_node_that_fails_to_start() {
 /// What `org.velarx.Peers` answers to the call of `method` with
 /// `parameters`: the one message of its reply.
 fn call(node: &Node, method: &str, parameters: serde_json::Value) -> serde_json::Value {
+    let (_, answer) = call_on(
+        node,
+        "p2p-peers.sock",
+        &format!("org.velarx.Peers.{method}"),
+        parameters,
+        false,
+    );
+    answer
+}
+
+/// The first message of the reply of `socket` to the call of `method`
+/// with `parameters` (and `more`), and the connection, which a call with
+/// `more` holds.
+fn call_on(
+    node: &Node,
+    socket: &str,
+    method: &str,
+    parameters: serde_json::Value,
+    more: bool,
+) -> (
+    std::io::BufReader<std::os::unix::net::UnixStream>,
+    serde_json::Value,
+) {
     use std::io::BufRead;
-    let socket = node.services_dir().join("p2p-peers.sock");
+    let socket = node.services_dir().join(socket);
     let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let request = serde_json::json!({
-        "method": format!("org.velarx.Peers.{method}"),
+    let mut request = serde_json::json!({
+        "method": method,
         "parameters": parameters,
     });
+    if more {
+        request["more"] = true.into();
+    }
     stream.write_all(request.to_string().as_bytes()).unwrap();
     stream.write_all(b"\0").unwrap();
     let mut answer = Vec::new();
-    std::io::BufReader::new(stream)
-        .read_until(0, &mut answer)
-        .unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+    reader.read_until(0, &mut answer).unwrap();
     assert_eq!(answer.pop(), Some(0), "no whole message");
-    serde_json::from_slice(&answer).unwrap()
+    (reader, serde_json::from_slice(&answer).unwrap())
+}
+
+/// The streams of the settings are what GetInfo says, a service has one
+/// listener, and a stream to a peer the node has no connection to is
+/// refused.
+#[test]
+fn test_the_streams_of_the_socket_follow_the_settings() {
+    use serde_json::json;
+    let mut node = Node::new();
+    let key = node.key(0o600);
+    let config = node.config(&format!(
+        "private_key_path = \"{}\"\n[sources.external.settings.stream]\nmax_per_peer = 4\n",
+        key.display()
+    ));
+    node.start(&config);
+    let answer = ask(&node, b"status\n");
+    assert!(answer.starts_with("ok\n"), "{answer}");
+    let stream = |method: &str, parameters, more| {
+        call_on(
+            &node,
+            "p2p-stream.sock",
+            &format!("org.velarx.Stream.{method}"),
+            parameters,
+            more,
+        )
+    };
+    let (_, info) = stream("GetInfo", json!({}), false);
+    assert_eq!(
+        info["parameters"]["limits"],
+        json!({"max_streams": 256, "max_per_peer": 4, "open_timeout_secs": 10})
+    );
+    assert!(answer.contains(info["parameters"]["peer"].as_str().unwrap()));
+
+    let (_listening, armed) = stream("Listen", json!({"service": "svc"}), true);
+    assert_eq!(armed["continues"], true, "{armed}");
+    let (_, taken) = stream("Listen", json!({"service": "svc"}), true);
+    assert_eq!(taken["error"], "org.velarx.Stream.ServiceTaken", "{taken}");
+
+    let stranger = "12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";
+    let (_, refused) = stream(
+        "Connect",
+        json!({"peer": stranger, "service": "svc"}),
+        false,
+    );
+    assert_eq!(
+        refused["error"], "org.velarx.Stream.Unreachable",
+        "{refused}"
+    );
+    let (_, invalid) = stream("Connect", json!({"peer": "x", "service": "svc"}), false);
+    assert_eq!(
+        invalid["error"], "org.velarx.Stream.Unreachable",
+        "{invalid}"
+    );
 }
 
 /// The owner of the socket adds bootstrap peers, is told those it added

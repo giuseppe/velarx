@@ -28,7 +28,8 @@ fn version() -> &'static str {
     about = "The velarx P2P service",
     after_long_help = "NETWORK\n\
         libp2p (TCP) keeps the members together; all the data (chunks, files, layer \
-        indexes, startup profiles) goes over QUIC (UDP) and over nothing else.  The UDP \
+        indexes, startup profiles, the byte streams of org.velarx.Stream) goes over QUIC \
+        (UDP) and over nothing else.  The UDP \
         port must be reachable between the nodes: by default it is the port of the first \
         TCP address of listen_addresses (4001; quic_port sets another).  A peer that \
         cannot be reached over UDP stays a member and is not asked for data; `status` \

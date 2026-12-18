@@ -384,6 +384,29 @@ member:
   within `max_age` of its clock (a message replayed later is stale; one replayed sooner is
   remembered as taken).  What a payload says is the business of the
   programs that subscribe: velarx-p2p never reads it.
+* **Streams** (`org.velarx.Stream`): any member can open a byte stream to a
+  service of another member that a program there listens on; velarx-p2p
+  never reads the bytes, and the listener decides what it serves: it is
+  told the peer id of the member that opened the stream, and nothing else
+  vouches for it.  A stream goes over a QUIC connection of its own, made
+  and admitted as the connection of the chunks (the swarm key, or the
+  certificate of the authority with its role: a `serve` node opens none, a
+  `pull` node takes none; a revoked peer's connections are closed), and the
+  peer id of each end is proved on each stream by the key of its node over
+  the TLS exporter of that connection, so a member cannot open a stream as
+  another, or answer as the peer asked for (with a swarm key the proof of
+  the key says only that the connection is a member's).  A node takes a
+  stream only from a peer connected to it, so the allow-lists and the
+  admission of the libp2p connections apply too.  Bounded: the streams open
+  at once on the node and with one member (`max_streams`, `max_per_peer`,
+  both ways), the time an open takes (`open_timeout_secs`), the streams
+  waiting for their listener (16), and what a stream holds that its reader
+  did not read (the windows of QUIC, 256 KiB each way, and of the unix
+  sockets; one buffer of 64 KiB each way in the node).  Not bounded: how
+  long a stream stays open, and the bytes it carries.  The socket
+  (`p2p-stream.sock`) takes the programs of the same user and root: what
+  they listen on is reachable by every member.  Streams are on by default
+  (`enabled`); with no listener a node only refuses them.
 * With `mdns = true` the node announces itself on the local network.
 
 ## Denial of service

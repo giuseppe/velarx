@@ -2,10 +2,10 @@
 //! The peer-to-peer service (`velarx-p2p`), the only code of velarx that
 //! links libp2p and QUIC: nodes find each other and tell which layers they
 //! have over libp2p (Kademlia DHT, mDNS, identify, gossip), the control and
-//! the discovery; chunks, files, layer indexes, startup profiles and the
-//! question whether a peer has a chunk move over QUIC (UDP) and over nothing
-//! else ([`quic`]): a peer with no QUIC path is a member and not a data
-//! peer.  The engine knows it through
+//! the discovery; chunks, files, layer indexes, startup profiles, the
+//! question whether a peer has a chunk and the byte streams between members
+//! ([`stream`]) move over QUIC (UDP) and over nothing else ([`quic`]): a peer
+//! with no QUIC path is a member and not a data peer.  The engine knows it through
 //! `velarx_content::fetcher` only (a source of the pulls, by its socket),
 //! and it reads the store through `velarx_core::store_service`.  Its
 //! control is [`control`], its settings [`settings`].  The overlay network
@@ -59,6 +59,7 @@ pub mod staging;
 mod stats;
 pub mod store;
 pub mod stream;
+mod stream_service;
 pub mod tun_overlay;
 pub mod tun_tunnel;
 
@@ -347,7 +348,8 @@ pub struct P2PConfig {
     /// ([`broadcast`]); none: it does none of that
     pub broadcast: Option<broadcast::Limits>,
     /// The byte streams between members the node opens and takes
-    /// ([`stream`]); none: it does neither
+    /// ([`stream`]); none: it does neither (the overlay node has none: it
+    /// has no QUIC endpoint)
     pub stream: Option<stream::Limits>,
 }
 

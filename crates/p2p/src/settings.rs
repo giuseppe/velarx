@@ -15,7 +15,8 @@ use velarx_config::Config;
 #[serde(default)]
 pub struct Settings {
     /// Control socket; the sockets of the fetcher, of the bootstrap peers,
-    /// of the broadcasts and of the overlay network are next to it
+    /// of the broadcasts, of the streams and of the overlay network are
+    /// next to it
     pub socket: Option<PathBuf>,
     /// Where the node listens (multiaddr); loopback by default, so that
     /// starting the service opens nothing to the network until the file
@@ -113,6 +114,62 @@ pub struct Settings {
     pub serving: crate::Serving,
     pub overlay: Overlay,
     pub broadcast: Broadcast,
+    pub stream: Stream,
+}
+
+/// The byte streams between members (`org.velarx.Stream` on
+/// `p2p-stream.sock`, [`crate::stream`]); on by default: a stream reaches
+/// only a service a program of the node listens on
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(default)]
+pub struct Stream {
+    /// Whether the node opens and takes streams; off: neither
+    pub enabled: bool,
+    /// The streams open at once on the node, both ways (1 to 65536)
+    pub max_streams: usize,
+    /// The streams open at once with one member, both ways (1 to 1024, at
+    /// most `max_streams`)
+    pub max_per_peer: usize,
+    /// The time an open may take, from the connection to the answer of the
+    /// peer (1 to 300)
+    pub open_timeout_secs: u64,
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        let limits = crate::stream::Limits::default();
+        Self {
+            enabled: true,
+            max_streams: limits.max_streams,
+            max_per_peer: limits.max_per_peer,
+            open_timeout_secs: limits.open_timeout.as_secs(),
+        }
+    }
+}
+
+impl Stream {
+    fn validate(&self) -> anyhow::Result<()> {
+        if !(1..=65536).contains(&self.max_streams) {
+            anyhow::bail!("stream.max_streams must be 1 to 65536");
+        }
+        if !(1..=1024).contains(&self.max_per_peer) || self.max_per_peer > self.max_streams {
+            anyhow::bail!("stream.max_per_peer must be 1 to 1024, and at most max_streams");
+        }
+        if !(1..=300).contains(&self.open_timeout_secs) {
+            anyhow::bail!("stream.open_timeout_secs must be 1 to 300");
+        }
+        Ok(())
+    }
+
+    /// What the node takes.
+    pub fn limits(&self) -> crate::stream::Limits {
+        crate::stream::Limits {
+            max_streams: self.max_streams,
+            max_per_peer: self.max_per_peer,
+            open_timeout: std::time::Duration::from_secs(self.open_timeout_secs),
+        }
+    }
 }
 
 /// The messages to every member of the swarm (`org.velarx.Broadcast` on
@@ -264,6 +321,7 @@ impl Default for Settings {
             serving: crate::Serving::default(),
             overlay: Overlay::default(),
             broadcast: Broadcast::default(),
+            stream: Stream::default(),
         }
     }
 }
@@ -349,6 +407,7 @@ impl Settings {
         }
         self.serving.validate().map_err(|e| anyhow::anyhow!(e))?;
         self.broadcast.validate()?;
+        self.stream.validate()?;
         for (key, addresses) in [
             ("listen_addresses", &self.listen_addresses),
             ("bootstrap_peers", &self.bootstrap_peers),
@@ -482,6 +541,11 @@ impl Settings {
         self.sibling_socket(config, "p2p-broadcast.sock")
     }
 
+    /// The socket of the byte streams between members (`org.velarx.Stream`).
+    pub fn stream_socket(&self, config: &Config) -> PathBuf {
+        self.sibling_socket(config, "p2p-stream.sock")
+    }
+
     /// The socket of the overlay network (`org.velarx.Network`): a network
     /// provider of the engine names it.
     pub fn network_socket(&self, config: &Config) -> PathBuf {
@@ -499,6 +563,24 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_streams_of_a_member_are_at_most_those_of_the_node() {
+        for (max_streams, max_per_peer, ok) in [
+            (256, 32, true),
+            (8, 8, true),
+            (8, 9, false),
+            (256, 0, false),
+            (0, 0, false),
+        ] {
+            let s = Stream {
+                max_streams,
+                max_per_peer,
+                ..Stream::default()
+            };
+            assert_eq!(s.validate().is_ok(), ok, "{max_streams} {max_per_peer}");
+        }
+    }
 
     #[test]
     fn the_broadcast_queue_is_a_power_of_two() {

@@ -842,8 +842,8 @@ idle_timeout_secs = 30
 # Control socket of the service, which `velarx-p2p status` asks (default:
 # p2p.sock in the services directory of the engine).  The sockets of the
 # fetcher (p2p-fetcher.sock), of the bootstrap peers (p2p-peers.sock), of the
-# broadcasts (p2p-broadcast.sock) and of the overlay network
-# (p2p-network.sock) are next to it.
+# broadcasts (p2p-broadcast.sock), of the streams (p2p-stream.sock) and of the
+# overlay network (p2p-network.sock) are next to it.
 # socket = "/run/velarx/services/p2p.sock"
 # Listen addresses (multiaddr format).  The default is the loopback address, so
 # that starting the service opens nothing to the network until this is edited:
@@ -1153,6 +1153,26 @@ rate = 20
 # The messages a subscriber may be behind, a power of two (1 to 65536): one
 # further behind is told Lagged, and its subscription ends
 queue = 1024
+
+[sources.external.settings.stream]
+# Byte streams between two members of the swarm, to a named service, for the
+# programs of the node: they listen and connect with `org.velarx.Stream` on
+# p2p-stream.sock (interfaces/org.velarx.Stream.varlink), and each end is a
+# unix socket.  A stream goes over QUIC, admitted as the chunks are, and each
+# end proves its peer id by the key of its node: the listener is told who
+# opened it and decides what it serves.  A node takes a stream only from a
+# member connected to it, to a service a program of its own listens on.
+# Off: the node opens and takes none.
+enabled = true
+# The streams open at once on the node, both ways (1 to 65536): one more is
+# refused (Limited)
+max_streams = 256
+# The streams open at once with one member, both ways (1 to 1024, at most
+# max_streams)
+max_per_peer = 32
+# The time an open may take, from the connection to the answer of the peer,
+# in seconds (1 to 300)
+open_timeout_secs = 10
 #
 # A directory of files named by the hex of their SHA-256, read in the
 # process that pulls (no daemon, no socket):
