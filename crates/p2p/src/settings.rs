@@ -46,6 +46,9 @@ pub struct Settings {
     pub mdns: bool,
     /// The private network (swarm) key file
     pub private_key_path: Option<PathBuf>,
+    /// The swarm key, read before the confinement ([`Self::read_swarm_key`])
+    #[serde(skip)]
+    pub swarm_key: Option<crate::SwarmKey>,
     /// The certificate authority of the swarm (`velarx-p2p ca init`): the
     /// PEM file with the certificate of one or more authorities, and the
     /// certificate of this node (`ca sign`).  Both set, the peers are
@@ -298,6 +301,7 @@ impl Default for Settings {
             idle_timeout_secs: 24 * 3600,
             mdns: false,
             private_key_path: None,
+            swarm_key: None,
             ca_path: None,
             certificate_path: None,
             revocation_path: None,
@@ -390,11 +394,34 @@ impl Settings {
     }
 
     /// The swarm key in the file `path` in place of `private_key_path`,
-    /// refused now if the node would refuse it.
+    /// read now (`/proc/self/fd/N` names an inherited descriptor).
     pub fn swarm_key_file(&mut self, path: &Path) -> anyhow::Result<()> {
         let path = std::path::absolute(path)?;
-        crate::key::read_key_file(&path)?;
+        self.swarm_key = Some(crate::SwarmKey::read(&path)?);
         self.private_key_path = Some(path);
+        Ok(())
+    }
+
+    /// Read the swarm key now, before the confinement, which reads no file
+    /// of it: the one of `--swarm-key-file`, else `VELARX_P2P_SWARM_KEY`,
+    /// else the file `private_key_path`; none with neither.
+    pub fn read_swarm_key(&mut self) -> anyhow::Result<()> {
+        if self.swarm_key.is_some() {
+            return Ok(());
+        }
+        if let Some(content) = std::env::var("VELARX_P2P_SWARM_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+        {
+            self.swarm_key = Some(crate::SwarmKey {
+                content,
+                origin: "VELARX_P2P_SWARM_KEY".to_string(),
+            });
+        } else if let Some(path) = &self.private_key_path {
+            let key = crate::SwarmKey::read(path)
+                .map_err(|e| anyhow::anyhow!("private_key_path: {e}"))?;
+            self.swarm_key = Some(key);
+        }
         Ok(())
     }
 
@@ -734,6 +761,7 @@ mod tests {
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
         s.swarm_key_file(&key).unwrap();
         assert_eq!(s.private_key_path, Some(key.clone()));
+        assert_eq!(s.swarm_key.as_ref().unwrap().content, "key");
         assert_eq!(
             s.of_overlay(&Config::default()).unwrap().private_key_path,
             Some(key)

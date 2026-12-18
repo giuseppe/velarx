@@ -3,7 +3,7 @@
 //! is private, and it says when it is ready, confined.  Runs the real
 //! `velarx-p2p` binary.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -546,4 +546,86 @@ fn test_the_service_says_it_is_ready_once_its_sockets_are_served() {
     }
     let answer = ask(&node, b"status\n");
     assert!(answer.starts_with("ok\n"), "{answer}");
+}
+
+/// The swarm key in a sealed memory file the service inherits, named
+/// `/proc/self/fd/N`: read once, before the confinement (which could not
+/// grant a path of it), the service is ready, its sockets answer, and
+/// neither it nor what it starts keeps a descriptor it was passed.
+#[test]
+fn test_the_swarm_key_may_be_an_inherited_memory_file() {
+    use rustix::fs::{MemfdFlags, Mode, SealFlags};
+    use serde_json::json;
+    use std::os::fd::AsRawFd;
+    use std::os::linux::net::SocketAddrExt;
+    let mut node = Node::new();
+    let file = node.key(0o600);
+    let content = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let memfd =
+        rustix::fs::memfd_create("swarm-key", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)
+            .unwrap();
+    rustix::fs::fchmod(&memfd, Mode::from_raw_mode(0o600)).unwrap();
+    let mut memory = std::fs::File::from(memfd);
+    memory.write_all(&content).unwrap();
+    rustix::fs::fcntl_add_seals(
+        &memory,
+        SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+    )
+    .unwrap();
+    let config = node.config("");
+    let name = format!("velarx-p2p-test-memfd-{}", std::process::id());
+    let manager = std::os::unix::net::UnixDatagram::bind_addr(
+        &std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap(),
+    )
+    .unwrap();
+    manager
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let mut cmd = node.command(&config);
+    cmd.args(["--swarm-key-file", "/proc/self/fd/3"])
+        .env("NOTIFY_SOCKET", format!("@{name}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let (passed_read, passed_write) =
+        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+    velarx_sys::exec::place_fds(
+        &mut cmd,
+        vec![(memory.as_raw_fd(), 3), (passed_write.as_raw_fd(), 4)],
+    );
+    node.child = Some(cmd.spawn().unwrap());
+    drop(memory);
+    drop(passed_write);
+    let mut told = [0u8; 64];
+    let Ok(n) = manager.recv(&mut told) else {
+        let mut child = node.child.take().unwrap();
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        panic!("no READY=1: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    assert_eq!(&told[..n], b"READY=1");
+    let (_, info) = call_on(
+        &node,
+        "p2p-broadcast.sock",
+        "org.velarx.Broadcast.GetInfo",
+        json!({}),
+        false,
+    );
+    assert!(info["parameters"]["version"].is_string(), "{info}");
+    // (a pipe passed with the key: its other end reads the end of it once
+    // the service and what it started hold no descriptor it was passed)
+    let mut wait = [rustix::event::PollFd::new(
+        &passed_read,
+        rustix::event::PollFlags::IN,
+    )];
+    let timeout = rustix::event::Timespec {
+        tv_sec: 60,
+        tv_nsec: 0,
+    };
+    let ready = rustix::event::poll(&mut wait, Some(&timeout)).unwrap();
+    assert_eq!(ready, 1, "the service keeps a descriptor it was passed");
+    let mut passed = std::fs::File::from(passed_read);
+    let mut rest = Vec::new();
+    passed.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty());
 }

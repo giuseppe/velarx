@@ -77,7 +77,8 @@ pub struct Args {
 
     /// The swarm key file, in place of `private_key_path` of the settings
     /// (for `overlay` too): checked as that one is (a regular file of this
-    /// user or root, readable by its owner only)
+    /// user or root, readable by its owner only); `/proc/self/fd/N` names an
+    /// inherited memory file.  Read once, before the confinement
     #[arg(long = "swarm-key-file", value_name = "PATH")]
     pub swarm_key_file: Option<PathBuf>,
 

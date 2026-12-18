@@ -538,12 +538,6 @@ pub(crate) async fn start_node(
     identity: libp2p::identity::Keypair,
     authority: Option<Arc<crate::authority::Authority>>,
 ) -> anyhow::Result<Arc<P2PNode>> {
-    // (the swarm key, or the authority: the node refuses to start with
-    // neither)
-    let private_key = std::env::var("VELARX_P2P_SWARM_KEY")
-        .ok()
-        .filter(|k| !k.trim().is_empty());
-
     Ok(Arc::new(
         P2PNode::with_config(NodeConfig {
             role,
@@ -555,8 +549,10 @@ pub(crate) async fn start_node(
             enable_mdns: p2p.mdns,
             identity: Some(identity),
             authority,
-            private_key,
-            private_key_path: p2p.private_key_path.clone(),
+            // (the swarm key, read before the confinement, or the
+            // authority: the node refuses to start with neither)
+            private_key: p2p.swarm_key.clone(),
+            private_key_path: None,
             quic_port: p2p.quic_port,
             quic_streams: p2p.quic_streams,
             announce_images: p2p.announce_images,

@@ -213,6 +213,7 @@ fn main() -> anyhow::Result<()> {
         overlay_helper::main(&argv[2..])?;
         return Ok(());
     }
+    let startup = velarx_sys::fd::Startup::take().expect("main is the first to take it");
     let args = Args::parse();
     if let Some(Command::GenerateKey { path }) = &args.command {
         if let Some(parent) = path.parent() {
@@ -243,8 +244,10 @@ fn main() -> anyhow::Result<()> {
     }
     let config = Config::load_or_default(&args.config)?;
     config.validate()?;
-    let settings = load_settings(&config, &args)?;
+    let mut settings = load_settings(&config, &args)?;
     if let Some(Command::Serve { dir }) = &args.command {
+        settings.read_swarm_key()?;
+        startup.close_from(3);
         let identity = velarx_p2p::identity::load_or_create(&settings.identity_file(&config))
             .map_err(|e| anyhow::anyhow!("the identity of the node: {e}"))?;
         let authority = settings.authority(&identity)?;
@@ -258,6 +261,11 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Overlay) => true,
         Some(command) => return ask(&config, &settings, command),
     };
+    // (once: the confined service reads no file of it)
+    settings.read_swarm_key()?;
+    // (what it was passed beyond the standard streams, the memory file of
+    // the key among them, goes to none of the processes it starts)
+    startup.close_from(3);
     // (taken before a process is started: none of them speaks for this one;
     // connected before the confinement, which reaches no socket by name)
     let ready = Notifier::take().map_err(|e| anyhow::anyhow!("NOTIFY_SOCKET: {e}"))?;

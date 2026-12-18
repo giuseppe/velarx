@@ -911,7 +911,9 @@ mdns = false
 # only (mode 0600).  Generate it once and copy it to every node:
 #   velarx-p2p generate-key /etc/velarx/swarm.key
 # `velarx-p2p --swarm-key-file PATH` names another file in place of this one
-# (for the overlay node too), checked the same way.
+# (for the overlay node too), checked the same way; `/proc/self/fd/N` names a
+# memory file velarx-p2p inherits.  The key is read once, at the start, before
+# the confinement.
 private_key_path = "/etc/velarx/swarm.key"
 # A certificate authority instead of one key shared by every node (the swarm
 # key above is then optional).  The operator makes the authority once, on a

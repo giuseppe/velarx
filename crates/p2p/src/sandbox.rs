@@ -17,7 +17,8 @@
 //!   nowhere): the store service is reached through a connector, a
 //!   process forked before that passes the connections as descriptors
 //!   ([`velarx_sys::connector`]); a few paths are readable (the libraries, the resolver's
-//!   files, its configuration and its swarm key); no abstract
+//!   files and its configuration; the swarm key is read before, from a
+//!   file or an inherited memory file); no abstract
 //!   UNIX socket and no signal outside its domain.  TCP is not handled:
 //!   the peers listen and are dialed on ports of their choosing, libp2p
 //!   binds its dialing sockets to its listening ports, and the overlay's
@@ -70,7 +71,6 @@ pub fn paths(role: Role, config: &Config, settings: &Settings, config_path: &Pat
             readable.push(p.into());
         }
     }
-    readable.extend(settings.private_key_path.clone());
     // (the authority's files are read again when they change, and a file
     // that is replaced is a new one: its directory)
     for file in [

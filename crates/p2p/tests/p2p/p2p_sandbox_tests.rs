@@ -28,10 +28,12 @@ fn child(dir: &Path) {
     let key = dir.join("swarm.key");
     velarx_p2p::control::generate_swarm_key(&key).unwrap();
     std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let settings = velarx_p2p::settings::Settings {
+    let mut settings = velarx_p2p::settings::Settings {
         private_key_path: Some(key.clone()),
         ..Default::default()
     };
+    // (read before, as the service reads it)
+    settings.read_swarm_key().unwrap();
     // (started as a shell or a user unit starts it: a soft limit of open
     // files below the hard one)
     let files = rustix::process::getrlimit(rustix::process::Resource::Nofile);
@@ -69,6 +71,7 @@ fn child(dir: &Path) {
         std::fs::write(dir.join("outside"), "x").is_err(),
     );
     probe("read /etc/passwd", std::fs::read("/etc/passwd").is_err());
+    probe("read the swarm key file", std::fs::read(&key).is_err());
     // enabling fs-verity reads the page size: it must not need the aux
     // vector through prctl or /proc (the file system may refuse fs-verity,
     // but the call returns an error and does not panic)
@@ -205,7 +208,7 @@ fn child(dir: &Path) {
                 dial: velarx_p2p::dial_filter::Rules::on_one_host(),
                 listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
                 enable_mdns: !overlay,
-                private_key_path: Some(key),
+                private_key: settings.swarm_key.clone(),
                 ..Default::default()
             })
             .await

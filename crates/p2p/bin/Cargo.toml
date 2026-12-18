@@ -41,12 +41,14 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "ti
 clap.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+# (the descriptors it was passed: closed once the swarm key is read)
+velarx-sys = { path = "../../sys" }
 
 [dev-dependencies]
 # (the cluster of the tests of `ca signer`)
 base64.workspace = true
 tempfile.workspace = true
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["process", "fs", "pipe", "event"] }
 
 [lints]
 workspace = true

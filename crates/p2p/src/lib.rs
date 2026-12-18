@@ -31,6 +31,7 @@ pub mod fuzzing;
 mod gossip;
 pub mod identity;
 mod key;
+pub use key::SwarmKey;
 pub mod knowledge;
 mod limits;
 mod overlay_gossip;
@@ -330,9 +331,9 @@ pub struct P2PConfig {
     pub authority: Option<Arc<authority::Authority>>,
     /// Path to private network key file (for restricted networks)
     pub private_key_path: Option<PathBuf>,
-    /// Private network key content (alternative to private_key_path)
-    /// This takes precedence over private_key_path if set
-    pub private_key: Option<String>,
+    /// The swarm key, read before (in place of private_key_path, which
+    /// it takes precedence over)
+    pub private_key: Option<SwarmKey>,
     /// The UDP port of the QUIC endpoint, which carries all the data (0: any);
     /// none: the port of the first TCP listen address
     pub quic_port: Option<u16>,
@@ -536,7 +537,7 @@ impl P2PNode {
         use std::str::FromStr;
 
         let (content, origin) = match (&config.private_key, &config.private_key_path) {
-            (Some(content), _) => (content.clone(), "the environment".to_string()),
+            (Some(key), _) => (key.content.clone(), key.origin.clone()),
             (None, Some(path)) => (
                 key::read_key_file(path).map_err(|e| P2PError::InvalidPrivateKey(e.to_string()))?,
                 format!("{}", path.display()),
@@ -3169,7 +3170,10 @@ mod tests {
     async fn test_a_node_refuses_a_malformed_key() {
         let config = P2PConfig {
             dial: crate::dial_filter::Rules::on_one_host(),
-            private_key: Some("not a key".to_string()),
+            private_key: Some(SwarmKey {
+                content: "not a key".to_string(),
+                origin: "the test".to_string(),
+            }),
             ..local_config(None)
         };
         let err = P2PNode::with_config(config).await.err().unwrap();
