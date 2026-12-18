@@ -267,6 +267,28 @@ fn uris_of(cert: &[u8]) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// What the certificate of the peer of a QUIC connection says, as its
+/// handshake verified it, and the certificate.
+fn quic_certificate(
+    connection: &quinn::Connection,
+) -> Result<(Admitted, CertificateDer<'static>), Error> {
+    let chain = connection
+        .peer_identity()
+        .and_then(|i| i.downcast::<Vec<CertificateDer<'static>>>().ok())
+        .ok_or(Error::NoCertificate)?;
+    let end = chain.first().ok_or(Error::NoCertificate)?;
+    // (verified by the handshake: this reads what it said)
+    let parsed = ParsedCertificate::try_from(end).map_err(|e| Error::Malformed(e.to_string()))?;
+    let who = describe(parsed.subject_public_key_info().as_ref(), end.as_ref())?;
+    Ok((who, end.clone()))
+}
+
+/// The peer the certificate of a QUIC connection, verified by its
+/// handshake, is of.
+pub fn quic_peer(connection: &quinn::Connection) -> Result<PeerId, Error> {
+    quic_certificate(connection).map(|(who, _)| who.peer_id)
+}
+
 fn describe(spki: &[u8], cert: &[u8]) -> Result<Admitted, Error> {
     let peer_id = peer_of(&raw_key(spki)?)?;
     let uris =
@@ -1074,15 +1096,7 @@ impl Authority {
     /// A QUIC connection admitted by the handshake: the identity it proved,
     /// from the certificates of the connection.
     pub fn admitted_quic(&self, connection: &quinn::Connection) -> Result<Admitted, Error> {
-        let chain = connection
-            .peer_identity()
-            .and_then(|i| i.downcast::<Vec<CertificateDer<'static>>>().ok())
-            .ok_or(Error::NoCertificate)?;
-        let end = chain.first().ok_or(Error::NoCertificate)?;
-        // (verified by the handshake: this reads what it said)
-        let parsed =
-            ParsedCertificate::try_from(end).map_err(|e| Error::Malformed(e.to_string()))?;
-        let who = describe(parsed.subject_public_key_info().as_ref(), end.as_ref())?;
+        let (who, end) = quic_certificate(connection)?;
         let mut book = self.book.locked();
         let entry = book.entry(who.peer_id).or_insert_with(|| Entry {
             cert: end.clone(),
@@ -1090,7 +1104,7 @@ impl Authority {
             libp2p: false,
             quic: Vec::new(),
         });
-        entry.cert = end.clone();
+        entry.cert = end;
         entry.quic.retain(|c| c.close_reason().is_none());
         entry.quic.push(connection.clone());
         Ok(who)

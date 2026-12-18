@@ -58,6 +58,7 @@ pub mod staged;
 pub mod staging;
 mod stats;
 pub mod store;
+pub mod stream;
 pub mod tun_overlay;
 pub mod tun_tunnel;
 
@@ -345,6 +346,9 @@ pub struct P2PConfig {
     /// The messages to every member the node sends, takes and passes on
     /// ([`broadcast`]); none: it does none of that
     pub broadcast: Option<broadcast::Limits>,
+    /// The byte streams between members the node opens and takes
+    /// ([`stream`]); none: it does neither
+    pub stream: Option<stream::Limits>,
 }
 
 impl Default for P2PConfig {
@@ -370,6 +374,7 @@ impl Default for P2PConfig {
             announce_images: false,
             filter: filter::Config::default(),
             broadcast: None,
+            stream: None,
         }
     }
 }
@@ -465,6 +470,8 @@ pub struct P2PNode {
     swarm_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The messages to every member, when the node takes some
     broadcast: Option<Arc<broadcast::Hub>>,
+    /// The byte streams between members, when the node has them
+    streams: Option<Arc<stream::Streams>>,
 }
 
 /// The streams a request for `chunks` chunks is spread over with
@@ -592,13 +599,17 @@ impl P2PNode {
         // (what is served is bounded by one admission)
         let admission = Arc::new(serve::Admission::new(&config.serving));
         let quic_at = std::net::SocketAddr::new(quic_bind_ip(&listen), quic_port(&config, &listen));
+        let mut quic_limits = quic::Limits::of(&config.serving);
+        if let Some(stream) = &config.stream {
+            quic_limits.streams_per_peer = stream.max_per_peer;
+        }
         let quic = match config.role {
             Role::Content => Some(
                 quic::Quic::bind_filtered(
                     quic_at,
                     chunk_provider.clone(),
                     quic_auth,
-                    quic::Limits::of(&config.serving),
+                    quic_limits,
                     admission.clone(),
                     dial.clone(),
                 )
@@ -623,6 +634,7 @@ impl P2PNode {
                 authority.clone(),
             ))
         });
+        let stream_identity = identity.clone();
         let dial_for_transport = dial.clone();
         let mut swarm = libp2p::SwarmBuilder::with_existing_identity(identity)
             .with_tokio()
@@ -760,6 +772,16 @@ impl P2PNode {
         let peer_stats: Arc<RwLock<HashMap<PeerId, PeerStats>>> =
             Arc::new(RwLock::new(HashMap::new()));
 
+        // The byte streams between members, over the QUIC endpoint
+        let streams = match (&config.stream, &quic) {
+            (Some(limits), Some(quic)) => {
+                let streams = stream::Streams::new(limits.clone(), stream_identity, status.clone());
+                quic.take_streams(Arc::new(stream::Accepting(streams.clone())));
+                Some(streams)
+            }
+            _ => None,
+        };
+
         let (cmd_tx, cmd_rx) = mpsc::channel(100);
 
         let peer_stats_clone = peer_stats.clone();
@@ -883,6 +905,7 @@ impl P2PNode {
             admission,
             swarm_task: std::sync::Mutex::new(Some(swarm_task)),
             broadcast: hub,
+            streams,
             cmd_tx,
         })
     }
@@ -1010,6 +1033,42 @@ impl P2PNode {
             })
             .await
             .map_err(|_| P2PError::NotConnected)
+    }
+
+    /// The byte streams between members, when the node has them.
+    pub fn streams(&self) -> Option<&Arc<stream::Streams>> {
+        self.streams.as_ref()
+    }
+
+    /// Take the streams the members open to `service` on this node.
+    pub fn listen_streams(&self, service: &str) -> Result<stream::Listening, stream::Refused> {
+        self.streams
+            .as_ref()
+            .ok_or(stream::Refused::Off)?
+            .listen(service)
+    }
+
+    /// A byte stream to `service` on `peer`, a member connected to this
+    /// node with a QUIC path: the local end of it, a connected unix stream
+    /// socket.
+    pub async fn open_stream(
+        &self,
+        peer: PeerId,
+        service: &str,
+    ) -> Result<std::os::fd::OwnedFd, stream::Refused> {
+        let streams = self.streams.as_ref().ok_or(stream::Refused::Off)?;
+        let unreachable = |reason: String| stream::Refused::Unreachable { peer, reason };
+        if peer == self.peer_id {
+            return Err(unreachable("it is this node".into()));
+        }
+        if !self.status.borrow().connected.contains(&peer) {
+            return Err(unreachable("not a member connected to this node".into()));
+        }
+        let (quic, addr) = self.quic_path(peer).await.map_err(|e| match e {
+            P2PError::NoQuicPath { reason, .. } => unreachable(format!("no QUIC path: {reason}")),
+            e => unreachable(e.to_string()),
+        })?;
+        streams.connect(quic, addr, peer, service).await
     }
 
     /// The messages to every member this node takes, when it takes any.

@@ -369,14 +369,25 @@ pub type SharedProvider = Arc<OnceLock<Arc<dyn ChunkProvider>>>;
 /// What takes the streams the members open to this node.
 pub trait StreamHandler: Send + Sync + 'static {
     /// A stream a member opened on `connection`, a connection of streams
-    /// proved as every connection is.
+    /// proved as every connection is; `certified`: the peer its certificate
+    /// is of, when the swarm has an authority (none with the swarm key).
     fn opened(
         &self,
         connection: &quinn::Connection,
+        certified: Option<libp2p::PeerId>,
         send: quinn::SendStream,
         recv: quinn::RecvStream,
     );
 }
+
+/// A stream opened to a peer: its connection, the peer the certificate of
+/// the connection is of (none with the swarm key) and its two ways.
+pub type Opened = (
+    quinn::Connection,
+    Option<libp2p::PeerId>,
+    quinn::SendStream,
+    quinn::RecvStream,
+);
 
 /// What takes the streams; none: the node takes no stream.
 type SharedStreams = Arc<OnceLock<Arc<dyn StreamHandler>>>;
@@ -943,13 +954,11 @@ impl Quic {
 
     /// A new stream to the peer at `addr`, on the connection of streams to
     /// it (made, and both proofs exchanged, if there is none alive).
-    pub async fn open_stream(
-        self: &Arc<Self>,
-        addr: SocketAddr,
-    ) -> io::Result<(quinn::Connection, quinn::SendStream, quinn::RecvStream)> {
+    pub async fn open_stream(self: &Arc<Self>, addr: SocketAddr) -> io::Result<Opened> {
         let connection = self.connection_for(addr, Purpose::Streams).await?;
+        let certified = certified_peer(&self.auth, &connection)?;
         let (send, recv) = connection.open_bi().await.map_err(other)?;
-        Ok((connection, send, recv))
+        Ok((connection, certified, send, recv))
     }
 
     /// The requests being answered, and the most at a time.
@@ -1771,6 +1780,20 @@ fn stream_transport(limits: &Limits) -> TransportConfig {
     t
 }
 
+/// The peer the certificate of `connection` is of, with an authority; none
+/// with the swarm key, which proves membership only.
+fn certified_peer(
+    auth: &Auth,
+    connection: &quinn::Connection,
+) -> io::Result<Option<libp2p::PeerId>> {
+    match auth {
+        Auth::Key(_) => Ok(None),
+        Auth::Authority(_) => crate::authority::quic_peer(connection)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string())),
+    }
+}
+
 /// Whether `connection` is a connection of streams ([`STREAM_NAME`]).
 fn is_stream(connection: &quinn::Connection) -> bool {
     server_name(connection).is_some_and(|name| name == STREAM_NAME)
@@ -2063,12 +2086,23 @@ impl Server {
     /// long as the peer keeps it: at most `streams_per_peer` at once, each
     /// with a window of [`STREAM_WINDOW`].
     async fn streams(&self, connection: quinn::Connection) {
+        let certified = match certified_peer(&self.auth, &connection) {
+            Ok(certified) => certified,
+            Err(e) => {
+                debug!(
+                    "QUIC connection of streams from {}: {e}",
+                    connection.remote_address()
+                );
+                connection.close(1u32.into(), b"not a member of the swarm");
+                return;
+            }
+        };
         let per_peer = self.limits.streams_per_peer as u64;
         connection.set_max_concurrent_bi_streams(window(per_peer));
         connection.set_receive_window(window(STREAM_WINDOW.saturating_mul(per_peer)));
         while let Ok((mut send, mut recv)) = connection.accept_bi().await {
             match self.streams.get() {
-                Some(handler) => handler.opened(&connection, send, recv),
+                Some(handler) => handler.opened(&connection, certified, send, recv),
                 None => {
                     let _ = send.reset(NO_STREAMS.into());
                     let _ = recv.stop(NO_STREAMS.into());
@@ -2913,6 +2947,7 @@ mod tests {
         fn opened(
             &self,
             _: &quinn::Connection,
+            _: Option<libp2p::PeerId>,
             mut send: quinn::SendStream,
             mut recv: quinn::RecvStream,
         ) {
@@ -2929,7 +2964,7 @@ mod tests {
         let (server, addr) = bind_with(Arc::default(), Limits::default());
         let member = Quic::bind("127.0.0.1:0".parse().unwrap(), Arc::default(), KEY).unwrap();
         // (a node that takes no stream resets it, and says why)
-        let (_, mut send, mut recv) = member.open_stream(addr).await.unwrap();
+        let (_, _, mut send, mut recv) = member.open_stream(addr).await.unwrap();
         let _ = send.write_all(b"x").await;
         assert!(matches!(
             recv.read_to_end(16).await,
@@ -2937,7 +2972,7 @@ mod tests {
         ));
 
         server.take_streams(Arc::new(Echo));
-        let (_, mut send, mut recv) = member.open_stream(addr).await.unwrap();
+        let (_, _, mut send, mut recv) = member.open_stream(addr).await.unwrap();
         send.write_all(b"hello").await.unwrap();
         send.finish().unwrap();
         assert_eq!(recv.read_to_end(16).await.unwrap(), b"hello");

@@ -562,6 +562,7 @@ pub(crate) async fn start_node(
             serving: p2p.serving,
             broadcast: (role == super::Role::Content && p2p.broadcast.enabled)
                 .then(|| p2p.broadcast.limits()),
+            stream: None,
         })
         .await?,
     ))
