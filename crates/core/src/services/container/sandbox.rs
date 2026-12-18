@@ -405,7 +405,7 @@ impl ContainerService {
         let theirs = NetworkMode::Container(pod.to_string());
         let mut found = Vec::new();
         for id in members {
-            let Ok(rec) = self.db.get_container(&id).await else {
+            let Ok(rec) = self.db.get_container_by_id(&id).await else {
                 continue;
             };
             match serde_json::from_str::<ContainerConfig>(&rec.config) {
@@ -505,13 +505,20 @@ impl ContainerService {
     /// stay reserved until the network is released: a pod that bound one
     /// would not get what the rules left send to the old address.
     pub async fn sandbox_remove(&self, pod: &str) {
-        if let Err(e) = self.network.teardown(pod).await {
-            warn!("The network of the pod {pod} is not released: {e}");
-            self.sandbox_strand(pod);
-            return;
+        // (only a network whose setup began and was not released since: the
+        // drivers are not asked to detach what they never prepared, or what
+        // a stop detached)
+        let marker = self.sandbox_setup_marker(pod);
+        let began = crate::off_thread(move || marker.try_exists()).await;
+        if !matches!(began, Ok(false)) {
+            if let Err(e) = self.network.teardown(pod).await {
+                warn!("The network of the pod {pod} is not released: {e}");
+                self.sandbox_strand(pod);
+                return;
+            }
         }
         self.sandbox_give_back(pod).await;
-        self.sandbox_drop(pod);
+        self.sandbox_drop(pod).await;
         let dirs = [self.bundle_dir(pod), self.mon_dir(pod)];
         let removed = crate::off_thread(move || {
             dirs.iter()
@@ -532,7 +539,7 @@ impl ContainerService {
             if found.contains(&id) {
                 continue;
             }
-            let rec = match self.db.get_container(&id).await {
+            let rec = match self.db.get_container_by_id(&id).await {
                 Ok(rec) => rec,
                 // (removed: it is in no namespace)
                 Err(velarx_types::DbError::NotFound(_)) => continue,
@@ -689,7 +696,7 @@ impl ContainerService {
         ids.sort();
         ids.dedup();
         for id in ids {
-            let state = match self.db.get_container(&id).await {
+            let state = match self.db.get_container_by_id(&id).await {
                 Ok(rec) => rec.state,
                 // (removed: it is in no namespace)
                 Err(velarx_types::DbError::NotFound(_)) => continue,
@@ -810,12 +817,13 @@ impl ContainerService {
         &self,
         target: &str,
     ) -> ContainerResult<ContainerRecord> {
-        let missing = match self.db.get_container(target).await {
-            Ok(rec) => return Ok(rec),
-            Err(e) => e,
-        };
+        // (an exact id first, a container's then a pod's, and a name last: a
+        // container may be named as the id of a pod)
+        if let Ok(rec) = self.db.get_container_by_id(target).await {
+            return Ok(rec);
+        }
         let Some(config) = self.sandbox_config_of(target).await else {
-            return Err(match missing {
+            return self.db.get_container(target).await.map_err(|e| match e {
                 velarx_types::DbError::NotFound(_) => ContainerError::NotFound(target.to_string()),
                 e => e.into(),
             });

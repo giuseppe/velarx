@@ -20,7 +20,7 @@ doctest = false
 
 [features]
 # The helpers of the tests of the crates that use the drivers
-# (`pasta::testing`, `remote::testing`, `conformance`)
+# (`pasta::testing`, `remote::testing`, `netns::testing`, `conformance`)
 test-support = []
 
 [dependencies]

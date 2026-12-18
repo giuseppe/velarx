@@ -96,6 +96,38 @@ fn release_failed_scope(id: &str) -> String {
     format!("release-failed/{id}")
 }
 
+/// The calls of the records, for the tests of the crates that use them
+/// (`test-support`): which thread makes each.
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::thread::ThreadId;
+
+    static WATCHED: Mutex<Vec<(PathBuf, Vec<ThreadId>)>> = Mutex::new(Vec::new());
+
+    /// From now on, the threads that call the records of the database `db`.
+    pub fn watch(db: &Path) {
+        let mut all = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        all.push((db.to_path_buf(), Vec::new()));
+    }
+
+    /// The threads that called the records of `db` since [`watch`].
+    pub fn threads(db: &Path) -> Vec<ThreadId> {
+        let all = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        (all.iter().find(|(d, _)| d == db))
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn called(db: &Path) {
+        let mut all = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, t)) = all.iter_mut().find(|(d, _)| d == db) {
+            t.push(std::thread::current().id());
+        }
+    }
+}
+
 /// The records of the namespaces of the containers and of the pods: the
 /// namespaces tables of the store.
 #[derive(Clone)]
@@ -130,6 +162,8 @@ impl Records {
             *open = Some(store::open(&self.db)?);
         }
         let conn = open.as_ref().expect("opened above");
+        #[cfg(any(test, feature = "test-support"))]
+        testing::called(&self.db);
         f(conn, boot).map_err(io::Error::other)
     }
 

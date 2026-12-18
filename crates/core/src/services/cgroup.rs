@@ -325,7 +325,11 @@ impl CgroupManager {
     ///
     /// Creates $CURRENT_CGROUP/engine/ and moves the current process to it.
     /// This ensures the daemon runs in its own cgroup, separate from containers.
-    pub fn init_daemon_cgroup(&mut self) -> CgroupResult<()> {
+    /// `held`: the pods whose sandboxes are held (their namespaces outlive
+    /// the members, and so do their cgroups, with the counters of the
+    /// members that ended): the sweep keeps their cgroups.  None when they
+    /// are not known: nothing is swept.
+    pub fn init_daemon_cgroup(&mut self, held: Option<&[String]>) -> CgroupResult<()> {
         let daemon_cgroup = self.parent_cgroup.join(DAEMON_CGROUP);
 
         info!(
@@ -350,7 +354,10 @@ impl CgroupManager {
             "Container cgroups will be created under {}",
             self.parent_cgroup_relative
         );
-        self.sweep();
+        // (not knowing which pods are held, it removes none)
+        if let Some(held) = held {
+            self.sweep(held);
+        }
 
         Ok(())
     }
@@ -613,14 +620,15 @@ impl CgroupManager {
     /// Remove the empty cgroups of containers and pods that are gone (the
     /// daemon was down, or a monitor was killed): `rmdir` takes only a
     /// cgroup with no process and no child, so a live one stays.
-    fn sweep(&self) {
+    fn sweep(&self, held: &[String]) {
         use velarx_base::walk::{Visit, Walk};
         /// Down to the directories of a container: its cgroups are at most
         /// this deep (a pod, the container, its monitor and what is in them).
         const DEPTH: usize = 4;
-        struct Empty;
-        impl Visit for Empty {
-            type Dir = ();
+        struct Empty<'a>(&'a [String]);
+        impl Visit for Empty<'_> {
+            /// Whether the directory stays, empty or not.
+            type Dir = bool;
 
             fn entry(
                 &mut self,
@@ -628,32 +636,37 @@ impl CgroupManager {
                 name: &std::ffi::OsStr,
                 st: &rustix::fs::Stat,
                 depth: usize,
-                _: &mut (),
-            ) -> io::Result<Option<()>> {
+                _: &mut bool,
+            ) -> io::Result<Option<bool>> {
                 if rustix::fs::FileType::from_raw_mode(st.st_mode)
                     != rustix::fs::FileType::Directory
                 {
                     return Ok(None);
                 }
                 let name = name.to_string_lossy();
+                // (that of a pod whose sandbox is held stays, its members
+                // gone or not; what is empty below it goes)
+                let held = depth == 0 && self.0.iter().any(|p| *p == name);
                 // (the first level is the containers and pods; below them
                 // only what the engine makes)
                 let ours = valid_container_id(&name)
                     || (depth > 0 && (name == CONTAINER_CGROUP || name == RUNTIME_CGROUP));
-                Ok((ours && depth < DEPTH).then_some(()))
+                Ok((ours && depth < DEPTH).then_some(held))
             }
 
             // (`rmdir` takes only a cgroup with no process and no child)
             fn leave(
                 &mut self,
                 parent: std::os::fd::BorrowedFd<'_>,
-                _: &mut (),
+                _: &mut bool,
                 name: &std::ffi::OsStr,
                 dir: std::os::fd::OwnedFd,
-                _: (),
+                stays: bool,
             ) -> io::Result<()> {
                 drop(dir);
-                let _ = rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::REMOVEDIR);
+                if !stays {
+                    let _ = rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::REMOVEDIR);
+                }
                 Ok(())
             }
         }
@@ -666,7 +679,7 @@ impl CgroupManager {
             skip_gone: true,
             lenient: true,
         }
-        .run(root, (), &mut Empty);
+        .run(root, false, &mut Empty(held));
     }
 
     /// Enable controllers in a cgroup subtree
@@ -1476,6 +1489,21 @@ mod tests {
         assert_eq!(read(&made, "memory.max"), "max");
     }
 
+    /// The cgroup of a pod whose sandbox is held stays at the start of the
+    /// daemon, empty or not: the sandbox is up, and its counters are those
+    /// of its members that ended.  What they left empty below it goes.
+    #[test]
+    fn the_sweep_keeps_the_cgroup_of_a_held_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let cm = manager(dir.path(), "/u");
+        let root = dir.path().join("u");
+        fs::create_dir_all(root.join(format!("{P}/{B}/container"))).unwrap();
+        cm.sweep(&[P.to_string()]);
+        assert!(root.join(P).exists());
+        // (what an ended member left below it goes)
+        assert!(!root.join(P).join(B).exists());
+    }
+
     #[test]
     fn the_sweep_removes_only_what_is_empty_and_ours() {
         let dir = tempfile::tempdir().unwrap();
@@ -1492,7 +1520,7 @@ mod tests {
         }
         // a cgroup of something else in a container's directory is not ours
         fs::create_dir_all(root.join(format!("{A}/other"))).unwrap();
-        cm.sweep();
+        cm.sweep(&[]);
         assert!(root.join(A).join("other").exists());
         assert!(!root.join(A).join("runtime").exists());
         assert!(!root.join(P).exists());

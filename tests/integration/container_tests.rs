@@ -206,6 +206,16 @@ impl WithRuntime {
         tmp: &std::path::Path,
         supervision: velarx_core::services::Supervision,
     ) -> Self {
+        Self::with_drivers(e, tmp, supervision, Default::default()).await
+    }
+
+    /// The same, with the drivers on sockets of `remote` (name, socket).
+    async fn with_drivers(
+        e: &super::common::Env,
+        tmp: &std::path::Path,
+        supervision: velarx_core::services::Supervision,
+        remote: std::collections::BTreeMap<String, std::path::PathBuf>,
+    ) -> Self {
         use std::sync::Arc;
         use velarx_core::services::{ContainerParts, ContainerService, VolumeService};
         use velarx_db::ImageRecord;
@@ -245,7 +255,7 @@ impl WithRuntime {
                     table: "velarx".into(),
                     helper_exe: "velarx".into(),
                     cni: Default::default(),
-                    remote: Default::default(),
+                    remote: remote.into_iter().collect(),
                 },
             )
             .unwrap(),
@@ -1794,6 +1804,53 @@ async fn a_member_does_not_join_the_namespaces_of_a_start_that_was_not_recorded(
     );
 }
 
+/// A container named as the id of a pod is not that pod: one made to share
+/// the IPC namespace of the pod shares that of its sandbox, not that of the
+/// container of the name.
+#[tokio::test]
+async fn a_container_named_as_a_pod_is_not_the_pod_it_shares_with() {
+    use velarx_db::RecordState;
+    use velarx_runtime::pods::store::PodStore;
+    use velarx_wire::request::NsMode;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let root = tmp.path().join("root");
+    let pod = "63".repeat(32);
+    held_pod(&root, &pod, &[]);
+    PodStore {
+        dir: root.join("pods"),
+    }
+    .modify(&pod, |p| {
+        let mut config = velarx_runtime::container::ContainerConfig {
+            id: p.id.clone(),
+            ..Default::default()
+        };
+        config.options.shm_shareable = true;
+        p.sandbox = Some(Box::new(config));
+    })
+    .unwrap();
+    let mut named = with.record("other", RecordState::Created);
+    named.name = Some(pod.clone());
+    e.db.insert_container(&named).await.unwrap();
+    let rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir_all(&rootfs).unwrap();
+    let id = with
+        .containers
+        .create(velarx_wire::request::CreateContainerRequest {
+            image: rootfs.display().to_string(),
+            rootfs: true,
+            ipc_mode: NsMode::Container(pod.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let config: velarx_runtime::container::ContainerConfig =
+        serde_json::from_str(&e.db.get_container_by_id(&id).await.unwrap().config).unwrap();
+    assert_eq!(config.options.ipc_ns, format!("container:{pod}"));
+}
+
 /// A held sandbox is there for a dial into it only while its pod runs: one
 /// that was stopped, or whose stop did not end, may still have descriptors
 /// of its namespaces that open (here: those of this process, held as a
@@ -2059,4 +2116,254 @@ async fn a_holder_left_by_a_staging_that_did_not_end_is_ended() {
     .unwrap()
     .unwrap();
     assert!(gone, "busy is not ended");
+}
+/// A create --replace that is refused before it makes anything leaves the
+/// container it would replace: an id of another form, an image that is not
+/// there, a root directory that is not there, an id another container has,
+/// the namespaces of two pods.
+#[tokio::test]
+async fn a_replace_that_is_refused_leaves_the_container() {
+    use velarx_core::services::ContainerError;
+    use velarx_db::RecordState;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let mut old = with.record("old", RecordState::Created);
+    old.name = Some("keep".into());
+    e.db.insert_container(&old).await.unwrap();
+    let rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir_all(&rootfs).unwrap();
+    let replace = |req: velarx_wire::request::CreateContainerRequest| {
+        with.containers
+            .create(velarx_wire::request::CreateContainerRequest {
+                name: Some("keep".into()),
+                replace: true,
+                ..req
+            })
+    };
+    let bad_id = replace(velarx_wire::request::CreateContainerRequest {
+        id: Some("not-an-id".into()),
+        image: rootfs.display().to_string(),
+        rootfs: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        matches!(bad_id, Err(ContainerError::InvalidArgument(_))),
+        "{bad_id:?}"
+    );
+    assert_eq!(e.db.get_container("keep").await.unwrap().id, "old");
+    let no_image = replace(velarx_wire::request::CreateContainerRequest {
+        image: "localhost/none:latest".into(),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        matches!(no_image, Err(ContainerError::ImageNotFound(_))),
+        "{no_image:?}"
+    );
+    assert_eq!(e.db.get_container("keep").await.unwrap().id, "old");
+    let no_rootfs = replace(velarx_wire::request::CreateContainerRequest {
+        image: tmp.path().join("none").display().to_string(),
+        rootfs: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        matches!(no_rootfs, Err(ContainerError::InvalidArgument(_))),
+        "{no_rootfs:?}"
+    );
+    assert_eq!(e.db.get_container("keep").await.unwrap().id, "old");
+    let other = with.record(&"a".repeat(64), RecordState::Created);
+    e.db.insert_container(&other).await.unwrap();
+    let id_taken = replace(velarx_wire::request::CreateContainerRequest {
+        id: Some(other.id.clone()),
+        image: rootfs.display().to_string(),
+        rootfs: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        matches!(id_taken, Err(ContainerError::AlreadyExists(_))),
+        "{id_taken:?}"
+    );
+    assert_eq!(e.db.get_container("keep").await.unwrap().id, "old");
+    let (a, b) = ("6a".repeat(32), "6b".repeat(32));
+    held_pod(&tmp.path().join("root"), &a, &[]);
+    held_pod(&tmp.path().join("root"), &b, &[]);
+    let two_pods = replace(velarx_wire::request::CreateContainerRequest {
+        image: rootfs.display().to_string(),
+        rootfs: true,
+        ipc_mode: velarx_wire::request::NsMode::Container(a),
+        uts_mode: velarx_wire::request::NsMode::Container(b),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        matches!(two_pods, Err(ContainerError::InvalidArgument(_))),
+        "{two_pods:?}"
+    );
+    assert_eq!(e.db.get_container("keep").await.unwrap().id, "old");
+}
+
+/// A driver on a socket that records the containers it is asked to detach.
+struct Detaches(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl velarx_netkernel::driver::NetDriver for Detaches {
+    fn words(&self) -> velarx_netkernel::error::NetworkResult<velarx_netkernel::driver::Words> {
+        Ok(Default::default())
+    }
+
+    fn attach(
+        &self,
+        _netns: &std::path::Path,
+        _a: &velarx_netkernel::driver::Attachment,
+    ) -> velarx_netkernel::error::NetworkResult<()> {
+        Ok(())
+    }
+
+    fn begin_detach(
+        &self,
+        _netns: Option<&std::path::Path>,
+        a: &velarx_netkernel::driver::Attachment,
+        _fate: velarx_netkernel::bridge::NetnsFate,
+    ) -> velarx_netkernel::error::NetworkResult<velarx_netkernel::driver::Rest> {
+        self.0.lock().unwrap().push(a.container.clone());
+        Ok(Box::new(|| Ok(())))
+    }
+}
+
+/// The removal of a sandbox releases its network only when its setup
+/// began (and was not released since): the driver of its network is not
+/// asked to detach what it never prepared, and is for one it did.
+#[tokio::test]
+async fn the_removal_of_a_sandbox_detaches_only_a_network_set_up() {
+    use velarx_runtime::network::engine::NetRequest;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("fake.sock");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    velarx_netkernel::remote::testing::serve(
+        &socket,
+        Box::new(Detaches(std::sync::Arc::clone(&seen))),
+    )
+    .unwrap();
+    let with = WithRuntime::with_drivers(
+        &e,
+        tmp.path(),
+        Default::default(),
+        [("fake".to_string(), socket)].into(),
+    )
+    .await;
+    e.db.insert_network(&velarx_db::NetworkRecord {
+        id: "f1".repeat(32),
+        name: "fnet".into(),
+        driver: "fake".into(),
+        subnet: None,
+        gateway: None,
+        options: None,
+        created_at: "now".into(),
+        subnet6: None,
+        gateway6: None,
+    })
+    .await
+    .unwrap();
+    // (the network of a sandbox as the create of its pod plans it)
+    let sandbox = |pod: String| {
+        let net = with.network.clone();
+        let db = e.db.clone();
+        async move {
+            db.net_add_sandbox(&pod).await.unwrap();
+            let planned = net
+                .plan(&NetRequest {
+                    name: "p".into(),
+                    networks: vec!["fnet".into()],
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            net.commit(&pod, &planned).await.unwrap();
+        }
+    };
+    let never = "4a".repeat(32);
+    sandbox(never.clone()).await;
+    with.containers.sandbox_remove(&never).await;
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "detached: {:?}",
+        seen.lock().unwrap()
+    );
+    assert!(
+        !e.db.net_is_owner(&never).await.unwrap(),
+        "its network is forgotten"
+    );
+    // (one whose setup began: its mark)
+    let began = "4b".repeat(32);
+    sandbox(began.clone()).await;
+    let bundle = with.containers.bundle_dir(&began);
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(bundle.join("network-setup"), "").unwrap();
+    // (what a reboot, or the cleanup of a container whose id begins as the
+    // pod's, leaves of the directory of its monitor)
+    let mon = with.containers.mon_dir(&began);
+    let _ = std::fs::remove_dir_all(&mon);
+    with.containers.sandbox_remove(&began).await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        std::slice::from_ref(&began),
+        "the one set up is detached"
+    );
+    assert!(!bundle.exists(), "its mark goes with it");
+}
+
+/// The adoption of a held sandbox, here one whose stop did not end, which
+/// it ends: its records (a database that another process may be writing
+/// to, which a call waits for) are read and written off the async thread.
+#[tokio::test(flavor = "current_thread")]
+async fn the_adoption_of_a_sandbox_calls_its_records_off_the_async_thread() {
+    use std::os::fd::{AsFd, AsRawFd};
+    use velarx_core::services::PodService;
+    use velarx_nsid::Kind;
+    use velarx_runtime::pods::store::PodStore;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let root = tmp.path().join("root");
+    let pods = std::sync::Arc::new(PodService::new(with.containers.clone(), root.clone()));
+    let pod = "5f".repeat(32);
+    held_pod(&root, &pod, &[]);
+    let ipc = velarx_nsid::open_file("/proc/self/ns/ipc").unwrap();
+    let records = with.network.records();
+    let ns = velarx_nsid::id_of(ipc.as_fd()).unwrap();
+    records.record_pod(&pod, &[(Kind::Ipc, ns)]).unwrap();
+    let held = [(Kind::Ipc, ipc.as_raw_fd())];
+    records
+        .add_pod_holder(&pod, std::process::id() as i32, &held, "monitor")
+        .unwrap();
+    PodStore {
+        dir: root.join("pods"),
+    }
+    .modify(&pod, |p| p.closing = true)
+    .unwrap();
+    let db = tmp.path().join("db.sqlite");
+    velarx_netkernel::netns::testing::watch(&db);
+    // (no published ports: its adoption is waited for by its end)
+    for going in pods.adopt_sandboxes().await {
+        going.await.unwrap();
+    }
+    let after = pods.get(&pod).await.unwrap();
+    assert!(!after.closing, "the stop that did not end is ended");
+    let threads = velarx_netkernel::netns::testing::threads(&db);
+    assert!(!records.pod_recorded(&pod), "its records are forgotten");
+    assert!(!threads.is_empty(), "no call of the records");
+    let me = std::thread::current().id();
+    assert!(
+        threads.iter().all(|t| *t != me),
+        "{} of {} calls on the async thread",
+        threads.iter().filter(|t| **t == me).count(),
+        threads.len()
+    );
 }

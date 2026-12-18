@@ -930,7 +930,14 @@ async fn run_of(
                         d
                     )));
                 }
-                return Ok(None);
+                // (members that outlived a kill: the start keeps the sandbox,
+                // unless the stop after that kill came first: then it starts
+                // it as one that is stopped)
+                let kept = !p.close_on_exit
+                    || (state.pod_service.keep_sandbox(&p.id).await).map_err(pod_error)?;
+                if kept {
+                    return Ok(None);
+                }
             }
             let check = pod_check(&verify);
             // (those that run are not started: their digests are not asked)
@@ -1482,6 +1489,56 @@ mod tests {
         ] {
             assert_eq!(filter_match(&f(filter), &r), matches, "{filter}");
         }
+    }
+
+    /// A start of a pod whose sandbox is up, after a kill whose members
+    /// outlived it, keeps the sandbox: the mark to stop it when they end
+    /// goes, under its lock.
+    #[tokio::test]
+    async fn a_start_of_a_running_pod_keeps_its_sandbox_after_a_kill() {
+        use std::os::fd::{AsFd, AsRawFd};
+        use velarx_core::services::PodState;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::api::podman::test_store::state_in(dir.path()).await;
+        let id = "6d".repeat(32);
+        crate::api::podman::test_store::pod(&state, &id, "kept", &[]);
+        let store = velarx_runtime::pods::store::PodStore {
+            dir: state.container_service.root_dir.join("pods"),
+        };
+        store
+            .modify(&id, |p| {
+                p.state = PodState::Running;
+                p.sandbox = Some(Box::default());
+                p.close_on_exit = true;
+            })
+            .unwrap();
+        // (its namespaces, held by this process)
+        let ipc = velarx_nsid::open_file("/proc/self/ns/ipc").unwrap();
+        let ns = velarx_nsid::id_of(ipc.as_fd()).unwrap();
+        let records = velarx_netkernel::netns::Records::new(&state.config.paths().database());
+        records
+            .record_pod(&id, &[(velarx_nsid::Kind::Ipc, ns)])
+            .unwrap();
+        records
+            .add_pod_holder(
+                &id,
+                std::process::id() as i32,
+                &[(velarx_nsid::Kind::Ipc, ipc.as_raw_fd())],
+                "monitor",
+            )
+            .unwrap();
+        let p = store.read(&id).unwrap().unwrap();
+        assert!(state.pod_service.sandbox_ready(&p), "the sandbox is up");
+        run_of(&state, "kept", PodAction::Start, None, 0, None)
+            .await
+            .unwrap();
+        let after = store.read(&id).unwrap().unwrap();
+        assert!(!after.close_on_exit, "the mark stays");
+        // (a stop after the kill came first: not up, the start does not
+        // keep what is not there)
+        store.modify(&id, |p| p.closing = true).unwrap();
+        let pods = &state.pod_service;
+        assert!(!pods.keep_sandbox(&id).await.unwrap(), "kept a closing one");
     }
 
     /// Each pod of the list has its own members, and only them: a container

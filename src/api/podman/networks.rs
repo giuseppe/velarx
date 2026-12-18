@@ -356,7 +356,9 @@ async fn members_of(
 ) -> ApiResult<Vec<NetworkMember>> {
     let mut out = Vec::new();
     for (id, _) in attached {
-        if let Ok(c) = state.db.get_container(&id).await {
+        // (the owner of the row by its exact id: a pod's is no container,
+        // and a container may be named as the id of a pod)
+        if let Ok(c) = state.db.get_container_by_id(&id).await {
             out.push(NetworkMember {
                 id: c.id,
                 name: c.name.unwrap_or_default(),
@@ -865,33 +867,23 @@ pub(crate) async fn reload_of(
     container: &str,
     if_configured: bool,
 ) -> ApiResult<String> {
+    // (an exact id first, a container's then a held pod's, and a name
+    // last: a container may be named as the id of a pod)
+    let held = match state.db.get_container_by_id(container).await {
+        Ok(_) => None,
+        Err(_) => (super::pods::get(state, container).await)
+            .ok()
+            .filter(|p| p.id == container && p.sandbox.is_some()),
+    };
+    if let Some(p) = held {
+        return reload_sandbox(state, &p, if_configured).await;
+    }
     let c = match state.container_service.inspect(container).await {
         Ok(c) => c,
         // (the sandbox of a pod with no infra container: the network is the
         // pod's)
         Err(e) => match super::pods::get(state, container).await {
-            Ok(p) if p.sandbox.is_some() => {
-                // (one the engine that starts has yet to hold again: whether
-                // it is up is known once it did)
-                (state.pod_service)
-                    .sandbox_adopted([p.id.as_str()])
-                    .await
-                    .map_err(super::pods::pod_error)?;
-                let done = (state.pod_service)
-                    .with_ready_sandbox(&p.id, state.network_service.reload(&p.id))
-                    .await
-                    .map_err(super::pods::pod_error)?
-                    .transpose()?
-                    .unwrap_or(false);
-                return match (done, if_configured) {
-                    (true, _) => Ok(p.id),
-                    (false, true) => Ok(String::new()),
-                    (false, false) => Err(ApiError::invalid_state(format!(
-                        "pod {} network is not configured, refusing to reload: pod state improper",
-                        p.id
-                    ))),
-                };
-            }
+            Ok(p) if p.sandbox.is_some() => return reload_sandbox(state, &p, if_configured).await,
             _ => return Err(e.into()),
         },
     };
@@ -914,6 +906,35 @@ pub(crate) async fn reload_of(
         (false, false) => Err(ApiError::invalid_state(format!(
             "container {} network is not configured, refusing to reload: container state improper",
             c.id
+        ))),
+    }
+}
+
+/// [`reload_of`] of the sandbox of the pod `p`, which has no infra
+/// container: the network is the pod's.
+async fn reload_sandbox(
+    state: &Arc<AppState>,
+    p: &velarx_core::services::Pod,
+    if_configured: bool,
+) -> ApiResult<String> {
+    // (one the engine that starts has yet to hold again: whether it is up
+    // is known once it did)
+    (state.pod_service)
+        .sandbox_adopted([p.id.as_str()])
+        .await
+        .map_err(super::pods::pod_error)?;
+    let done = (state.pod_service)
+        .with_ready_sandbox(&p.id, state.network_service.reload(&p.id))
+        .await
+        .map_err(super::pods::pod_error)?
+        .transpose()?
+        .unwrap_or(false);
+    match (done, if_configured) {
+        (true, _) => Ok(p.id.clone()),
+        (false, true) => Ok(String::new()),
+        (false, false) => Err(ApiError::invalid_state(format!(
+            "pod {} network is not configured, refusing to reload: pod state improper",
+            p.id
         ))),
     }
 }
@@ -958,6 +979,72 @@ pub(crate) async fn disconnect_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pod `id` with a sandbox, written to the store of `dir` (a state
+    /// of `test_store::state_in`).
+    fn held_pod_in(dir: &std::path::Path, id: &str) {
+        velarx_runtime::pods::store::PodStore {
+            dir: dir.join("root/pods"),
+        }
+        .add(&velarx_core::services::Pod {
+            id: id.into(),
+            name: "held".into(),
+            state: velarx_runtime::pods::store::PodState::Running,
+            infra_container_id: None,
+            sandbox: Some(Box::default()),
+            container_ids: Vec::new(),
+            spec: Default::default(),
+            created_at: String::new(),
+            started_at: None,
+            exit_code: None,
+            removing: false,
+            closing: false,
+            paused: false,
+            close_on_exit: false,
+        })
+        .unwrap();
+    }
+
+    /// A container named as the id of a pod, running.
+    async fn named_as(state: &AppState, pod: &str) {
+        let mut c = velarx_db::testing::container("other", "base");
+        c.name = Some(pod.into());
+        c.state = RecordState::Running;
+        c.config = serde_json::to_string(&ContainerConfig {
+            id: "other".into(),
+            image: "base".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        velarx_db::testing::insert_container(&state.db, &c).await;
+    }
+
+    /// The owner of a row of the network that is the id of a pod is not the
+    /// container named as that id: it is no member, and a forced removal
+    /// does not remove it.
+    #[tokio::test]
+    async fn a_container_named_as_a_pod_on_the_network_is_not_its_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::api::podman::test_store::state_in(dir.path()).await;
+        let pod = "64".repeat(32);
+        named_as(&state, &pod).await;
+        let n = Net::from_row(&row("{}")).unwrap();
+        let members = members_of(&state, &n, vec![(pod, None)]).await.unwrap();
+        assert!(members.is_empty(), "{members:?}");
+    }
+
+    /// The reload of the exact id of a held pod reloads its sandbox, not the
+    /// container named as that id.
+    #[tokio::test]
+    async fn the_reload_of_a_held_pod_by_its_id_is_of_its_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::api::podman::test_store::state_in(dir.path()).await;
+        let pod = "65".repeat(32);
+        held_pod_in(dir.path(), &pod);
+        named_as(&state, &pod).await;
+        let err = reload_of(&state, &pod, false).await.unwrap_err();
+        assert!(err.to_string().contains(&format!("pod {pod}")), "{err}");
+    }
 
     fn row(options: &str) -> Row {
         Row {

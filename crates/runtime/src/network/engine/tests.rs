@@ -1286,3 +1286,249 @@ async fn the_host_network_of_a_container_is_that_of_its_process() {
     init.kill().unwrap();
     init.wait().unwrap();
 }
+
+/// A container named as the id of a pod is not that pod: a member that
+/// joins the sandbox of the pod joins the namespace recorded for it (here
+/// this process's), not that of the container of the name (a process in a
+/// namespace of its own).
+#[tokio::test]
+async fn a_container_named_as_a_pod_is_not_its_sandbox() {
+    use crate::container::ContainerConfig;
+    use std::os::fd::{AsFd, AsRawFd};
+    use velarx_wire::request::NetworkMode;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, nets) = engine_on(dir.path()).await;
+    let mut init = std::process::Command::new("unshare")
+        .args(["-rn", "sh", "-c", "echo in && exec sleep 60"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = String::new();
+    let read = std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(init.stdout.take().unwrap()),
+        &mut said,
+    );
+    if !matches!(read, Ok(n) if n > 0) {
+        let ended = init.wait();
+        eprintln!("skipped: unshare -rn is not available: {read:?} {ended:?}");
+        return;
+    }
+    let pod = "7a".repeat(32);
+    db.insert_container(&velarx_db::ContainerRecord {
+        id: "c1".into(),
+        name: Some(pod.clone()),
+        image_id: "i".into(),
+        config: serde_json::to_string(&ContainerConfig {
+            network_mode: NetworkMode::Host,
+            ..Default::default()
+        })
+        .unwrap(),
+        state: velarx_db::RecordState::Running,
+        pid: Some(init.id() as i32),
+        created_at: "now".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    db.net_add_sandbox(&pod).await.unwrap();
+    let mine = velarx_nsid::open_file("/proc/self/ns/net").unwrap();
+    let ours = velarx_nsid::id_of(mine.as_fd()).unwrap();
+    let records = nets.records();
+    records
+        .record_pod(&pod, &[(velarx_nsid::Kind::Net, ours.clone())])
+        .unwrap();
+    records
+        .add_pod_holder(
+            &pod,
+            std::process::id() as i32,
+            &[(velarx_nsid::Kind::Net, mine.as_raw_fd())],
+            "monitor",
+        )
+        .unwrap();
+    let found = nets.live_netns(&pod).await.unwrap();
+    assert!(found.id().unwrap().is_same(&ours), "the pod's");
+    let joined = nets
+        .shared_netns(&NetworkMode::Container(pod.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(joined, Shared::Held(ns) if ns.id().unwrap().is_same(&ours)));
+    init.kill().unwrap();
+    init.wait().unwrap();
+}
+
+/// A driver that says in which namespace it is asked to detach.
+struct WhereDetached(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl NetDriver for WhereDetached {
+    fn words(&self) -> NetworkResult<Words> {
+        Ok(Words::default())
+    }
+
+    fn attach(&self, _netns: &std::path::Path, _a: &Attachment) -> NetworkResult<()> {
+        Ok(())
+    }
+
+    fn begin_detach(
+        &self,
+        netns: Option<&std::path::Path>,
+        a: &Attachment,
+        _fate: NetnsFate,
+    ) -> NetworkResult<velarx_netkernel::driver::Rest> {
+        let at = netns.map(|n| n.display().to_string());
+        let mut seen = self.0.lock().unwrap();
+        seen.push(format!("detach {} in {at:?}", a.container));
+        Ok(Box::new(|| Ok(())))
+    }
+}
+
+/// A stopped pod has no records of its namespaces: the release of its
+/// network at its removal is not done in the namespace of a running
+/// container named as the id of the pod.
+#[tokio::test]
+async fn the_release_of_a_stopped_pod_is_not_in_a_container_named_as_it() {
+    use crate::container::ContainerConfig;
+    use velarx_wire::request::NetworkMode;
+    let dir = tempfile::tempdir().unwrap();
+    let (nets, _) = engine_with_a_driver(dir.path(), Default::default()).await;
+    let pod = "7b".repeat(32);
+    nets.db.net_add_sandbox(&pod).await.unwrap();
+    let planned = nets
+        .plan(&NetRequest {
+            name: "pod".into(),
+            networks: vec!["fnet".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    nets.commit(&pod, &planned).await.unwrap();
+    let mut init = std::process::Command::new("unshare")
+        .args(["-rn", "sh", "-c", "echo in && exec sleep 60"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = String::new();
+    let read = std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(init.stdout.take().unwrap()),
+        &mut said,
+    );
+    if !matches!(read, Ok(n) if n > 0) {
+        let ended = init.wait();
+        eprintln!("skipped: unshare -rn is not available: {read:?} {ended:?}");
+        return;
+    }
+    nets.db
+        .insert_container(&velarx_db::ContainerRecord {
+            id: "c9".into(),
+            name: Some(pod.clone()),
+            image_id: "i".into(),
+            config: serde_json::to_string(&ContainerConfig {
+                network_mode: NetworkMode::Host,
+                ..Default::default()
+            })
+            .unwrap(),
+            state: velarx_db::RecordState::Running,
+            pid: Some(init.id() as i32),
+            created_at: "now".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    std::fs::remove_file(dir.path().join("fake.sock")).unwrap();
+    velarx_netkernel::remote::testing::serve_preparing(
+        &dir.path().join("fake.sock"),
+        Box::new(WhereDetached(std::sync::Arc::clone(&seen))),
+        Default::default(),
+    )
+    .unwrap();
+    let found = nets.live_netns(&pod).await.map(|n| n.path());
+    let _ = nets.teardown(&pod).await;
+    init.kill().unwrap();
+    init.wait().unwrap();
+    assert_eq!(
+        found, None,
+        "the namespace of the container named as the pod"
+    );
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter().all(|s| s.ends_with(" in None")),
+        "detached in a namespace: {seen:?}"
+    );
+}
+
+/// The engine of [`engine_with_a_driver`] with `c1` on the network `fnet`
+/// of the driver, as a forced removal of the network finds it, the driver
+/// having been asked nothing yet.
+async fn on_a_driver_network(
+    dir: &std::path::Path,
+) -> (
+    ContainerNetworks,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    NetworkRecord,
+) {
+    let (nets, seen) = engine_with_a_driver(dir, Default::default()).await;
+    let planned = nets
+        .plan(&NetRequest {
+            name: "web".into(),
+            networks: vec!["fnet".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    nets.prepare_remote("c1", &planned.spec, planned.own_ifnames())
+        .await
+        .unwrap();
+    nets.commit("c1", &planned).await.unwrap();
+    let id = "f1".repeat(32);
+    let row = id.clone();
+    nets.db
+        .conn()
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO network_attachments (owner, network_id, idx, ip, remote) VALUES ('c1', ?1, 0, '10.99.0.2', 'fake')",
+                [row],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let n = nets.db.get_network(&id).await.unwrap();
+    seen.lock().unwrap().clear();
+    (nets, seen, n)
+}
+
+/// A forced removal of a network of a driver tells the driver about an
+/// owner whose namespace is gone too, and drops it from its setup.
+#[tokio::test]
+async fn a_forced_removal_tells_the_driver_without_a_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let (nets, seen, n) = on_a_driver_network(dir.path()).await;
+    assert!(nets.live_netns("c1").await.is_none());
+    nets.remote_network_removed(&n).await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["detach c1"], "the driver is told");
+    assert!(nets.spec("c1").await.unwrap().unwrap().remote.is_empty());
+}
+
+/// What the driver could not detach stays in the setup: the release of
+/// the owner asks it again.
+#[tokio::test]
+async fn a_forced_removal_keeps_what_the_driver_did_not_detach() {
+    let dir = tempfile::tempdir().unwrap();
+    let (nets, _, n) = on_a_driver_network(dir.path()).await;
+    std::fs::remove_file(dir.path().join("fake.sock")).unwrap();
+    nets.remote_network_removed(&n).await.unwrap();
+    let spec = nets.spec("c1").await.unwrap().unwrap();
+    assert_eq!(spec.remote.len(), 1, "kept for the retry: {spec:?}");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    velarx_netkernel::remote::testing::serve_preparing(
+        &dir.path().join("fake.sock"),
+        Box::new(Recorder(std::sync::Arc::clone(&seen), false)),
+        Default::default(),
+    )
+    .unwrap();
+    let _ = nets.teardown("c1").await;
+    assert_eq!(*seen.lock().unwrap(), ["detach c1"], "the retry detaches");
+}

@@ -1544,6 +1544,22 @@ impl PodService {
         Ok(())
     }
 
+    /// A start of the pod `id`, whose sandbox is up: a kill before it is
+    /// done with, its sandbox is not stopped when its members end.  Under
+    /// the lock of the sandbox, which the stop after a kill takes: false
+    /// when that stop came first (the sandbox is not up: it is started).
+    pub async fn keep_sandbox(&self, id: &str) -> PodResult<bool> {
+        let _gate = self.gate(id).await?;
+        let pod = self.get_pod_by_id(id).await?;
+        if !self.sandbox_ready(&pod) {
+            return Ok(false);
+        }
+        self.store
+            .modify_blocking(id, |p| p.close_on_exit = false)
+            .await?;
+        Ok(true)
+    }
+
     /// [`Self::close_after_members`] of the pod `id`: the engine service
     /// looks again at each change of the records (the end of a container
     /// is one) until none keeps the sandbox, in the background; a command
@@ -1566,6 +1582,7 @@ impl PodService {
                     return;
                 };
                 if !pod.close_on_exit || pod.closing {
+                    velarx_base::trace::point(&format!("sandbox kept after its members {id}"));
                     return;
                 }
                 if (svc.container_service)
@@ -1667,10 +1684,11 @@ impl PodService {
     /// namespaces, and release the network of those nothing keeps: what an
     /// engine does when it starts.  A pod a command of its own keeps busy
     /// (its init containers may run for long) is looked at once it is done,
-    /// while the engine serves.
-    pub async fn adopt_sandboxes(self: &Arc<Self>) {
+    /// while the engine serves: the adoptions that go on in the background,
+    /// for who waits for their end.
+    pub async fn adopt_sandboxes(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
         let Ok(pods) = self.list().await else {
-            return;
+            return Vec::new();
         };
         // (a pod that is not running may have had its network set up by a
         // start that did not end.  Whether one is up is not known until it
@@ -1694,9 +1712,13 @@ impl PodService {
         // those of the sandboxes: what is not done by then goes on in the
         // background, and the engine serves meanwhile)
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        let mut going = Vec::new();
         for mut one in adopted {
-            let _ = tokio::time::timeout_at(deadline, &mut one).await;
+            if tokio::time::timeout_at(deadline, &mut one).await.is_err() {
+                going.push(one);
+            }
         }
+        going
     }
 
     /// Hold again the sandbox of the pod `id` ([`Self::adopt_sandboxes`]).
@@ -1785,7 +1807,12 @@ impl PodService {
                 true
             }
         };
-        if !lost && !pod.closing && committed && self.container_service.sandbox(&pod.id).is_some() {
+        // (its namespaces opened through their records, off the async threads)
+        let opens = || {
+            let (cs, id) = (Arc::clone(&self.container_service), pod.id.clone());
+            crate::off_thread(move || Ok(cs.sandbox(&id).is_some()))
+        };
+        if !lost && !pod.closing && committed && opens().await.unwrap_or(false) {
             held();
             return true;
         }

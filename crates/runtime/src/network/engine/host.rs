@@ -156,16 +156,22 @@ impl ContainerNetworks {
             let Some(at) = spec.remote.iter().position(|r| r.network == n.name) else {
                 continue;
             };
-            if let Some(ns) = self.live_netns(&id).await {
-                let (driver, attachment) = self.remote(&id, &spec)?.swap_remove(at);
-                let detached = tokio::task::spawn_blocking(move || {
-                    detach(&driver, Some(&ns.path()), &attachment, NetnsFate::Stays)
-                })
-                .await
-                .map_err(|e| NetworkError::Netlink(e.to_string()))?;
-                if let Err(e) = detached {
-                    warn!("detach {id} from the removed network {}: {e}", n.name);
-                }
+            // (the driver is told without a namespace too, one whose owner
+            // is gone: what it keeps of the attachment goes)
+            let ns = self.live_netns(&id).await;
+            let (driver, attachment) = self.remote(&id, &spec)?.swap_remove(at);
+            let detached = tokio::task::spawn_blocking(move || match ns {
+                Some(ns) => detach(&driver, Some(&ns.path()), &attachment, NetnsFate::Stays),
+                None => detach(&driver, None, &attachment, NetnsFate::Released),
+            })
+            .await
+            .map_err(|e| NetworkError::Netlink(e.to_string()))?;
+            // (its setup keeps the network until the driver detached it: the
+            // release that comes, or the sweep of what an owner left, tries
+            // again)
+            if let Err(e) = detached {
+                warn!("detach {id} from the removed network {}: {e}", n.name);
+                continue;
             }
             spec.remote.remove(at);
             self.store_spec(&id, &spec).await?;
