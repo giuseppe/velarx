@@ -4,26 +4,17 @@
 //! (`LISTEN_FDS`).
 
 use std::os::fd::OwnedFd;
-use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::os::unix::net::UnixDatagram;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 /// The first descriptor passed by systemd.
 const LISTEN_FDS_START: i32 = 3;
 
-fn address(path: &[u8]) -> std::io::Result<SocketAddr> {
-    match path {
-        [] => Err(std::io::ErrorKind::InvalidInput.into()),
-        [b'@', name @ ..] => SocketAddr::from_abstract_name(name),
-        _ => SocketAddr::from_pathname(std::ffi::OsStr::from_bytes(path)),
-    }
-}
-
 /// Send `state` to the socket `path` (an `@` prefix is an abstract socket).
 pub fn notify_to(path: &[u8], state: &str) -> std::io::Result<()> {
-    let addr = address(path)?;
+    let addr = velarx_base::sdnotify::address(path)?;
     let sock = UnixDatagram::unbound()?;
     sock.send_to_addr(state.as_bytes(), &addr)?;
     Ok(())
@@ -184,6 +175,8 @@ pub fn take_listen_fds(startup: &velarx_sys::fd::Startup) -> Vec<ActivatedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::SocketAddr;
 
     #[test]
     fn notify_reaches_a_path_socket() {
