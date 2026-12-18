@@ -34,6 +34,11 @@ fn version() -> &'static str {
         TCP address of listen_addresses (4001; quic_port sets another).  A peer that \
         cannot be reached over UDP stays a member and is not asked for data; `status` \
         counts such peers and `peers` says why.\n\n\
+        READINESS\n\
+        Started with NOTIFY_SOCKET (systemd's Type=notify, or a supervisor that speaks its \
+        protocol: a datagram socket, `@` for an abstract one), the service sends READY=1 \
+        once the node listens and its sockets (control, fetcher, peers, broadcast, stream) \
+        are served; `overlay` once the overlay is up and its socket is served.\n\n\
         ADMISSION\n\
         A swarm is joined with its key (`generate-key`; every holder is a full member) or \
         with a certificate of the swarm's authority (`ca`): each node has one, for the key \
