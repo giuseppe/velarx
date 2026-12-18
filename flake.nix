@@ -97,6 +97,14 @@
               mkdir -p -m 700 "$TMPDIR"
             else
               TMPDIR=$(mktemp -d "/dev/shm/velarx-$(id -u).XXXXXXXX") || exit 1
+              # (the tests run programs they write: not on a noexec mount)
+              printf '#!/bin/sh\n' >"$TMPDIR/exec" && chmod +x "$TMPDIR/exec"
+              if "$TMPDIR/exec" 2>/dev/null; then
+                rm "$TMPDIR/exec"
+              else
+                rm -rf "$TMPDIR"
+                TMPDIR=$(mktemp -d -p /tmp "velarx-$(id -u).XXXXXXXX") || exit 1
+              fi
             fi
             export TMPDIR
             for tool in newuidmap newgidmap; do

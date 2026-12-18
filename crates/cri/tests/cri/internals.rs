@@ -692,6 +692,81 @@ async fn a_short_name_names_a_pull_in_progress() {
     assert!(other.into_inner().image.is_none());
     let hex = cri.image_status(asked("cafe")).await.unwrap();
     assert_eq!(hex.into_inner().image.unwrap().id, "01234567".repeat(8));
+    // the name wins over a pull whose id it starts
+    let named = mock.st.lock().unwrap().image_pulls.pop().unwrap();
+    let other = velarx_proto::workload::ImageRecord {
+        id: format!("cafe{}", "0".repeat(60)),
+        names: vec!["registry.example/other:1".into()],
+        ..named.clone()
+    };
+    mock.st.lock().unwrap().image_pulls = vec![other, named.clone()];
+    let hex = cri.image_status(asked("cafe")).await.unwrap();
+    assert_eq!(hex.into_inner().image.unwrap().id, named.id);
+    // an image of the store and a newer pull with the name, both of ids
+    // that start with it: the newer
+    let (old, new) = (
+        format!("cafe1{}", "0".repeat(59)),
+        format!("cafe2{}", "0".repeat(59)),
+    );
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.images = vec![velarx_proto::workload::ImageRecord {
+            id: old,
+            stored_ns: 5,
+            lazy: false,
+            ..named.clone()
+        }];
+        s.image_pulls = vec![velarx_proto::workload::ImageRecord {
+            id: new.clone(),
+            stored_ns: 9,
+            ..named.clone()
+        }];
+    }
+    let hex = cri.image_status(asked("cafe")).await.unwrap();
+    assert_eq!(hex.into_inner().image.unwrap().id, new);
+    // an image of the store with the name, and pulls of other names whose
+    // ids start with it too: the store's, by its name
+    let unnamed = |id: &str| velarx_proto::workload::ImageRecord {
+        id: id.into(),
+        names: vec!["registry.example/other:1".into()],
+        ..named.clone()
+    };
+    let others = [
+        format!("cafe3{}", "0".repeat(59)),
+        format!("cafe4{}", "0".repeat(59)),
+    ];
+    mock.st.lock().unwrap().image_pulls = others.iter().map(|id| unnamed(id)).collect();
+    let stored = format!("cafe1{}", "0".repeat(59));
+    let hex = cri.image_status(asked("cafe")).await.unwrap();
+    assert_eq!(hex.into_inner().image.unwrap().id, stored);
+    // also by a name the store has its own rules for (`localhost/`), which
+    // no full name of the short one is
+    mock.st.lock().unwrap().images[0].names = vec!["localhost/cafe:latest".into()];
+    let hex = cri.image_status(asked("cafe")).await.unwrap();
+    assert_eq!(hex.into_inner().image.unwrap().id, stored);
+    // and a newer pull whose id it starts is not the image of that name
+    mock.st.lock().unwrap().image_pulls = vec![velarx_proto::workload::ImageRecord {
+        stored_ns: 99,
+        ..unnamed(&others[0])
+    }];
+    let hex = cri.image_status(asked("cafe")).await.unwrap();
+    assert_eq!(hex.into_inner().image.unwrap().id, stored);
+    // an alias with a tag of its own (`cafe:latest` is no name of it): the
+    // image of the store has the name, and is newer than the pull of it
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.image_resolves = vec![("cafe".into(), vec!["registry.example/app:1".into()])];
+        s.images[0].names = vec!["registry.example/app:1".into()];
+        s.images[0].stored_ns = 99;
+        s.image_pulls = vec![velarx_proto::workload::ImageRecord {
+            id: "01234567".repeat(8),
+            names: vec!["registry.example/app:1".into()],
+            stored_ns: 5,
+            ..named.clone()
+        }];
+    }
+    let hex = cri.image_status(asked("cafe")).await.unwrap();
+    assert_eq!(hex.into_inner().image.unwrap().id, stored);
 }
 
 /// The start of the ids of an image of the store and of a pull in progress
@@ -717,6 +792,18 @@ async fn the_start_of_the_ids_of_an_image_and_a_pull_names_neither() {
             ..Default::default()
         })
     };
+    let refused = cri
+        .remove_image(Request::new(RemoveImageRequest { image: spec("abc") }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert!(mock.st.lock().unwrap().image_removes.is_empty());
+    // nor when it starts the ids of several pulls
+    mock.st
+        .lock()
+        .unwrap()
+        .image_pulls
+        .push(image("abc3", 11, true));
     let refused = cri
         .remove_image(Request::new(RemoveImageRequest { image: spec("abc") }))
         .await

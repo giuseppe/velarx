@@ -1620,20 +1620,30 @@ fn id_digits(want: &str) -> Option<&str> {
     (hex.len() >= 3 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
 }
 
-/// The pull in progress that `want` names among `pulls`, which the engine
-/// lists the oldest first: the newest that has the name, as a container is
-/// made on it; else the newest whose id `want` is or starts (or the digest
-/// of whose manifest it is), none when it starts the ids of several images.
+/// The pull in progress that has the name `want` among `pulls`, which the
+/// engine lists the oldest first: the newest, as a container is made on it.
 pub fn pull_named<'a>(pulls: &'a [ImageRecord], want: &str) -> Option<&'a ImageRecord> {
-    if let Some(named) = pulls.iter().rfind(|p| has_name(p, want)) {
-        return Some(named);
-    }
-    let hex = id_digits(want)?;
+    pulls.iter().rfind(|p| has_name(p, want))
+}
+
+/// The newest pull whose id `want` is or starts (or the digest of whose
+/// manifest it is); an error when it starts the ids of several images.
+pub fn pull_with_id<'a>(pulls: &'a [ImageRecord], want: &str) -> Result<Option<&'a ImageRecord>> {
+    let Some(hex) = id_digits(want) else {
+        return Ok(None);
+    };
     let mut hits = pulls.iter().filter(|p| {
         p.id.starts_with(hex) || p.digest.split_once(':').is_some_and(|(_, d)| d == hex)
     });
-    let newest = hits.next_back()?;
-    hits.all(|p| p.id == newest.id).then_some(newest)
+    let Some(newest) = hits.next_back() else {
+        return Ok(None);
+    };
+    match hits.all(|p| p.id == newest.id) {
+        true => Ok(Some(newest)),
+        false => Err(Status::invalid_argument(format!(
+            "{want}: the start of the id of several images"
+        ))),
+    }
 }
 
 /// Whether `want` is the id of `image` in full (with or without `sha256:`).
@@ -1653,11 +1663,9 @@ pub fn is_short_name(want: &str) -> bool {
     !repository.is_empty() && !qualified && !id
 }
 
-/// Whether `want` is the start of the ids of both `a` and `b`, which are
-/// two images: it names neither.
-pub fn starts_both(want: &str, a: &ImageRecord, b: &ImageRecord) -> bool {
-    id_digits(want)
-        .is_some_and(|hex| a.id != b.id && a.id.starts_with(hex) && b.id.starts_with(hex))
+/// Whether `want` is the start of the id of `image`.
+pub fn starts_id(want: &str, image: &ImageRecord) -> bool {
+    id_digits(want).is_some_and(|hex| image.id.starts_with(hex))
 }
 
 /// Whether the image `stored` of the store is the pull `pull`, completed
@@ -1747,6 +1755,10 @@ pub fn artifact_images_of(artifacts: &[ArtifactRecord]) -> Vec<cri::Image> {
 mod tests {
     use super::*;
 
+    fn named_or_id<'a>(pulls: &'a [ImageRecord], want: &str) -> Option<&'a ImageRecord> {
+        pull_named(pulls, want).or_else(|| pull_with_id(pulls, want).ok().flatten())
+    }
+
     /// A sandbox that is down is not ready, whatever of the pod runs.
     #[test]
     fn a_sandbox_that_is_down_is_not_ready() {
@@ -1807,7 +1819,7 @@ mod tests {
             "sha256:aa11",
             "aa11",
         ] {
-            assert!(pull_named(&one, want).is_some(), "{want}");
+            assert!(named_or_id(&one, want).is_some(), "{want}");
         }
         for want in [
             "01",
@@ -1819,7 +1831,7 @@ mod tests {
             "registry.example/other@sha256:aa11",
             "app:1",
         ] {
-            assert!(pull_named(&one, want).is_none(), "{want}");
+            assert!(named_or_id(&one, want).is_none(), "{want}");
         }
         let latest = [pull("0123456789abcdef", "aa11", "latest")];
         assert!(pull_named(&latest, "registry.example/app").is_some());
@@ -1840,7 +1852,7 @@ mod tests {
             pull("abc222", "bb22"),
             pull("abc222", "cc33"),
         ];
-        let found = |want: &str| pull_named(&pulls, want).map(|p| p.digest.as_str());
+        let found = |want: &str| named_or_id(&pulls, want).map(|p| p.digest.as_str());
         assert_eq!(found("registry.example/app:1"), Some("sha256:cc33"));
         assert_eq!(
             found("registry.example/app@sha256:aa11"),

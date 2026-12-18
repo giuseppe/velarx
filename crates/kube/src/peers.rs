@@ -281,9 +281,10 @@ impl Cluster {
     /// The cluster of the kubeconfig file `kubeconfig`; the pods are in
     /// `namespace` (default: `default`).
     pub fn of_kubeconfig(kubeconfig: &str, namespace: Option<&str>) -> Result<Self, String> {
+        let (server, token_file) = apply::server_and_token_file(kubeconfig, "")?;
         Ok(Self {
-            server: apply::server(kubeconfig, "")?,
-            token_file: None,
+            server,
+            token_file,
             namespace: namespace.unwrap_or("default").to_string(),
         })
     }
