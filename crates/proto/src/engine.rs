@@ -148,6 +148,13 @@ pub struct Document {
     pub fd: Option<u32>,
 }
 
+/// What `ContainerRequest` answers: the request that made a container
+/// (a `CreateContainerRequest`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
+pub struct ContainerRequested {
+    pub request: Document,
+}
+
 /// What `ContainerPreview` answers: the container the engine would make.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
 pub struct Preview {
@@ -2485,6 +2492,14 @@ pub trait EngineProxy {
         image: Option<&str>,
         pod: Option<&str>,
     ) -> zlink::Result<Result<Id, EngineError>>;
+
+    /// The request that made a container, as it was asked (with what
+    /// `update` changed since): an error when it was not kept.
+    #[zlink(return_fds)]
+    async fn container_request(
+        &mut self,
+        name: &str,
+    ) -> zlink::Result<(Result<ContainerRequested, EngineError>, Vec<OwnedFd>)>;
 
     /// A container; with `size`, the size of its changes, and of them and
     /// its image.
