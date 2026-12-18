@@ -17,11 +17,16 @@ mod signer;
 fn load_settings(config: &Config, args: &Args) -> anyhow::Result<Settings> {
     let dir = args.config.parent().unwrap_or(std::path::Path::new(""));
     let mut settings = Settings::load(config, &args.source, dir)?;
+    let overlay = matches!(args.command, Some(Command::Overlay));
     if !args.listen.is_empty() {
-        let overlay = matches!(args.command, Some(Command::Overlay));
         settings
             .listen_on(args.listen.clone(), overlay)
             .map_err(|e| anyhow::anyhow!("--listen: {e}"))?;
+    }
+    if !args.add_peer.is_empty() {
+        settings
+            .add_peers(args.add_peer.clone(), overlay)
+            .map_err(|e| anyhow::anyhow!("--add-peer: {e}"))?;
     }
     Ok(settings)
 }

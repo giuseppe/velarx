@@ -373,6 +373,22 @@ impl Settings {
         self.validate()
     }
 
+    /// Add the peers at `addresses` to `bootstrap_peers` (to the overlay's
+    /// with `overlay`), refused as the settings would be.
+    pub fn add_peers(&mut self, addresses: Vec<String>, overlay: bool) -> anyhow::Result<()> {
+        let peers = if overlay {
+            &mut self.overlay.bootstrap_peers
+        } else {
+            &mut self.bootstrap_peers
+        };
+        for address in addresses {
+            if !peers.contains(&address) {
+                peers.push(address);
+            }
+        }
+        self.validate()
+    }
+
     /// Refuse settings that do not mean what they say.
     pub fn validate(&self) -> anyhow::Result<()> {
         if !(1..=8).contains(&self.quic_streams) {
@@ -680,6 +696,20 @@ mod tests {
         assert_eq!(s.overlay.listen_addresses, ["/ip4/192.0.2.7/tcp/4002"]);
         assert!(s.listen_on(vec!["192.0.2.7:4001".into()], false).is_err());
         assert!(s.listen_on(Vec::new(), false).is_err());
+    }
+
+    #[test]
+    fn the_peers_of_the_command_line_are_added_to_those_of_the_settings() {
+        let mut s = parse("bootstrap_peers = [\"/ip4/192.0.2.7/tcp/4001\"]\n").unwrap();
+        let other = "/ip4/192.0.2.8/tcp/4001".to_string();
+        s.add_peers(vec![other.clone(), "/ip4/192.0.2.7/tcp/4001".into()], false)
+            .unwrap();
+        assert_eq!(s.bootstrap_peers, ["/ip4/192.0.2.7/tcp/4001", &other]);
+        assert!(s.overlay.bootstrap_peers.is_empty());
+        s.add_peers(vec!["/ip4/192.0.2.8/tcp/4002".into()], true)
+            .unwrap();
+        assert_eq!(s.overlay.bootstrap_peers, ["/ip4/192.0.2.8/tcp/4002"]);
+        assert!(s.add_peers(vec!["192.0.2.9:4001".into()], false).is_err());
     }
 
     #[test]

@@ -859,7 +859,8 @@ listen_addresses = ["/ip4/127.0.0.1/tcp/4001"]
 # p2p-peers.sock (AddPeer, RemovePeer, ListPeers: what discovers the nodes of a
 # cluster; `velarx-kube peers` does for a Kubernetes cluster, in the DaemonSet
 # of contrib/velarx-kube-peers.yaml, with twice `min_peers` of the nodes);
-# they are dialed again like these, and forgotten when the service stops
+# they are dialed again like these, and forgotten when the service stops.
+# `velarx-p2p --add-peer ADDR` (again for more) adds to these.
 bootstrap_peers = []
 # The connections the node keeps up.  With fewer the bootstrap peers are dialed
 # again (a peer that is full refuses a node, one that is down comes back): the
@@ -1098,6 +1099,8 @@ upload_limit_mbit = 0
 # Where the overlay node listens (loopback by default, as above) and the
 # overlay addresses of the nodes it joins (the port of this node, 4002, as
 # they are named): the swarm of the overlay is not the one of the content.
+# `velarx-p2p --listen ADDR overlay` replaces the first, `velarx-p2p
+# --add-peer ADDR overlay` adds to the second.
 listen_addresses = ["/ip4/127.0.0.1/tcp/4002"]
 # bootstrap_peers = ["/ip4/192.0.2.7/tcp/4002/p2p/12D3KooW..."]
 # The identity of the overlay node (its peer id, and the subnet it takes):

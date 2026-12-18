@@ -63,6 +63,13 @@ pub struct Args {
     #[arg(long = "listen", value_name = "ADDR")]
     pub listen: Vec<String>,
 
+    /// Add the peer at ADDR, a multiaddress (`/ip4/192.0.2.7/tcp/4001`,
+    /// followed by the id of the peer or not), to `bootstrap_peers` of the
+    /// settings (to the overlay's for `overlay`); give it again for more
+    /// peers
+    #[arg(long = "add-peer", value_name = "ADDR")]
+    pub add_peer: Vec<String>,
+
     #[arg(long, default_value = "info")]
     pub log_level: String,
 
