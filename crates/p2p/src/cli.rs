@@ -56,6 +56,12 @@ pub struct Args {
     #[arg(long, default_value = "p2p")]
     pub source: String,
 
+    /// Listen on ADDR, a multiaddress (`/ip4/192.0.2.7/tcp/4001`), in place
+    /// of `listen_addresses` of the settings (of the overlay's for
+    /// `overlay`); give it again for more addresses
+    #[arg(long = "listen", value_name = "ADDR")]
+    pub listen: Vec<String>,
+
     #[arg(long, default_value = "info")]
     pub log_level: String,
 

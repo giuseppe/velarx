@@ -851,6 +851,7 @@ idle_timeout_secs = 30
 # every interface.  One address keeps the QUIC endpoint there too.  The port
 # of the first TCP address is also the UDP port of the QUIC endpoint (see
 # `quic_port`): UDP and TCP must be reachable between the nodes.
+# `velarx-p2p --listen ADDR` (again for more) replaces it.
 listen_addresses = ["/ip4/127.0.0.1/tcp/4001"]
 # Bootstrap peer addresses: "/ip4/192.0.2.7/tcp/4001", or with the peer id
 # (".../p2p/12D3KooW...") to take only that node at the address.  More are

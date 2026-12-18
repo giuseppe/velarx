@@ -16,7 +16,14 @@ mod signer;
 /// file, whose directory the relative paths in them are relative to.
 fn load_settings(config: &Config, args: &Args) -> anyhow::Result<Settings> {
     let dir = args.config.parent().unwrap_or(std::path::Path::new(""));
-    Settings::load(config, &args.source, dir)
+    let mut settings = Settings::load(config, &args.source, dir)?;
+    if !args.listen.is_empty() {
+        let overlay = matches!(args.command, Some(Command::Overlay));
+        settings
+            .listen_on(args.listen.clone(), overlay)
+            .map_err(|e| anyhow::anyhow!("--listen: {e}"))?;
+    }
+    Ok(settings)
 }
 
 /// Ask the running service on its control socket and print the answer.

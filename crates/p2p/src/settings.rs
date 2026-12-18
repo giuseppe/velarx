@@ -304,6 +304,17 @@ impl Settings {
         Ok(settings)
     }
 
+    /// Listen on `addresses` in place of `listen_addresses` (of the
+    /// overlay's with `overlay`), refused as the settings would be.
+    pub fn listen_on(&mut self, addresses: Vec<String>, overlay: bool) -> anyhow::Result<()> {
+        if overlay {
+            self.overlay.listen_addresses = addresses;
+        } else {
+            self.listen_addresses = addresses;
+        }
+        self.validate()
+    }
+
     /// Refuse settings that do not mean what they say.
     pub fn validate(&self) -> anyhow::Result<()> {
         if !(1..=8).contains(&self.quic_streams) {
@@ -573,6 +584,20 @@ mod tests {
             "listen_addresses = [\"/ip4/127.0.0.1/tcp/4001\"]\nbootstrap_peers = [\"/ip4/10.0.0.1/tcp/4001\"]\n"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn the_addresses_of_the_command_line_replace_those_of_the_settings() {
+        let mut s = Settings::default();
+        let lan = vec!["/ip4/192.0.2.7/tcp/4001".to_string()];
+        s.listen_on(lan.clone(), false).unwrap();
+        assert_eq!(s.listen_addresses, lan);
+        assert_eq!(s.overlay.listen_addresses, ["/ip4/127.0.0.1/tcp/4002"]);
+        s.listen_on(vec!["/ip4/192.0.2.7/tcp/4002".into()], true)
+            .unwrap();
+        assert_eq!(s.overlay.listen_addresses, ["/ip4/192.0.2.7/tcp/4002"]);
+        assert!(s.listen_on(vec!["192.0.2.7:4001".into()], false).is_err());
+        assert!(s.listen_on(Vec::new(), false).is_err());
     }
 
     #[test]
