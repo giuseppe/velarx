@@ -1060,7 +1060,7 @@ query_peers = 8
 #
 # Requests answered at the same time, for all peers
 quic_slots = 64
-# QUIC connections open
+# QUIC connections open (the connection of streams of a member is one)
 quic_connections = 256
 # The window of a QUIC connection, in MiB (1 to 1024): what the node sends a
 # peer and has no acknowledgement of yet, at most, and what a peer may send it

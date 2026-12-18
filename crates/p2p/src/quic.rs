@@ -76,6 +76,19 @@
 //!   digest (the count of the request is its length in bytes, at most
 //!   `MAX_REFERENCE`).
 //!
+//! The byte streams between members ([`crate::stream`]) go over a connection
+//! of their own to the peer ([`Quic::open_stream`]), made and proved as the
+//! primary one is, that names the server `STREAM_NAME` in its handshake: a
+//! stream that is idle for hours holds no place of the requests, and what
+//! its listener leaves unread (a window of [`STREAM_WINDOW`] a stream) holds
+//! up neither the chunks nor the other streams.  Every bidirectional stream
+//! of such a connection is a stream, given to the [`StreamHandler`] of the
+//! node; a node that has none resets it ([`NO_STREAMS`]).  It takes a place
+//! of the server's connections (`quic_connections`) as every connection
+//! does, for the memory its windows hold; one that cannot be made (no
+//! place) fails the streams to that peer for `RETRY_AFTER`, not its
+//! chunks.
+//!
 //! Resources: connections, streams per connection and requests at the same
 //! time are bounded, and what the server accepts to receive is small
 //! (requests are); a peer that does not prove the swarm key, does not send
@@ -179,6 +192,13 @@ const EXTRA_NAME: &str = "bulk.velarx";
 /// The code a server closes an extra connection with when it has no place
 /// for it.
 const NO_PLACE: u32 = 2;
+/// The server name of a connection of streams.
+const STREAM_NAME: &str = "stream.velarx";
+/// The code a server resets a stream with when it takes none.
+pub const NO_STREAMS: u32 = 3;
+/// What a stream of a connection of streams may have sent that its reader
+/// did not read, each way.
+pub const STREAM_WINDOW: u64 = 256 << 10;
 /// A request for chunks of at least this many bytes spreads its lanes over
 /// extra connections to the peer.
 pub const SPREAD_MIN_BYTES: u64 = 4 << 20;
@@ -214,6 +234,8 @@ pub struct Limits {
     pub window: u64,
     /// How long an extra connection that no request uses is kept.
     pub extra_idle: Duration,
+    /// The streams of a member open at once on its connection of streams.
+    pub streams_per_peer: usize,
 }
 
 impl Default for Limits {
@@ -226,6 +248,7 @@ impl Default for Limits {
             grace: Duration::from_secs(10),
             window: 8 << 20,
             extra_idle: Duration::from_secs(5),
+            streams_per_peer: 32,
         }
     }
 }
@@ -343,6 +366,33 @@ async fn check_proof(
 /// What the node serves chunks from; set when the service is ready.
 pub type SharedProvider = Arc<OnceLock<Arc<dyn ChunkProvider>>>;
 
+/// What takes the streams the members open to this node.
+pub trait StreamHandler: Send + Sync + 'static {
+    /// A stream a member opened on `connection`, a connection of streams
+    /// proved as every connection is.
+    fn opened(
+        &self,
+        connection: &quinn::Connection,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+    );
+}
+
+/// What takes the streams; none: the node takes no stream.
+type SharedStreams = Arc<OnceLock<Arc<dyn StreamHandler>>>;
+
+/// The connections a node makes to a peer's endpoint.
+#[derive(Clone, Copy)]
+enum Purpose {
+    /// The primary one: requests
+    Requests,
+    /// The one of the streams ([`Quic::open_stream`])
+    Streams,
+}
+
+/// When a connection to an address failed, and why.
+type Failed = (tokio::time::Instant, String);
+
 /// A connection to a peer, made once at a time.
 type Slot = Arc<tokio::sync::Mutex<Option<quinn::Connection>>>;
 
@@ -352,6 +402,12 @@ pub struct Quic {
     /// The address the endpoint was bound to
     addr: SocketAddr,
     connections: Mutex<HashMap<SocketAddr, Slot>>,
+    /// The connections of streams to each peer
+    stream_connections: Mutex<HashMap<SocketAddr, Slot>>,
+    /// What a connection of streams is made with
+    stream_client: ClientConfig,
+    /// What takes the streams the members open to this node
+    stream_handler: SharedStreams,
     /// The extra connections to each peer, for the lanes of big requests
     extras: Mutex<HashMap<SocketAddr, Arc<Mutex<Extras>>>>,
     /// The extra connections the node may still make, to all peers
@@ -362,7 +418,10 @@ pub struct Quic {
     /// The window of a connection (`Limits::window`)
     window: u64,
     /// The addresses no connection could be made to, when and why
-    unreachable: Mutex<HashMap<SocketAddr, (tokio::time::Instant, String)>>,
+    unreachable: Mutex<HashMap<SocketAddr, Failed>>,
+    /// The addresses no connection of streams could be made to: apart, so
+    /// that a peer with no place for one is still asked for chunks
+    streams_unreachable: Mutex<HashMap<SocketAddr, Failed>>,
     served: Arc<Served>,
     /// The bytes of chunks read from the peers so far, as they come
     received: Arc<std::sync::atomic::AtomicU64>,
@@ -783,6 +842,8 @@ impl Quic {
         let client = client_config(client_transport_of(&limits), &auth)?;
         endpoint.set_default_client_config(client);
         let extra_client = client_config(extra_transport(&limits), &auth)?;
+        let stream_client = client_config(stream_transport(&limits), &auth)?;
+        let stream_handler = SharedStreams::default();
 
         let addr = endpoint.local_addr()?;
         let port = addr.port();
@@ -792,12 +853,16 @@ impl Quic {
             port,
             addr,
             connections: Mutex::new(HashMap::new()),
+            stream_connections: Mutex::default(),
+            stream_client,
+            stream_handler: stream_handler.clone(),
             extras: Mutex::default(),
             extra_places: Arc::new(Semaphore::new(EXTRAS_IN_ALL)),
             extra_client,
             extra_idle: limits.extra_idle,
             window: limits.window,
             unreachable: Mutex::default(),
+            streams_unreachable: Mutex::default(),
             served: Arc::default(),
             slots: Slots::new(limits.serving),
             auth: auth.clone(),
@@ -819,6 +884,7 @@ impl Quic {
             connections,
             extras: Arc::default(),
             admission,
+            streams: stream_handler,
             #[cfg(test)]
             held: this.held.clone(),
         });
@@ -860,11 +926,30 @@ impl Quic {
                             return;
                         }
                     };
-                    server.connection(connection, ip).await;
+                    match is_stream(&connection) {
+                        true => server.streams(connection).await,
+                        false => server.connection(connection, ip).await,
+                    }
                 });
             }
         });
         Ok(this)
+    }
+
+    /// Take the streams the members open to this node with `handler`.
+    pub fn take_streams(&self, handler: Arc<dyn StreamHandler>) {
+        let _ = self.stream_handler.set(handler);
+    }
+
+    /// A new stream to the peer at `addr`, on the connection of streams to
+    /// it (made, and both proofs exchanged, if there is none alive).
+    pub async fn open_stream(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+    ) -> io::Result<(quinn::Connection, quinn::SendStream, quinn::RecvStream)> {
+        let connection = self.connection_for(addr, Purpose::Streams).await?;
+        let (send, recv) = connection.open_bi().await.map_err(other)?;
+        Ok((connection, send, recv))
     }
 
     /// The requests being answered, and the most at a time.
@@ -1229,6 +1314,14 @@ impl Quic {
         if let Some(extras) = extras {
             extras.locked().close(b"gone");
         }
+        let streams = self.stream_connections.locked().remove(&addr);
+        if let Some(slot) = streams {
+            if let Ok(connection) = slot.try_lock() {
+                if let Some(c) = connection.as_ref() {
+                    c.close(0u32.into(), b"gone");
+                }
+            }
+        }
     }
 
     /// The connections the `lanes` lanes of a request for `bytes` bytes of
@@ -1376,7 +1469,32 @@ impl Quic {
     /// The connection to `addr`, made (and both proofs exchanged) if there
     /// is none alive.
     async fn connection(self: &Arc<Self>, addr: SocketAddr) -> io::Result<quinn::Connection> {
-        let slot = self.connections.locked().entry(addr).or_default().clone();
+        self.connection_for(addr, Purpose::Requests).await
+    }
+
+    /// The connections to the peers for `purpose`.
+    fn kept(&self, purpose: Purpose) -> &Mutex<HashMap<SocketAddr, Slot>> {
+        match purpose {
+            Purpose::Requests => &self.connections,
+            Purpose::Streams => &self.stream_connections,
+        }
+    }
+
+    /// The addresses no connection for `purpose` could be made to.
+    fn failed(&self, purpose: Purpose) -> &Mutex<HashMap<SocketAddr, Failed>> {
+        match purpose {
+            Purpose::Requests => &self.unreachable,
+            Purpose::Streams => &self.streams_unreachable,
+        }
+    }
+
+    /// [`Quic::connection`] for `purpose`.
+    async fn connection_for(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+        purpose: Purpose,
+    ) -> io::Result<quinn::Connection> {
+        let slot = self.kept(purpose).locked().entry(addr).or_default().clone();
         let entry = slot.clone();
         let mut slot = slot.lock_owned().await;
         if let Some(c) = slot.as_ref().filter(|c| c.close_reason().is_none()) {
@@ -1384,7 +1502,7 @@ impl Quic {
         }
         // (told at once what the attempt of the one in front of this one
         // came to, or of a while ago)
-        if let Some(why) = self.avoided(addr) {
+        if let Some(why) = self.avoided_for(addr, purpose) {
             return Err(path_missing(why));
         }
         // The attempt is the node's, not the asker's: an asker that stops
@@ -1393,12 +1511,16 @@ impl Quic {
         // peer costs one attempt, not one for each round.
         let this = self.clone();
         tokio::spawn(async move {
-            match this.connect(addr, None).await {
+            let how = match purpose {
+                Purpose::Requests => How::Primary,
+                Purpose::Streams => How::Streams,
+            };
+            match this.connect(addr, how).await {
                 Ok(connection) => {
                     // (kept, and the slot let go, under the lock of the map:
                     // a `forget` before finds the slot out of the map, one
                     // after finds the connection in the slot to close)
-                    let connections = this.connections.locked();
+                    let connections = this.kept(purpose).locked();
                     if !connections
                         .get(&addr)
                         .is_some_and(|s| Arc::ptr_eq(s, &entry))
@@ -1413,20 +1535,27 @@ impl Quic {
                     *slot = Some(connection.clone());
                     drop(slot);
                     drop(connections);
-                    this.unreachable.locked().remove(&addr);
+                    this.failed(purpose).locked().remove(&addr);
                     Ok(connection)
                 }
                 Err(e) => {
                     let why = e.to_string();
                     // (once an attempt: at most one an address in RETRY_AFTER)
-                    info!(
-                        "No QUIC (UDP) path to {addr}: {why}.  The peer is a member for \
-                         discovery and is not asked for data"
-                    );
+                    match purpose {
+                        Purpose::Requests => info!(
+                            "No QUIC (UDP) path to {addr}: {why}.  The peer is a member for \
+                             discovery and is not asked for data"
+                        ),
+                        Purpose::Streams => info!(
+                            "No QUIC connection of streams to {addr}: {why}.  No stream is \
+                             opened to it for {} s; it is still asked for data",
+                            RETRY_AFTER.as_secs()
+                        ),
+                    }
                     // (what is past its time is forgotten, so the map holds
                     // only the addresses tried lately)
                     {
-                        let mut unreachable = this.unreachable.locked();
+                        let mut unreachable = this.failed(purpose).locked();
                         unreachable.retain(|_, (at, _)| at.elapsed() < RETRY_AFTER);
                         unreachable.insert(addr, (tokio::time::Instant::now(), why.clone()));
                     }
@@ -1441,7 +1570,12 @@ impl Quic {
     /// Why no connection is made to `addr` now, when one failed lately, and
     /// when it is tried again.
     pub fn avoided(&self, addr: SocketAddr) -> Option<String> {
-        let unreachable = self.unreachable.locked();
+        self.avoided_for(addr, Purpose::Requests)
+    }
+
+    /// [`Quic::avoided`] for the connections for `purpose`.
+    fn avoided_for(&self, addr: SocketAddr, purpose: Purpose) -> Option<String> {
+        let unreachable = self.failed(purpose).locked();
         let (at, why) = unreachable.get(&addr)?;
         let left = RETRY_AFTER
             .checked_sub(at.elapsed())
@@ -1495,26 +1629,26 @@ impl Quic {
             socket,
             Arc::new(quinn::TokioRuntime),
         )?;
-        let connection = self.connect(addr, Some(&endpoint)).await?;
+        let connection = self.connect(addr, How::Extra(&endpoint)).await?;
         Ok((endpoint, connection))
     }
 
-    /// One attempt to connect to `addr`, and the proofs; from `extra`, an
-    /// extra connection, which names itself to the server as one
-    /// ([`EXTRA_NAME`]).
-    async fn connect(
-        &self,
-        addr: SocketAddr,
-        extra: Option<&Endpoint>,
-    ) -> io::Result<quinn::Connection> {
+    /// One attempt to connect to `addr`, and the proofs, made `how`.
+    async fn connect(&self, addr: SocketAddr, how: How<'_>) -> io::Result<quinn::Connection> {
         // (the same filter as the TCP transport's: where the node dials is
         // not for a peer to say)
         if let Err(refused) = self.dial.check_ip(addr.ip()) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, refused));
         }
-        let connecting = match extra {
-            Some(endpoint) => endpoint.connect_with(self.extra_client.clone(), addr, EXTRA_NAME),
-            None => self.endpoint.connect(addr, SERVER_NAME),
+        let connecting = match how {
+            How::Extra(endpoint) => {
+                endpoint.connect_with(self.extra_client.clone(), addr, EXTRA_NAME)
+            }
+            How::Streams => {
+                self.endpoint
+                    .connect_with(self.stream_client.clone(), addr, STREAM_NAME)
+            }
+            How::Primary => self.endpoint.connect(addr, SERVER_NAME),
         }
         .map_err(other)?;
         let connection = tokio::time::timeout(CONNECT, connecting)
@@ -1555,6 +1689,17 @@ impl Quic {
         }
         Ok(connection)
     }
+}
+
+/// How a connection is made.
+enum How<'a> {
+    /// The primary connection to the peer
+    Primary,
+    /// An extra one, from an endpoint of its own, which names itself to the
+    /// server as one ([`EXTRA_NAME`])
+    Extra(&'a Endpoint),
+    /// The connection of streams ([`STREAM_NAME`])
+    Streams,
 }
 
 /// What a client connects with: the certificates of the servers are not
@@ -1612,6 +1757,25 @@ fn extra_transport(limits: &Limits) -> TransportConfig {
     t
 }
 
+/// What the client side of a connection of streams accepts: what the peer
+/// sends on each of them, up to [`STREAM_WINDOW`] unread each, and the
+/// server's proof.
+fn stream_transport(limits: &Limits) -> TransportConfig {
+    let mut t = common_transport();
+    t.max_concurrent_bidi_streams(0u32.into());
+    t.max_concurrent_uni_streams(1u32.into());
+    t.stream_receive_window(window(STREAM_WINDOW));
+    t.receive_window(window(
+        STREAM_WINDOW.saturating_mul(limits.streams_per_peer as u64),
+    ));
+    t
+}
+
+/// Whether `connection` is a connection of streams ([`STREAM_NAME`]).
+fn is_stream(connection: &quinn::Connection) -> bool {
+    server_name(connection).is_some_and(|name| name == STREAM_NAME)
+}
+
 /// Whether the server closed `connection` because it had no place for it.
 fn refused(connection: &quinn::Connection) -> bool {
     matches!(
@@ -1622,11 +1786,15 @@ fn refused(connection: &quinn::Connection) -> bool {
 
 /// Whether `connection` is an extra connection of its peer ([`EXTRA_NAME`]).
 fn is_extra(connection: &quinn::Connection) -> bool {
+    server_name(connection).is_some_and(|name| name == EXTRA_NAME)
+}
+
+/// The server name the client of `connection` gave in its handshake.
+fn server_name(connection: &quinn::Connection) -> Option<String> {
     connection
         .handshake_data()
         .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
         .and_then(|data| data.server_name)
-        .is_some_and(|name| name == EXTRA_NAME)
 }
 
 /// What the server side accepts: the client's proof and its requests,
@@ -1637,7 +1805,10 @@ fn server_transport(limits: &Limits) -> TransportConfig {
     t.max_concurrent_bidi_streams(streams.into());
     t.max_concurrent_uni_streams(1u32.into());
     t.receive_window((1u32 << 20).into());
-    t.stream_receive_window((64u32 << 10).into());
+    // (a request is a few bytes; a stream of a connection of streams is
+    // given its window, and that connection the window of all of them,
+    // `Server::streams`)
+    t.stream_receive_window(window(STREAM_WINDOW));
     // What the node holds of a connection that does not take what it was
     // sent is what it sent and was not acknowledged: bounded here, whatever
     // window the peer advertises (at the default of quinn, 64 MiB for each
@@ -1822,6 +1993,8 @@ struct Server {
     extras: Arc<Mutex<HashMap<IpAddr, usize>>>,
     /// What each address may ask for, and what all may take
     admission: Arc<Admission>,
+    /// What takes the streams the members open
+    streams: SharedStreams,
     #[cfg(test)]
     held: Arc<Held>,
 }
@@ -1883,6 +2056,25 @@ impl Server {
             send_proof(connection, key, SERVER, each).await?;
         }
         Ok(extra)
+    }
+
+    /// The streams a member opens on `connection`, a connection of streams
+    /// proved as every connection is, given to the handler of the node as
+    /// long as the peer keeps it: at most `streams_per_peer` at once, each
+    /// with a window of [`STREAM_WINDOW`].
+    async fn streams(&self, connection: quinn::Connection) {
+        let per_peer = self.limits.streams_per_peer as u64;
+        connection.set_max_concurrent_bi_streams(window(per_peer));
+        connection.set_receive_window(window(STREAM_WINDOW.saturating_mul(per_peer)));
+        while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+            match self.streams.get() {
+                Some(handler) => handler.opened(&connection, send, recv),
+                None => {
+                    let _ = send.reset(NO_STREAMS.into());
+                    let _ = recv.stop(NO_STREAMS.into());
+                }
+            }
+        }
     }
 
     /// The streams of a connection from `ip` (its prefix), proved a member,
@@ -2712,6 +2904,73 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// A handler that sends back what each stream brings, then ends it.
+    struct Echo;
+
+    impl StreamHandler for Echo {
+        fn opened(
+            &self,
+            _: &quinn::Connection,
+            mut send: quinn::SendStream,
+            mut recv: quinn::RecvStream,
+        ) {
+            tokio::spawn(async move {
+                let got = recv.read_to_end(1 << 20).await.unwrap();
+                send.write_all(&got).await.unwrap();
+                send.finish().unwrap();
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_goes_to_the_handler_of_a_member_only() {
+        let (server, addr) = bind_with(Arc::default(), Limits::default());
+        let member = Quic::bind("127.0.0.1:0".parse().unwrap(), Arc::default(), KEY).unwrap();
+        // (a node that takes no stream resets it, and says why)
+        let (_, mut send, mut recv) = member.open_stream(addr).await.unwrap();
+        let _ = send.write_all(b"x").await;
+        assert!(matches!(
+            recv.read_to_end(16).await,
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) if code == NO_STREAMS.into()
+        ));
+
+        server.take_streams(Arc::new(Echo));
+        let (_, mut send, mut recv) = member.open_stream(addr).await.unwrap();
+        send.write_all(b"hello").await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(recv.read_to_end(16).await.unwrap(), b"hello");
+
+        let stranger = Quic::bind("127.0.0.1:0".parse().unwrap(), Arc::default(), [8; 32]).unwrap();
+        assert!(stranger.open_stream(addr).await.is_err());
+    }
+
+    /// A connection of streams that has no place on the server (its one
+    /// place is the chunk connection's) fails the streams to the peer, not
+    /// its chunks.
+    #[tokio::test]
+    async fn a_failed_connection_of_streams_leaves_the_chunks_asked() {
+        let (provider, digests) = chunks(&[vec![1u8; 1000]]);
+        let (server, addr) = bind_with(
+            provider,
+            Limits {
+                connections: 1,
+                ..Limits::default()
+            },
+        );
+        server.take_streams(Arc::new(Echo));
+        let client = Quic::bind("127.0.0.1:0".parse().unwrap(), Arc::default(), KEY).unwrap();
+        assert_eq!(client.has(addr, &digests[0]).await.unwrap(), Presence::Has);
+        assert!(client.open_stream(addr).await.is_err());
+        let again = client.open_stream(addr).await.unwrap_err();
+        assert!(
+            no_path(&again).is_some_and(|why| why.contains("tried again")),
+            "{again}"
+        );
+        assert!(client.avoided(addr).is_none());
+        assert_eq!(client.has(addr, &digests[0]).await.unwrap(), Presence::Has);
+        assert_eq!(held(&server), 1);
     }
 
     use crate::authority::tests::{Node, Swarm};
