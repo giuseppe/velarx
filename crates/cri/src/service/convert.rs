@@ -1243,15 +1243,17 @@ pub fn sandbox_status_of(p: &PodRecord) -> Result<cri::PodSandboxStatus> {
             cri::NamespaceMode::Container
         }) as i32
     };
+    // (the address is of the network its infra container held: a sandbox
+    // that is not ready has none)
+    let ips: &[String] = if sandbox_ready(p) { &p.ips } else { &[] };
     Ok(cri::PodSandboxStatus {
         id: s.id,
         metadata: s.metadata,
         state: s.state,
         created_at: s.created_at,
         network: Some(cri::PodSandboxNetworkStatus {
-            ip: p.ips.first().cloned().unwrap_or_default(),
-            additional_ips: p
-                .ips
+            ip: ips.first().cloned().unwrap_or_default(),
+            additional_ips: ips
                 .iter()
                 .skip(1)
                 .map(|ip| cri::PodIp { ip: ip.clone() })
