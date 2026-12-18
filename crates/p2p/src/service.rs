@@ -520,6 +520,17 @@ pub fn bind_sockets(config: &Config, settings: &Settings) -> anyhow::Result<Sock
     })
 }
 
+/// Tell the service manager that `what` is ready, if one waits for it.
+pub(crate) fn tell_ready(ready: Option<&velarx_base::sdnotify::Notifier>, what: &str) {
+    let Some(ready) = ready else {
+        return;
+    };
+    match ready.notify("READY=1") {
+        Ok(()) => info!("{what} is ready: told {}", ready.path().to_string_lossy()),
+        Err(e) => warn!("{what} is ready, and cannot say so: {e}"),
+    }
+}
+
 /// The node of the settings: its transports, its swarm and its limits.
 pub(crate) async fn start_node(
     p2p: &Settings,
@@ -598,13 +609,15 @@ pub async fn serve_dir(
 }
 
 /// `run` with the sockets bound (`bind_sockets`) before the service
-/// confined itself.
+/// confined itself; `ready` is told `READY=1` once the node listens and
+/// every socket is served.
 pub async fn run_with(
     config: Config,
     settings: Settings,
     sockets: Sockets,
     identity: libp2p::identity::Keypair,
     authority: Option<Arc<crate::authority::Authority>>,
+    ready: Option<velarx_base::sdnotify::Notifier>,
 ) -> anyhow::Result<()> {
     let p2p = &settings;
     let limits = velarx_content::activation::Limits::of(&config.services);
@@ -709,6 +722,7 @@ pub async fn run_with(
         limits,
         svc,
     ));
+    tell_ready(ready.as_ref(), "the P2P service");
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {

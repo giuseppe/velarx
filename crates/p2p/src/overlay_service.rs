@@ -59,7 +59,8 @@ pub fn bind_socket(
 
 /// Run the overlay node until it is told to stop: `settings` are the
 /// overlay's ([`Settings::of_overlay`]), `helper` the one started before
-/// the process confined itself.
+/// the process confined itself; `ready` is told `READY=1` once the overlay
+/// is up and its socket served.
 pub async fn run_overlay(
     config: Config,
     settings: Settings,
@@ -67,6 +68,7 @@ pub async fn run_overlay(
     listener: std::os::unix::net::UnixListener,
     identity: libp2p::identity::Keypair,
     authority: Option<Arc<crate::authority::Authority>>,
+    ready: Option<velarx_base::sdnotify::Notifier>,
 ) -> anyhow::Result<()> {
     let p2p = &settings;
     // (the helper goes with its socket, when the process ends)
@@ -153,6 +155,7 @@ pub async fn run_overlay(
     let manager = Arc::new(manager);
     // The overlay network is a network driver on a socket of its own
     let _network = serve_on_thread(listener, "p2p-network", limits, network::Network(manager))?;
+    crate::service::tell_ready(ready.as_ref(), "the P2P overlay node");
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {

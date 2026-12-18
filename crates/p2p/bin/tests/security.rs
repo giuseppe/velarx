@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The P2P service refuses to run in an unsafe configuration, and its socket
-//! is private.  Runs the real `velarx-p2p` binary.
+//! The P2P service refuses to run in an unsafe configuration, its socket
+//! is private, and it says when it is ready, confined.  Runs the real
+//! `velarx-p2p` binary.
 
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -494,4 +495,55 @@ fn test_the_peers_added_on_the_socket_are_listed_and_removed() {
     let removed = call(&node, "RemovePeer", json!({"address": first}));
     assert_eq!(removed.get("error"), None, "{removed}");
     assert_eq!(listed(&node)["parameters"]["addresses"], json!([second]));
+}
+
+/// The service tells whoever started it (`NOTIFY_SOCKET`, an abstract
+/// socket here, which the confined service may not name) that it is ready
+/// once it serves its sockets: each answers at once.
+#[test]
+fn test_the_service_says_it_is_ready_once_its_sockets_are_served() {
+    use serde_json::json;
+    use std::os::linux::net::SocketAddrExt;
+    let mut node = Node::new();
+    let key = node.key(0o600);
+    let config = node.config(&format!("private_key_path = \"{}\"\n", key.display()));
+    let name = format!("velarx-p2p-test-ready-{}", std::process::id());
+    let manager = std::os::unix::net::UnixDatagram::bind_addr(
+        &std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap(),
+    )
+    .unwrap();
+    manager
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let child = node
+        .command(&config)
+        .env("NOTIFY_SOCKET", format!("@{name}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    node.child = Some(child);
+    let mut told = [0u8; 64];
+    let n = manager.recv(&mut told).expect("READY=1 from the service");
+    assert_eq!(&told[..n], b"READY=1");
+    for (socket, interface) in [
+        ("p2p-fetcher.sock", "org.velarx.Fetcher"),
+        ("p2p-peers.sock", "org.velarx.Peers"),
+        ("p2p-broadcast.sock", "org.velarx.Broadcast"),
+        ("p2p-stream.sock", "org.velarx.Stream"),
+    ] {
+        let (_, info) = call_on(
+            &node,
+            socket,
+            &format!("{interface}.GetInfo"),
+            json!({}),
+            false,
+        );
+        assert!(
+            info["parameters"]["version"].is_string(),
+            "{socket}: {info}"
+        );
+    }
+    let answer = ask(&node, b"status\n");
+    assert!(answer.starts_with("ok\n"), "{answer}");
 }

@@ -4,6 +4,7 @@
 //! is `velarx_p2p::cli` (shared with the man pages, `make man`).
 
 use clap::Parser;
+use velarx_base::sdnotify::Notifier;
 use velarx_config::Config;
 use velarx_p2p::cli::{Args, CaCommand, Command};
 use velarx_p2p::settings::Settings;
@@ -179,6 +180,7 @@ fn run_overlay(
     config: Config,
     settings: Settings,
     config_path: &std::path::Path,
+    ready: Option<Notifier>,
 ) -> anyhow::Result<()> {
     let settings = settings.of_overlay(&config)?;
     let helper = overlay_service::start_overlay_helper(&settings)?;
@@ -196,7 +198,7 @@ fn run_overlay(
         .enable_all()
         .build()?;
     let result = runtime.block_on(overlay_service::run_overlay(
-        config, settings, helper, listener, identity, authority,
+        config, settings, helper, listener, identity, authority, ready,
     ));
     runtime.shutdown_background();
     result
@@ -223,7 +225,10 @@ fn main() -> anyhow::Result<()> {
             "Copy it to the other nodes (keep it private) and set in [sources.external.settings]:"
         );
         println!("  private_key_path = \"{}\"", path.display());
-        println!("or start velarx-p2p with --swarm-key-file {}", path.display());
+        println!(
+            "or start velarx-p2p with --swarm-key-file {}",
+            path.display()
+        );
         return Ok(());
     }
     // (libp2p walks the DHT when a node starts listening with no peer, and
@@ -248,11 +253,16 @@ fn main() -> anyhow::Result<()> {
             .build()?;
         return runtime.block_on(service::serve_dir(settings, dir, identity, authority));
     }
-    if let Some(Command::Overlay) = &args.command {
-        return run_overlay(config, settings, &args.config);
-    }
-    if let Some(command) = args.command {
-        return ask(&config, &settings, command);
+    let overlay = match args.command {
+        None => false,
+        Some(Command::Overlay) => true,
+        Some(command) => return ask(&config, &settings, command),
+    };
+    // (taken before a process is started: none of them speaks for this one;
+    // connected before the confinement, which reaches no socket by name)
+    let ready = Notifier::take().map_err(|e| anyhow::anyhow!("NOTIFY_SOCKET: {e}"))?;
+    if overlay {
+        return run_overlay(config, settings, &args.config, ready);
     }
 
     // The store service first (no process is started once confined), then
@@ -279,7 +289,7 @@ fn main() -> anyhow::Result<()> {
         if let Some(mut store) = store {
             tokio::task::spawn_blocking(move || store.wait());
         }
-        service::run_with(config, settings, sockets, identity, authority).await
+        service::run_with(config, settings, sockets, identity, authority, ready).await
     });
     // (not waiting for the store service: it leaves with this process)
     runtime.shutdown_background();
