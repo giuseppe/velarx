@@ -188,6 +188,24 @@ teardown () {
     check "so does the removal" 1 "$(test "$(grep -c "delete.* $id\$" "$LOG")" -ge 1 && echo 1)"
 }
 
+# the tunables of the allocator the engine starts a monitor with are the
+# monitor's own
+@test "the runtime a monitor runs does not inherit the tunables of its allocator" {
+    [ -z "${GLIBC_TUNABLES+set}" ] || skip "GLIBC_TUNABLES is set"
+    cat > "$WORKDIR/env-runtime" <<EOT
+#!/bin/sh
+echo "\${GLIBC_TUNABLES-none}" >> "$WORKDIR/runtime.tunables"
+exec $(command -v crun) "\$@"
+EOT
+    chmod +x "$WORKDIR/env-runtime"
+    "$BIN/velarx" --config "$CONF" run --rm --runtime "$WORKDIR/env-runtime" --network none "$IMG" true
+    check "the runtime ran" 0 $?
+    check "with none" none "$(sort -u "$WORKDIR/runtime.tunables")"
+    : > "$WORKDIR/runtime.tunables"
+    GLIBC_TUNABLES=glibc.malloc.tcache_count=0 "$BIN/velarx" --config "$CONF" run --rm --runtime "$WORKDIR/env-runtime" --network none "$IMG" true
+    check "the tunables the engine was started with are inherited" glibc.malloc.tcache_count=0 "$(sort -u "$WORKDIR/runtime.tunables")"
+}
+
 # the default runtime: not that one
 @test "the default runtime: a container with no runtime asked is not made by the logged one" {
     id2=$(create '{"image":"'"$IMG"'","name":"rt2","command":["true"]}')

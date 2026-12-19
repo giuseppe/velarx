@@ -68,6 +68,12 @@ pub fn monitor_main(
     startup: &velarx_sys::fd::Startup,
     providers: &[FsProvider],
 ) -> i32 {
+    // (the tunables of the allocator the engine gave it are the monitor's
+    // own: no process it starts inherits them; before any thread)
+    if std::env::var_os(velarx_base::spawn::TUNABLES_GIVEN_ENV).is_some() {
+        std::env::remove_var(velarx_base::spawn::TUNABLES_ENV);
+        std::env::remove_var(velarx_base::spawn::TUNABLES_GIVEN_ENV);
+    }
     let (varlink_fd, fs_fd, dir) = match parse_command(args) {
         Ok(Invocation::Monitor {
             varlink_fd,
