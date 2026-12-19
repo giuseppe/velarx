@@ -16,6 +16,33 @@ pub fn page_size() -> usize {
     usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096)
 }
 
+/// At most `arenas` arenas of the C library's allocator for all the threads
+/// of the process (`mallopt(M_ARENA_MAX)`), not one for each thread that
+/// ever allocated (eight a processor by default): the memory freed in an
+/// arena serves only that arena, and a long-lived process keeps what each
+/// of them freed.  Before the first thread.  Nothing where the C library is
+/// not glibc.
+pub fn malloc_arenas(arenas: i32) {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: mallopt takes two integers and has no preconditions.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, arenas);
+    }
+    #[cfg(not(target_env = "gnu"))]
+    let _ = arenas;
+}
+
+/// Give the free memory of the C library's heap back to the kernel
+/// (`malloc_trim(0)`): what a long-lived process freed after its start.
+/// Nothing where the C library is not glibc.
+pub fn release_free_heap() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: malloc_trim takes a size and has no preconditions.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
