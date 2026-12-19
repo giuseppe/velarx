@@ -8,15 +8,22 @@ use super::*;
 /// Delete what the runtime holds of a container that failed to start.
 pub(super) fn forget_failed(cfg: &MonitorConfig) {
     crate::resctrl::remove_groups_of(&cfg.id);
-    runtime_delete(cfg);
+    let _ = runtime_delete(cfg);
 }
 
 /// `delete --force` of the container in the runtime; a failure is told.
-pub(super) fn runtime_delete(cfg: &MonitorConfig) {
+/// Whether the runtime deleted it.
+pub(super) fn runtime_delete(cfg: &MonitorConfig) -> bool {
     match run_runtime(cfg, &["delete", "--force", &cfg.id]) {
-        Ok((true, _)) => {}
-        Ok((false, text)) => diag(&format!("delete of {} failed: {}", cfg.id, text.trim())),
-        Err(e) => diag(&format!("delete of {} failed: {e}", cfg.id)),
+        Ok((true, _)) => true,
+        Ok((false, text)) => {
+            diag(&format!("delete of {} failed: {}", cfg.id, text.trim()));
+            false
+        }
+        Err(e) => {
+            diag(&format!("delete of {} failed: {e}", cfg.id));
+            false
+        }
     }
 }
 

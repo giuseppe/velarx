@@ -471,6 +471,15 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
     // (before the socket: from here on the monitor is known to live)
     let identity = super::super::hold_identity(dir.as_fd())?;
     let _ = rustix::fs::unlinkat(&dir, proto::EXIT_FILE, rustix::fs::AtFlags::empty());
+    // (one that stays would say it of the container this monitor makes)
+    match rustix::fs::unlinkat(
+        &dir,
+        proto::RUNTIME_DELETED_FILE,
+        rustix::fs::AtFlags::empty(),
+    ) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
     let _ = rustix::fs::unlinkat(&dir, proto::SOCKET, rustix::fs::AtFlags::empty());
     let listener = net::socket_with(
         AddressFamily::UNIX,
