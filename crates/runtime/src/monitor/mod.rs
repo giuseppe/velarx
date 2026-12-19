@@ -18,6 +18,7 @@ pub mod restart;
 mod server;
 mod settle;
 pub mod syslog;
+mod textlog;
 
 pub mod inproc;
 

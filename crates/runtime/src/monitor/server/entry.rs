@@ -440,17 +440,16 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
             true => tracing::Level::DEBUG,
             false => tracing::Level::INFO,
         };
-        let logger = tracing_subscriber::fmt()
-            .with_max_level(level)
-            .with_ansi(false);
-        let _ = if cfg.log.driver == LogDriver::Passthrough {
-            open_monitor_log(dir_path)
-                .map_err(|e| diag(&format!("cannot open the log of the monitor: {e}")))
-                .ok()
-                .map(|log| logger.with_writer(std::sync::Mutex::new(log)).try_init())
+        if cfg.log.driver == LogDriver::Passthrough {
+            match open_monitor_log(dir_path) {
+                Ok(log) => {
+                    super::super::textlog::TextLog::install(level, std::sync::Mutex::new(log))
+                }
+                Err(e) => diag(&format!("cannot open the log of the monitor: {e}")),
+            }
         } else {
-            Some(logger.with_writer(std::io::stderr).try_init())
-        };
+            super::super::textlog::TextLog::install(level, std::io::stderr);
+        }
     }
 
     let signals = match served {
