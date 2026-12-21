@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 fn main() {
     let startup = velarx_sys::fd::Startup::take().expect("main is the first to take it");
+    // (a monitor waits for its container for as long as it runs: one heap)
+    velarx_sys::system::malloc_arenas(1);
     let mut args = std::env::args_os().skip(1);
     if let (Some(a), None) = (args.next(), args.next()) {
         if a == "--version" || a == "-V" {

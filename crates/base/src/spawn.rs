@@ -197,6 +197,20 @@ pub const MAX_ROOTFS_FDS: usize = 48;
 /// The variable that names the scope the monitor moves itself to.
 pub const SCOPE_ENV: &str = "VELARX_MONITOR_SCOPE";
 
+/// The variable of the C library's tunables, read when a process starts.
+pub const TUNABLES_ENV: &str = "GLIBC_TUNABLES";
+
+/// The tunables a monitor starts with, when the engine has none of its own:
+/// no per-thread cache of freed memory in the allocator, so that what the
+/// start of the container frees is merged and given back to the kernel
+/// (a monitor waits for as long as its container runs).
+pub const MONITOR_TUNABLES: &str = "glibc.malloc.tcache_count=0";
+
+/// Set for a monitor the engine gave [`MONITOR_TUNABLES`]: the monitor takes
+/// both out of its environment, and keeps the tunables the engine itself
+/// was started with.
+pub const TUNABLES_GIVEN_ENV: &str = "VELARX_MONITOR_TUNABLES";
+
 /// The descriptors the monitor passes on to its container and its root file
 /// system, in the order they get (4, 5, ...).
 fn kept_fds(opts: &SpawnOptions) -> io::Result<Vec<i32>> {
@@ -392,6 +406,11 @@ pub fn command(
     cmd.stdin(Stdio::null());
     cmd.env_remove("NOTIFY_SOCKET");
     cmd.env_remove(SCOPE_ENV);
+    cmd.env_remove(TUNABLES_GIVEN_ENV);
+    if std::env::var_os(TUNABLES_ENV).is_none() {
+        cmd.env(TUNABLES_ENV, MONITOR_TUNABLES);
+        cmd.env(TUNABLES_GIVEN_ENV, "1");
+    }
     crate::ids::scrub_runtime_dir(&mut cmd).map_err(io::Error::other)?;
     if let Some(unit) = &opts.scope {
         cmd.env(SCOPE_ENV, unit);
@@ -450,6 +469,27 @@ mod tests {
         assert!(plain
             .get_envs()
             .all(|(k, v)| k != std::ffi::OsStr::new(SCOPE_ENV) || v.is_none()));
+    }
+
+    #[test]
+    fn a_monitor_gets_the_tunables_only_when_the_engine_has_none() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cmd = command(
+            Path::new("/bin/true"),
+            tmp.path(),
+            a.as_fd(),
+            &SpawnOptions::default(),
+        )
+        .unwrap();
+        let has = |name: &str, value: &str| {
+            cmd.get_envs().any(|(k, v)| {
+                k == std::ffi::OsStr::new(name) && v == Some(std::ffi::OsStr::new(value))
+            })
+        };
+        let none = std::env::var_os(TUNABLES_ENV).is_none();
+        assert_eq!(has(TUNABLES_ENV, MONITOR_TUNABLES), none);
+        assert_eq!(has(TUNABLES_GIVEN_ENV, "1"), none);
     }
 
     /// The monitor starts in the cgroup it is given (not moved there after),

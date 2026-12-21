@@ -550,6 +550,9 @@ impl Monitor {
             restart_count: self.restarts.total,
             restarted,
         });
+        // (what the start used and freed, which the monitor does not need
+        // again while it waits)
+        velarx_sys::system::release_free_heap();
     }
 
     /// The container has its own network namespace that the engine did not

@@ -4,6 +4,9 @@
 
 fn main() -> anyhow::Result<()> {
     let startup = velarx_sys::fd::Startup::take().expect("main is the first to take it");
+    // (the service runs for as long as the node, and each arena keeps what
+    // was freed in it: an arena for each of its threads keeps the most)
+    velarx_sys::system::malloc_arenas(2);
     velarx_base::buildinfo::set(env!("VELARX_GIT_COMMIT"), env!("VELARX_BUILD_TIME"));
     let mut args = std::env::args_os().skip(1);
     match args.next() {
