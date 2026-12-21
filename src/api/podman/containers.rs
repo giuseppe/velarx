@@ -691,14 +691,16 @@ pub(crate) async fn stop_of(
     ignore: bool,
     service: bool,
 ) -> ApiResult<(bool, Option<String>)> {
-    let rec = match lifecycle::resolve(state, name).await {
+    // (the state of the runtime that finding it asked for: it is not asked
+    // again)
+    let (rec, asked) = match lifecycle::resolve_observed(state, name).await {
         Ok(r) => r,
         Err(e) if ignore && e.status == 404 => return Ok((true, None)),
         Err(e) => return Err(e),
     };
     // a service manager's stop resumes a paused container, a user's is
     // refused
-    if !service && lifecycle::status(state, &rec).await.state == RunState::Paused {
+    if !service && lifecycle::status_from(state, &rec, asked).await.state == RunState::Paused {
         return Err(ApiError::invalid_state(format!(
             "container {} is running or paused, refusing to clean up: container state improper",
             rec.id

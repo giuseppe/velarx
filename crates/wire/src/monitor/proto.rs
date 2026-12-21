@@ -19,6 +19,9 @@ pub use velarx_proto::health::{
 pub const SOCKET: &str = "monitor.sock";
 /// The exit status of the last run, written before the monitor ends.
 pub const EXIT_FILE: &str = "exit";
+/// Made by the monitor at its end once the runtime deleted the container:
+/// the removal has nothing to delete there.
+pub const RUNTIME_DELETED_FILE: &str = "runtime-deleted";
 /// The configuration the daemon writes for the monitor.
 pub const CONFIG_FILE: &str = "monitor.json";
 /// What the monitor could not report any other way.

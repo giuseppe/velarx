@@ -120,6 +120,29 @@ teardown () {
     check "the removal deletes it with the runtime" 1 "$(test "$(grep -c "delete.* $id\$" "$LOG")" -ge 1 && echo 1)"
 }
 
+# each call is a run of the runtime
+@test "a stop asks the runtime for the state of the container once" {
+    id=$(create '{"image":"'"$IMG"'","name":"rt10","command":["sleep","300"],"oci_runtime":"logged"}')
+    sh_ start rt10 > /dev/null
+    asked=$(grep -c "state.* $id\$" "$LOG" || true)
+    sh_ stop -t 0 rt10 > /dev/null
+    asked=$(($(grep -c "state.* $id\$" "$LOG" || true) - asked))
+    sh_ rm rt10 > /dev/null
+    check "the stop asked for the state once" 1 "$asked"
+}
+
+@test "the runtime deletes a container once: its monitor, or else the removal" {
+    id=$(create '{"image":"'"$IMG"'","name":"rt11","command":["sleep","300"],"oci_runtime":"logged"}')
+    sh_ start rt11 > /dev/null
+    sh_ stop -t 0 rt11 > /dev/null
+    check "the monitor deleted it at its end" 1 "$(grep -c "delete.* $id\$" "$LOG" || true)"
+    sh_ rm rt11 > /dev/null
+    check "and the removal did not delete it again" 1 "$(grep -c "delete.* $id\$" "$LOG" || true)"
+    id=$(create '{"image":"'"$IMG"'","name":"rt12","command":["true"],"oci_runtime":"logged"}')
+    sh_ rm rt12 > /dev/null
+    check "the removal deletes one no monitor deleted" 1 "$(grep -c "delete.* $id\$" "$LOG" || true)"
+}
+
 # the options of one runtime are not those of the others
 @test "[runtimes.NAME] args go to that runtime only" {
     id=$(create '{"image":"'"$IMG"'","name":"rt2","command":["sleep","300"],"oci_runtime":"flagged"}')

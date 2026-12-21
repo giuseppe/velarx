@@ -440,17 +440,16 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
             true => tracing::Level::DEBUG,
             false => tracing::Level::INFO,
         };
-        let logger = tracing_subscriber::fmt()
-            .with_max_level(level)
-            .with_ansi(false);
-        let _ = if cfg.log.driver == LogDriver::Passthrough {
-            open_monitor_log(dir_path)
-                .map_err(|e| diag(&format!("cannot open the log of the monitor: {e}")))
-                .ok()
-                .map(|log| logger.with_writer(std::sync::Mutex::new(log)).try_init())
+        if cfg.log.driver == LogDriver::Passthrough {
+            match open_monitor_log(dir_path) {
+                Ok(log) => {
+                    super::super::textlog::TextLog::install(level, std::sync::Mutex::new(log))
+                }
+                Err(e) => diag(&format!("cannot open the log of the monitor: {e}")),
+            }
         } else {
-            Some(logger.with_writer(std::io::stderr).try_init())
-        };
+            super::super::textlog::TextLog::install(level, std::io::stderr);
+        }
     }
 
     let signals = match served {
@@ -472,6 +471,15 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
     // (before the socket: from here on the monitor is known to live)
     let identity = super::super::hold_identity(dir.as_fd())?;
     let _ = rustix::fs::unlinkat(&dir, proto::EXIT_FILE, rustix::fs::AtFlags::empty());
+    // (one that stays would say it of the container this monitor makes)
+    match rustix::fs::unlinkat(
+        &dir,
+        proto::RUNTIME_DELETED_FILE,
+        rustix::fs::AtFlags::empty(),
+    ) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
     let _ = rustix::fs::unlinkat(&dir, proto::SOCKET, rustix::fs::AtFlags::empty());
     let listener = net::socket_with(
         AddressFamily::UNIX,

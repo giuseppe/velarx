@@ -1151,3 +1151,15 @@ EOT
     check "the pod is kept, up" Running "$(sh_ pod inspect prunelate --format '{{.State}}')"
     sh_ pod rm -t 0 -f prunelate > /dev/null 2>&1
 }
+
+# the members of a paused pod are resumed for the signal of the stop
+@test "pod stop of a paused pod: its members end on the signal, not on the kill" {
+    sh_ pod create --network none --name pz > /dev/null
+    sh_ container run -d --pod pz --name pz-c --log-driver k8s-file "$IMAGE" sh -c 'trap "exit 7" TERM; echo ready; while :; do sleep 0.1; done' > /dev/null
+    wait_log pz-c ready
+    sh_ pod pause pz > /dev/null
+    check "the pod is paused" Paused "$(pod_state pz)"
+    sh_ pod stop -t 30 pz > /dev/null
+    check "its member ended on the signal" 7 "$(sh_ container inspect -f '{{.State.ExitCode}}' pz-c)"
+    sh_ pod rm -t 0 -f pz > /dev/null 2>&1
+}

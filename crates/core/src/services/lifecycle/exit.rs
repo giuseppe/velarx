@@ -631,7 +631,12 @@ impl ContainerService {
                 first.get_or_insert(e);
             }
         };
-        if let Some(runtime) = runtime {
+        // (the monitor that ended deleted it in the runtime, and said so)
+        let deleted = self
+            .mon_dir(id)
+            .join(velarx_wire::monitor::proto::RUNTIME_DELETED_FILE)
+            .exists();
+        if let Some(runtime) = runtime.filter(|_| !deleted) {
             note(runtime.delete(id, true).await.map_err(Into::into));
         }
         velarx_base::trace::point("remove runtime deleted");

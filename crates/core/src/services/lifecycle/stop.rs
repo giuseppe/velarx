@@ -227,15 +227,14 @@ impl ContainerService {
             signal.unwrap_or(default_signal),
             timeout.unwrap_or(default_timeout),
         );
-        let runtime = self.runtime_for(&config);
-        match runtime.state(&container.id).await {
-            Ok(s) if s.state == crate::container::ContainerState::Paused => {
-                runtime.resume(&container.id).await?;
+        // (a paused container is resumed to take the signal: the record has
+        // it paused, which the pause and every look at the runtime write; a
+        // container gone from the runtime ended, and a frozen one still dies
+        // of the kill that ends the stop)
+        if container.state == RecordState::Paused {
+            if let Err(e) = self.runtime_for(&config).resume(&container.id).await {
+                warn!("Cannot resume container {} to stop it: {e}", container.id);
             }
-            Ok(_) => {}
-            // (the monitor deleted it as it ended)
-            Err(crate::container::RuntimeError::NotFound(_)) => {}
-            Err(e) => return Err(e.into()),
         }
         // This also ends a restart the monitor waits to make.
         let killed = match self

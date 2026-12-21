@@ -237,14 +237,13 @@ fn log_of_monitor(dir: &Path, debug: bool, server: Option<File>) {
     let Ok(monitor) = super::server::open_monitor_log(dir) else {
         return;
     };
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(level(debug))
-        .with_ansi(false)
-        .with_writer(Routed {
+    super::textlog::TextLog::install(
+        level(debug),
+        Routed {
             monitor: Mutex::new(monitor),
             server: server.and_then(Log::of).map(Mutex::new),
-        })
-        .try_init();
+        },
+    );
 }
 
 /// Say why the jobs cannot be served.
@@ -367,11 +366,7 @@ fn log_to_stderr(debug: bool) {
     let Some(log) = Log::of(File::from(stderr)) else {
         return;
     };
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(level(debug))
-        .with_ansi(false)
-        .with_writer(std::sync::Mutex::new(log))
-        .try_init();
+    super::textlog::TextLog::install(level(debug), std::sync::Mutex::new(log));
 }
 
 #[cfg(test)]

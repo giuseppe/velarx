@@ -167,7 +167,7 @@ impl Monitor {
         let Some(PendingRestart { exit: last, .. }) = self.restart.take() else {
             return;
         };
-        runtime_delete(&self.cfg);
+        let _ = runtime_delete(&self.cfg);
         CONTAINER_PIDFD.store(-1, Ordering::Relaxed);
         self.init = None;
         self.exited = None;
@@ -269,9 +269,17 @@ impl Monitor {
             return;
         }
         let id = self.cfg.id.clone();
-        runtime_delete(&self.cfg);
+        let deleted = runtime_delete(&self.cfg);
         // (the groups of resctrl that the engine made for it)
         crate::resctrl::remove_groups_of(&id);
+        if deleted {
+            let _ = rustix::fs::openat(
+                &self.dir,
+                proto::RUNTIME_DELETED_FILE,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            );
+        }
     }
 
     pub(super) fn tell_clients_exit(&mut self) {
