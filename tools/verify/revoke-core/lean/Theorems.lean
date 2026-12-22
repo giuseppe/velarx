@@ -13,6 +13,7 @@
 import Proved
 import RevokeCore.ClaimsOfAdoption
 import RevokeCore.ClaimsOfHeldAfter
+import RevokeCore.ClaimsOfAsking
 import RevokeCore.ClaimsOfExamples
 
 -- Each theorem is a proof of the statement of that name in Spec.lean: Lean checks the type of each
@@ -39,6 +40,14 @@ example : RevokeCore.TheOrderOfThePartsDoesNotMatter :=
   RevokeCore.the_order_of_the_parts_does_not_matter
 example : RevokeCore.AdoptingAgainAdoptsNothing :=
   RevokeCore.adopting_again_adopts_nothing
+example : RevokeCore.AskMeansNewerAndFewAsked :=
+  RevokeCore.ask_means_newer_and_few_asked
+example : RevokeCore.TheFirstTwoNewerHeadsOfAnIssuerAreAsked :=
+  RevokeCore.the_first_two_newer_heads_of_an_issuer_are_asked
+example : RevokeCore.AtMostTwoAreAskedOfAnIssuer :=
+  RevokeCore.at_most_two_are_asked_of_an_issuer
+example : RevokeCore.AGenuineListIsAskedWhenFewNewerPartsComeBefore :=
+  RevokeCore.a_genuine_list_is_asked_when_few_newer_parts_come_before
 example : RevokeCore.WorkedExamples :=
   RevokeCore.worked_examples
 
@@ -53,4 +62,8 @@ example : RevokeCore.WorkedExamples :=
 #proved RevokeCore.the_number_held_never_decreases
 #proved RevokeCore.the_order_of_the_parts_does_not_matter
 #proved RevokeCore.adopting_again_adopts_nothing
+#proved RevokeCore.ask_means_newer_and_few_asked
+#proved RevokeCore.the_first_two_newer_heads_of_an_issuer_are_asked
+#proved RevokeCore.at_most_two_are_asked_of_an_issuer
+#proved RevokeCore.a_genuine_list_is_asked_when_few_newer_parts_come_before
 #proved RevokeCore.worked_examples

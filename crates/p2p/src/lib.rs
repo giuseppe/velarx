@@ -18,6 +18,7 @@ pub mod bootstrap;
 pub mod broadcast;
 mod broadcast_service;
 pub mod ca;
+pub mod checked;
 pub mod cli;
 pub mod control;
 pub mod dial_filter;

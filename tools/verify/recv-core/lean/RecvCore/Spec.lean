@@ -90,7 +90,9 @@
 --
 --   Not claimed:
 --   - the bytes themselves: that a chunk taken is the one asked (its digest is checked by the shell,
---     provider.rs), the base64, the Bloom filter bits, the clock, how long a filter is believed, and
+--     provider.rs, and the compiler holds it there: a chunk reaches a `Sink` only as a `Checked`
+--     of p2p/src/checked.rs, which only that check can build; that the check hashes the right
+--     thing is `velarx-storage`'s, not proved here), the base64, the Bloom filter bits, the clock, how long a filter is believed, and
 --     what a peer that was wrong costs: this crate judges numbers, the shell keeps the rest;
 --   - that a Bloom filter that holds a key is "contained": `says` is told whether the key is in the
 --     bits; rule 9's "no key of the messages since the run last changed is ever answered no" needs the

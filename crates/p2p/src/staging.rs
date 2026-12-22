@@ -20,6 +20,7 @@
 //!
 //! It reads no store; what it writes is a claim the engine checks.
 
+use crate::checked::Checked;
 use crate::limits::{MAX_ITEM_BYTES, MAX_REQUEST_DIGESTS, MAX_RESPONSE_PAYLOAD};
 use crate::provider::{Item, PeerSource, Sink};
 use async_trait::async_trait;
@@ -192,7 +193,12 @@ impl Files<'_> {
 
 #[async_trait]
 impl Sink for Files<'_> {
-    async fn put(&mut self, digest: &str, data: &[u8]) -> Result<(), String> {
+    async fn put_document(&mut self, _digest: &str, _data: &[u8]) -> Result<(), String> {
+        Err("a sink of chunks takes no document".into())
+    }
+
+    async fn put(&mut self, chunk: &Checked) -> Result<(), String> {
+        let (digest, data) = (chunk.digest(), chunk.data());
         let Some(places) = self.places.remove(&(digest.to_string(), data.len() as u64)) else {
             return Ok(());
         };
@@ -259,8 +265,12 @@ struct Shared<'a, 'b, 'c>(&'a tokio::sync::Mutex<&'b mut Files<'c>>);
 
 #[async_trait]
 impl Sink for Shared<'_, '_, '_> {
-    async fn put(&mut self, digest: &str, data: &[u8]) -> Result<(), String> {
-        self.0.lock().await.put(digest, data).await
+    async fn put_document(&mut self, _digest: &str, _data: &[u8]) -> Result<(), String> {
+        Err("a sink of chunks takes no document".into())
+    }
+
+    async fn put(&mut self, chunk: &Checked) -> Result<(), String> {
+        self.0.lock().await.put(chunk).await
     }
 
     async fn flush(&mut self) -> Result<(), String> {
@@ -404,7 +414,12 @@ struct One(Option<Vec<u8>>);
 
 #[async_trait]
 impl Sink for One {
-    async fn put(&mut self, _: &str, data: &[u8]) -> Result<(), String> {
+    async fn put(&mut self, chunk: &Checked) -> Result<(), String> {
+        self.0.get_or_insert_with(|| chunk.data().to_vec());
+        Ok(())
+    }
+
+    async fn put_document(&mut self, _: &str, data: &[u8]) -> Result<(), String> {
         self.0.get_or_insert_with(|| data.to_vec());
         Ok(())
     }

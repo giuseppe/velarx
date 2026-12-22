@@ -66,6 +66,37 @@ pub fn newer(held: &[Held], issuer: u64, number: u64) -> bool {
     newer
 }
 
+/// The most parts of one issuer whose signature the shell checks in a text.
+pub const MOST: usize = 2;
+
+/// Whether the shell checks the signature of the next part of a text, which
+/// says it is of `issuer` and of the number `number`, when it has checked
+/// the parts `asked` (each as the issuer and the number it said) so far:
+/// when it is newer than what is held and fewer than [`MOST`] parts of its
+/// issuer were checked.  The checks of one issuer do not depend on the
+/// parts of another, so junk of one authority cannot use up the checks of
+/// another.  The shell calls it for each part in the order of the text,
+/// stops when the text ends, and adds the part to `asked` when it answers
+/// true; it does not collect the parts first, a hostile text may be long.
+///
+/// What this does not give, for a whole text: the shell checks the first
+/// `MOST` parts of an issuer that are newer than what is held, not the
+/// highest.  A node that holds 3, and a text of the lists 4, 5 and 6, checks
+/// 4 and 5 and adopts 5, never 6; and two junk parts of an issuer that
+/// come before its genuine list, with numbers newer than what is held, hide
+/// the genuine one (a relayer that wanted it hidden could drop it anyway).
+pub fn ask(held: &[Held], asked: &[Held], issuer: u64, number: u64) -> bool {
+    let mut count = 0;
+    let mut i = 0;
+    while i < asked.len() {
+        if asked[i].issuer == issuer {
+            count += 1;
+        }
+        i += 1;
+    }
+    count < MOST && newer(held, issuer, number)
+}
+
 /// The parts (by their place in `parts`) to adopt: the highest verified one
 /// of each issuer that is newer than the one held.
 pub fn adopt(held: &[Held], parts: &[Part]) -> Vec<usize> {
@@ -90,6 +121,8 @@ pub fn adopt(held: &[Held], parts: &[Part]) -> Vec<usize> {
     adopted
 }
 
+#[cfg(test)]
+mod asking;
 #[cfg(test)]
 mod rules;
 

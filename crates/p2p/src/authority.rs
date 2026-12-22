@@ -1054,16 +1054,16 @@ impl Authority {
             (state.keys.clone(), state.held())
         };
         let mut judged = Vec::new();
-        let mut checks = vec![0; keys.len()];
+        let mut asked = Vec::new();
         for part in RevocationList::split(text).1 {
             let Some((issuer, number)) = RevocationList::head(part) else {
                 continue;
             };
-            let asked = keys.iter().position(|k| *k == issuer);
-            if let Some(id) = asked.filter(|id| {
-                checks[*id] < 2 && velarx_revoke_core::newer(&held, *id as u64, number)
-            }) {
-                checks[id] += 1;
+            let Some(id) = keys.iter().position(|k| *k == issuer).map(|i| i as u64) else {
+                continue;
+            };
+            if velarx_revoke_core::ask(&held, &asked, id, number) {
+                asked.push(Held { issuer: id, number });
                 judged.push((issuer, number, RevocationList::parse(part, &keys).ok()));
             }
             if judged.len() == 2 * keys.len() {
