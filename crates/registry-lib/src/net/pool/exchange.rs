@@ -13,6 +13,7 @@ use reqwest::StatusCode;
 use std::sync::Arc;
 use tokio::net::UnixStream;
 use tokio::sync::OwnedSemaphorePermit;
+use tracing::debug;
 use velarx_base::sync::Locked;
 use velarx_content::pull::ranges::RangesError;
 use velarx_types::digest::Digest;
@@ -63,6 +64,36 @@ pub(super) fn refusal(verdict: xchg::Verdict) -> &'static str {
         xchg::Verdict::ErrorWithData => "an error with data",
         _ => "it sent a request",
     }
+}
+
+/// The ports the daemon refused a request, which its workers then ask for
+/// none of, and why the first was refused.
+#[derive(Clone)]
+pub(super) struct Denied {
+    pub(super) ports: Vec<u16>,
+    pub(super) why: String,
+}
+
+impl Denied {
+    /// `port` is refused too.
+    pub(super) fn add(denied: &mut Option<Denied>, port: u16, why: &str) {
+        let d = denied.get_or_insert_with(|| Denied {
+            ports: Vec::new(),
+            why: why.to_string(),
+        });
+        if !d.ports.contains(&port) {
+            d.ports.push(port);
+        }
+    }
+}
+
+/// What the user is told of a port that is not opened.
+pub(super) fn refusal_text(error: &str) -> String {
+    format!(
+        "{}: a registry may send a client to the ports 80 and 443 and to two ports from 1024 on \
+         for each of its endpoints",
+        printable(&error.chars().take(MAX_MESSAGE).collect::<String>())
+    )
 }
 
 /// What a worker answered.
@@ -127,11 +158,33 @@ pub struct Exchange {
     pub(super) state: xchg::State,
     /// The size of the payload that waits to be read
     payload_len: usize,
+    /// What is needed to send the request again to another worker, when the
+    /// first is refused a port
+    again: Again,
+    /// A data frame of the request was given to the caller: it cannot be
+    /// sent again
+    gave: bool,
+    /// The port the last error said the worker was refused, the endpoint
+    /// it was for, and why
+    refused: Option<(u16, usize, ImageError)>,
+    /// The request went to a worker that asks for none of the ports the
+    /// pool refused it: which, and why, which is what the user is told if
+    /// it fails on one
+    pub(super) plain: Option<Denied>,
+    /// The error of the last event was the kernel refusing a connection
+    confined: bool,
+}
+
+/// A request, as it was sent.
+struct Again {
+    request: Request,
+    file: Option<std::os::fd::OwnedFd>,
+    budget: u64,
 }
 
 impl Drop for Exchange {
     fn drop(&mut self) {
-        if self.state.clean {
+        if self.state.clean && self.plain.is_none() {
             if let Some(conn) = self.conn.take() {
                 self.pool.idle.locked().push(conn);
             }
@@ -140,6 +193,11 @@ impl Drop for Exchange {
 }
 
 impl Exchange {
+    /// Whether the worker was started with `port`.
+    pub(super) fn had_port(&self, port: u16) -> bool {
+        self.conn.as_ref().is_some_and(|c| c.ports.contains(&port))
+    }
+
     pub(super) fn stream(&mut self) -> ImageResult<&mut UnixStream> {
         self.conn
             .as_mut()
@@ -147,7 +205,77 @@ impl Exchange {
             .ok_or_else(|| worker_failed("the exchange is over"))
     }
 
+    /// The next event of the request.  A worker that was refused a port by
+    /// its confinement is dropped when the pool agrees to open it, and the
+    /// same request goes to a new worker, as long as the caller was given
+    /// no data.
     pub async fn next(&mut self) -> Result<Event, Failure> {
+        loop {
+            self.confined = false;
+            let event = self.next_event().await;
+            let Some((port, endpoint, error)) = self.refused.take() else {
+                // (a worker that asks for none of the ports that were
+                // refused fails on a connection the kernel refuses: what
+                // the user is told is the rule)
+                return match (event, &self.plain) {
+                    (Err(Failure::Error(_)), Some(denied)) if self.confined => {
+                        Err(worker_failed(refusal_text(&denied.why)).into())
+                    }
+                    (Err(Failure::Error(e)), _) => Err(Failure::Error(e)),
+                    (event, _) => event,
+                };
+            };
+            if self.gave {
+                return Err(worker_failed(refusal_text(&error.to_string())).into());
+            }
+            self.send_again(port, endpoint, error).await?;
+        }
+    }
+
+    /// Send the request to a new worker: one that has `port` when the pool
+    /// opens it, else one that asks for no port, so that the chain of the
+    /// request goes on without the endpoint that sends it there.
+    async fn send_again(
+        &mut self,
+        port: u16,
+        endpoint: usize,
+        error: ImageError,
+    ) -> ImageResult<()> {
+        let had = self.conn.as_ref().is_some_and(|c| c.ports.contains(&port));
+        match self.pool.open_port(port, had, endpoint) {
+            xchg::Port::Refused => {
+                debug!("The port {port} is refused: the request goes on without it");
+                // (the worker is fit for another request: it ended this one
+                // and has what the pool opened; one that already
+                // asks for none of some ports is not)
+                let fit = self.state.clean && self.plain.is_none();
+                Denied::add(&mut self.plain, port, &error.to_string());
+                if let Some(conn) = self.conn.take().filter(|_| fit) {
+                    self.pool.idle.locked().push(conn);
+                }
+            }
+            xchg::Port::Open => debug!("A registry sent a worker to the port {port}"),
+            xchg::Port::Again => {}
+        }
+        // (the worker that was refused is not given the request again)
+        self.conn = None;
+        let denied = self.plain.as_ref().map_or(&[][..], |d| &d.ports[..]);
+        let mut conn = self.pool.spawn_with(denied).await?;
+        let digest = self.digest;
+        self.pool
+            .send_request(
+                &mut conn,
+                &self.again.request,
+                self.again.file.as_ref().map(std::os::fd::AsFd::as_fd),
+                digest.as_ref(),
+            )
+            .await?;
+        self.conn = Some(conn);
+        self.state = xchg::State::new(self.again.budget);
+        Ok(())
+    }
+
+    async fn next_event(&mut self) -> Result<Event, Failure> {
         if let Some(why) = xchg::unreadable(self.state) {
             return Err(worker_failed(refusal(why)).into());
         }
@@ -187,6 +315,7 @@ impl Exchange {
         };
         match verdict {
             xchg::Verdict::Data => {
+                self.gave = true;
                 self.payload_len = header.payload_len;
                 Ok(Event::Data {
                     tag: header.tag,
@@ -209,6 +338,18 @@ impl Exchange {
                     self.pool.absorb(std::mem::take(&mut *e.notices));
                 }
                 match error {
+                    Ok(ErrorMsg {
+                        kind: ErrorKind::Port,
+                        port: Some(port),
+                        endpoint,
+                        message,
+                        ..
+                    }) => {
+                        self.confined = false;
+                        let why = worker_failed(printable(&message));
+                        self.refused = Some((port, endpoint.unwrap_or(0), why));
+                        Err(worker_failed("refused a port").into())
+                    }
                     Ok(ErrorMsg {
                         kind: ErrorKind::Rejected,
                         status: Some(s),
@@ -265,7 +406,10 @@ impl Exchange {
                         printable(&message.chars().take(MAX_MESSAGE).collect::<String>())
                     ))
                     .into()),
-                    _ => Err(error_of(&body).into()),
+                    other => {
+                        self.confined = matches!(other, Ok(ErrorMsg { confined: true, .. }));
+                        Err(error_of(&body).into())
+                    }
                 }
             }
             other => Err(worker_failed(refusal(other)).into()),
@@ -335,6 +479,42 @@ impl Exchange {
 }
 
 impl Pool {
+    /// An idle worker that was started with every port the pool has by now;
+    /// those that were not end.
+    pub(super) fn idle_worker(&self) -> Option<Conn> {
+        let open = self.ports.locked().open.clone();
+        let mut idle = self.idle.locked();
+        while let Some(conn) = idle.pop() {
+            if open.iter().all(|p| conn.ports.contains(p)) {
+                return Some(conn);
+            }
+        }
+        None
+    }
+
+    /// [`begin`](Self::begin) with a worker that asks for no port, for a
+    /// request that was refused one.
+    pub(super) async fn begin_plain(
+        self: &Arc<Self>,
+        request: &Request,
+        max_frame: usize,
+        budget: u64,
+        denied: Denied,
+    ) -> ImageResult<Exchange> {
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| worker_failed("shut down"))?;
+        let conn = self.spawn_with(&denied.ports).await?;
+        let mut x = self
+            .start(conn, slot, (request, None), max_frame, budget)
+            .await?;
+        x.plain = Some(denied);
+        Ok(x)
+    }
+
     /// Send a request to a worker.  At most `budget` bytes of data are
     /// accepted for it, in frames of at most `max_frame`.
     pub async fn begin(
@@ -361,7 +541,7 @@ impl Pool {
             .acquire_owned()
             .await
             .map_err(|_| worker_failed("shut down"))?;
-        let idle = self.idle.locked().pop();
+        let idle = self.idle_worker();
         let conn = match idle {
             Some(c) => c,
             None => self.spawn().await?,
@@ -381,7 +561,41 @@ impl Pool {
         budget: u64,
     ) -> ImageResult<Exchange> {
         let digest = blob_of(request).copied();
-        if let Some(digest) = &digest {
+        self.send_request(&mut conn, request, file, digest.as_ref())
+            .await?;
+        Ok(Exchange {
+            digest,
+            conn: Some(conn),
+            pool: self.clone(),
+            _slot: slot,
+            max_frame,
+            state: xchg::State::new(budget),
+            payload_len: 0,
+            again: Again {
+                request: request.clone(),
+                file: file
+                    .map(|fd| fd.try_clone_to_owned())
+                    .transpose()
+                    .map_err(lost)?,
+                budget,
+            },
+            gave: false,
+            refused: None,
+            plain: None,
+            confined: false,
+        })
+    }
+
+    /// Write `request` (and, before it, where the registry sent its blob if
+    /// the pool knows) on `conn`.
+    pub(super) async fn send_request(
+        &self,
+        conn: &mut Conn,
+        request: &Request,
+        file: Option<std::os::fd::BorrowedFd<'_>>,
+        digest: Option<&Digest>,
+    ) -> ImageResult<()> {
+        if let Some(digest) = digest {
             if let Some(url) = self.redirect_for(digest) {
                 let told = Request::Redirect {
                     digest: *digest,
@@ -402,15 +616,22 @@ impl Pool {
             Some(fd) => write_frame_with_fd(&mut conn.stream, fd, Kind::Request, &json).await,
             None => write_frame(&mut conn.stream, Kind::Request, &json, &[]).await,
         }
-        .map_err(lost)?;
-        Ok(Exchange {
-            digest,
-            conn: Some(conn),
-            pool: self.clone(),
-            _slot: slot,
-            max_frame,
-            state: xchg::State::new(budget),
-            payload_len: 0,
-        })
+        .map_err(lost)
+    }
+
+    /// Whether `port` is opened for the workers that start from now on, on
+    /// the word of one that was refused it ([`xchg::port_verdict`]); `had`:
+    /// that worker was started with it.
+    pub(super) fn open_port(&self, port: u16, had: bool, endpoint: usize) -> xchg::Port {
+        let mut ports = self.ports.locked();
+        // (an endpoint that is not one of the pool's is the first)
+        let at = endpoint.min(ports.opened.len() - 1);
+        let verdict =
+            xchg::port_verdict(port, had, ports.open.contains(&port), ports.opened[at], 1);
+        if verdict == xchg::Port::Open {
+            ports.open.push(port);
+            ports.opened[at] += 1;
+        }
+        verdict
     }
 }

@@ -196,6 +196,65 @@ pub fn is_unreachable(e: &ImageError) -> bool {
     }
 }
 
+/// The TCP ports this process may connect to, and which others it may ask
+/// for: set by a confined worker, whose Landlock rules are those of the
+/// process.
+static PORTS: std::sync::OnceLock<(Vec<u16>, Vec<u16>)> = std::sync::OnceLock::new();
+
+/// The place in its chain of the endpoint whose request was refused a port,
+/// for the worker to tell (`usize::MAX`: none)
+static ASKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// This process is confined to `open` (TCP ports), and reports the port of
+/// a connection the kernel refuses ([`port_asked`]) unless it is one of
+/// `denied`, which the daemon refused already; the daemon decides.  Once.
+pub fn set_ports(open: Vec<u16>, denied: Vec<u16>) {
+    let _ = PORTS.set((open, denied));
+}
+
+/// The endpoint (its place in the chain) of the request that was refused a
+/// port, once.
+pub fn take_asking_endpoint() -> Option<usize> {
+    match ASKING.swap(usize::MAX, std::sync::atomic::Ordering::Relaxed) {
+        usize::MAX => None,
+        i => Some(i),
+    }
+}
+
+/// The port `e` says the kernel refused a connection to (`EACCES`, which
+/// is what Landlock answers), not one the process has.  The refusal of a
+/// private address is no errno and is never taken for this; a proxied
+/// request connects to the port of the proxy, which is always open.
+/// `None` without [`set_ports`].
+pub fn port_asked(e: &ImageError) -> Option<u16> {
+    let (open, denied) = PORTS.get()?;
+    let port = refused_port(e)?;
+    (!open.contains(&port) && !denied.contains(&port)).then_some(port)
+}
+
+/// Whether `e` is the kernel refusing a connection (`EACCES`), whatever
+/// the port.
+pub fn connection_denied(e: &ImageError) -> bool {
+    refused_port(e).is_some()
+}
+
+fn refused_port(e: &ImageError) -> Option<u16> {
+    let ImageError::Http(h) = e else {
+        return None;
+    };
+    let err = h.cause().downcast_ref::<reqwest::Error>()?;
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    let refused = std::iter::from_fn(|| {
+        let s = source?;
+        source = s.source();
+        Some(s)
+    })
+    .filter_map(|s| s.downcast_ref::<std::io::Error>())
+    .any(|io| io.raw_os_error() == Some(libc::EACCES));
+    let port = err.url()?.port_or_known_default()?;
+    refused.then_some(port)
+}
+
 /// Every `WWW-Authenticate` line of an answer that is text.
 fn challenge_lines(headers: &HeaderMap) -> impl Iterator<Item = &str> {
     headers
@@ -822,9 +881,9 @@ impl RegistryClient {
     /// could not be connected to, it is left alone for a while and the next
     /// workers are told.
     fn note_down(&self, endpoint: &Target, e: &ImageError) {
-        // (a CDN that is refused, a redirect to a private address: not a
-        // mirror that is down)
-        if !is_unreachable(e) || !self.own_connection(endpoint, e) {
+        // (a port the worker is not confined to, a CDN that is refused, a
+        // redirect to a private address: not a mirror that is down)
+        if !is_unreachable(e) || port_asked(e).is_some() || !self.own_connection(endpoint, e) {
             return;
         }
         let host = &endpoint.endpoint.host;
@@ -930,8 +989,11 @@ impl RegistryClient {
                 go_cause(&host, e)
             ))
         };
+        // (a port the worker is not confined to is returned as it is, for the
+        // daemon to see)
         let base = match self.host(t)?.base_url().await {
             Ok(b) => b,
+            Err(e) if port_asked(&e).is_some() => return Err(e),
             Err(ImageError::Http(e)) => {
                 return Err(unreachable(&format!("https://{host}/v2/"), e.cause()))
             }
@@ -940,6 +1002,7 @@ impl RegistryClient {
         let url = format!("{base}/v2/");
         let auth = match self.authorization(t, "", false, false).await {
             Ok(a) => a,
+            Err(e) if port_asked(&e).is_some() => return Err(e),
             Err(ImageError::Http(e)) => return Err(unreachable(&url, e.cause())),
             Err(_) => return Err(invalid()),
         };
@@ -950,7 +1013,11 @@ impl RegistryClient {
         let status = request
             .send()
             .await
-            .map_err(|e| unreachable(&url, &e))?
+            .map_err(|e| match ImageError::from(e) {
+                refused if port_asked(&refused).is_some() => refused,
+                ImageError::Http(e) => unreachable(&url, e.cause()),
+                other => other,
+            })?
             .status();
         match status {
             s if s.is_success() => Ok(()),
@@ -1632,8 +1699,14 @@ impl RegistryClient {
                     if other.is_ok() {
                         self.reachable(endpoint);
                     }
-                    if let (Err(e), true) = (&other, i + 1 < ends) {
-                        self.note_down(endpoint, e);
+                    if let Err(e) = &other {
+                        if port_asked(e).is_some() {
+                            ASKING.store(i, std::sync::atomic::Ordering::Relaxed);
+                            return other;
+                        }
+                        if i + 1 < ends {
+                            self.note_down(endpoint, e);
+                        }
                     }
                     if !left {
                         last = other;
@@ -1761,6 +1834,10 @@ impl RegistryClient {
                         printable(&endpoint.endpoint.host),
                         printable(&e.to_string())
                     );
+                    if port_asked(&e).is_some() {
+                        ASKING.store(i, std::sync::atomic::Ordering::Relaxed);
+                        return Err(e);
+                    }
                     if i + 1 < ends {
                         self.note_down(endpoint, &e);
                     }
@@ -2128,6 +2205,10 @@ impl RegistryClient {
                 }
                 Err(e) => {
                     debug!("{} did not give {reference}: {e}", endpoint.endpoint.host);
+                    if port_asked(&e).is_some() {
+                        ASKING.store(i, std::sync::atomic::Ordering::Relaxed);
+                        return Err(e);
+                    }
                     if i + 1 < ends {
                         self.note_down(endpoint, &e);
                     }

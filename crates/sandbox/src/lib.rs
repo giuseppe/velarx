@@ -19,7 +19,10 @@
 //!   (the libraries, the certificate stores); no TCP bind; TCP connections
 //!   only to the ports the front named at the start (`--connect-port`:
 //!   those of the registry or the URL the worker is for,
-//!   `velarx_registry_lib::net::pool::connect_ports`); abstract UNIX
+//!   `velarx_registry_lib::net::pool::connect_ports`, and the ports a
+//!   registry sent an earlier worker of the pull to, which the front
+//!   opens for a new worker only: from 1024 on, two for each endpoint);
+//!   abstract UNIX
 //!   sockets and signals outside the sandbox are denied;
 //! * seccomp: mounts, ptrace, bpf, keyctl, module loading, `mknod`, the
 //!   `set*id` family, the Landlock calls, `fork`, `execve` and the creation

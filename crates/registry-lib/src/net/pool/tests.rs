@@ -5,7 +5,8 @@
 use super::spawn::{describe_stop, keep_tail};
 use super::*;
 use crate::net::proto::{
-    json, parse, read_bytes, read_header, write_frame, ChunkSpec, Done, ErrorMsg, Kind, Request,
+    json, parse, read_bytes, read_header, write_frame, ChunkSpec, Done, ErrorKind, ErrorMsg, Kind,
+    Request,
 };
 use bytes::Bytes;
 use std::process::Stdio;
@@ -76,7 +77,7 @@ async fn a_worker_gets_only_what_is_brokered() {
         "not a brokered endpoint"
     );
 }
-use crate::net::proto::{write_data, ErrorKind};
+use crate::net::proto::write_data;
 use tokio::io::AsyncReadExt;
 
 /// A pool with one idle worker that is a task of the test: it reads the
@@ -99,6 +100,7 @@ where
         worker: None,
         tail: Arc::default(),
         kills_before: 0,
+        ports: pool.ports.lock().unwrap().open.clone(),
     });
     pool
 }
@@ -140,6 +142,7 @@ pub(crate) async fn pool_answering(
         worker: None,
         tail: Arc::default(),
         kills_before: 0,
+        ports: pool.ports.lock().unwrap().open.clone(),
     });
     (pool, asked)
 }
@@ -332,6 +335,7 @@ async fn a_warm_up_that_waited_finds_the_worker_that_went_idle() {
             worker: None,
             tail: Arc::default(),
             kills_before: 0,
+            ports: Vec::new(),
         }
     };
     let pool = Pool::new(spawner(), Vec::new(), 1);
@@ -546,6 +550,270 @@ fn the_workers_of_a_dropped_pool_end() {
     });
 }
 
+/// The frame of a worker that was refused `port`.
+fn port_refused(port: u16) -> Vec<u8> {
+    json(&ErrorMsg {
+        kind: ErrorKind::Port,
+        status: None,
+        port: Some(port),
+        endpoint: Some(0),
+        confined: false,
+        message: format!("error sending request for url (https://registry.example:{port}/)"),
+        notices: Default::default(),
+    })
+    .unwrap()
+}
+
+/// The ports a pool opens on the word of its workers: not one below 1024,
+/// not one the worker had, two for each endpoint, those of its hints
+/// counted.
+#[test]
+fn test_the_pool_opens_two_ports_from_1024_for_each_endpoint() {
+    use velarx_registry::hints::{Auth, Hint};
+    use velarx_xchg_core::Port;
+    let pool = Pool::new(spawner(), vec![endpoint("registry.example")], 1);
+    let opened = |p: &Pool| p.ports.lock().unwrap().opened.clone();
+    assert!(pool.open_port(22, false, 0) == Port::Refused);
+    assert!(pool.open_port(1023, false, 0) == Port::Refused);
+    assert!(pool.open_port(9000, true, 0) == Port::Refused);
+    assert_eq!(opened(&pool), [0]);
+    assert!(pool.open_port(9000, false, 0) == Port::Open);
+    assert!(pool.open_port(9000, false, 0) == Port::Again);
+    assert!(pool.open_port(5001, false, 0) == Port::Open);
+    assert!(pool.open_port(9001, false, 0) == Port::Refused);
+    assert_eq!(opened(&pool), [2]);
+    let ports = pool.ports.lock().unwrap().open.clone();
+    assert!(ports.contains(&9000) && ports.contains(&5001) && !ports.contains(&9001));
+
+    // each endpoint has two: a mirror does not use up the registry's
+    let two = Pool::new(
+        spawner(),
+        vec![endpoint("mirror.example"), endpoint("registry.example")],
+        1,
+    );
+    let by = |endpoint: usize, from: u16| {
+        (from..from + 5)
+            .filter(|p| two.open_port(*p, false, endpoint) == Port::Open)
+            .count()
+    };
+    assert_eq!(by(0, 9000), 2);
+    assert_eq!(by(1, 9100), 2);
+    assert_eq!(opened(&two), [2, 2]);
+
+    // the ports of its hints are two of them
+    let mut told = endpoint("registry.example");
+    told.hint = Some(Hint {
+        transport: "https".into(),
+        auth: Auth::Bearer {
+            realm: "https://auth.example:5001/token".into(),
+            service: None,
+        },
+        cdn: Some("cdn.example:9000".into()),
+    });
+    let hinted = Pool::new(spawner(), vec![told], 1);
+    assert_eq!(opened(&hinted), [2]);
+    assert!(hinted.open_port(9100, false, 0) == Port::Refused);
+}
+
+/// A worker that is refused a port the pool does not open gets the request
+/// sent again to a worker that asks for no port: here none can be started,
+/// and nothing is opened.
+#[tokio::test]
+async fn test_a_port_below_1024_goes_on_without_it() {
+    let pool = pool_with(|mut w| async move {
+        write_frame(&mut w, Kind::Error, &port_refused(22), &[])
+            .await
+            .unwrap();
+    })
+    .await;
+    let mut x = pool.begin(&Request::Tags, 0, 0).await.unwrap();
+    let Err(Failure::Error(e)) = x.next().await else {
+        panic!("not an error");
+    };
+    // (the spawner of these tests starts nothing: the error is that of
+    // starting the worker that asks for no port)
+    assert!(e.to_string().contains("pull worker"), "{e}");
+    assert_eq!(pool.ports.lock().unwrap().opened, [0]);
+    assert!(!pool.ports.lock().unwrap().open.contains(&22));
+    // (the worker that was refused ended its request and is kept)
+    assert_eq!(pool.idle.lock().unwrap().len(), 1);
+}
+
+fn confined_error(message: &str, confined: bool) -> Vec<u8> {
+    json(&ErrorMsg {
+        kind: ErrorKind::Failed,
+        status: None,
+        port: None,
+        endpoint: None,
+        confined,
+        message: message.to_string(),
+        notices: Default::default(),
+    })
+    .unwrap()
+}
+
+/// A worker that asks for none of the refused ports and fails: the user is
+/// told the rule when the kernel refused the connection, not when a
+/// registry says "permission denied".
+#[tokio::test]
+async fn test_only_a_connection_the_kernel_refused_is_told_as_the_rule() {
+    for (confined, rule) in [(true, true), (false, false)] {
+        let pool = pool_with(move |mut w| async move {
+            let e = confined_error("Permission denied on resource", confined);
+            write_frame(&mut w, Kind::Error, &e, &[]).await.unwrap();
+        })
+        .await;
+        let mut x = pool.begin(&Request::Tags, 0, 0).await.unwrap();
+        x.plain = Some(super::exchange::Denied {
+            ports: vec![22],
+            why: "refused".into(),
+        });
+        let Err(Failure::Error(e)) = x.next().await else {
+            panic!("not an error");
+        };
+        let e = e.to_string();
+        assert_eq!(e.contains("two ports from 1024 on"), rule, "{e}");
+        assert!(e.contains("refused") == rule, "{e}");
+    }
+}
+
+/// The refusal of the port of a token service is told as the rule, by a
+/// login and by an authorization, not as the bare error of the system.
+#[tokio::test]
+async fn test_a_token_service_port_that_is_refused_is_told_as_the_rule() {
+    let pool = pool_with(|mut w| async move {
+        let r = json(&crate::net::proto::LoginReply {
+            failure: Some("Permission denied (os error 13)".into()),
+            unauthorized: false,
+            confined: true,
+        })
+        .unwrap();
+        write_frame(&mut w, Kind::Reply, &r, &[]).await.unwrap();
+    })
+    .await;
+    let access = velarx_registry::auth::RegistryAccess::default();
+    let e = pool
+        .login("registry.example", &access, true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("two ports from 1024 on"), "{e}");
+
+    let pool = pool_with(|mut w| async move {
+        let r = json(&crate::net::proto::AuthReply {
+            error: Some("Permission denied (os error 13)".into()),
+            confined: true,
+            ..Default::default()
+        })
+        .unwrap();
+        write_frame(&mut w, Kind::Reply, &r, &[]).await.unwrap();
+    })
+    .await;
+    let ask = velarx_registry::client::AuthAsk {
+        actions: "pull".into(),
+        refresh: false,
+        refused: None,
+        bearer: None,
+        wait: true,
+    };
+    let reply = pool.authorize(&ask).await.unwrap();
+    assert!(
+        reply.error.unwrap().contains("two ports from 1024 on"),
+        "the rule"
+    );
+}
+
+/// A port that is opened is for a new worker that gets the request: here
+/// there is none to start, so the error is that of starting it, not the
+/// refusal.
+#[tokio::test]
+async fn test_a_port_that_is_opened_is_for_a_new_worker() {
+    let pool = pool_with(|mut w| async move {
+        write_frame(&mut w, Kind::Error, &port_refused(9000), &[])
+            .await
+            .unwrap();
+    })
+    .await;
+    let mut x = pool.begin(&Request::Tags, 0, 0).await.unwrap();
+    let Err(Failure::Error(e)) = x.next().await else {
+        panic!("not an error");
+    };
+    assert!(!e.to_string().contains("two ports from 1024 on"), "{e}");
+    assert!(pool.ports.lock().unwrap().open.contains(&9000));
+}
+
+/// After data of the request was given to the caller it is not sent again:
+/// the refusal is the error and the pool opens nothing.
+#[tokio::test]
+async fn test_a_request_is_not_sent_again_after_its_data() {
+    let pool = pool_with(|mut w| async move {
+        write_data(&mut w, Kind::Data, &[], 0, 0, b"abc")
+            .await
+            .unwrap();
+        write_frame(&mut w, Kind::Error, &port_refused(9000), &[])
+            .await
+            .unwrap();
+    })
+    .await;
+    let mut x = pool.begin(&Request::Tags, 16, 16).await.unwrap();
+    assert!(matches!(x.next().await, Ok(Event::Data { .. })));
+    assert_eq!(x.payload().await.unwrap(), b"abc");
+    let Err(Failure::Error(e)) = x.next().await else {
+        panic!("not an error");
+    };
+    assert!(e.to_string().contains("two ports from 1024 on"), "{e}");
+    assert_eq!(pool.ports.lock().unwrap().opened, [0]);
+}
+
+/// A manifest put that is refused a port is sent again, its body is held:
+/// here no worker can be started, so the error is that of starting it, and
+/// the port is open.
+#[tokio::test]
+async fn test_a_manifest_put_is_sent_again_for_a_port() {
+    let pool = pool_with(|mut w| async move {
+        write_frame(&mut w, Kind::Error, &port_refused(9000), &[])
+            .await
+            .unwrap();
+    })
+    .await;
+    let e = pool
+        .put_manifest(
+            "latest",
+            "application/vnd.oci.image.manifest.v1+json",
+            Bytes::from_static(b"{}"),
+            Algorithm::Sha256,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!e.contains("two ports from 1024 on"), "{e}");
+    assert!(pool.ports.lock().unwrap().open.contains(&9000));
+}
+
+/// An idle worker that was started without a port the pool has by now is
+/// not used.
+#[tokio::test]
+async fn test_an_idle_worker_without_a_port_of_the_pool_is_not_used() {
+    let pool = Pool::new(spawner(), Vec::new(), 1);
+    let idle = |ports: Vec<u16>| {
+        let (mine, _theirs) = UnixStream::pair().unwrap();
+        Conn {
+            stream: mine,
+            worker: None,
+            tail: Arc::default(),
+            kills_before: 0,
+            ports,
+        }
+    };
+    let have = pool.ports.lock().unwrap().open.clone();
+    pool.idle.lock().unwrap().push(idle(have.clone()));
+    assert!(pool.idle_worker().is_some());
+    pool.idle.lock().unwrap().push(idle(have));
+    assert!(pool.open_port(9000, false, 0) == velarx_xchg_core::Port::Open);
+    assert!(pool.idle_worker().is_none());
+    assert!(pool.idle.lock().unwrap().is_empty(), "it ended");
+}
+
 fn endpoint(host: &str) -> EndpointSpec {
     EndpointSpec {
         host: host.into(),
@@ -609,6 +877,7 @@ async fn test_what_a_worker_found_out_is_shown_and_kept() {
         worker: None,
         tail: Arc::default(),
         kills_before: 0,
+        ports: pool.ports.lock().unwrap().open.clone(),
     });
     let mut x = pool.begin(&Request::Warm, 0, 0).await.unwrap();
     assert!(matches!(x.next().await, Ok(Event::Reply(_))));
@@ -827,6 +1096,9 @@ async fn test_error_messages_are_truncated_and_cannot_carry_escapes() {
         let e = ErrorMsg {
             kind: ErrorKind::Failed,
             status: None,
+            port: None,
+            endpoint: None,
+            confined: false,
             message: format!("\x1b[2Jboom{}", "x".repeat(5000)),
             notices: Default::default(),
         };
@@ -859,6 +1131,9 @@ async fn test_a_refusal_of_the_credentials_is_typed() {
             let e = ErrorMsg {
                 kind,
                 status: None,
+                port: None,
+                endpoint: None,
+                confined: false,
                 message: text.into(),
                 notices: Default::default(),
             };
@@ -885,6 +1160,9 @@ async fn test_rejected_ranges_are_told_apart() {
         let e = ErrorMsg {
             kind: ErrorKind::Rejected,
             status: Some(416),
+            port: None,
+            endpoint: None,
+            confined: false,
             message: String::new(),
             notices: Default::default(),
         };

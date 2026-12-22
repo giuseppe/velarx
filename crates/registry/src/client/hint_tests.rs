@@ -889,6 +889,46 @@ async fn a_redirect_to_a_private_address_is_refused_for_a_public_registry() {
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
 
+/// The refusal of a private address is no refusal of a port: whatever a
+/// public registry sends the client to, a worker never reports it as a port
+/// it asks for, so the daemon starts no worker for it.
+#[tokio::test]
+async fn a_private_address_is_never_a_port_to_ask_for() {
+    crate::client::set_ports(Vec::new(), Vec::new());
+    let failed = |client: RegistryClient, t: Target| async move {
+        client.get_blob(&t, &digest(), None).await.err().unwrap()
+    };
+    // a token service at a literal private address
+    let (auth, auth_counts) = auth_host("good", AxStatus::OK).await;
+    let (host, _c) = registry(format!("http://{auth}/token"), "good", false).await;
+    let (c, t) = client(spec(&public_name(&host, "guard-realm.registry.test"), None));
+    let e = failed(c, t).await;
+    assert!(e.to_string().contains("refusing"), "{e}");
+    assert_eq!(crate::client::port_asked(&e), None);
+    // a name that resolves to a private address
+    name_resolves_to("guard-rebind.auth.test", vec![auth.parse().unwrap()]);
+    let realm = format!("http://guard-rebind.auth.test:{}/token", port_of(&auth));
+    let (host, _c) = registry(realm, "good", false).await;
+    let (c, t) = client(spec(
+        &public_name(&host, "guard-rebind.registry.test"),
+        None,
+    ));
+    let e = failed(c, t).await;
+    assert_eq!(crate::client::port_asked(&e), None, "{e}");
+    // a blob store at a private address
+    let (cdn, hits) = start_cdn(AxStatus::OK).await;
+    let host = redirecting_registry(&cdn).await;
+    let (c, t) = client(spec(
+        &public_name(&host, "guard-redirect.registry.test"),
+        None,
+    ));
+    let e = failed(c, t).await;
+    assert!(e.to_string().contains("refusing"), "{e}");
+    assert_eq!(crate::client::port_asked(&e), None);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(auth_counts.token.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn a_refused_redirect_is_not_used_by_the_next_request() {
     let (cdn, hits) = start_cdn(AxStatus::OK).await;

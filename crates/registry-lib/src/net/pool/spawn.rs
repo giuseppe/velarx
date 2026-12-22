@@ -24,7 +24,7 @@ fn valid_args(args: &[String]) -> bool {
     while let Some(arg) = it.next() {
         match arg {
             "--require-userns" | "--self-test" => {}
-            "--connect-port" => {
+            "--connect-port" | "--no-port-request" => {
                 if it.next().is_none_or(|p| p.parse::<u16>().is_err()) {
                     return false;
                 }
@@ -115,6 +115,8 @@ pub(super) struct Conn {
     pub(super) tail: Arc<Mutex<Vec<u8>>>,
     /// The kills for memory of the cgroup before the worker was put in it
     pub(super) kills_before: u64,
+    /// The ports it was started with
+    pub(super) ports: Vec<u16>,
 }
 
 /// A worker being made ready: counted in [`Pool::warm`] until this is
@@ -200,6 +202,11 @@ pub(crate) fn describe_stop(
 
 impl Pool {
     pub(super) async fn spawn(&self) -> ImageResult<Conn> {
+        self.spawn_with(&[]).await
+    }
+
+    /// A worker that asks for none of the ports `denied`.
+    pub(super) async fn spawn_with(&self, denied: &[u16]) -> ImageResult<Conn> {
         let spawned_at = std::time::Instant::now();
         let (mine, theirs) = std::os::unix::net::UnixStream::pair().map_err(lost)?;
         mine.set_nonblocking(true).map_err(lost)?;
@@ -232,7 +239,13 @@ impl Pool {
             args.push("--require-userns".into());
         }
         args.extend(
-            self.ports
+            denied
+                .iter()
+                .flat_map(|p| ["--no-port-request".to_string(), p.to_string()]),
+        );
+        let ports = self.ports.locked().open.clone();
+        args.extend(
+            ports
                 .iter()
                 .flat_map(|p| ["--connect-port".to_string(), p.to_string()]),
         );
@@ -282,6 +295,7 @@ impl Pool {
                 worker: Some(worker),
                 tail: stderr_tail,
                 kills_before,
+                ports,
             });
         }
         let hello = Request::Hello {
@@ -334,6 +348,7 @@ impl Pool {
             worker: Some(worker),
             tail: stderr_tail,
             kills_before,
+            ports,
         })
     }
 
@@ -385,5 +400,34 @@ impl Pool {
             Ok(Event::Data { .. }) => Err(worker_failed("data for a warm-up")),
             Err(f) => Err(f.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_args;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_worker_is_told_the_ports_it_asks_for_none_of_one_by_one() {
+        assert!(valid_args(&args(&[
+            "pull-worker",
+            "--connect-port",
+            "443",
+            "--no-port-request",
+            "22",
+            "--no-port-request",
+            "9000"
+        ])));
+        assert!(!valid_args(&args(&["pull-worker", "--no-port-request"])));
+        assert!(!valid_args(&args(&[
+            "pull-worker",
+            "--no-port-request",
+            "x"
+        ])));
+        assert!(!valid_args(&args(&["pull-worker", "--no-port-requests"])));
     }
 }

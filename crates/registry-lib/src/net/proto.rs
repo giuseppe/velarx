@@ -39,6 +39,9 @@ pub struct AuthReply {
     /// The token service could not be connected to
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreachable: bool,
+    /// The kernel refused the worker the connection (`EACCES`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confined: bool,
     #[serde(default, skip_serializing_if = "Notices::is_empty")]
     pub notices: Notices,
 }
@@ -460,6 +463,9 @@ pub struct LoginReply {
     pub failure: Option<String>,
     /// The failure is the registry's refusal of the credentials
     pub unauthorized: bool,
+    /// The failure is the kernel refusing the worker the connection
+    #[serde(default)]
+    pub confined: bool,
 }
 
 /// The reply to a layer request.
@@ -525,12 +531,27 @@ pub enum ErrorKind {
     /// The chunks of a blob are not what the TOC that placed them says
     /// (`ImageError::Contradicted`).
     Contradicted,
+    /// The kernel refused the worker a connection to a port it was not
+    /// started with (`ErrorMsg.port`): the request goes to a new worker
+    /// that has it, when the daemon agrees.
+    Port,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorMsg {
     pub kind: ErrorKind,
     pub status: Option<u16>,
+    /// With [`ErrorKind::Port`], the port
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// With [`ErrorKind::Port`], the endpoint (its place in the chain) the
+    /// request that was refused it was for
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<usize>,
+    /// The kernel refused the worker a connection (`EACCES`), whatever the
+    /// registry said
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confined: bool,
     pub message: String,
     /// (boxed: an error is returned all along the worker, and the notices
     /// would make it large)

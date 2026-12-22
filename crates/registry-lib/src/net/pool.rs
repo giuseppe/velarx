@@ -50,12 +50,23 @@ pub(crate) const WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// Longest message of a worker shown.
 const MAX_MESSAGE: usize = 1024;
 
+/// The ports of the workers of a pool.
+struct Ports {
+    /// Those the next worker is started with: they only grow
+    open: Vec<u16>,
+    /// For each endpoint (one for a pool that has none), how many ports
+    /// it has that a registry told: those of its hints and those a worker
+    /// was refused
+    opened: Vec<usize>,
+}
+
 pub struct Pool {
     /// What starts the workers
     spawner: Arc<Spawner>,
     endpoints: Vec<EndpointSpec>,
-    /// The TCP ports its workers may connect to ([`connect_ports`])
-    ports: Vec<u16>,
+    /// The TCP ports its workers may connect to ([`connect_ports`], and the
+    /// ones a registry sent them to)
+    ports: Mutex<Ports>,
     /// For each brokered endpoint, the pool of the one worker that has its
     /// credentials and answers the `Authorization` of its requests.
     auth: Vec<Option<Arc<Pool>>>,
@@ -125,18 +136,16 @@ impl Pool {
     }
 
     /// A pool of one worker for the requests to `authority` (`host[:port]`
-    /// of a URL or of a registry to log in to), which may connect to its
-    /// port only (`default_port` when it names none), besides those of the
-    /// proxies ([`connect_ports`]).
+    /// of a URL or of a registry to log in to), which may connect to the
+    /// port it names and to `default_ports` (a URL has none, a login 443
+    /// and 80), besides those of the proxies ([`connect_ports`]).
     pub fn for_authority(
         spawner: Arc<Spawner>,
         authority: &str,
         default_ports: &[u16],
     ) -> Arc<Self> {
-        let mut ports = match authority_port(authority) {
-            Some(p) => vec![p],
-            None => default_ports.to_vec(),
-        };
+        let mut ports = default_ports.to_vec();
+        ports.extend(authority_port(authority));
         ports.extend(proxy_ports());
         ports.sort_unstable();
         ports.dedup();
@@ -150,10 +159,18 @@ impl Pool {
         ports: Vec<u16>,
         auth: Vec<Option<Arc<Pool>>>,
     ) -> Arc<Self> {
+        let told = if endpoints.is_empty() {
+            vec![0]
+        } else {
+            endpoints.iter().map(ports::ports_told).collect()
+        };
         Arc::new(Self {
             spawner,
             endpoints,
-            ports,
+            ports: Mutex::new(Ports {
+                open: ports,
+                opened: told,
+            }),
             auth,
             idle: Mutex::new(Vec::new()),
             slots: Arc::new(Semaphore::new(max_workers.max(1))),
