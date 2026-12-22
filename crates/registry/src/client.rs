@@ -363,6 +363,12 @@ impl RegistryClient {
         self.resolver.push_target(image_ref)
     }
 
+    /// The registry of `image_ref` itself, never a mirror, for a request
+    /// that is not a push (the tags): its `namespace-proxy` is kept.
+    pub fn own_target(&self, image_ref: &ImageReference) -> ImageResult<Target> {
+        self.resolver.own_target(image_ref)
+    }
+
     /// The endpoints of `t` (the mirrors, then the registry) with the
     /// credentials and the certificates to reach them.
     pub fn endpoint_specs(&self, t: &Target) -> ImageResult<Vec<EndpointSpec>> {
@@ -476,6 +482,7 @@ impl RegistryClient {
                     command_line: false,
                     by_digest: spec.by_digest,
                     tag: spec.tag.clone(),
+                    ns: spec.ns.clone(),
                 },
                 certs: spec.certs.clone(),
                 mount_from: None,
@@ -520,7 +527,7 @@ impl RegistryClient {
         } else if let Some(c) = self.challenges.locked().get(&key) {
             return Ok(c.clone());
         }
-        let url = format!("{}/v2/", self.host(t)?.base_url().await?);
+        let url = with_ns(format!("{}/v2/", self.host(t)?.base_url().await?), t);
         let resp = self.host(t)?.client()?.get(&url).send().await?;
         let challenge = match resp.status() {
             s if s.is_success() => Challenge::None,
@@ -736,7 +743,7 @@ impl RegistryClient {
         self.authorization(t, "pull", false).await?;
         if self.credentialed() {
             // (the token did not come from this connection)
-            let url = format!("{}/v2/", self.host(t)?.base_url().await?);
+            let url = with_ns(format!("{}/v2/", self.host(t)?.base_url().await?), t);
             self.host(t)?.client()?.get(&url).send().await?;
         }
         Ok(())
@@ -1400,7 +1407,7 @@ impl RegistryClient {
     }
 
     fn api_url(base: &str, t: &Target, path: &str) -> String {
-        format!("{}/v2/{}/{}", base, t.endpoint.repository, path)
+        with_ns(format!("{}/v2/{}/{}", base, t.endpoint.repository, path), t)
     }
 
     /// GET a blob (the whole of it, or the bytes of `range`, a value for the
@@ -1446,7 +1453,9 @@ impl RegistryClient {
     /// The answer of `tags/list` for the repository of T: every page of the
     /// tags (the `Link` to the next one, a `tags/list` of the same
     /// repository only, at most `TAG_PAGES` pages) as the JSON
-    /// `{"name", "tags"}`, at most MAX_MANIFEST_SIZE bytes of pages.
+    /// `{"name", "tags"}`, at most MAX_MANIFEST_SIZE bytes of pages.  Only
+    /// the first endpoint of T is asked: the caller gives it the registry
+    /// itself, not a mirror.
     pub async fn list_tags_raw(&self, t: &Target) -> ImageResult<Bytes> {
         let base = self.host(t)?.base_url().await?;
         let first = Self::api_url(&base, t, "tags/list");
@@ -1497,7 +1506,7 @@ impl RegistryClient {
                     t.endpoint.repository
                 )));
             }
-            url = format!("{base}{next}");
+            url = with_ns(format!("{base}{next}"), t);
         }
         Ok(Bytes::from(serde_json::to_vec(
             &serde_json::json!({ "name": name, "tags": tags }),
@@ -1561,9 +1570,12 @@ impl RegistryClient {
     ) -> ImageResult<Option<Bytes>> {
         let base = self.host(t)?.base_url().await?;
         let list = format!("/v2/{}/referrers/{digest}", t.endpoint.repository);
-        let mut url = format!(
-            "{base}{list}?artifactType={}",
-            utf8_percent_encode(artifact_type, QUERY_VALUE)
+        let mut url = with_ns(
+            format!(
+                "{base}{list}?artifactType={}",
+                utf8_percent_encode(artifact_type, QUERY_VALUE)
+            ),
+            t,
         );
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(REFERRERS_INDEX));
@@ -1633,7 +1645,7 @@ impl RegistryClient {
             manifests.truncate(max_descriptors);
             match next {
                 Some(next) if manifests.len() < max_descriptors && page < REFERRERS_PAGES => {
-                    url = format!("{base}{next}")
+                    url = with_ns(format!("{base}{next}"), t)
                 }
                 Some(_) => {
                     cut = true;
@@ -2506,6 +2518,20 @@ fn next_page_of(headers: &HeaderMap, list: &str) -> ImageResult<Option<String>> 
             ))),
         },
     }
+}
+
+/// `url` with `ns=` of the `namespace-proxy` of the endpoint of `t`, unless
+/// it has one (the `Link` of a page may keep it).
+fn with_ns(url: String, t: &Target) -> String {
+    let Some(ns) = &t.endpoint.ns else {
+        return url;
+    };
+    let query = url.split_once('?').map_or("", |(_, q)| q);
+    if query.split('&').any(|p| p.starts_with("ns=")) {
+        return url;
+    }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}ns={}", utf8_percent_encode(ns, QUERY_VALUE))
 }
 
 /// The error for a registry that answered STATUS to a request: the registry
@@ -5034,6 +5060,7 @@ mod tests {
             scheme: None,
             by_digest: None,
             tag: None,
+            ns: None,
         }
     }
 

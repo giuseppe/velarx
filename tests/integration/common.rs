@@ -448,6 +448,8 @@ pub struct Registry {
     /// Repositories a mount is refused from (a 403), as a registry does
     /// that has no right on them.
     pub refused_mounts: Mutex<HashSet<String>>,
+    /// The tags the registry lists for a repository.
+    pub tags: Mutex<Vec<String>>,
 }
 
 /// What a server does to the body of a blob it sends whole.
@@ -963,6 +965,7 @@ pub async fn start_registry() -> (String, Arc<Registry>) {
         tamper: Mutex::new(None),
         referrers_api: std::sync::atomic::AtomicU8::new(REFERRERS_NONE),
         refused_mounts: Mutex::new(HashSet::new()),
+        tags: Mutex::new(vec!["latest".into(), "v1".into()]),
     });
     let app = Router::new()
         .route("/v2/", get(|| async { StatusCode::OK }))
@@ -972,9 +975,13 @@ pub async fn start_registry() -> (String, Arc<Registry>) {
         )
         .route(
             "/v2/{name}/tags/list",
-            get(|axum::extract::Path(n): axum::extract::Path<String>| async move {
-                format!(r#"{{"name":"{n}","tags":["latest","v1"]}}"#)
-            }),
+            get(
+                |State(reg): State<Arc<Registry>>,
+                 axum::extract::Path(n): axum::extract::Path<String>| async move {
+                    let tags = reg.tags.lock().unwrap().clone();
+                    serde_json::json!({"name": n, "tags": tags}).to_string()
+                },
+            ),
         )
         .route("/v2/{name}/blobs/{digest}", get(serve_blob))
         .route(

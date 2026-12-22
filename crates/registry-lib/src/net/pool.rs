@@ -102,6 +102,12 @@ fn lost(e: std::io::Error) -> ImageError {
 }
 
 impl Pool {
+    /// The `namespace-proxy` of each endpoint.
+    #[cfg(test)]
+    pub(crate) fn namespaces(&self) -> Vec<Option<String>> {
+        self.endpoints.iter().map(|e| e.ns.clone()).collect()
+    }
+
     /// A pool of at most `max_workers` workers, started by `spawner`, talking
     /// to `endpoints`.
     pub fn new(

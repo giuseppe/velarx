@@ -1374,6 +1374,7 @@ async fn test_workers_connect_to_the_cdn_before_the_first_range() {
         scheme: None,
         by_digest: None,
         tag: None,
+        ns: None,
     };
     let pool = velarx_registry_lib::net::pool::Pool::new(spawner(), vec![spec], 3);
     pool.warm(3);

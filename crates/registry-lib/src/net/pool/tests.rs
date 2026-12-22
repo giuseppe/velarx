@@ -562,6 +562,7 @@ fn endpoint(host: &str) -> EndpointSpec {
         scheme: None,
         by_digest: None,
         tag: None,
+        ns: None,
     }
 }
 

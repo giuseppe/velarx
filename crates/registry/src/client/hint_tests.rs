@@ -187,6 +187,7 @@ fn spec(host: &str, hint: Option<Hint>) -> EndpointSpec {
         scheme: None,
         by_digest: None,
         tag: None,
+        ns: None,
     }
 }
 

@@ -84,20 +84,25 @@ impl TransportConfig {
             tls_verify: self.tls_verify,
         };
         let (host, path) = (registry.as_bytes(), repository.as_bytes());
-        let all = velarx_endpoint_core::endpoints(&self.registries.blocks(), host, path, &ask)
-            .map_err(|why| match why {
-                velarx_endpoint_core::Refused::Blocked => ImageError::Registry(format!(
-                    "registry `{registry}` is blocked in registries.conf"
-                )),
-                velarx_endpoint_core::Refused::NoRepository => ImageError::Registry(format!(
-                    "registries.conf leaves no repository for `{registry}/{repository}`: \
+        let blocks = self.registries.blocks();
+        let all =
+            velarx_endpoint_core::endpoints(&blocks, host, path, &ask).map_err(
+                |why| match why {
+                    velarx_endpoint_core::Refused::Blocked => ImageError::Registry(format!(
+                        "registry `{registry}` is blocked in registries.conf"
+                    )),
+                    velarx_endpoint_core::Refused::NoRepository => ImageError::Registry(format!(
+                        "registries.conf leaves no repository for `{registry}/{repository}`: \
                      a location needs a path where the name is the prefix"
-                )),
-            })?;
+                    )),
+                },
+            )?;
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let ns = self.namespaces(&blocks, &all, registry, repository, mirrors);
         Ok(all
             .iter()
-            .map(|e| Endpoint {
+            .zip(ns)
+            .map(|(e, ns)| Endpoint {
                 host: text(&e.host),
                 repository: text(&e.path),
                 insecure: e.insecure,
@@ -105,8 +110,54 @@ impl TransportConfig {
                 command_line: matches!(e.creds, velarx_endpoint_core::Creds::CommandLine),
                 by_digest: digest.filter(|_| e.by_digest).copied(),
                 tag: None,
+                ns,
             })
             .collect())
+    }
+
+    /// The `namespace-proxy` of each of `all`, the endpoints of a pull of
+    /// `registry/repository`: that of the mirror an endpoint is the place of,
+    /// and for the registry itself (always the last) that of its block.  A
+    /// push has none.
+    fn namespaces(
+        &self,
+        blocks: &[velarx_endpoint_core::Block],
+        all: &[velarx_endpoint_core::Endpoint],
+        registry: &str,
+        repository: &str,
+        pull: bool,
+    ) -> Vec<Option<String>> {
+        let mut out = vec![None; all.len()];
+        let name = format!("{registry}/{repository}").into_bytes();
+        let Some(b) = pull
+            .then(|| velarx_endpoint_core::select(blocks, &name))
+            .flatten()
+        else {
+            return out;
+        };
+        let block = &self.registries.registry[b];
+        let Some(last) = out.last_mut() else {
+            return out;
+        };
+        *last = block.namespace_proxy.clone();
+        for (e, ns) in all.iter().zip(out.iter_mut()).take(all.len() - 1) {
+            *ns = (0..block.mirror.len())
+                .find(|&m| {
+                    let there = velarx_endpoint_core::moved(blocks, b, m, &name);
+                    let (host, path) = match there.iter().position(|&c| c == b'/') {
+                        Some(i) => (&there[..i], &there[i + 1..]),
+                        None => (&there[..], &[][..]),
+                    };
+                    let host = if host.eq_ignore_ascii_case(b"docker.io") {
+                        &b"registry-1.docker.io"[..]
+                    } else {
+                        host
+                    };
+                    host == &e.host[..] && path == &e.path[..]
+                })
+                .and_then(|m| block.mirror[m].namespace_proxy.clone());
+        }
+        out
     }
 }
 
@@ -130,6 +181,9 @@ pub struct Endpoint {
     /// signature, the tag of the referrers) is not the image's, and a mirror
     /// for digests only is not asked for it
     pub tag: Option<String>,
+    /// The `namespace-proxy` of the endpoint: sent as `?ns=` with every
+    /// request of a pull
+    pub ns: Option<String>,
 }
 
 /// Read the file of a certificate or a key of `certs.d`.
@@ -408,6 +462,9 @@ pub struct EndpointSpec {
     /// tag the endpoint is asked for
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    /// `Endpoint::ns`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ns: Option<String>,
 }
 
 /// The configuration and the credentials of the registries: the endpoints
@@ -525,6 +582,23 @@ impl Resolver {
         self.target_of(image_ref, false)
     }
 
+    /// The registry itself, never a mirror, for a request that is not a
+    /// push (the tags of a repository): it keeps the `namespace-proxy` of
+    /// its block, which a push does not have.
+    pub fn own_target(&self, image_ref: &ImageReference) -> ImageResult<Target> {
+        let mut own = self.target_of(image_ref, false)?;
+        // (the endpoints of a pull, not their targets: a mirror's
+        // certificates are not read)
+        let pulled = self.config.endpoints(
+            &image_ref.registry,
+            &image_ref.repository,
+            image_ref.digest.as_ref(),
+            true,
+        )?;
+        own.endpoint.ns = pulled.last().and_then(|e| e.ns.clone());
+        Ok(own)
+    }
+
     fn target_of(&self, image_ref: &ImageReference, mirrors: bool) -> ImageResult<Target> {
         image_ref.validate()?;
         let endpoints = self.config.endpoints(
@@ -575,6 +649,7 @@ impl Resolver {
                     scheme: None,
                     by_digest: e.endpoint.by_digest,
                     tag: e.endpoint.tag.clone(),
+                    ns: e.endpoint.ns.clone(),
                 })
             })
             .collect()
@@ -1145,6 +1220,57 @@ mod tests {
         assert!(t.resolve("example.com:5000", "x").unwrap().insecure);
         assert!(t.resolve("example.com", "x").is_err());
         assert!(!t.resolve("example.com:6000", "x").unwrap().insecure);
+    }
+
+    /// `namespace-proxy` is the endpoint's own: a mirror has its entry, the
+    /// registry its block's, a push none, whatever mirrors are dropped.
+    #[test]
+    fn the_namespace_proxy_goes_with_its_endpoint() {
+        let t = transport(
+            "[[registry]]\nprefix = \"docker.io\"\nnamespace-proxy = \"docker.io\"\n\
+             [[registry.mirror]]\nlocation = \"a.test\"\nnamespace-proxy = \"mirror.one\"\n\
+             [[registry.mirror]]\nlocation = \"b.test\"\n\
+             [[registry.mirror]]\nlocation = \"c.test\"\npull-from-mirror = \"digest-only\"\n\
+             namespace-proxy = \"mirror.three\"\n\
+             [[registry]]\nprefix = \"*.wild.test\"\nnamespace-proxy = \"wild.test\"\n\
+             [[registry.mirror]]\nlocation = \"w.test\"\nnamespace-proxy = \"w.ns\"\n",
+            true,
+        );
+        let ns = |e: &[Endpoint]| -> Vec<(String, Option<String>)> {
+            e.iter().map(|e| (e.host.clone(), e.ns.clone())).collect()
+        };
+        let some = |h: &str, n: Option<&str>| (h.to_string(), n.map(str::to_string));
+        // a tag: the digest-only mirror is not used
+        let e = t.endpoints("docker.io", "library/x", None, true).unwrap();
+        assert_eq!(
+            ns(&e),
+            [
+                some("a.test", Some("mirror.one")),
+                some("b.test", None),
+                some("registry-1.docker.io", Some("docker.io"))
+            ]
+        );
+        let d: Digest = format!("sha256:{}", "a".repeat(64)).parse().unwrap();
+        let e = t
+            .endpoints("docker.io", "library/x", Some(&d), true)
+            .unwrap();
+        assert_eq!(e[2].host, "c.test");
+        assert_eq!(e[2].ns.as_deref(), Some("mirror.three"));
+        assert_eq!(e[3].ns.as_deref(), Some("docker.io"));
+        // a wildcard prefix
+        let e = t.endpoints("a.wild.test", "x", None, true).unwrap();
+        assert_eq!(
+            ns(&e),
+            [
+                some("w.test", Some("w.ns")),
+                some("a.wild.test", Some("wild.test"))
+            ]
+        );
+        // a push has none, and a name no block governs has none
+        let e = t.endpoints("docker.io", "library/x", None, false).unwrap();
+        assert!(e.iter().all(|e| e.ns.is_none()));
+        let e = t.endpoints("other.test", "x", None, true).unwrap();
+        assert!(e.iter().all(|e| e.ns.is_none()));
     }
 
     /// A rewrite whose result has no repository (a location without a path,

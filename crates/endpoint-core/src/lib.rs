@@ -298,7 +298,7 @@ fn at(name: &[u8], insecure: bool, allow_private: bool, typed: &[u8]) -> Option<
 /// The name `name`, governed by `block`, at the location of its mirror
 /// number `mirror`: the prefix, or for a wildcard prefix the host, is
 /// replaced.
-fn moved(blocks: &[Block], b: usize, mirror: usize, name: &[u8]) -> Vec<u8> {
+pub fn moved(blocks: &[Block], b: usize, mirror: usize, name: &[u8]) -> Vec<u8> {
     let block = &blocks[b];
     let location = &block.mirrors[mirror].location;
     if wildcard(&block.prefix) {

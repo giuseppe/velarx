@@ -314,6 +314,7 @@ impl Registry {
             scheme: None,
             by_digest: None,
             tag: None,
+            ns: None,
         };
         let (fetch_client, _) = RegistryClient::from_specs(&[spec]).unwrap();
         let pull = velarx_config::PullConfig {

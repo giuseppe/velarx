@@ -410,6 +410,120 @@ async fn creds_of_the_command_line_go_to_the_host_named_and_not_to_a_mirror_else
     assert!(got(&seen, "mirror").iter().all(|l| !l.contains("Basic")));
 }
 
+/// A mirror with a `namespace-proxy` gets `?ns=` on the requests of a pull
+/// (a manifest, a blob), not its token service or the probe of its scheme, and
+/// the registry itself, which has none, gets none.
+#[tokio::test]
+async fn a_namespace_proxy_is_asked_for_by_ns_on_the_requests_of_a_pull() {
+    let seen = Seen::default();
+    let mirror = token_registry("mirror", &seen, None, 200).await;
+    let primary = serve("primary", &seen, |_, _| Reply::status(500)).await;
+    let conf = format!(
+        "[[registry]]\nprefix = \"{primary}\"\ninsecure = true\n\
+         [[registry.mirror]]\nlocation = \"{mirror}\"\ninsecure = true\n\
+         namespace-proxy = \"docker.io\"\n"
+    );
+    // (credentials make the client ask `/v2/` for the challenge first)
+    client_of(&conf, true, &[], &[(&mirror, user())])
+        .0
+        .get_manifest_raw(&reference(&primary), None)
+        .await
+        .unwrap();
+    let lines = got(&seen, "mirror");
+    for l in &lines {
+        // (the probe of the scheme asks `/v2/` of the host, not of the namespace)
+        let own = l.contains(" /token") || l.contains(" /v2/ ");
+        assert_eq!(l.contains("ns=docker.io"), !own, "{lines:?}");
+    }
+    assert!(
+        lines.iter().any(|l| l.contains(" /v2/?ns=docker.io ")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("/v2/r/manifests/latest?ns=docker.io")),
+        "{lines:?}"
+    );
+    assert!(got(&seen, "primary").is_empty());
+}
+
+/// The tags come from the registry itself, which keeps the `namespace-proxy`
+/// of its block (`?ns=` on the listing); a push, to the same registry, has
+/// none, and the mirror's is not the registry's.
+#[tokio::test]
+async fn the_tags_keep_the_namespace_proxy_of_the_registry_and_a_push_has_none() {
+    let seen = Seen::default();
+    let primary = serve("primary", &seen, |_, _| {
+        Reply::ok(br#"{"name":"r","tags":["a"]}"#)
+    })
+    .await;
+    let conf = format!(
+        "[[registry]]\nprefix = \"{primary}\"\ninsecure = true\n\
+         namespace-proxy = \"docker.io\"\n\
+         [[registry.mirror]]\nlocation = \"mirror.invalid\"\ninsecure = true\n\
+         namespace-proxy = \"other.io\"\n"
+    );
+    let (client, _dir) = client_of(&conf, true, &[], &[]);
+    let r = reference(&primary);
+    let own = client.own_target(&r).unwrap();
+    assert_eq!(own.endpoint.ns.as_deref(), Some("docker.io"));
+    client.list_tags_raw(&own).await.unwrap();
+    let lines = got(&seen, "primary");
+    assert!(
+        lines.iter().any(|l| l.contains("/tags/list?ns=docker.io")),
+        "{lines:?}"
+    );
+    let push = client.push_target(&r).unwrap();
+    assert_eq!(push.endpoint.ns, None);
+    let digest = Digest::of(Algorithm::Sha256, b"x");
+    let _ = client.blob_exists(&push, &digest).await;
+    let lines = got(&seen, "primary");
+    let blob: Vec<_> = lines.iter().filter(|l| l.contains("/blobs/")).collect();
+    assert!(!blob.is_empty(), "{lines:?}");
+    assert!(blob.iter().all(|l| !l.contains("ns=")), "{lines:?}");
+}
+
+/// A page of a listing keeps `ns`, also when the `Link` of the registry
+/// lacks it.
+#[test]
+fn a_page_link_gets_the_ns_it_lacks() {
+    let t = |ns: Option<&str>| Target {
+        endpoint: Endpoint {
+            host: "h".into(),
+            repository: "r".into(),
+            insecure: false,
+            allow_private: false,
+            command_line: false,
+            by_digest: None,
+            tag: None,
+            ns: ns.map(str::to_string),
+        },
+        certs: Default::default(),
+        mount_from: None,
+        fallbacks: Vec::new(),
+    };
+    assert_eq!(
+        with_ns(
+            "http://h/v2/r/tags/list?n=1&last=a".into(),
+            &t(Some("docker.io"))
+        ),
+        "http://h/v2/r/tags/list?n=1&last=a&ns=docker.io"
+    );
+    assert_eq!(
+        with_ns(
+            "http://h/v2/r/tags/list?ns=x&last=a".into(),
+            &t(Some("docker.io"))
+        ),
+        "http://h/v2/r/tags/list?ns=x&last=a"
+    );
+    assert_eq!(
+        with_ns("http://h/v2/".into(), &t(Some("a b"))),
+        "http://h/v2/?ns=a%20b"
+    );
+    assert_eq!(with_ns("http://h/v2/".into(), &t(None)), "http://h/v2/");
+}
+
 /// A digest-only mirror is asked for `name:tag@sha512:D` by the digest, never
 /// by the tag, which does not name what the digest does: a mirror that
 /// answers with other bytes is refused, and the next endpoint is tried.
