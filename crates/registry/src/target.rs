@@ -962,6 +962,10 @@ impl std::fmt::Display for Platform {
     }
 }
 
+/// The annotation of the instances of an index whose layers are zstd
+/// (containers/image's, which picks them on a pull when it can).
+pub const ZSTD_INSTANCE: &str = "io.github.containers.compression.zstd";
+
 /// The digest of the instance of an index for `platform`: the entry
 /// [`plat::choose`] names.  An entry without an os or an architecture (for
 /// containers/image the least preferred candidate of an OCI index), and an
@@ -969,8 +973,21 @@ impl std::fmt::Display for Platform {
 /// entry is compared by its OCI name (`x86_64` is `amd64`, which
 /// containers/image does not do); the variants are compared as written.
 pub fn select_platform(instances: &[serde_json::Value], platform: &Platform) -> Option<String> {
-    let entries: Vec<plat::Entry> = instances
+    // Of the instances that suit the platform equally, the first one that
+    // says its layers are zstd: the core takes the best platform and, of
+    // equals, the first, so the annotated ones go first (the sort is stable).
+    let mut order: Vec<usize> = (0..instances.len()).collect();
+    order.sort_by_key(|&i| {
+        let zstd = instances[i]
+            .get("annotations")
+            .and_then(|a| a.get(ZSTD_INSTANCE))
+            .and_then(|v| v.as_str())
+            == Some("true");
+        !zstd
+    });
+    let entries: Vec<plat::Entry> = order
         .iter()
+        .map(|&i| &instances[i])
         .map(|m| {
             let field = |k: &str| m.get("platform")?.get(k)?.as_str();
             let (os, arch) = (
@@ -984,7 +1001,7 @@ pub fn select_platform(instances: &[serde_json::Value], platform: &Platform) -> 
         })
         .collect();
     let wanted = of(&platform.os, &platform.arch, platform.variant.as_deref());
-    let chosen = plat::choose(&entries, wanted)?;
+    let chosen = order[plat::choose(&entries, wanted)?];
     Some(instances[chosen].get("digest")?.as_str()?.to_string())
 }
 

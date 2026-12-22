@@ -8,7 +8,7 @@ use super::*;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use velarx_db::ManifestListRecord;
-use velarx_registry::target::{select_platform, Platform};
+use velarx_registry::target::{select_platform, Platform, ZSTD_INSTANCE};
 use velarx_types::transport::ImageLocation;
 
 const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
@@ -937,10 +937,6 @@ fn check_instances_signable(sink: &Sink, index: &Value) -> ImageResult<()> {
     }
     Ok(())
 }
-
-/// The annotation of the instances of an index whose layers are zstd
-/// (containers/image's, which picks them on a pull when it can).
-const ZSTD_INSTANCE: &str = "io.github.containers.compression.zstd";
 
 /// The entry of an index for the instance `pushed`, a copy of `instance`
 /// in the compression `compression`.

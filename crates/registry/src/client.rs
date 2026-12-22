@@ -3085,6 +3085,51 @@ mod tests {
         assert_eq!(select_platform(&idx[..2], &Platform::host()), None);
     }
 
+    /// Of equal instances the first one annotated as zstd; the platform
+    /// goes first, and an attestation is never chosen.
+    #[test]
+    fn the_zstd_instance_of_an_index_is_chosen() {
+        let inst = |d: &str, arch: &str, variant: &str, note: &str| {
+            let variant = if variant.is_empty() {
+                String::new()
+            } else {
+                format!(r#","variant":"{variant}""#)
+            };
+            format!(
+                r#"{{"digest":"sha256:{d}","platform":{{"os":"linux","architecture":"{arch}"{variant}}},"annotations":{{{note}}}}}"#
+            )
+        };
+        let zstd = r#""io.github.containers.compression.zstd":"true""#;
+        let no = r#""io.github.containers.compression.zstd":"false""#;
+        let idx = |list: &[String]| format!("[{}]", list.join(","));
+        // gzip first, then zstd
+        let i = idx(&[inst("a", "amd64", "", ""), inst("b", "amd64", "", zstd)]);
+        assert_eq!(select(&i, "linux/amd64").as_deref(), Some("sha256:b"));
+        // other values do not count
+        let i = idx(&[inst("a", "amd64", "", no), inst("b", "amd64", "", "")]);
+        assert_eq!(select(&i, "linux/amd64").as_deref(), Some("sha256:a"));
+        // the platform goes first
+        let i = idx(&[
+            inst("a", "arm", "v7", ""),
+            inst("b", "arm", "v6", zstd),
+            inst("c", "arm", "v6", zstd),
+        ]);
+        assert_eq!(select(&i, "linux/arm/v7").as_deref(), Some("sha256:a"));
+        // two annotated: the first
+        let i = idx(&[
+            inst("a", "amd64", "", ""),
+            inst("b", "amd64", "", zstd),
+            inst("c", "amd64", "", zstd),
+        ]);
+        assert_eq!(select(&i, "linux/amd64").as_deref(), Some("sha256:b"));
+        // an annotated attestation is no image
+        let att = format!(
+            r#"{{"digest":"sha256:z","platform":{{"os":"unknown","architecture":"unknown"}},"annotations":{{{zstd}}}}}"#
+        );
+        let i = idx(&[att, inst("a", "amd64", "", "")]);
+        assert_eq!(select(&i, "linux/amd64").as_deref(), Some("sha256:a"));
+    }
+
     fn select(index: &str, platform: &str) -> Option<String> {
         let index: Vec<serde_json::Value> = serde_json::from_str(index).unwrap();
         select_platform(&index, &Platform::parse(platform).unwrap())

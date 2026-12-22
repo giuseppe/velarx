@@ -41,7 +41,9 @@
 //! implemented: an entry with no platform at all (containers/image keeps
 //! it as the least preferred candidate of an OCI index; here the shell
 //! makes it no image, so it is never chosen), `os.version`,
-//! `os.features`, and the preference for a compression of the layers.
+//! `os.features`.  The preference for a compression of the layers is not
+//! here either: the shell puts the entries that say they are zstd first,
+//! and of equal entries the core takes the first.
 //!
 //! Written to be translated (tools/verify): plain structs, index loops with
 //! flags, no closure, no iterator adapter, no library call that needs a

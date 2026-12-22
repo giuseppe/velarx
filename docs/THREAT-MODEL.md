@@ -91,6 +91,9 @@ lengths before allocating and verifies every digest.
   contents (zstd:chunked) is held to that table, which the manifest vouches
   for, and never to the diff id: the diff id the image gives is recorded as
   its claim and is checked only if the stream of the layer is made again.
+  The entries of an index are separate manifests that may differ (the zstd:chunked
+  instance a pull chooses and the gzip one hold what their manifests say, not
+  necessarily the same files); this was so before the choice preferred zstd.
   A layer without a table of contents may come from the sources as an index
   (the table and tar-split a node recorded) and the files the store lacks: the
   index is a claim, each file is checked against the fs-verity digest it is

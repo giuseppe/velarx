@@ -463,3 +463,62 @@ async fn test_a_table_whose_sizes_are_not_possible_is_refused_and_stores_nothing
         }
     }
 }
+
+/// Of the instances of an index that suit the platform equally, the one
+/// annotated as zstd is pulled, however it is listed: its layer is stored
+/// under its table's key, and the gzip instance's layer is not stored.  Pulled
+/// by the digest of the index, it passes the check of an enforced create.
+#[tokio::test]
+async fn test_the_zstd_instance_of_an_index_is_the_one_pulled() {
+    let gz = build_gzip(&sample());
+    let chunked = build_chunked(&sample());
+    assert_ne!(gz.key(), chunked.key());
+    let e = eager_env().await;
+    let plain = publish_arch(&e.reg, &[&gz], &[GZIP], "amd64", "*");
+    let zstd = publish_arch(&e.reg, &[&chunked], &[ZSTD], "amd64", "*");
+    let instance = |digest: &velarx_types::digest::Digest, annotations: serde_json::Value| {
+        serde_json::json!({
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": digest, "size": 1,
+            "platform": {"os": "linux", "architecture": "amd64"},
+            "annotations": annotations,
+        })
+    };
+    let index = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            instance(&plain, serde_json::json!({})),
+            instance(&zstd, serde_json::json!({"io.github.containers.compression.zstd": "true"})),
+        ],
+    })
+    .to_string();
+    let root = sha(index.as_bytes());
+    {
+        let mut blobs = e.reg.blobs.lock().unwrap();
+        blobs.insert(format!("manifest:{root}"), index.clone().into_bytes());
+        blobs.insert("manifest:latest".into(), index.into_bytes());
+    }
+    e.pull().await.unwrap();
+    assert!(e
+        .db
+        .get_layer_tarsplit(&chunked.key())
+        .await
+        .unwrap()
+        .is_some_and(|t| !t.is_empty()));
+    assert!(e.db.get_layer(&gz.key()).await.is_err());
+    let name = format!("{}/test@{root}", e.host);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    e.service
+        .pull_with_client(&e.client(), &name, tx)
+        .await
+        .unwrap();
+    let image = e.service.get(&name).await.unwrap();
+    assert_eq!(image.manifest_digest, zstd);
+    let layers = e.db.get_image_layers(&image.id).await.unwrap();
+    e.service
+        .verify_pinned(&name, &root, "option", &image, &layers)
+        .await
+        .unwrap();
+}
