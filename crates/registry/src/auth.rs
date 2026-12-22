@@ -11,7 +11,9 @@
 //! a `credHelpers` entry for the registry wins, then the `auths` entry with
 //! the longest key that is the registry or a namespace or repository of it
 //! (`quay.io/org` applies to `quay.io/org/img`), then `credsStore`.  A file
-//! that cannot be read or parsed is an error, never skipped.
+//! that cannot be read or parsed is an error, never skipped.  An entry of
+//! `auths` that cannot be used is an error for the lookups it answers and
+//! for no other.
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{Deserialize, Serialize};
@@ -19,7 +21,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use tracing::debug;
+use tracing::{debug, warn};
 use velarx_base::sync::Locked;
 
 /// Largest auth file read.
@@ -180,8 +182,24 @@ struct Entry {
     registrytoken: Option<String>,
 }
 
+/// Why the `auth` field of an entry gives nothing.
+enum AuthFault {
+    /// It decodes and has no `:`: no credentials, not an error.
+    NoColon,
+    /// It is not base64 or not UTF-8.
+    Undecodable,
+}
+
 impl Entry {
+    /// The credentials of an entry from a header or a file, strictly.
     fn credentials(&self) -> Result<Option<Credentials>, String> {
+        self.parsed().map_err(|f| match f {
+            AuthFault::NoColon => "invalid `auth` field: missing `:`".to_string(),
+            AuthFault::Undecodable => "invalid `auth` field".to_string(),
+        })
+    }
+
+    fn parsed(&self) -> Result<Option<Credentials>, AuthFault> {
         let mut c = Credentials::default();
         match self.auth.as_deref().filter(|a| !a.is_empty()) {
             Some(auth) => {
@@ -189,10 +207,8 @@ impl Entry {
                     .decode(auth.trim())
                     .ok()
                     .and_then(|d| String::from_utf8(d).ok())
-                    .ok_or("invalid `auth` field")?;
-                let (user, pass) = decoded
-                    .split_once(':')
-                    .ok_or("invalid `auth` field: missing `:`")?;
+                    .ok_or(AuthFault::Undecodable)?;
+                let (user, pass) = decoded.split_once(':').ok_or(AuthFault::NoColon)?;
                 c.username = user.to_string();
                 c.password = pass.to_string();
             }
@@ -225,11 +241,26 @@ struct FileContent {
 }
 
 /// A credential under its key: normalized, and as it was written.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Keyed {
     key: String,
     written: String,
-    credentials: Credentials,
+    /// What the lookups of this key get: an entry that cannot be used is an
+    /// error for them only.
+    credentials: Result<Credentials, String>,
+}
+
+impl std::fmt::Debug for Keyed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Keyed")
+            .field("key", &self.key)
+            .field("written", &self.written)
+            .field(
+                "credentials",
+                &self.credentials.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// A parsed auth file: keys normalized.
@@ -376,18 +407,36 @@ impl AuthFile {
             ..Default::default()
         };
         for (key, value) in raw.auths {
-            let entry: Entry =
-                serde_json::from_value(value).map_err(|e| bad(format!("entry `{key}`: {e}")))?;
-            if let Some(c) = entry
-                .credentials()
-                .map_err(|e| bad(format!("entry `{key}`: {e}")))?
-            {
-                file.auths.push(Keyed {
-                    key: normalize_auth_key(&key),
-                    written: key,
-                    credentials: c,
-                });
-            }
+            let credentials = match value {
+                serde_json::Value::Null => continue,
+                value => match serde_json::from_value::<Entry>(value) {
+                    Ok(entry) => match entry.parsed() {
+                        Ok(Some(c)) => Ok(c),
+                        Ok(None) => continue,
+                        Err(AuthFault::NoColon) => {
+                            if velarx_base::conf::first_time(&format!(
+                                "auth entry without a colon: {} {key}",
+                                path.display()
+                            )) {
+                                warn!(
+                                    "The `auth` of `{key}` in `{}` has no `:`: no credentials from it",
+                                    path.display()
+                                );
+                            }
+                            continue;
+                        }
+                        Err(AuthFault::Undecodable) => {
+                            Err(format!("entry `{key}`: invalid `auth` field"))
+                        }
+                    },
+                    Err(_) => Err(format!("entry `{key}`: a field has the wrong type")),
+                },
+            };
+            file.auths.push(Keyed {
+                key: normalize_auth_key(&key),
+                written: key,
+                credentials,
+            });
         }
         for (key, helper) in raw.cred_helpers {
             file.helpers.push((normalize_auth_key(&key), key, helper));
@@ -444,7 +493,7 @@ impl AuthFile {
             }
         }
         if let Some(c) = best_match(&self.auths, registry, repository) {
-            return Ok(Some(Some(c.clone())));
+            return c.clone().map(|c| Some(Some(c)));
         }
         if self.store.is_some() {
             if let Some(h) = self.helper_for(registry) {
@@ -484,7 +533,7 @@ fn best_match<'a>(
     entries: &'a [Keyed],
     registry: &str,
     repository: &str,
-) -> Option<&'a Credentials> {
+) -> Option<&'a Result<Credentials, String>> {
     let keys: Vec<velarx_auth_core::Key> = entries
         .iter()
         .map(|e| velarx_auth_core::Key {
@@ -587,7 +636,7 @@ impl AuthConfig {
         self.explicit.push(Keyed {
             written: key.clone(),
             key,
-            credentials: c,
+            credentials: Ok(c),
         });
         self
     }
@@ -626,7 +675,7 @@ impl AuthConfig {
     ) -> Result<Option<Credentials>, String> {
         let registry = normalize_registry(registry);
         if let Some(c) = best_match(&self.explicit, registry, repository) {
-            return Ok(Some(c.clone()));
+            return c.clone().map(Some);
         }
         self.check()?;
         for file in &self.files {
@@ -681,7 +730,24 @@ impl AuthConfig {
             let mut entries: Vec<&Keyed> = f.auths.iter().collect();
             entries.sort_by_key(|e| e.key == e.written);
             for e in entries {
-                out.insert(e.key.clone(), e.credentials.clone());
+                match &e.credentials {
+                    Ok(c) => {
+                        out.insert(e.key.clone(), c.clone());
+                    }
+                    Err(why) => {
+                        if velarx_base::conf::first_time(&format!(
+                            "auth entry left out: {} {}",
+                            f.path.display(),
+                            e.written
+                        )) {
+                            warn!(
+                                "Leaving `{}` of `{}` out of the credentials sent: {why}",
+                                e.written,
+                                f.path.display()
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(out)
@@ -877,10 +943,52 @@ fn remove_keys(root: &mut serde_json::Value, key: &str) -> usize {
     gone.len()
 }
 
+/// Which auth file `login` and `logout` change.
+#[derive(Debug, Clone, Default)]
+pub enum AuthTarget {
+    /// [`default_auth_file`].
+    #[default]
+    Default,
+    /// The file of `--authfile`.
+    File(PathBuf),
+    /// The Docker configuration of `--compat-auth-file`: Docker's key for
+    /// the Hub, no namespaced key.
+    Docker(PathBuf),
+}
+
+impl AuthTarget {
+    /// The file.
+    pub fn path(&self) -> Result<PathBuf, String> {
+        match self {
+            Self::Default => default_auth_file(),
+            Self::File(p) | Self::Docker(p) => Ok(p.clone()),
+        }
+    }
+
+    /// The file when it was named.
+    pub fn named(&self) -> Option<&Path> {
+        match self {
+            Self::Default => None,
+            Self::File(p) | Self::Docker(p) => Some(p),
+        }
+    }
+
+    /// A Docker configuration holds registries, not their namespaces.
+    fn check_key(&self, key: &str) -> Result<(), String> {
+        if matches!(self, Self::Docker(_)) && key.contains('/') {
+            return Err(format!(
+                "credentials cannot be recorded in the Docker-compatible format with the namespaced key `{key}`"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Store the credentials for `registry` (or a `registry/namespace`) in the
-/// auth file `path` (by default [`default_auth_file`]); returns the file.
+/// auth file of `target`; returns the file.  In a Docker configuration the
+/// Hub is `https://index.docker.io/v1/`, as Docker writes it.
 pub fn store_credentials(
-    path: Option<&Path>,
+    target: &AuthTarget,
     registry: &str,
     username: &str,
     password: &str,
@@ -891,13 +999,15 @@ pub fn store_credentials(
     if username.contains(':') {
         return Err("the user name cannot contain `:`".into());
     }
-    let path = match path {
-        Some(p) => p.to_path_buf(),
-        None => default_auth_file()?,
-    };
-    let mut root = read_root(&path)?;
     let key = normalize_auth_key(registry);
+    target.check_key(&key)?;
+    let path = target.path()?;
+    let mut root = read_root(&path)?;
     remove_keys(&mut root, &key);
+    let key = match target {
+        AuthTarget::Docker(_) if key == "docker.io" => "https://index.docker.io/v1/".to_string(),
+        _ => key,
+    };
     let auths = root
         .as_object_mut()
         .ok_or("invalid auth file")?
@@ -914,24 +1024,20 @@ pub fn store_credentials(
 }
 
 /// Remove the credentials for `registry` from the auth file `path`.
-pub fn remove_credentials(path: Option<&Path>, registry: &str) -> Result<(), String> {
-    let path = match path {
-        Some(p) => p.to_path_buf(),
-        None => default_auth_file()?,
-    };
+pub fn remove_credentials(target: &AuthTarget, registry: &str) -> Result<(), String> {
+    let key = normalize_auth_key(registry);
+    target.check_key(&key)?;
+    let path = target.path()?;
     let mut root = read_root(&path)?;
-    if remove_keys(&mut root, &normalize_auth_key(registry)) == 0 {
+    if remove_keys(&mut root, &key) == 0 {
         return Err(format!("not logged into {registry}"));
     }
     write_auth_file(&path, &root)
 }
 
 /// Remove every credential of the auth file `path`.
-pub fn remove_all_credentials(path: Option<&Path>) -> Result<(), String> {
-    let path = match path {
-        Some(p) => p.to_path_buf(),
-        None => default_auth_file()?,
-    };
+pub fn remove_all_credentials(target: &AuthTarget) -> Result<(), String> {
+    let path = target.path()?;
     let mut root = read_root(&path)?;
     if let Some(o) = root.as_object_mut() {
         o.insert("auths".into(), serde_json::json!({}));
@@ -1197,15 +1303,11 @@ mod tests {
             "myuser:my:complex:password"
         );
         assert_eq!(user(c.lookup("s.io", "x").unwrap()), "u:p");
-        assert!(AuthFile::parse(Path::new("t"), r#"{"auths": {"r.io": {"auth": "%%"}}}"#).is_err());
-        assert!(AuthFile::parse(
-            Path::new("t"),
-            &format!(
-                r#"{{"auths": {{"r.io": {{"auth": "{}"}}}}}}"#,
-                BASE64.encode("nocolon")
-            )
-        )
-        .is_err());
+        // an entry that cannot be decoded is an error of its own lookups
+        let bad = file(r#"{"auths": {"r.io": {"auth": "%%"}}}"#);
+        assert!(bad.lookup("r.io", "x").is_err());
+        assert!(bad.lookup("s.io", "x").unwrap().is_none());
+        // the file itself is still an error when it is not an object
         assert!(AuthFile::parse(Path::new("t"), "[]").is_err());
     }
 
@@ -1278,7 +1380,8 @@ mod tests {
     }
 
     /// The `auth` value is split at its first colon; a password may have
-    /// more, a user none; what is not the base64 of UTF-8 refuses the file.
+    /// more, a user none; what is not the base64 of UTF-8 is an error of
+    /// the lookups of that entry, a value without a colon is no entry.
     #[test]
     fn the_auth_value_is_split_at_the_first_colon() {
         let one = |decoded: &[u8]| {
@@ -1289,29 +1392,24 @@ mod tests {
                     BASE64.encode(decoded)
                 ),
             )
+            .unwrap()
         };
         let c = |f: AuthFile| AuthConfig {
             files: vec![f],
             ..Default::default()
         };
         assert_eq!(
-            user(c(one(b"u:p:q:").unwrap()).lookup("r.io", "x").unwrap()),
+            user(c(one(b"u:p:q:")).lookup("r.io", "x").unwrap()),
             "u:p:q:"
         );
-        assert_eq!(
-            user(c(one(b"u:").unwrap()).lookup("r.io", "x").unwrap()),
-            "u:"
-        );
+        assert_eq!(user(c(one(b"u:")).lookup("r.io", "x").unwrap()), "u:");
         // no user and no token: no credentials, not an empty user
-        assert!(c(one(b":pw").unwrap())
-            .lookup("r.io", "x")
-            .unwrap()
-            .is_none());
-        assert!(one(b"u\xff:p").is_err());
-        assert!(one(b"nocolon").is_err());
+        assert!(c(one(b":pw")).lookup("r.io", "x").unwrap().is_none());
+        assert!(c(one(b"u\xff:p")).lookup("r.io", "x").is_err());
+        assert!(c(one(b"nocolon")).lookup("r.io", "x").unwrap().is_none());
         // a NUL or a line end in the password is bytes of the base64 of the
         // `Basic` value, never a line of the request
-        let got = c(one(b"u:p\r\nX: y\0").unwrap())
+        let got = c(one(b"u:p\r\nX: y\0"))
             .lookup("r.io", "x")
             .unwrap()
             .unwrap();
@@ -1384,6 +1482,84 @@ mod tests {
         assert!(c.export_exact("fake://bucket").unwrap().is_empty());
         assert_eq!(normalize_auth_key("s3://bucket/"), "s3://bucket");
         assert_eq!(normalize_auth_key("S3://Bucket:9000/"), "s3://bucket:9000");
+    }
+
+    #[test]
+    fn a_bad_entry_is_an_error_for_its_own_registry_only() {
+        let c = file(&format!(
+            r#"{{"auths": {{"a.io": {{"auth": "%%"}}, "b.io": {{"auth": "{}"}}, "c.io": {{}}, "d.io": {{"auth": 5}}}}}}"#,
+            BASE64.encode("u:p")
+        ));
+        let err = c.lookup("a.io", "x").unwrap_err();
+        assert!(err.contains("a.io"), "{err}");
+        assert_eq!(user(c.lookup("b.io", "x").unwrap()), "u:p");
+        assert!(c.lookup("c.io", "x").unwrap().is_none());
+        let err = c.lookup("d.io", "x").unwrap_err();
+        assert!(!err.contains('5'), "{err}");
+        // what is sent for an unknown registry leaves the bad entries out
+        let sent = c.export().unwrap();
+        assert_eq!(sent.keys().collect::<Vec<_>>(), ["b.io"]);
+        assert!(c.export_for(&["a.io/x".to_string()]).is_err());
+        assert!(c.export_for(&["b.io/x".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn a_docker_file_keeps_dockers_key_for_the_hub() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.json");
+        std::fs::write(
+            &p,
+            r#"{"auths":{"https://index.docker.io/v1/":{"auth":"b2xkOm9sZA=="},"index.docker.io":{"auth":"b2xkOm9sZA=="},"quay.io":{"auth":"b2xkOm9sZA=="}},"credsStore":"x"}"#,
+        )
+        .unwrap();
+        let target = AuthTarget::Docker(p.clone());
+        store_credentials(&target, "docker.io", "u", "p").unwrap();
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let mut keys: Vec<_> = root["auths"].as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["https://index.docker.io/v1/", "quay.io"]);
+        assert_eq!(root["credsStore"], "x");
+        let c = AuthConfig::load_file(&p);
+        assert_eq!(user(c.lookup("docker.io", "library/a").unwrap()), "u:p");
+        // another file keeps the short key
+        let q = d.path().join("auth.json");
+        store_credentials(&AuthTarget::File(q.clone()), "docker.io", "u", "p").unwrap();
+        assert!(std::fs::read_to_string(&q)
+            .unwrap()
+            .contains("\"docker.io\""));
+        remove_credentials(&target, "docker.io").unwrap();
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(root["auths"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_docker_file_takes_no_namespace() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.json");
+        let target = AuthTarget::Docker(p.clone());
+        let e = store_credentials(&target, "quay.io/org", "u", "p").unwrap_err();
+        assert!(e.contains("namespaced key"), "{e}");
+        assert!(remove_credentials(&target, "quay.io/org").is_err());
+        assert!(!p.exists());
+        store_credentials(&AuthTarget::File(p.clone()), "quay.io/org", "u", "p").unwrap();
+    }
+
+    #[test]
+    fn a_null_entry_is_no_entry() {
+        let c = file(r#"{"auths": {"a.io": null}}"#);
+        assert!(c.lookup("a.io", "x").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_longer_bad_key_does_not_hide_a_good_one_without_a_colon() {
+        let c = file(&format!(
+            r#"{{"auths": {{"quay.io": {{"auth": "{}"}}, "quay.io/org": {{"auth": "{}"}}}}}}"#,
+            BASE64.encode("u:p"),
+            BASE64.encode("nocolon")
+        ));
+        assert_eq!(user(c.lookup("quay.io", "org/img").unwrap()), "u:p");
     }
 
     #[test]
@@ -1579,7 +1755,7 @@ mod tests {
             r#"{"auths": {"https://quay.io/": {"auth": "eDp5"}}, "other": 1}"#,
         )
         .unwrap();
-        store_credentials(Some(&p), "quay.io", "u", "p").unwrap();
+        store_credentials(&AuthTarget::File(p.clone()), "quay.io", "u", "p").unwrap();
         let c = AuthConfig::load_file(&p);
         assert_eq!(user(c.lookup("quay.io", "x").unwrap()), "u:p");
         let root: serde_json::Value =
@@ -1591,22 +1767,22 @@ mod tests {
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(store_credentials(Some(&p), "quay.io", "a:b", "p").is_err());
-        remove_credentials(Some(&p), "https://quay.io").unwrap();
+        assert!(store_credentials(&AuthTarget::File(p.clone()), "quay.io", "a:b", "p").is_err());
+        remove_credentials(&AuthTarget::File(p.clone()), "https://quay.io").unwrap();
         assert!(AuthConfig::load_file(&p)
             .lookup("quay.io", "x")
             .unwrap()
             .is_none());
-        assert!(remove_credentials(Some(&p), "quay.io").is_err());
-        store_credentials(Some(&p), "a.io", "u", "p").unwrap();
-        remove_all_credentials(Some(&p)).unwrap();
+        assert!(remove_credentials(&AuthTarget::File(p.clone()), "quay.io").is_err());
+        store_credentials(&AuthTarget::File(p.clone()), "a.io", "u", "p").unwrap();
+        remove_all_credentials(&AuthTarget::File(p.clone())).unwrap();
         assert!(AuthConfig::load_file(&p)
             .lookup("a.io", "x")
             .unwrap()
             .is_none());
         // a new file in a new directory
         let q = d.path().join("new/dir/auth.json");
-        store_credentials(Some(&q), "a.io", "u", "p").unwrap();
+        store_credentials(&AuthTarget::File(q.clone()), "a.io", "u", "p").unwrap();
         assert_eq!(
             std::fs::metadata(q.parent().unwrap())
                 .unwrap()
@@ -1627,7 +1803,7 @@ mod tests {
         assert_eq!(before, vec![None]);
         let empty = AuthConfig::load_paths(&files, false);
         assert!(empty.lookup("quay.io", "x").unwrap().is_none());
-        store_credentials(Some(&files[0]), "quay.io", "u", "p").unwrap();
+        store_credentials(&AuthTarget::File(files[0].clone()), "quay.io", "u", "p").unwrap();
         assert_ne!(auth_files_stamp(&files), before);
         let reloaded = empty.reloaded(&files).unwrap();
         assert_eq!(user(reloaded.lookup("quay.io", "x").unwrap()), "u:p");

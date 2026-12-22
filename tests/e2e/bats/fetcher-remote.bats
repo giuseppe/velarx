@@ -164,6 +164,11 @@ stop_dirsink () {
     check "a wrong password is refused" 125 "$status"
     check_match "in podman's words" 'invalid username/password' "$output"
     [ ! -e "$REGISTRY_AUTH_FILE" ] || e2e_die "an auth file after a refused login"
+    # a URL of the registry is the registry: asked, not stored unchecked
+    run sh_ login --username "$E2E_AUTH_USER" --password-stdin "https://$E2E_AUTH_REGISTRY/" <<< "wrong-$E2E_AUTH_PASSWORD"
+    check "a wrong password is refused for a URL too" 125 "$status"
+    check_match "in podman's words for a URL" 'invalid username/password' "$output"
+    [ ! -e "$REGISTRY_AUTH_FILE" ] || e2e_die "an auth file after a refused login by URL"
     run sh_ login --username "$E2E_AUTH_USER" --password-stdin "$E2E_AUTH_REGISTRY" <<< "$E2E_AUTH_PASSWORD"
     check "login" 0 "$status"
     check "login prints" "Login Succeeded!" "$output"

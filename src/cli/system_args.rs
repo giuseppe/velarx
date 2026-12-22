@@ -167,7 +167,8 @@ pub enum RegistryCommands {
         /// /run/velarx/auth/auth.json for root)
         #[arg(long)]
         authfile: Option<PathBuf>,
-        /// A Docker-compatible config file to update instead
+        /// A Docker-compatible config file to update instead (Docker Hub under
+        /// Docker's key, no namespaced key)
         #[arg(long)]
         compat_auth_file: Option<PathBuf>,
         /// Take the password from a secret (its name is the user name unless
@@ -194,7 +195,7 @@ pub enum RegistryCommands {
         /// Say what file is used
         #[arg(long, short)]
         verbose: bool,
-        /// Registry server (default: docker.io)
+        /// Registry server (default: docker.io); a URL is cut to its host
         server: Option<String>,
     },
 
@@ -206,10 +207,11 @@ pub enum RegistryCommands {
         /// The auth file to change
         #[arg(long)]
         authfile: Option<PathBuf>,
-        /// A Docker-compatible config file to change instead
+        /// A Docker-compatible config file to change instead (Docker Hub under
+        /// Docker's key, no namespaced key)
         #[arg(long)]
         compat_auth_file: Option<PathBuf>,
-        /// Registry server (default: docker.io)
+        /// Registry server (default: docker.io); a URL is cut to its host
         server: Option<String>,
     },
 }

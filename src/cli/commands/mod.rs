@@ -471,7 +471,7 @@ fn run(cli: cli::Cli, startup: &velarx_sys::fd::Startup) -> anyhow::Result<()> {
                 verbose,
                 server,
             } => {
-                let authfile = one_authfile(authfile, compat_auth_file)?;
+                let target = one_authfile(authfile, compat_auth_file)?;
                 let (username, password) = match secret {
                     None => (username, password),
                     Some(name) => {
@@ -498,7 +498,7 @@ fn run(cli: cli::Cli, startup: &velarx_sys::fd::Startup) -> anyhow::Result<()> {
                         username,
                         password,
                         password_stdin,
-                        authfile,
+                        target,
                         tls_verify,
                         cert_dir,
                         get_login,
@@ -513,8 +513,8 @@ fn run(cli: cli::Cli, startup: &velarx_sys::fd::Startup) -> anyhow::Result<()> {
                 compat_auth_file,
                 server,
             } => {
-                let authfile = one_authfile(authfile, compat_auth_file)?;
-                run_logout_command(all, authfile, server)?;
+                let target = one_authfile(authfile, compat_auth_file)?;
+                run_logout_command(all, target, server)?;
             }
         },
     }
