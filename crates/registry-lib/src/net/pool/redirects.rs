@@ -55,6 +55,14 @@ impl Pool {
             e.scheme = schemes.get(&e.host).copied();
         }
         drop(schemes);
+        let last = endpoints.len().saturating_sub(1);
+        let down = self.down.locked();
+        for e in endpoints.iter_mut().take(last) {
+            e.down = down
+                .get(&e.host)
+                .is_some_and(|since| since.elapsed() < velarx_registry::client::DOWN_FOR);
+        }
+        drop(down);
         if let (Some(first), Some((scheme, cdn))) = (endpoints.first_mut(), self.cdn()) {
             let hint = first
                 .hint

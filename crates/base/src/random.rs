@@ -55,6 +55,15 @@ pub fn uuid() -> String {
     )
 }
 
+/// `wait` and up to a tenth more, so that many clients that were told the
+/// same wait do not come back at the same time.
+pub fn jittered(wait: std::time::Duration) -> std::time::Duration {
+    let mut b = [0u8; 4];
+    fill(&mut b);
+    let tenth = wait / 10;
+    wait.saturating_add(tenth.mul_f64(f64::from(u32::from_le_bytes(b)) / f64::from(u32::MAX)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +74,17 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert!(a.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         assert_ne!(a, token());
+    }
+
+    #[test]
+    fn a_wait_grows_by_at_most_a_tenth() {
+        use std::time::Duration;
+        assert_eq!(jittered(Duration::ZERO), Duration::ZERO);
+        let wait = Duration::from_secs(10);
+        for _ in 0..50 {
+            let got = jittered(wait);
+            assert!(got >= wait && got <= wait + wait / 10, "{got:?}");
+        }
     }
 
     #[test]

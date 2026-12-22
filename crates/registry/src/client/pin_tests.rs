@@ -1129,6 +1129,358 @@ async fn every_challenge_line_is_read_and_the_first_usable_one_is_taken() {
     assert!(err.to_string().contains("negotiate"), "{err}");
 }
 
+/// What a registry that is asked too much says, as many times as `times`,
+/// before it serves; never a wait, so that nothing sleeps.
+fn too_many(times: usize) -> impl Fn() -> Option<Reply> + Clone {
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    move || {
+        let before = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (before < times).then(|| Reply::status(429).with("Retry-After", "0"))
+    }
+}
+
+/// A 429 to a request is waited for and the request is sent again: four
+/// times, and the fifth send is the last, whatever it is told.
+#[tokio::test]
+async fn a_429_is_sent_again_up_to_five_sends() {
+    for (times, served) in [(4, true), (5, false)] {
+        let seen = Seen::default();
+        let limit = too_many(times);
+        let host = serve("reg", &seen, move |req, _| match path_of(req) {
+            "/v2/" => Reply::status(200),
+            _ => limit().unwrap_or_else(|| Reply::ok(MANIFEST)),
+        })
+        .await;
+        let (client, _dir) = client_of(&insecure(&[&host]), true, &[], &[]);
+        let got_it = client.get_manifest_raw(&reference(&host), None).await;
+        assert_eq!(got_it.is_ok(), served, "{got_it:?}");
+        assert_eq!(manifests(&seen, "reg").len(), 5);
+        if !served {
+            let err = got_it.unwrap_err();
+            assert!(err.to_string().contains("429"), "{err}");
+        }
+    }
+}
+
+/// The token service that is asked too much is waited for as well, both
+/// for the GET and for the POST of a refresh token.
+#[tokio::test]
+async fn a_429_of_the_token_service_is_waited_for() {
+    for creds in [
+        Credentials::basic("u", "pw"),
+        Credentials {
+            identity_token: Some("refresh".into()),
+            ..Credentials::default()
+        },
+    ] {
+        let seen = Seen::default();
+        let limit = too_many(3);
+        let host = serve("reg", &seen, move |req, own| match path_of(req) {
+            "/token" => limit().unwrap_or_else(Reply::token),
+            _ if req.auth.as_deref() == Some("Bearer T") => Reply::ok(MANIFEST),
+            _ => Reply::bearer_challenge(&format!("http://{own}/token")),
+        })
+        .await;
+        let (client, _dir) = client_of(&insecure(&[&host]), true, &[], &[(&host, creds)]);
+        client
+            .get_manifest_raw(&reference(&host), None)
+            .await
+            .unwrap();
+        assert_eq!(got_under(&seen, "reg", "/token").len(), 4);
+    }
+}
+
+/// The address of a blob that a registry sent to its CDN, kept for the next
+/// request, is asked again when the CDN says 429.
+#[tokio::test]
+async fn a_429_of_a_cached_cdn_address_is_waited_for() {
+    let seen = Seen::default();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cdn = serve("cdn", &seen, move |_, _| {
+        // the second request (the first after the one that was kept) is
+        // told twice
+        match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            1 | 2 => Reply::status(429).with("Retry-After", "0"),
+            _ => Reply::ok(BLOB),
+        }
+    })
+    .await;
+    let to = format!("http://{cdn}/blob");
+    let host = serve("reg", &seen, move |req, _| match path_of(req) {
+        "/v2/" => Reply::status(200),
+        _ => Reply::redirect(307, &to),
+    })
+    .await;
+    let (client, _dir) = client_of(&insecure(&[&host, &cdn]), true, &[], &[]);
+    let t = client.target(&reference(&host)).unwrap();
+    for _ in 0..2 {
+        let resp = client.get_blob(&t, &digest(), None).await.unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+    assert_eq!(got(&seen, "cdn").len(), 4);
+    assert_eq!(got_under(&seen, "reg", "/v2/r/blobs/").len(), 1);
+}
+
+/// A mirror that answers 429 is left at once for the next endpoint, which
+/// is the one that waits.
+#[tokio::test]
+async fn a_mirror_that_is_asked_too_much_is_left_at_once() {
+    let seen = Seen::default();
+    let mirror = serve("mirror", &seen, |req, _| match path_of(req) {
+        "/v2/" => Reply::status(200),
+        _ => Reply::status(429).with("Retry-After", "0"),
+    })
+    .await;
+    let limit = too_many(2);
+    let primary = serve("primary", &seen, move |req, _| match path_of(req) {
+        "/v2/" => Reply::status(200),
+        _ => limit().unwrap_or_else(|| Reply::ok(MANIFEST)),
+    })
+    .await;
+    let conf = format!(
+        "[[registry]]\nprefix = \"{primary}\"\ninsecure = true\n\
+         [[registry.mirror]]\nlocation = \"{mirror}\"\ninsecure = true\n"
+    );
+    let (client, _dir) = client_of(&conf, true, &[], &[]);
+    client
+        .get_manifest_raw(&reference(&primary), None)
+        .await
+        .unwrap();
+    assert_eq!(manifests(&seen, "mirror").len(), 1);
+    assert_eq!(manifests(&seen, "primary").len(), 3);
+}
+
+/// A mirror that cannot be connected to is not asked again by the
+/// requests that follow while there is another endpoint; one that answers,
+/// even with a 404, is asked every time.
+#[tokio::test]
+async fn a_mirror_that_cannot_be_connected_to_is_left() {
+    let seen = Seen::default();
+    // an address that nothing listens on
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let name = "down-mirror.pin.test";
+    hint_tests::name_resolves_to(name, vec![closed]);
+    hint_tests::say_public(name);
+    let mirror = format!("{name}:{}", closed.port());
+    let primary = serve("primary", &seen, |req, _| match path_of(req) {
+        "/v2/" => Reply::status(200),
+        _ => Reply::ok(MANIFEST),
+    })
+    .await;
+    let conf = format!(
+        "[[registry]]\nprefix = \"{primary}\"\ninsecure = true\n\
+         [[registry.mirror]]\nlocation = \"{mirror}\"\ninsecure = true\n"
+    );
+    let (client, _dir) = client_of(&conf, true, &[], &[]);
+    client
+        .get_manifest_raw(&reference(&primary), None)
+        .await
+        .unwrap();
+    assert!(hint_tests::asked_for(name) > 0, "the mirror was asked");
+    // from now on the chain has the registry only
+    let t = client.target(&reference(&primary)).unwrap();
+    assert_eq!(client.alive(&t).len(), 1);
+    for _ in 0..2 {
+        client
+            .get_manifest_raw(&reference(&primary), None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(manifests(&seen, "primary").len(), 3);
+    // the next workers are told, once
+    assert_eq!(client.take_notices().down, [mirror]);
+    assert!(client.take_notices().down.is_empty());
+
+    // a mirror that answers is no reason, whatever it says
+    let seen = Seen::default();
+    let answering = serve("answering", &seen, |req, _| match path_of(req) {
+        "/v2/" => Reply::status(200),
+        _ => Reply::status(404),
+    })
+    .await;
+    let primary = serve("primary", &seen, |req, _| match path_of(req) {
+        "/v2/" => Reply::status(200),
+        _ => Reply::ok(MANIFEST),
+    })
+    .await;
+    let conf = format!(
+        "[[registry]]\nprefix = \"{primary}\"\ninsecure = true\n\
+         [[registry.mirror]]\nlocation = \"{answering}\"\ninsecure = true\n"
+    );
+    let (client, _dir) = client_of(&conf, true, &[], &[]);
+    for _ in 0..3 {
+        client
+            .get_manifest_raw(&reference(&primary), None)
+            .await
+            .unwrap();
+    }
+    let asked = manifests(&seen, "answering").len();
+    assert!(asked >= 3, "{asked}");
+    assert!(client.take_notices().down.is_empty());
+
+    // a client that was told it is down does not ask it, and when it is
+    // the only endpoint it is asked all the same
+    let (client, _dir) = client_of(&conf, true, &[], &[]);
+    let t = client.target(&reference(&primary)).unwrap();
+    let specs = client
+        .endpoint_specs(&t)
+        .unwrap()
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| EndpointSpec { down: i == 0, ..s })
+        .collect::<Vec<_>>();
+    let (told, target) = RegistryClient::from_specs(&specs).unwrap();
+    told.fetch_manifest(&target, "latest").await.unwrap();
+    assert_eq!(manifests(&seen, "answering").len(), asked);
+    let alone = RegistryClient::from_specs(&specs[..1]).unwrap();
+    let _ = alone.0.fetch_manifest(&alone.1, "latest").await;
+    assert!(manifests(&seen, "answering").len() > asked);
+}
+
+/// A mirror that is left alone is still asked when every other endpoint
+/// gave nothing: one refused connection must not hide an image only the
+/// mirror has, for as long as the mark lasts.  When it answers, it is no
+/// longer left.
+#[tokio::test]
+async fn a_mirror_that_is_left_is_asked_when_the_others_have_nothing() {
+    let seen = Seen::default();
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let name = "late-mirror.pin.test";
+    hint_tests::name_resolves_to(name, vec![closed]);
+    hint_tests::say_public(name);
+    let mirror = format!("{name}:{}", closed.port());
+    let primary = serve("primary", &seen, |req, _| match path_of(req) {
+        "/v2/" => Reply::status(200),
+        _ => Reply::status(404),
+    })
+    .await;
+    let conf = format!(
+        "[[registry]]\nprefix = \"{primary}\"\ninsecure = true\n\
+         [[registry.mirror]]\nlocation = \"{mirror}\"\ninsecure = true\n"
+    );
+    let (client, _dir) = client_of(&conf, true, &[], &[]);
+    let r = reference(&primary);
+    // the mirror is down: the registry has nothing either
+    assert!(client.get_manifest_raw(&r, None).await.is_err());
+    let t = client.target(&r).unwrap();
+    assert_eq!(client.alive(&t).len(), 1, "the mirror is marked");
+    // the mirror is back
+    let l = tokio::net::TcpListener::bind(closed).await.unwrap();
+    let back = Seen::default();
+    serve_on(
+        (l, closed.to_string()),
+        "mirror",
+        &back,
+        |req, _| match path_of(req) {
+            "/v2/" => Reply::status(200),
+            _ => Reply::ok(MANIFEST),
+        },
+    );
+    client.get_manifest_raw(&r, None).await.unwrap();
+    assert_eq!(client.alive(&t).len(), 2, "the mark is cleared");
+}
+
+/// What a worker that was refused a connection to a host tells: it is a
+/// mirror that is down only when the host is the mirror itself or its token
+/// service, not its CDN, a redirect or a port that is not its own.
+#[tokio::test]
+async fn only_the_mirror_and_its_token_service_are_a_mirror_that_is_down() {
+    let refused = reqwest::Client::new()
+        .get("http://127.0.0.1:1/blob")
+        .send()
+        .await
+        .unwrap_err();
+    let e = ImageError::from(refused);
+    assert!(crate::client::is_unreachable(&e));
+    let target = |host: &str| {
+        let (client, _dir) = client_of("", true, &[], &[]);
+        (
+            client.clone(),
+            client
+                .target(&ImageReference::parse(&format!("{host}/r:latest")).unwrap())
+                .unwrap(),
+        )
+    };
+    let (client, t) = target("127.0.0.1:1");
+    assert!(client.own_connection(&t, &e), "the mirror itself");
+    let (client, t) = target("other.example:1");
+    assert!(!client.own_connection(&t, &e), "a CDN");
+    let (client, t) = target("127.0.0.1:2");
+    assert!(!client.own_connection(&t, &e), "another port");
+    let (client, t) = target("127.0.0.1");
+    assert!(!client.own_connection(&t, &e), "port 1 is not 80 or 443");
+    // its token service
+    let (client, t) = target("other.example:5000");
+    client.challenges.locked().insert(
+        t.endpoint.host.clone(),
+        crate::client::Challenge::Bearer {
+            realm: "http://127.0.0.1:1/token".into(),
+            service: None,
+        },
+    );
+    assert!(client.own_connection(&t, &e), "the token service");
+    // told by the worker of the token service
+    assert!(client.own_connection(&t, &ImageError::Unreachable("x".into())));
+}
+
+/// Warming a worker that cannot connect to a mirror leaves the mirror
+/// alone, as a request would.
+#[tokio::test]
+async fn a_warm_up_that_cannot_connect_to_a_mirror_marks_it() {
+    let seen = Seen::default();
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let name = "warm-mirror.pin.test";
+    hint_tests::name_resolves_to(name, vec![closed]);
+    hint_tests::say_public(name);
+    let mirror = format!("{name}:{}", closed.port());
+    let primary = serve("primary", &seen, |_, _| Reply::status(200)).await;
+    let conf = format!(
+        "[[registry]]\nprefix = \"{primary}\"\ninsecure = true\n\
+         [[registry.mirror]]\nlocation = \"{mirror}\"\ninsecure = true\n"
+    );
+    let (client, _dir) = client_of(&conf, true, &[], &[]);
+    let t = client.target(&reference(&primary)).unwrap();
+    assert!(client.warm(&t).await.is_err());
+    assert_eq!(client.take_notices().down, [mirror]);
+    // the next warm-up goes to the registry
+    client.warm(&t).await.unwrap();
+}
+
+/// A token service of a mirror that is asked too much is not waited for
+/// when the question comes from a request that is not for the last
+/// endpoint: one request, and the mirror is left.
+#[tokio::test]
+async fn a_429_of_a_token_service_is_not_waited_for_by_a_request_that_does_not_wait() {
+    let seen = Seen::default();
+    let host = serve("reg", &seen, |req, own| match path_of(req) {
+        "/token" => Reply::status(429).with("Retry-After", "0"),
+        _ => Reply::bearer_challenge(&format!("http://{own}/token")),
+    })
+    .await;
+    let (client, _dir) = client_of(&insecure(&[&host]), true, &[], &[(&host, user())]);
+    let t = client.target(&reference(&host)).unwrap();
+    let ask = |wait| crate::client::AuthAsk {
+        actions: "pull".into(),
+        refresh: false,
+        refused: None,
+        bearer: None,
+        wait,
+    };
+    assert!(client.authorization_value(&t, &ask(false)).await.is_err());
+    assert_eq!(got_under(&seen, "reg", "/token").len(), 1);
+    assert!(client.authorization_value(&t, &ask(true)).await.is_err());
+    assert_eq!(got_under(&seen, "reg", "/token").len(), 1 + 5);
+}
+
 /// A registry that answers the request itself with a 401 that has several
 /// challenge lines, the first of which is not understood: the one that is
 /// is used (`learn` reads them all, as the probe of `/v2/` does).
@@ -1151,4 +1503,69 @@ async fn the_401_of_the_request_with_several_challenge_lines_is_read() {
         .await
         .unwrap();
     assert_eq!(got_under(&seen, "reg", "/token").len(), 1);
+}
+
+/// What a mirror that was left alone says does not replace what the
+/// registry said: a dead mirror does not turn the 404 of the registry into
+/// a connect error, and a mirror's 404 does not hide that the registry
+/// could not be reached.
+#[tokio::test]
+async fn a_mirror_that_was_left_alone_does_not_replace_the_answer_of_the_registry() {
+    let closed = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let mark = |client: &RegistryClient, mirror: &str| {
+        client
+            .hinting
+            .down
+            .locked()
+            .insert(mirror.to_string(), std::time::Instant::now());
+    };
+    let name = "left-mirror.pin.test";
+
+    // the mirror is dead, the registry has not the manifest
+    let dead = closed();
+    hint_tests::name_resolves_to(name, vec![dead]);
+    hint_tests::say_public(name);
+    let mirror = format!("{name}:{}", dead.port());
+    let seen = Seen::default();
+    let primary = serve("primary", &seen, |req, _| match path_of(req) {
+        "/v2/" => Reply::status(200),
+        _ => Reply::status(404),
+    })
+    .await;
+    let conf = format!(
+        "[[registry]]\nprefix = \"{primary}\"\ninsecure = true\n\
+         [[registry.mirror]]\nlocation = \"{mirror}\"\ninsecure = true\n"
+    );
+    let (client, _dir) = client_of(&conf, true, &[], &[]);
+    mark(&client, &mirror);
+    let t = client.target(&reference(&primary)).unwrap();
+    let got = client.fetch_manifest_or_missing(&t, "sha256-x.sig").await;
+    assert!(matches!(got, Ok(Err(_))), "{got:?}");
+    let blob = client.get_blob(&t, &digest(), None).await.unwrap();
+    assert_eq!(blob.status(), 404);
+
+    // the registry cannot be reached, the mirror says 404
+    let serving = Seen::default();
+    let up = serve("mirror", &serving, |req, _| match path_of(req) {
+        "/v2/" => Reply::status(200),
+        _ => Reply::status(404),
+    })
+    .await;
+    let gone = closed();
+    let conf = format!(
+        "[[registry]]\nprefix = \"127.0.0.1:{}\"\ninsecure = true\n\
+         [[registry.mirror]]\nlocation = \"{up}\"\ninsecure = true\n",
+        gone.port()
+    );
+    let (client, _dir) = client_of(&conf, true, &[], &[]);
+    mark(&client, &up);
+    let t = client
+        .target(&reference(&format!("127.0.0.1:{}", gone.port())))
+        .unwrap();
+    let got = client.fetch_manifest_or_missing(&t, "latest").await;
+    assert!(got.is_err(), "{got:?}");
+    assert!(client.get_blob(&t, &digest(), None).await.is_err());
 }

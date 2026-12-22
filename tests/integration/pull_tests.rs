@@ -2266,6 +2266,43 @@ async fn test_a_registry_with_ranges_is_not_read_whole() {
     assert!(e.reg.ranged.load(Ordering::SeqCst) > 0, "no range request");
 }
 
+/// A layer whose download breaks half way is read on from there: the second
+/// request has a range, and the layer is stored whole. The rest of another
+/// blob is refused by the digest of the whole: no image, nothing left.
+#[tokio::test]
+async fn test_a_cut_layer_is_resumed() {
+    let items = incompressible_files(1, 2 << 20);
+    let layer = build_gzip(&items);
+    let e = env().await;
+    e.publish(&[&layer], &[GZIP]);
+    *e.reg.broken.lock().unwrap() = Some((sha(&layer.blob).to_string(), 1));
+    e.pull().await.unwrap();
+    assert_stored(&e, &items);
+    // one request for the whole, one for the rest
+    assert_eq!(e.reg.hits.lock().unwrap().get(&sha(&layer.blob)), Some(&2));
+    let ranges = e.reg.range_log.lock().unwrap().clone();
+    assert!(
+        ranges.len() == 1 && ranges[0].starts_with("bytes="),
+        "{ranges:?}"
+    );
+
+    // the same bytes of the first half, other bytes of the second
+    let e = env().await;
+    e.publish(&[&layer], &[GZIP]);
+    *e.reg.broken.lock().unwrap() = Some((sha(&layer.blob).to_string(), 10));
+    e.reg
+        .corrupt_ranges
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(e.pull().await.is_err());
+    assert_eq!(e.reg.ranged.load(Ordering::SeqCst), 1);
+    assert_eq!(e.staged_leftovers(), 0);
+    assert!(!e.store.contains(&vid(match &items[0] {
+        Item::File { data, .. } => data,
+        _ => unreachable!(),
+    })));
+    assert!(e.db.list_layers().await.unwrap().is_empty());
+}
+
 /// A registry that sends more than the blob has, or less, fails the pull and
 /// leaves nothing: no file, nothing in the store.
 #[tokio::test]

@@ -36,6 +36,9 @@ pub struct AuthReply {
     pub header: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The token service could not be connected to
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreachable: bool,
     #[serde(default, skip_serializing_if = "Notices::is_empty")]
     pub notices: Notices,
 }
@@ -45,6 +48,7 @@ impl std::fmt::Debug for AuthReply {
         f.debug_struct("AuthReply")
             .field("header", &self.header.as_ref().map(|_| "<redacted>"))
             .field("error", &self.error)
+            .field("unreachable", &self.unreachable)
             .field("notices", &self.notices)
             .finish()
     }
@@ -528,8 +532,10 @@ pub struct ErrorMsg {
     pub kind: ErrorKind,
     pub status: Option<u16>,
     pub message: String,
+    /// (boxed: an error is returned all along the worker, and the notices
+    /// would make it large)
     #[serde(default, skip_serializing_if = "Notices::is_empty")]
-    pub notices: Notices,
+    pub notices: Box<Notices>,
 }
 
 #[cfg(test)]

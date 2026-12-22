@@ -33,8 +33,10 @@ pub use spawn::{start_worker, worker_program, Worker};
 const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
 /// How long a worker may take to send the next message of a request (the
-/// network has its own timeouts: this is for a worker that hangs).
-const MESSAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// network has its own timeouts: this is for a worker that hangs).  A token
+/// and the request it is for may each wait four times a minute for a
+/// registry that answers 429, before the worker says anything.
+const MESSAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// How long the payload of a message may take to arrive once its header did.
 const PAYLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -78,6 +80,9 @@ pub struct Pool {
     /// The schemes the insecure endpoints were found to speak, told to the
     /// next workers
     schemes: Mutex<HashMap<String, velarx_registry::target::Scheme>>,
+    /// The mirrors a worker could not connect to, and when: the next
+    /// workers are told, so that they do not ask them again
+    down: Mutex<HashMap<String, std::time::Instant>>,
     /// Whether the workers must have a user namespace (`[pull]
     /// require_userns`)
     require_userns: std::sync::atomic::AtomicBool,
@@ -161,6 +166,7 @@ impl Pool {
             warned: Mutex::new(Vec::new()),
             cdn_told: Mutex::default(),
             schemes: Mutex::default(),
+            down: Mutex::default(),
             require_userns: std::sync::atomic::AtomicBool::new(false),
             names: std::sync::OnceLock::new(),
         })
@@ -208,6 +214,14 @@ impl Pool {
         for (host, scheme) in notices.schemes {
             if self.endpoints.iter().any(|e| e.insecure && e.host == host) {
                 self.schemes.locked().insert(host, scheme);
+            }
+        }
+        let last = self.endpoints.len().saturating_sub(1);
+        for host in notices.down {
+            // (a worker is not trusted: only the mirrors of this pool, and
+            // never the registry itself, which is asked whatever happens)
+            if self.endpoints[..last].iter().any(|e| e.host == host) {
+                self.down.locked().insert(host, std::time::Instant::now());
             }
         }
         for line in notices.warnings {

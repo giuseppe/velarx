@@ -206,7 +206,7 @@ impl Exchange {
             xchg::Verdict::Error => {
                 let mut error = parse::<ErrorMsg>(&body);
                 if let Ok(e) = &mut error {
-                    self.pool.absorb(std::mem::take(&mut e.notices));
+                    self.pool.absorb(std::mem::take(&mut *e.notices));
                 }
                 match error {
                     Ok(ErrorMsg {

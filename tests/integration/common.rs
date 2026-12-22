@@ -450,6 +450,12 @@ pub struct Registry {
     pub refused_mounts: Mutex<HashSet<String>>,
     /// The tags the registry lists for a repository.
     pub tags: Mutex<Vec<String>>,
+    /// The blob (by its digest) whose next whole answers, as many as the
+    /// number says, end after half of their body, which their head said to
+    /// be whole (the connection breaks).
+    pub broken: Mutex<Option<(String, usize)>>,
+    /// A byte of the first range of every ranged answer is changed.
+    pub corrupt_ranges: std::sync::atomic::AtomicBool,
 }
 
 /// What a server does to the body of a blob it sends whole.
@@ -490,7 +496,13 @@ pub fn parse_ranges(h: &str, len: usize) -> Option<Vec<(usize, usize)>> {
     let mut out = Vec::new();
     for r in list.split(',') {
         let (a, b) = r.split_once('-')?;
-        let (a, b): (usize, usize) = (a.parse().ok()?, b.parse().ok()?);
+        // (`N-`: to the end)
+        let b = if b.is_empty() {
+            len.checked_sub(1)?
+        } else {
+            b.parse().ok()?
+        };
+        let a: usize = a.parse().ok()?;
         if a > b || b >= len {
             return None;
         }
@@ -633,6 +645,28 @@ async fn answer_blob(
                 }
             }
         }
+        let breaks = match &mut *reg.broken.lock().unwrap() {
+            Some((broken, left)) if *broken == digest && *left > 0 => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        };
+        if breaks {
+            let (whole, half) = (body.len(), body.len() / 2);
+            let pieces = futures::stream::iter([
+                Ok(axum::body::Bytes::from(body[..half].to_vec())),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "the connection broke",
+                )),
+            ]);
+            return (
+                [(header::CONTENT_LENGTH, whole.to_string())],
+                axum::body::Body::from_stream(pieces),
+            )
+                .into_response();
+        }
         return body.into_response();
     };
     reg.ranged.fetch_add(1, Ordering::SeqCst);
@@ -678,6 +712,9 @@ async fn answer_blob(
     if ranges.len() == 1 {
         let (a, b) = ranges[0];
         let mut body = blob[a..=b].to_vec();
+        if reg.corrupt_ranges.load(Ordering::SeqCst) {
+            body[0] ^= 1;
+        }
         if cut {
             body.truncate(body.len() / 2);
         }
@@ -966,6 +1003,8 @@ pub async fn start_registry() -> (String, Arc<Registry>) {
         referrers_api: std::sync::atomic::AtomicU8::new(REFERRERS_NONE),
         refused_mounts: Mutex::new(HashSet::new()),
         tags: Mutex::new(vec!["latest".into(), "v1".into()]),
+        broken: Mutex::new(None),
+        corrupt_ranges: std::sync::atomic::AtomicBool::new(false),
     });
     let app = Router::new()
         .route("/v2/", get(|| async { StatusCode::OK }))

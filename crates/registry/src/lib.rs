@@ -7,6 +7,8 @@
 
 pub mod auth;
 #[cfg(feature = "net")]
+mod backoff;
+#[cfg(feature = "net")]
 pub mod body;
 pub mod certs;
 #[cfg(feature = "net")]
@@ -17,6 +19,8 @@ pub mod helper;
 pub mod hints;
 #[cfg(feature = "net")]
 pub mod netpolicy;
+#[cfg(feature = "net")]
+pub mod resume;
 #[cfg(feature = "engine")]
 pub mod speed;
 #[cfg(feature = "engine")]

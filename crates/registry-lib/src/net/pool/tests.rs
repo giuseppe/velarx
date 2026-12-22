@@ -560,6 +560,7 @@ fn endpoint(host: &str) -> EndpointSpec {
         hints: true,
         min_speed: Default::default(),
         scheme: None,
+        down: false,
         by_digest: None,
         tag: None,
         ns: None,
@@ -665,6 +666,40 @@ fn test_the_scheme_a_worker_found_is_told_to_the_next() {
         .map(|e| e.scheme)
         .collect();
     assert_eq!(told, [Some(Scheme::Http), None]);
+}
+
+/// A mirror that a worker could not connect to is told to the next workers,
+/// for its own pool's mirrors only: never the registry (the last endpoint),
+/// nor a host that is none of the pool's.
+#[test]
+fn test_a_mirror_that_is_down_is_told_to_the_next_workers() {
+    let pool = Pool::new(
+        spawner(),
+        vec![
+            endpoint("mirror.example:5000"),
+            endpoint("registry.example"),
+        ],
+        2,
+    );
+    let told = |pool: &Arc<Pool>| -> Vec<bool> {
+        pool.endpoints_for_a_worker()
+            .into_iter()
+            .map(|e| e.down)
+            .collect()
+    };
+    assert_eq!(told(&pool), [false, false]);
+    pool.absorb(velarx_registry::hints::Notices {
+        down: ["registry.example", "other.example"]
+            .map(String::from)
+            .into(),
+        ..Default::default()
+    });
+    assert_eq!(told(&pool), [false, false]);
+    pool.absorb(velarx_registry::hints::Notices {
+        down: vec!["mirror.example:5000".into()],
+        ..Default::default()
+    });
+    assert_eq!(told(&pool), [true, false]);
 }
 
 /// The host the blobs are sent to is kept for the registry, once.

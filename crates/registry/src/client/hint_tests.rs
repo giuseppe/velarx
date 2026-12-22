@@ -47,7 +47,7 @@ pub(crate) fn pretend_public(name: &str) -> bool {
     PUBLIC.lock().unwrap().iter().any(|n| n == name)
 }
 
-fn asked_for(name: &str) -> usize {
+pub(super) fn asked_for(name: &str) -> usize {
     DNS.lock()
         .unwrap()
         .iter()
@@ -184,6 +184,7 @@ fn spec(host: &str, hint: Option<Hint>) -> EndpointSpec {
         hint,
         hints: true,
         min_speed: Default::default(),
+        down: false,
         scheme: None,
         by_digest: None,
         tag: None,
@@ -746,7 +747,7 @@ async fn the_token_does_not_wait_for_the_connection_to_the_registry() {
     // (a guard, not a wait: the token is there at once)
     let header = tokio::time::timeout(
         Duration::from_secs(2),
-        client.authorization(&t, "pull", false),
+        client.authorization(&t, "pull", false, true),
     )
     .await
     .expect("the token waited for the connection to the registry")
@@ -1061,6 +1062,7 @@ async fn a_token_service_a_worker_names_is_taken_only_without_credentials() {
             realm: realm.to_string(),
             service: None,
         }),
+        wait: true,
     };
     let told = Challenge::Bearer {
         realm: realm.clone(),
@@ -1140,6 +1142,7 @@ async fn a_token_made_since_the_refused_one_is_the_answer_and_costs_nothing() {
             realm: format!("http://{host}/token"),
             service: None,
         }),
+        wait: true,
     };
     let value = |ask: crate::client::AuthAsk| {
         let (client, target) = (client.clone(), target.clone());

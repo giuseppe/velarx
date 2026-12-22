@@ -465,6 +465,10 @@ pub struct EndpointSpec {
     /// `Endpoint::ns`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ns: Option<String>,
+    /// A mirror that an earlier worker could not connect to: it is not
+    /// asked while there is another endpoint
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub down: bool,
 }
 
 /// The configuration and the credentials of the registries: the endpoints
@@ -651,6 +655,7 @@ impl Resolver {
                     by_digest: e.endpoint.by_digest,
                     tag: e.endpoint.tag.clone(),
                     ns: e.endpoint.ns.clone(),
+                    down: false,
                 })
             })
             .collect()
