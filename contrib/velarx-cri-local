@@ -79,8 +79,12 @@ cleanup () {
     if [ "$RM_PODS" = 1 ] && command -v crictl > /dev/null && [ -S "$CRI_SOCK" ]; then
         crictl --runtime-endpoint "unix://$CRI_SOCK" rmp -fa || true
     fi
-    systemctl stop "$CRI_UNIT.socket" "$CRI_UNIT.service" "$ENGINE_UNIT.service" 2> /dev/null || true
-    systemctl reset-failed "$CRI_UNIT.socket" "$CRI_UNIT.service" "$ENGINE_UNIT.service" 2> /dev/null || true
+    # (one unit at a time: systemctl stops none of them when one is not
+    # loaded, as the CRI's when the script ends before it is made)
+    for u in "$CRI_UNIT.socket" "$CRI_UNIT.service" "$ENGINE_UNIT.service"; do
+        systemctl stop "$u" 2> /dev/null || true
+        systemctl reset-failed "$u" 2> /dev/null || true
+    done
 }
 trap cleanup EXIT INT TERM
 START=$(date '+%Y-%m-%d %H:%M:%S')
@@ -92,6 +96,29 @@ START=$(date '+%Y-%m-%d %H:%M:%S')
 UNIT_ENV=(--setenv=PATH="$PATH" --setenv=SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}")
 systemd-run --quiet --collect --unit="$ENGINE_UNIT" --service-type=notify "${UNIT_ENV[@]}" \
     -- "$BINDIR/velarx" --cgroup-manager "$CGROUP_MANAGER" varlink --time 0
+
+# velarx-cri refuses an engine whose interface is not the one it is built
+# with (the digest GetInfo answers, which velarx-cri holds as a string):
+# found here rather than at the kubelet's first call.
+if command -v varlinkctl > /dev/null; then
+    digest=$(varlinkctl call "$ENGINE_SOCK" org.velarx.Engine.GetInfo '{}' |
+        sed -n 's/.*"digest" *: *"\([0-9a-f]*\)".*/\1/p') || digest=
+    if [ -z "$digest" ]; then
+        echo "cannot read the interface digest of the engine on $ENGINE_SOCK" >&2
+        exit 1
+    fi
+    if ! grep -qaF "$digest" "$BINDIR/velarx-cri"; then
+        cat >&2 << EOF
+$BINDIR/velarx-cri is built for another engine interface than $BINDIR/velarx:
+  $("$BINDIR/velarx" --version), interface digest $digest
+  $("$BINDIR/velarx-cri" --version)
+build both from one tree: make build (cargo build leaves velarx-cri out)
+EOF
+        exit 1
+    fi
+else
+    echo "varlinkctl is missing: the interface of velarx-cri is not checked against the engine's" >&2
+fi
 
 # Socket activation: the socket exists now, the first connection starts
 # velarx-cri, and the socket starts it again if it ends.
