@@ -69,6 +69,7 @@ async-trait.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+velarx-bpf-core = { path = "../bpf-core", features = ["check"] }
 velarx-lock-core = { path = "../lock-core", features = ["trace"] }
 rand.workspace = true
 velarx-storage = { path = "../storage", features = ["test-support"] }

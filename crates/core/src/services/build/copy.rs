@@ -823,7 +823,7 @@ fn decompress<'a>(kind: &str, r: impl Read + 'a) -> io::Result<Box<dyn Read + 'a
     use velarx_content::decompress::{Decoder, Kind};
     Ok(match kind {
         // the system programs (see `external`)
-        "bzip2" | "xz" => return super::external::decompress(kind, r),
+        "bzip2" | "xz" => return velarx_content::external::decompress(kind, r),
         "gzip" => Box::new(Decoder::new(Kind::Gzip, io::BufReader::new(r))?),
         "zstd" => Box::new(Decoder::new(Kind::Zstd, io::BufReader::new(r))?),
         _ => Box::new(io::BufReader::new(r)),
