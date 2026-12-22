@@ -50,12 +50,6 @@ use velarx_base::sync::Locked;
 /// The version of the header of a stream.
 const VERSION: u8 = 1;
 
-/// What the opener signs before the exporter and the service.
-const OPEN: &[u8] = b"velarx-p2p stream open 1\0";
-
-/// What the listener signs before the exporter, the service and the status.
-const ANSWER: &[u8] = b"velarx-p2p stream answer 1\0";
-
 /// The label of the exporter of the connection that the proofs sign.
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-velarx-stream";
 
@@ -355,7 +349,7 @@ impl Streams {
         put_proof(
             &mut header,
             &self.identity,
-            &[OPEN, &exporter, service.as_bytes()],
+            &velarx_signed_core::stream_open(&exporter, service.as_bytes()),
         );
         let lost = |e: &dyn std::fmt::Display| unreachable(format!("the stream: {e}"));
         send.write_all(&header).await.map_err(|e| lost(&e))?;
@@ -372,9 +366,12 @@ impl Streams {
             Err(e) => return Err(lost(&e)),
         }
         let answer = exporter_of(&connection, b"answer").map_err(unreachable)?;
-        let who = read_proof(&mut recv, &[ANSWER, &answer, service.as_bytes(), &status])
-            .await
-            .map_err(unreachable)?;
+        let who = read_proof(
+            &mut recv,
+            &velarx_signed_core::stream_answer(&answer, service.as_bytes(), status[0]),
+        )
+        .await
+        .map_err(unreachable)?;
         if who != peer {
             return Err(unreachable(format!(
                 "the node at {addr} is {who}, not the peer asked for"
@@ -524,7 +521,7 @@ impl Streams {
         put_proof(
             &mut answer,
             &self.identity,
-            &[ANSWER, &exporter, service.as_bytes(), &[status as u8]],
+            &velarx_signed_core::stream_answer(&exporter, service.as_bytes(), status as u8),
         );
         let reason = &reason.as_bytes()[..reason.len().min(MAX_REASON)];
         answer.extend_from_slice(&(reason.len() as u16).to_be_bytes());
@@ -570,11 +567,11 @@ fn exporter_of(connection: &quinn::Connection, side: &[u8]) -> Result<[u8; 32], 
     Ok(out)
 }
 
-/// Append the public key of `key` and its signature of `parts`, each with
-/// its length.
-fn put_proof(out: &mut Vec<u8>, key: &Keypair, parts: &[&[u8]]) {
+/// Append the public key of `key` and its signature of `statement`, each
+/// with its length.
+fn put_proof(out: &mut Vec<u8>, key: &Keypair, statement: &[u8]) {
     let public = key.public().encode_protobuf();
-    let signature = key.sign(&parts.concat()).expect("an ed25519 key signs");
+    let signature = key.sign(statement).expect("an ed25519 key signs");
     for field in [&public, &signature] {
         out.extend_from_slice(&(field.len() as u16).to_be_bytes());
         out.extend_from_slice(field);
@@ -602,12 +599,12 @@ async fn read_text(recv: &mut quinn::RecvStream, max: usize) -> Result<String, S
     String::from_utf8(read_field(recv, max).await?).map_err(|_| "a text that is not UTF-8".into())
 }
 
-/// The peer whose key signed `parts`, as the proof that follows says.
-async fn read_proof(recv: &mut quinn::RecvStream, parts: &[&[u8]]) -> Result<PeerId, String> {
+/// The peer whose key signed `statement`, as the proof that follows says.
+async fn read_proof(recv: &mut quinn::RecvStream, statement: &[u8]) -> Result<PeerId, String> {
     let key = read_field(recv, MAX_PROOF).await?;
     let signature = read_field(recv, MAX_PROOF).await?;
     let key = PublicKey::try_decode_protobuf(&key).map_err(|_| "not a public key".to_string())?;
-    if !key.verify(&parts.concat(), &signature) {
+    if !key.verify(statement, &signature) {
         return Err("a wrong proof of its peer id".into());
     }
     Ok(key.to_peer_id())
@@ -634,7 +631,11 @@ async fn read_header(
         .filter(|s| crate::broadcast::is_topic(s))
         .ok_or("not a service")?;
     let exporter = exporter_of(connection, b"open")?;
-    let peer = read_proof(recv, &[OPEN, &exporter, service.as_bytes()]).await?;
+    let peer = read_proof(
+        recv,
+        &velarx_signed_core::stream_open(&exporter, service.as_bytes()),
+    )
+    .await?;
     Ok(Proved { peer, service })
 }
 
@@ -908,12 +909,27 @@ mod tests {
     fn a_proof_is_good_for_what_it_signed_only() {
         let key = Keypair::generate_ed25519();
         let mut out = Vec::new();
-        put_proof(&mut out, &key, &[OPEN, b"x", b"svc"]);
+        let open = velarx_signed_core::stream_open(&[1u8; 32], b"svc");
+        put_proof(&mut out, &key, &open);
         let len = u16::from_be_bytes([out[0], out[1]]) as usize;
         let public = PublicKey::try_decode_protobuf(&out[2..2 + len]).unwrap();
         let signature = &out[4 + len..];
-        assert!(public.verify(&[OPEN, b"x", b"svc"].concat(), signature));
-        assert!(!public.verify(&[OPEN, b"y", b"svc"].concat(), signature));
-        assert!(!public.verify(&[ANSWER, b"x", b"svc"].concat(), signature));
+        assert!(public.verify(&open, signature));
+        let other = velarx_signed_core::stream_open(&[2u8; 32], b"svc");
+        assert!(!public.verify(&other, signature));
+        let answer = velarx_signed_core::stream_answer(&[1u8; 32], b"svc", 0);
+        assert!(!public.verify(&answer, signature));
+    }
+
+    /// What the node key signs is on the wire: the bytes are pinned in
+    /// crates/signed-core (src/tests.rs); here the callers are the ones that
+    /// call it, and the header of the request of enrolment is as it was.
+    #[test]
+    fn what_the_node_key_signs_is_made_by_the_crate() {
+        assert_eq!(
+            crate::broadcast::signed("ab", 0x0102, 0xff00_0000_0000_0003, "xyz"),
+            velarx_signed_core::broadcast(b"ab", 0x0102, 0xff00_0000_0000_0003, b"xyz")
+        );
+        assert_eq!(crate::ca::REQUEST_HEADER, "velarx-enrolment/1");
     }
 }

@@ -34,10 +34,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// What a signature covers before the fields: a signature of this node's key
-/// for something else is never one of a broadcast.
-const DOMAIN: &[u8] = b"velarx-p2p broadcast 1\0";
-
 /// The messages remembered at most, whatever their age: what a flood of
 /// distinct messages within `max_age` costs is bounded by it.  Past it the
 /// oldest is forgotten, and a message forgotten while it can still be taken
@@ -153,16 +149,10 @@ pub enum Dropped {
     TooManyTopics(usize),
 }
 
-fn signed(topic: &str, sent: u64, nonce: u64, payload: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(DOMAIN.len() + 32 + topic.len() + payload.len());
-    bytes.extend_from_slice(DOMAIN);
-    bytes.extend_from_slice(&(topic.len() as u64).to_be_bytes());
-    bytes.extend_from_slice(topic.as_bytes());
-    bytes.extend_from_slice(&sent.to_be_bytes());
-    bytes.extend_from_slice(&nonce.to_be_bytes());
-    bytes.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-    bytes.extend_from_slice(payload.as_bytes());
-    bytes
+/// What the key of the origin signs: a signature of this node's key for
+/// something else is never one of a broadcast (`velarx_signed_core`).
+pub(crate) fn signed(topic: &str, sent: u64, nonce: u64, payload: &str) -> Vec<u8> {
+    velarx_signed_core::broadcast(topic.as_bytes(), sent, nonce, payload.as_bytes())
 }
 
 fn b64() -> base64::engine::GeneralPurpose {

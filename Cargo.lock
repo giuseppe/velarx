@@ -5410,6 +5410,7 @@ dependencies = [
  "velarx-revoke-core",
  "velarx-runtime",
  "velarx-sandbox",
+ "velarx-signed-core",
  "velarx-storage",
  "velarx-sys",
  "velarx-types",
@@ -5721,6 +5722,10 @@ dependencies = [
  "yaml-rust2",
  "zeroize",
 ]
+
+[[package]]
+name = "velarx-signed-core"
+version = "0.1.0"
 
 [[package]]
 name = "velarx-sigparse-core"
