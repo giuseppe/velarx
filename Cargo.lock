@@ -4765,6 +4765,10 @@ name = "velarx-bpf-core"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-broadcast-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-caps-core"
 version = "0.1.0"
 
@@ -5388,6 +5392,7 @@ dependencies = [
  "velarx",
  "velarx-addr-core",
  "velarx-base",
+ "velarx-broadcast-core",
  "velarx-config",
  "velarx-content",
  "velarx-core",

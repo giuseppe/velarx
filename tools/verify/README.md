@@ -125,6 +125,7 @@ the `Spec.lean` of the crate.
 | `answer-core` | how the engine accepts the mount a storage driver answers, and the descriptors it passes the monitor: the fs-verity digests are accepted exactly when the rules say | - | that the mount is what the driver says |
 | `auth-core` | which credential of an auth file a request to a registry carries: the Hub under its one name, keys matched by host and whole path components, `normalize` idempotent | - | that the keys of a file are the right ones and how they are read |
 | `bpf-core` | the seccomp program of the confined threads: for every table it answers exactly what the table says | - | what `velarx-sys` does around the program |
+| `broadcast-core` | the arithmetic of the broadcasts a p2p node takes: an origin sends no more than its rate at any times; a message timely twice is still remembered | - | the set of messages remembered, restarts, the total rate |
 | `caps-core` | the five capability sets of a container process from a request and what the engine can give | - | the conversion of capability names to bits |
 | `chunk-core` | the judgement of the chunks of one file of a zstd:chunked layer: what is accepted tiles the file exactly | - | the shell that reads the table and builds the file |
 | `commit-core` | the decision that gives a staged file a name in the object store | - | that the shell observes truthfully (the measure is of the inode it links) |
