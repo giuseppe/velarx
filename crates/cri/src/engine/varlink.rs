@@ -395,8 +395,35 @@ pub fn pod_resources(r: &Resources) -> Result<PodResources> {
     })
 }
 
+/// The slice unit of a cgroup parent the kubelet's systemd driver expands to
+/// the cgroup systemd puts it in
+/// (`/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod1.slice`
+/// is `kubepods-besteffort-pod1.slice`); any other parent is unchanged.
+fn slice_unit(parent: &str) -> &str {
+    let Some(unit) = parent
+        .rsplit('/')
+        .next()
+        .filter(|u| parent.starts_with('/') && u.ends_with(".slice"))
+    else {
+        return parent;
+    };
+    let stem = &unit[..unit.len() - ".slice".len()];
+    let expanded: String = stem
+        .match_indices('-')
+        .map(|(i, _)| &stem[..i])
+        .chain([stem])
+        .map(|s| format!("/{s}.slice"))
+        .collect();
+    if expanded == parent {
+        unit
+    } else {
+        parent
+    }
+}
+
 /// The spec of a pod the engine creates.
 pub fn pod_spec(s: &PodCreate) -> Result<PodSpec> {
+    let parent = slice_unit(&s.cgroup_parent);
     let id_map = |m: &[IdRange]| -> Vec<IdMapping> {
         m.iter()
             .map(|r| IdMapping {
@@ -416,7 +443,7 @@ pub fn pod_spec(s: &PodCreate) -> Result<PodSpec> {
         share_ipc: !s.host_ipc,
         share_pid: s.share_pid,
         host_ipc: s.host_ipc,
-        cgroup_parent: Some(s.cgroup_parent.clone()).filter(|c| !c.is_empty()),
+        cgroup_parent: Some(parent.to_string()).filter(|c| !c.is_empty()),
         // (the kubelet manages the cgroups of a pod: `[containers] cgroups`
         // of the configuration is not the CRI's.  With the kubelet's systemd
         // driver, a slice, every container is a scope of its own below the
@@ -424,7 +451,7 @@ pub fn pod_spec(s: &PodCreate) -> Result<PodSpec> {
         // engine service's tree.  The path of its cgroupfs driver is the
         // parent of the cgroups made there, and a sandbox with no parent (a
         // hand-written one) is the engine's default)
-        cgroups: if s.cgroup_parent.ends_with(".slice") {
+        cgroups: if parent.ends_with(".slice") {
             CgroupsMode::Scope
         } else {
             CgroupsMode::Enabled
@@ -1235,6 +1262,24 @@ mod tests {
         // the systemd driver's slice: scopes below it
         create.cgroup_parent = "kubepods-burstable-pod1.slice".into();
         assert_eq!(pod_spec(&create).unwrap().cgroups, CgroupsMode::Scope);
+        // and the same slice expanded to its cgroup, as the kubelet gives it
+        create.cgroup_parent =
+            "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1.slice".into();
+        let spec = pod_spec(&create).unwrap();
+        assert_eq!(spec.cgroups, CgroupsMode::Scope);
+        assert_eq!(
+            spec.cgroup_parent.as_deref(),
+            Some("kubepods-burstable-pod1.slice")
+        );
+        // a path systemd does not put that slice in stays as it is
+        for p in [
+            "/kubepods.slice/kubepods-besteffort-pod1.slice",
+            "/x.slice/kubepods.slice",
+            "kubepods.slice/kubepods-pod1.slice",
+        ] {
+            assert_eq!(slice_unit(p), p);
+        }
+        assert_eq!(slice_unit("/kubepods.slice"), "kubepods.slice");
         // the cgroupfs driver's path is the parent of the cgroups made there
         create.cgroup_parent = "/kubepods/pod1".into();
         assert_eq!(pod_spec(&create).unwrap().cgroups, CgroupsMode::Enabled);
