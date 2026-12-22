@@ -174,6 +174,21 @@ pub(super) fn server_name(server: &str) -> anyhow::Result<String> {
     Ok(server.to_string())
 }
 
+/// `credential-helpers` of registries.conf: a configuration that cannot be
+/// read stops the command.
+fn credential_helpers() -> anyhow::Result<Vec<String>> {
+    let config = registry::RegistriesConfig::load();
+    config.check().map_err(|e| anyhow::anyhow!(e))?;
+    Ok(config.credential_helpers())
+}
+
+/// `--verbose`: where the credentials went, when it is not a file.
+fn told(verbose: bool, put: &registry::auth::StoredIn) {
+    if let (true, registry::auth::StoredIn::Helper(name)) = (verbose, put) {
+        eprintln!("Stored in the credential helper docker-credential-{name}");
+    }
+}
+
 /// Log in to a container registry
 pub(super) struct LoginArgs {
     pub(super) username: Option<String>,
@@ -210,6 +225,7 @@ pub(super) fn run_login_command(
         verbose,
     } = args;
     let server = server_name(&server.unwrap_or_else(|| "docker.io".to_string()))?;
+    let helpers = credential_helpers()?;
     // (the server of a push transport, `s3://bucket`: the entry of exactly
     // `SCHEME://AUTHORITY`, which nothing can check; a secret in the text
     // is refused before anything is asked)
@@ -223,9 +239,13 @@ pub(super) fn run_login_command(
     }
     if get_login {
         // as podman: the user name of the server, else an error
-        let found = registry::AuthConfig::load_file(&target.path().unwrap_or_default())
-            .lookup(&server, "")
-            .map_err(|e| anyhow::anyhow!(e))?;
+        let auth = match &target {
+            registry::auth::AuthTarget::Default => registry::AuthConfig::load()
+                .map_err(|e| anyhow::anyhow!(e))?
+                .with_credential_helpers(&helpers),
+            _ => registry::AuthConfig::load_file(&target.path().unwrap_or_default()),
+        };
+        let found = auth.lookup(&server, "").map_err(|e| anyhow::anyhow!(e))?;
         return match found.map(|c| c.username).filter(|u| !u.is_empty()) {
             Some(u) => {
                 println!("{u}");
@@ -275,8 +295,9 @@ pub(super) fn run_login_command(
     }
 
     if let Some(key) = transport_key {
-        registry::auth::store_credentials(&target, &key, &username, &password)
+        let put = registry::auth::store_credentials(&target, &helpers, &key, &username, &password)
             .map_err(|e| anyhow::anyhow!("Failed to save credentials: {}", e))?;
+        told(verbose, &put);
         println!("Login Succeeded!");
         return Ok(());
     }
@@ -296,8 +317,9 @@ pub(super) fn run_login_command(
             anyhow::anyhow!("logging into \"{server}\": {e}")
         }
     })?;
-    registry::auth::store_credentials(&target, &server, &username, &password)
+    let put = registry::auth::store_credentials(&target, &helpers, &server, &username, &password)
         .map_err(|e| anyhow::anyhow!("Failed to save credentials: {}", e))?;
+    told(verbose, &put);
     println!("Login Succeeded!");
     Ok(())
 }
@@ -309,12 +331,12 @@ pub(super) fn run_logout_command(
     server: Option<String>,
 ) -> anyhow::Result<()> {
     if all {
-        registry::auth::remove_all_credentials(&target)
+        registry::auth::remove_all_credentials(&target, &credential_helpers()?)
             .map_err(|e| anyhow::anyhow!("Failed to remove credentials: {}", e))?;
         println!("Removed login credentials for all registries");
     } else {
         let server = server_name(&server.unwrap_or_else(|| "docker.io".to_string()))?;
-        registry::auth::remove_credentials(&target, &server)
+        registry::auth::remove_credentials(&target, &credential_helpers()?, &server)
             .map_err(|e| anyhow::anyhow!("Failed to remove credentials: {}", e))?;
         println!("Removed login credentials for {}", server);
     }

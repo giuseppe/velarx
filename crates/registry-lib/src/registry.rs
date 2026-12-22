@@ -946,4 +946,74 @@ pub(crate) mod pool_tests {
         assert_eq!(ns(Reach::Push), [None]);
         assert_eq!(ns(Reach::Pull), [Some("docker.io".to_string())]);
     }
+
+    /// A fetcher that lives on reads a login again after it went to a
+    /// credential helper: the default auth file changes, and the next call
+    /// gets the helper's credentials.
+    #[test]
+    fn a_login_to_a_helper_is_read_by_the_next_call() {
+        velarx_base::testing::in_child(|| {
+            let d = tempfile::tempdir().unwrap();
+            let bin = d.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let kept = d.path().join("kept");
+            let cat = velarx_base::testing::on_path("cat").expect("cat");
+            velarx_base::testing::write_script(
+                &bin.join("docker-credential-vault"),
+                &format!(
+                    "case \"$1\" in store) {} > {k} ;; get) if [ -s {k} ]; then echo '{{\"Username\":\"u\",\"Secret\":\"p\"}}'; else echo 'credentials not found'; exit 1; fi ;; esac",
+                    velarx_base::testing::sh_quote(&cat.to_string_lossy()),
+                    k = velarx_base::testing::sh_quote(&kept.to_string_lossy()),
+                ),
+            );
+            // child-only
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+            // child-only
+            std::env::set_var("REGISTRY_AUTH_FILE", d.path().join("auth.json"));
+            // child-only
+            std::env::set_var("XDG_RUNTIME_DIR", d.path().join("run"));
+            // child-only
+            std::env::set_var("XDG_CONFIG_HOME", d.path().join("config"));
+            // child-only
+            std::env::set_var("DOCKER_CONFIG", d.path().join("docker"));
+            let spawner =
+                Arc::new(Spawner::start_beside_idle_threads(Vec::new(), |_| Ok(())).unwrap());
+            let service = RegistryService::with_client(
+                Default::default(),
+                RegistryClient::with_config(
+                    velarx_registry::target::TransportConfig {
+                        registries: velarx_registry::RegistriesConfig::parse(
+                            "credential-helpers = [\"vault\"]",
+                        )
+                        .unwrap(),
+                        certs_dirs: Vec::new(),
+                        tls_verify: true,
+                    },
+                    velarx_registry::auth::AuthConfig::load().unwrap(),
+                ),
+                spawner,
+            )
+            .unwrap();
+            let lookup = || {
+                service
+                    .client()
+                    .resolver()
+                    .auth()
+                    .lookup("r.io", "x")
+                    .unwrap()
+            };
+            assert!(lookup().is_none());
+            let put = velarx_registry::auth::store_credentials(
+                &velarx_registry::auth::AuthTarget::Default,
+                &["vault".to_string()],
+                "r.io",
+                "u",
+                "p",
+            )
+            .unwrap();
+            assert_eq!(put, velarx_registry::auth::StoredIn::Helper("vault".into()));
+            let c = lookup().expect("the login of the helper is read");
+            assert_eq!((c.username.as_str(), c.password.as_str()), ("u", "p"));
+        });
+    }
 }

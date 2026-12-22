@@ -57,7 +57,8 @@ pub struct RegistriesConfig {
     /// Per-registry configuration blocks, in the order of the files
     pub registry: Vec<RegistryConfig>,
 
-    /// Credential helper programs to use
+    /// `credential-helpers`: where credentials are looked for and kept, in
+    /// order (empty: the default, see [`credential_helpers`](Self::credential_helpers))
     pub credential_helpers: Vec<String>,
 
     /// Short name mode: "enforcing" refuses a short name with several
@@ -114,6 +115,9 @@ pub struct RegistryConfig {
     #[serde(rename = "namespace-proxy")]
     pub namespace_proxy: Option<String>,
 }
+
+/// The entry of `credential-helpers` that stands for the auth files.
+pub const AUTH_FILE_HELPER: &str = "containers-auth.json";
 
 fn default_pull_from_mirror() -> String {
     "all".to_string()
@@ -465,14 +469,13 @@ impl RegistriesConfig {
             self.short_name_mode = mode.parse()?;
         }
         if let Some(helpers) = file.credential_helpers {
-            // (`containers-auth.json` is the auth file, what velarx reads
-            // anyway: podman's default says nothing)
-            if helpers.iter().any(|h| h != "containers-auth.json")
-                && velarx_base::conf::first_time(&format!("{file_name}: credential-helpers"))
+            if let Some(bad) = helpers
+                .iter()
+                .find(|h| *h != AUTH_FILE_HELPER && !crate::auth::valid_helper_name(h))
             {
-                warn!(
-                    "{file_name}: credential-helpers is not supported by velarx: `login` keeps the credentials in its auth.json, and a credHelpers entry of Docker's config.json is read"
-                );
+                return Err(format!(
+                    "invalid credential helper `{bad}` in credential-helpers: a name as in docker-credential-NAME, or `{AUTH_FILE_HELPER}`"
+                ));
             }
             self.credential_helpers = helpers;
         }
@@ -591,6 +594,17 @@ impl RegistriesConfig {
                 mirrors: r.mirror.iter().map(|m| mirror(r, m)).collect(),
             })
             .collect()
+    }
+
+    /// The credential helpers to use, in order: names of
+    /// `docker-credential-NAME` programs and [`AUTH_FILE_HELPER`], the auth
+    /// files; by default only the auth files.
+    pub fn credential_helpers(&self) -> Vec<String> {
+        if self.credential_helpers.is_empty() {
+            vec![AUTH_FILE_HELPER.to_string()]
+        } else {
+            self.credential_helpers.clone()
+        }
     }
 
     /// Find registry config matching a given image reference
@@ -1355,6 +1369,22 @@ registries = ["evil.example"]
         .unwrap();
         assert_eq!(c.registry[0].prefix, "index.docker.io");
         assert_eq!(c.registry[1].prefix, "docker.io");
+    }
+
+    #[test]
+    fn credential_helpers_are_names_or_the_auth_file() {
+        let c = RegistriesConfig::parse("").unwrap();
+        assert_eq!(c.credential_helpers(), ["containers-auth.json"]);
+        let c =
+            RegistriesConfig::parse("credential-helpers = [\"pass\", \"containers-auth.json\"]")
+                .unwrap();
+        assert_eq!(c.credential_helpers(), ["pass", "containers-auth.json"]);
+        for bad in ["../x", "a/b", "", ".x", "a b"] {
+            assert!(
+                RegistriesConfig::parse(&format!("credential-helpers = [\"{bad}\"]")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

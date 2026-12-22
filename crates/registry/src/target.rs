@@ -485,6 +485,7 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn with_config(config: TransportConfig, auth: AuthConfig) -> Self {
+        let auth = auth.with_credential_helpers(&config.registries.credential_helpers());
         Self {
             config: Arc::new(config),
             certs: None,
