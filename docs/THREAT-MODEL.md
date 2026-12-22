@@ -303,8 +303,9 @@ member:
     their whole lists: a newer list signed by one of the node's authorities is
     adopted, in memory only, so every node's file must still get every list
     (the file is what survives a restart).  A revoked peer is refused at once
-    and its connections are closed at the next sweep (`ca_sweep_secs`, 10 s),
-    which also cuts off expired certificates.  A revoked key does not come
+    and its connections are closed at once when the list came from a peer,
+    and at the next sweep (`ca_sweep_secs`, 10 s) when it was read from the
+    file; the sweep also cuts off expired certificates.  A revoked key does not come
     back unless the authority signs a newer list without it (a node that
     adopts such a list warns): a new key needs a new certificate.  The
     number is what orders the lists, so an authority whose state was rolled

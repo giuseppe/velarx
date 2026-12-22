@@ -937,8 +937,8 @@ private_key_path = "/etc/velarx/swarm.key"
 # certificate_path = "/etc/velarx/node.crt"
 # The revocation lists of the authority (`ca revoke`: every peer revoked so
 # far, signed), read again when the file changes and passed to the peers a node
-# connects to; a revoked peer is disconnected at the next sweep.  A file that
-# is set and not valid stops the start.
+# connects to; a revoked peer is disconnected at once when the list came from a
+# peer, else at the next sweep.  A file that is set and not valid stops the start.
 # revocation_path = "/etc/velarx/revoked"
 # No peer is admitted when the file was not read for this many seconds (a
 # file that is not valid does not count as read; 0: not checked)

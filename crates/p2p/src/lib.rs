@@ -837,6 +837,7 @@ impl P2PNode {
                 loop {
                     tokio::select! {
                         _ = tokio::time::sleep(authority.sweep_interval()) => {}
+                        _ = authority.adopted() => {}
                         _ = cmd_tx.closed() => return,
                     }
                     let a = authority.clone();

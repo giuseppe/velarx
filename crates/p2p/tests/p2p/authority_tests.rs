@@ -35,6 +35,16 @@ impl Swarm {
     }
 
     fn member(&self, name: &str, role: Role, revocations: Option<&Path>) -> Member {
+        self.member_sweeping(name, role, revocations, Duration::from_millis(100))
+    }
+
+    fn member_sweeping(
+        &self,
+        name: &str,
+        role: Role,
+        revocations: Option<&Path>,
+        sweep: Duration,
+    ) -> Member {
         let key = Keypair::generate_ed25519();
         let (pem, _) = ca::sign(&self.ca(), &ca::request(&key), name, None, role, 30).unwrap();
         let certificate_path = self.dir.path().join(format!("{name}.crt"));
@@ -44,7 +54,7 @@ impl Swarm {
                 ca_path: self.ca().join("ca.crt"),
                 certificate_path,
                 revocation_path: revocations.map(Path::to_path_buf),
-                sweep: Duration::from_millis(100),
+                sweep,
                 ..Config::default()
             },
             &key,
@@ -338,6 +348,42 @@ async fn a_newer_list_reaches_the_nodes_that_were_connected_before_it() {
     .expect("b is still connected to the revoked node")
     .unwrap();
     assert_eq!(mb.authority.revoked_count(), 1);
+}
+
+/// A list that came from a peer cuts off the revoked peer at once, not at
+/// the next sweep of the node that took it (here an hour away).
+#[tokio::test]
+async fn a_list_from_a_peer_cuts_off_the_revoked_node_without_waiting_for_the_sweep() {
+    let swarm = Swarm::new();
+    let revoked = swarm.dir.path().join("revoked");
+    ca::revoke(&swarm.ca(), &[]).unwrap();
+    std::fs::copy(swarm.ca().join("revoked"), &revoked).unwrap();
+    let ma = swarm.member("a", Role::Both, Some(&revoked));
+    let mb = swarm.member_sweeping("b", Role::Both, None, Duration::from_secs(3600));
+    let mc = swarm.member("c", Role::Both, None);
+    let (a, b, c) = (
+        node(&ma, None).await,
+        node(&mb, None).await,
+        node(&mc, None).await,
+    );
+    b.dial(address(&a).await).await.unwrap();
+    c.dial(address(&b).await).await.unwrap();
+    assert!(connected_within(&b, &a, Duration::from_secs(5)).await);
+    assert!(connected_within(&b, &c, Duration::from_secs(5)).await);
+    let peer = c.peer_id();
+    assert!(mb.authority.who(&peer).is_some());
+    ca::revoke(&swarm.ca(), &[peer]).unwrap();
+    std::fs::copy(swarm.ca().join("revoked"), &revoked).unwrap();
+    let mut status = b.status_updates();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        status.wait_for(|s| !s.connected.contains(&peer)),
+    )
+    .await
+    .expect("b still has the revoked node: it waits for its sweep")
+    .unwrap();
+    // (judged again as a whole: nothing of the peer is kept)
+    assert!(mb.authority.who(&peer).is_none());
 }
 
 /// The overlay nodes (`velarx-p2p overlay`) are admitted as the content's
