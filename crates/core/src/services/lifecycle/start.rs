@@ -3010,6 +3010,14 @@ impl ContainerService {
                             }
                             Some(monitor)
                         }
+                        // (the runtime would make the cgroup of the pod again,
+                        // without the limits its maker gave it)
+                        Err(e)
+                            if crate::services::cgroup::CgroupManager::foreign_pod_of(path)
+                                .is_some() =>
+                        {
+                            return Err(io_error(e))
+                        }
                         Err(e) => {
                             warn!("No cgroup for the monitor of {}: {e}", container.id);
                             None

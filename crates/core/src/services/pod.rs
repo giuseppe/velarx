@@ -339,6 +339,7 @@ fn apply_pod_defaults(
     {
         req.cgroup_parent = spec.cgroup_parent.clone();
     }
+    req.cgroup_parent_is_pod = spec.cgroup_parent_is_pod && req.cgroup_parent == spec.cgroup_parent;
     if req.shm_size.is_none() {
         req.shm_size = spec.shm_size;
     }
@@ -654,7 +655,7 @@ impl PodService {
             .pod_cgroup(parent, scope_mode(spec))?
         {
             PodCgroup::Tree(cm) => cm
-                .set_pod_limits(parent, pod_id, limits)
+                .set_pod_limits(parent, pod_id, spec.cgroup_parent_is_pod, limits)
                 .map_err(|e| PodError::InvalidConfig(format!("the cgroup of the pod: {e}"))),
             PodCgroup::Slice => {
                 let name = self.slice_of(pod_id, spec)?.ok_or_else(|| {
@@ -691,7 +692,7 @@ impl PodService {
                 .pod_cgroup(parent, scope_mode(spec))?
             {
                 PodCgroup::Tree(cm) => cm
-                    .pod_cgroup_path(parent, &pod.id)
+                    .pod_cgroup_path(parent, &pod.id, spec.cgroup_parent_is_pod)
                     .map(|p| format!("/{}", p.trim_start_matches('/')))
                     .unwrap_or_default(),
                 PodCgroup::Slice => match self.slice_of(&pod.id, spec) {
@@ -711,7 +712,11 @@ impl PodService {
             return;
         }
         if let Some(cm) = &self.container_service.cgroup_manager {
-            cm.remove_pod(spec.cgroup_parent.as_deref(), pod_id);
+            cm.remove_pod(
+                spec.cgroup_parent.as_deref(),
+                pod_id,
+                spec.cgroup_parent_is_pod,
+            );
         }
         match self.slice_of(pod_id, spec) {
             Ok(Some(name)) => {
@@ -748,7 +753,7 @@ impl PodService {
             .pod_cgroup(parent, scope_mode(&pod.spec))?
         {
             PodCgroup::Tree(cm) => cm
-                .set_pod_limits(parent, &pod.id, &resources)
+                .set_pod_limits(parent, &pod.id, pod.spec.cgroup_parent_is_pod, &resources)
                 .map_err(|e| PodError::InvalidConfig(format!("the cgroup of the pod: {e}")))?,
             PodCgroup::Slice => match self.slice_of(&pod.id, &pod.spec)? {
                 Some(name) => {
@@ -840,6 +845,18 @@ impl PodService {
             self.container_service
                 .check_parent_kind(spec.cgroup_parent.as_deref())
                 .map_err(PodError::InvalidConfig)?;
+        }
+        // (a cgroup parent is the pod's own where another made it for the
+        // pod, in the tree: the engine makes one below any other)
+        if spec.cgroup_parent_is_pod {
+            let parent = spec.cgroup_parent.as_deref();
+            spec.cgroup_parent_is_pod = match self
+                .container_service
+                .pod_cgroup(parent, scope_mode(&spec))?
+            {
+                PodCgroup::Tree(cm) => parent.is_some_and(|p| cm.made_for_a_pod(p)),
+                PodCgroup::Slice | PodCgroup::None => false,
+            };
         }
         // (the server's pod of `--cgroups=scope`: its containers are
         // scopes in the manager's default slice, or in a slice of the pod's
@@ -1152,6 +1169,7 @@ impl PodService {
         req.cgroup_parent = self
             .slice_of(pod_id, spec)?
             .or_else(|| spec.cgroup_parent.clone());
+        req.cgroup_parent_is_pod = spec.cgroup_parent_is_pod;
         req.cgroup_mode = spec.cgroup_mode;
         req.security_opts = spec.security_opts.clone();
         req.oom_score_adj = spec.infra_oom_score_adj;
@@ -1967,8 +1985,21 @@ impl PodService {
             pod.spec.cgroups != CgroupsMode::Disabled,
         ) {
             let (parent, id) = (pod.spec.cgroup_parent.clone(), pod.id.clone());
+            let is_parent = pod.spec.cgroup_parent_is_pod;
+            let members: Vec<String> = pod
+                .container_ids
+                .iter()
+                .chain(&pod.infra_container_id)
+                .cloned()
+                .collect();
             let left = tokio::task::spawn_blocking(move || {
-                cm.wait_pod_removed(parent.as_deref(), &id, std::time::Duration::from_secs(10))
+                cm.wait_pod_removed(
+                    parent.as_deref(),
+                    &id,
+                    is_parent,
+                    &members,
+                    std::time::Duration::from_secs(10),
+                )
             })
             .await;
             // (podman reports the cgroup it cannot remove; the pod goes all

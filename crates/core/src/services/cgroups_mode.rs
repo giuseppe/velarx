@@ -542,6 +542,7 @@ impl ContainerService {
                     (Some(cm), parent) => Ok(Some(cm.container_cgroup_path(
                         parent,
                         req.pod.as_deref(),
+                        req.cgroup_parent_is_pod,
                         id,
                     ))),
                     (None, None) => Ok(None),
