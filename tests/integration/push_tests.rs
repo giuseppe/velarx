@@ -553,6 +553,67 @@ async fn test_blobs_are_mounted_from_every_repository_that_has_them() {
         .any(|l| l == "POST third mount=true from=copy"));
 }
 
+/// A registry that refuses a mount does not end the push: the next
+/// repository that has the blob is tried, and when none links it the blob
+/// is uploaded.
+#[tokio::test]
+async fn test_a_refused_mount_is_an_upload() {
+    let a = env().await;
+    let gzip = build_gzip(&items());
+    a.publish(&[&gzip], &[GZIP]);
+    pull(&a).await;
+    let original = manifest_of(&a.reg, "latest");
+    a.reg.refused_mounts.lock().unwrap().insert("test".into());
+
+    let push = |to: &'static str| {
+        let a = &a;
+        async move {
+            a.service
+                .push_with_client(
+                    &a.client(),
+                    &format!("{}/test:latest", a.host),
+                    &PushOptions {
+                        destination: Some(format!("{}/{to}:latest", a.host)),
+                        ..PushOptions::default()
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let uploaded = push("copy").await;
+    assert_eq!((uploaded.blobs_mounted, uploaded.blobs_uploaded), (0, 2));
+    assert!(a.reg.logged("PATCH") > 0);
+
+    // The blob is also in a repository that does not refuse.
+    let blob = sha(&gzip.blob);
+    let config = a
+        .reg
+        .blobs
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|k| !k.starts_with("manifest:"))
+        .cloned()
+        .collect();
+    a.reg.repos.lock().unwrap().insert("mirror".into(), config);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    a.reg
+        .blobs
+        .lock()
+        .unwrap()
+        .insert("manifest:other".into(), original.clone());
+    a.service
+        .pull_with_client(&a.client(), &format!("{}/mirror:other", a.host), tx)
+        .await
+        .unwrap();
+    let sources = a.db.blob_sources(&blob, &a.host).await.unwrap();
+    assert!(sources.contains(&"test".to_string()) && sources.contains(&"mirror".to_string()));
+    let linked = push("third").await;
+    assert_eq!((linked.blobs_mounted, linked.blobs_uploaded), (2, 0));
+}
+
 /// A push tells what it does with each blob, then the manifest, with the
 /// events of a pull.
 #[tokio::test]

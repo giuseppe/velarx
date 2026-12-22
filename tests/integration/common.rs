@@ -445,6 +445,9 @@ pub struct Registry {
     /// or [`REFERRERS_BROKEN`] (a 500 for the listing; the puts still say
     /// that they indexed a manifest by its subject)
     pub referrers_api: std::sync::atomic::AtomicU8,
+    /// Repositories a mount is refused from (a 403), as a registry does
+    /// that has no right on them.
+    pub refused_mounts: Mutex<HashSet<String>>,
 }
 
 /// What a server does to the body of a blob it sends whole.
@@ -723,6 +726,9 @@ pub async fn start_upload(
         q.get("from").map_or("", |f| f.as_str())
     ));
     if let (Some(digest), Some(from)) = (q.get("mount"), q.get("from")) {
+        if reg.refused_mounts.lock().unwrap().contains(from) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
         if reg.has(from, digest) {
             reg.repos
                 .lock()
@@ -956,6 +962,7 @@ pub async fn start_registry() -> (String, Arc<Registry>) {
         served: AtomicU64::new(0),
         tamper: Mutex::new(None),
         referrers_api: std::sync::atomic::AtomicU8::new(REFERRERS_NONE),
+        refused_mounts: Mutex::new(HashSet::new()),
     });
     let app = Router::new()
         .route("/v2/", get(|| async { StatusCode::OK }))
