@@ -364,10 +364,14 @@ member:
   strict reverse-path filter (`rp_filter`) so that a container cannot send
   with another one's address; it holds when `net.ipv4.conf.all.rp_filter` is
   0 or 1 (the larger of the two settings applies, and 2 is loose).  A
-  container name resolves to the container of the first peer that claimed it,
-  as the node heard them, for as long as that peer claims it (a node that
-  starts when both claim it takes the smaller container id), the log tells of
-  the collision, and `name.<peer id>` reaches the container of one peer.
+  container name resolves to the container of the first peer that claimed it
+  and has a route (as the node heard them), for as long as that peer claims
+  it; while the owner of a name has no route (its subnet is claimed by
+  another peer too, so it is routed to neither) the name is not answered,
+  even if another node announces it, so a collision of subnets silences the
+  names of the victim.  A node that
+  starts when both claim a name takes the smaller container id, the log tells
+  of the collision, and `name.<peer id>` reaches the container of one peer.
 * **Broadcasts** (`org.velarx.Broadcast`): a message is signed by the key of
   its origin, so a member that passes it on can drop it but neither change
   it nor send it as another; who may send is who may join the swarm.  With

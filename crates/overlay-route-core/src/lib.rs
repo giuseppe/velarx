@@ -17,10 +17,8 @@
 //! 2. A peer has at most one claim; `claim` replaces its previous one.
 //! 3. [`holder`] is the peer of the routes: the one peer that claims the
 //!    subnet, if it is not this node.
-//! 4. `claim` and `remove` answer the peers that lost their route
-//!    (`withdrawn`) and those that got one (`restored`): exactly those
-//!    whose route differs before and after (a peer that moved from one
-//!    routed subnet to another is in neither).
+//! 4. [`routes`] are the claims that have a route: exactly the claims
+//!    whose subnet no other peer claims, and not the node's.
 //! 5. [`subnet_network`] is a /24 inside the range, for a prefix of 8 to
 //!    16 bits.
 //! 6. A frame of a container is forwarded only if it is IPv4 of at least
@@ -31,6 +29,9 @@
 //!    ([`inbound`]).
 //! 8. An ARP answer is made only for a request for the address of the node
 //!    and is 42 bytes ([`arp_reply`]).
+//! 9. A name answers only from a record whose address is in a subnet that is
+//!    routed to the peer that announced it, and never from another peer's
+//!    record while its owner has one ([`settle`]).
 //!
 //! Written to be translated (tools/verify): plain integers, structs and
 //! vectors, index loops, no closure, no iterator adapter.  The work is
@@ -42,13 +43,6 @@
 pub struct Claim {
     pub peer: u64,
     pub subnet: u32,
-}
-
-/// The peers whose route a change took or gave back.
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-pub struct Routed {
-    pub withdrawn: Vec<u64>,
-    pub restored: Vec<u64>,
 }
 
 /// The first address of the /24 that `hash` (the first four bytes of the
@@ -66,18 +60,6 @@ pub fn subnet_network(base: u32, prefix: u32, hash: u32) -> u32 {
 /// The subnet of an address: its /24.
 pub fn subnet_of(address: u32) -> u32 {
     address / 256 * 256
-}
-
-/// The subnet `peer` claims.
-pub fn claimed(claims: &[Claim], peer: u64) -> Option<u32> {
-    let mut i = 0;
-    while i < claims.len() {
-        if claims[i].peer == peer {
-            return Some(claims[i].subnet);
-        }
-        i += 1;
-    }
-    None
 }
 
 /// The peer the packets for `subnet` go to: the one peer that claims it,
@@ -101,14 +83,6 @@ pub fn holder(claims: &[Claim], local: u64, subnet: u32) -> Option<u64> {
     }
 }
 
-/// Whether `peer` has a route: the subnet it claims is routed to it.
-pub fn has_route(claims: &[Claim], local: u64, peer: u64) -> bool {
-    match claimed(claims, peer) {
-        Some(subnet) => holder(claims, local, subnet) == Some(peer),
-        None => false,
-    }
-}
-
 /// The peers other than `peer` that claim `subnet`.
 pub fn others(claims: &[Claim], peer: u64, subnet: u32) -> Vec<u64> {
     let mut out = Vec::new();
@@ -120,52 +94,6 @@ pub fn others(claims: &[Claim], peer: u64, subnet: u32) -> Vec<u64> {
         i += 1;
     }
     out
-}
-
-/// No peer changed.
-fn nothing() -> Routed {
-    Routed {
-        withdrawn: Vec::new(),
-        restored: Vec::new(),
-    }
-}
-
-/// The holders (see [`holder`]) of the subnets `subnets`: those that have
-/// one.
-fn holders(claims: &[Claim], local: u64, subnets: &[u32]) -> Vec<u64> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < subnets.len() {
-        if let Some(peer) = holder(claims, local, subnets[i]) {
-            out.push(peer);
-        }
-        i += 1;
-    }
-    out
-}
-
-/// The peers of `peers` that are not in `others`.
-fn missing(peers: &[u64], others: &[u64]) -> Vec<u64> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < peers.len() {
-        if !contains(others, peers[i]) {
-            out.push(peers[i]);
-        }
-        i += 1;
-    }
-    out
-}
-
-fn contains(peers: &[u64], peer: u64) -> bool {
-    let mut i = 0;
-    while i < peers.len() {
-        if peers[i] == peer {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 /// The claims of `claims` that are not `peer`'s.
@@ -181,48 +109,75 @@ fn without(claims: &[Claim], peer: u64) -> Vec<Claim> {
     kept
 }
 
-/// `peer` claims `subnet`, in place of the one it claimed before: the
-/// claim of `local` is never changed.  The routes that change are those of
-/// the two subnets the change touches (the one given up and the new one),
-/// so the peers that lost a route are the holders of them before and not
-/// after, and those that got one the holders after and not before.
-pub fn claim(claims: &mut Vec<Claim>, local: u64, peer: u64, subnet: u32) -> Routed {
-    if peer == local {
-        return nothing();
-    }
-    let mut touched = vec![subnet];
-    if let Some(old) = claimed(claims, peer) {
-        if old != subnet {
-            touched.push(old);
+/// The claims that have a route: the subnet is claimed by that one peer
+/// alone, and it is not `local` ([`holder`]).  What the names of the peers
+/// may point to is read from these.
+pub fn routes(claims: &[Claim], local: u64) -> Vec<Claim> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < claims.len() {
+        let routed = match holder(claims, local, claims[i].subnet) {
+            Some(peer) => peer == claims[i].peer,
+            None => false,
+        };
+        if routed {
+            out.push(claims[i]);
         }
+        i += 1;
     }
-    let before = holders(claims, local, &touched);
+    out
+}
+
+/// `peer` claims `subnet`, in place of the one it claimed before: the
+/// claim of `local` is never changed.
+pub fn claim(claims: &mut Vec<Claim>, local: u64, peer: u64, subnet: u32) {
+    if peer == local {
+        return;
+    }
     let mut next = without(claims, peer);
     next.push(Claim { peer, subnet });
     *claims = next;
-    let after = holders(claims, local, &touched);
-    Routed {
-        withdrawn: missing(&before, &after),
-        restored: missing(&after, &before),
-    }
 }
 
 /// `peer` is gone: its claim goes (never that of `local`).
-pub fn remove(claims: &mut Vec<Claim>, local: u64, peer: u64) -> Routed {
+pub fn remove(claims: &mut Vec<Claim>, local: u64, peer: u64) {
     if peer == local {
-        return nothing();
+        return;
     }
-    let mut touched = Vec::new();
-    if let Some(subnet) = claimed(claims, peer) {
-        touched.push(subnet);
-    }
-    let before = holders(claims, local, &touched);
     *claims = without(claims, peer);
-    let after = holders(claims, local, &touched);
-    Routed {
-        withdrawn: missing(&before, &after),
-        restored: missing(&after, &before),
+}
+
+/// One record of a name that peers announced, as the shell judges it.
+#[derive(Clone, Copy)]
+pub struct NameClaim {
+    /// The peer of this record owns the name now.
+    pub owners: bool,
+    /// The address of this record is in a subnet routed to its peer.
+    pub answers: bool,
+}
+
+/// The record that answers a name, among its records in order of
+/// preference.  When the owner of the name has a record, only its records
+/// can answer (the first that answers, or none: a name is not taken from
+/// its owner because the owner has no route); otherwise the first record
+/// that answers, or none.
+pub fn settle(claims: &[NameClaim]) -> Option<usize> {
+    let mut owned = false;
+    let mut i = 0;
+    while i < claims.len() {
+        if claims[i].owners {
+            owned = true;
+        }
+        i += 1;
     }
+    i = 0;
+    while i < claims.len() {
+        if claims[i].answers && (claims[i].owners || !owned) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The four bytes of `bytes` from `at`, first byte first, as one number.

@@ -548,6 +548,10 @@ mod tests {
                 },
             )
             .await;
+        // (the router routes the subnet of the peer)
+        gossip
+            .set_routes(vec![(peer, "10.200.3.0/24".parse().unwrap())])
+            .await;
         let handler = DnsHandler::new(gossip, Ipv4Addr::new(10, 200, 1, 1), Vec::new());
         for name in [
             "registry.example.com",
@@ -601,6 +605,14 @@ mod tests {
                 )
                 .await;
         }
+        // (the router routes the subnets one after the other, the first
+        // peer's first: it is the one the name belongs to)
+        let (net_a, net_b) = (
+            "10.200.2.0/24".parse().unwrap(),
+            "10.200.3.0/24".parse().unwrap(),
+        );
+        gossip.set_routes(vec![(a, net_a)]).await;
+        gossip.set_routes(vec![(a, net_a), (b, net_b)]).await;
         let handler = DnsHandler::new(gossip, Ipv4Addr::new(10, 200, 1, 1), Vec::new());
         assert_eq!(
             handler.container("web.velarx").await.map(|r| r.ipv4),

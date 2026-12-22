@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, info, warn};
 use velarx_base::sync::Locked;
+use velarx_overlay_route_core::{self as route_core, NameClaim};
 
 /// TUN overlay peer information (received via gossip); the packets travel
 /// over libp2p streams
@@ -88,15 +89,17 @@ impl OverlaySender {
     }
 }
 
-/// What is known of the overlay of the peers: the three maps are read
-/// together to answer a name, and changed together when a peer is gone.
+/// What is known of the overlay of the peers: the maps are read together
+/// to answer a name, and changed together when a peer is gone.
 #[derive(Default)]
 struct Overlay {
-    /// TUN overlay peers (peer_id -> tun overlay info)
+    /// The subnet each overlay peer announced last (only to tell what is
+    /// new: a name never points by it)
     peers: HashMap<PeerId, TunOverlayPeerInfo>,
-    /// The overlay peers that have no route (their subnet is claimed by
-    /// another peer too): no name of theirs is answered
-    unrouted: HashSet<PeerId>,
+    /// The subnets the router routes to the peers, as it last said
+    /// ([`OverlayGossip::set_routes`]): a name answers only with an address
+    /// in the subnet routed to the peer that announced it
+    routes: HashMap<PeerId, u32>,
     /// Remote DNS records from peers (peer_id -> records)
     dns_records: HashMap<PeerId, Vec<DnsRecord>>,
     /// The peer each name belongs to: the first that claimed it, as this
@@ -115,29 +118,34 @@ impl Overlay {
     /// not on every lookup: a name two peers claim would otherwise fill the
     /// log at each query of it (and each PTR query reads every name).
     fn settle(&mut self) {
-        let claims = claims_of(self);
         let mut owners = HashMap::new();
         let mut collisions = HashSet::new();
-        for (name, claims) in &claims {
-            // (the owner keeps the name while it claims it; a name that
-            // has none is the smallest container id's)
+        for (name, claims) in claims_of(self) {
+            let chosen = decide(self, &name, claims.clone());
+            // (an owner that still claims the name keeps it, though no
+            // record of it answers; else the name is the one that answers)
             let kept = self
                 .owners
-                .get(name)
+                .get(&name)
                 .filter(|o| claims.iter().any(|(p, _)| p == *o));
-            let of = |(p, _): &(PeerId, &DnsRecord)| kept.is_none_or(|o| p == o);
-            let Some((owner, record)) = claims.iter().copied().filter(of).reduce(better_record)
-            else {
+            let Some(owner) = kept.copied().or(chosen.map(|(p, _)| p)) else {
                 continue;
             };
             owners.insert(name.clone(), owner);
-            if claims.iter().all(|(p, _)| *p == owner) {
+            let Some((_, record)) = chosen else {
+                continue;
+            };
+            let mut peers: Vec<String> = claims
+                .iter()
+                .filter(|(p, r)| answers_from(self, p, r))
+                .map(|(p, _)| p.to_string())
+                .collect();
+            peers.sort();
+            peers.dedup();
+            if peers.len() < 2 {
                 continue;
             }
-            if !self.collisions.contains(name) {
-                let mut peers: Vec<String> = claims.iter().map(|(p, _)| p.to_string()).collect();
-                peers.sort();
-                peers.dedup();
+            if !self.collisions.contains(&name) {
                 warn!(
                     "the name {} is claimed by {} peers ({}): it belongs to {}, container {} at {}",
                     name,
@@ -148,51 +156,29 @@ impl Overlay {
                     record.ipv4
                 );
             }
-            collisions.insert(name.clone());
+            collisions.insert(name);
         }
         self.owners = owners;
         self.collisions = collisions;
     }
 }
 
-/// Whether `ip` is in the subnet the peer announced for its containers: a
-/// peer can only name its own containers, not point a name at another node.
-fn in_subnet_of(peer: Option<&TunOverlayPeerInfo>, ip: &std::net::Ipv4Addr) -> bool {
-    peer.is_some_and(|peer| peer.node_subnet.contains(ip))
-}
-
-/// Of two claims of one name, the one with the smaller container id, and
-/// then the smaller peer when two records share one.  The id is what the
-/// peer says it is: this decides the same on every node what no node has
-/// seen first, it protects nothing ([`Overlay::owners`] does).
-fn better_record<'a>(
-    a: (PeerId, &'a DnsRecord),
-    b: (PeerId, &'a DnsRecord),
-) -> (PeerId, &'a DnsRecord) {
-    match a
-        .1
-        .container_id
-        .cmp(&b.1.container_id)
-        .then_with(|| a.0.cmp(&b.0))
-    {
-        std::cmp::Ordering::Less | std::cmp::Ordering::Equal => a,
-        std::cmp::Ordering::Greater => b,
-    }
-}
-
-/// Whether the table answers from this record of a peer: the peer is
-/// routed, and the address is in the subnet it announced for its
-/// containers.
+/// Whether the address of a record of the peer is in the subnet the router
+/// routes to it: a peer can only name its own containers, not point a name
+/// at another node (nor at an address nobody routes to it).
 fn answers_from(overlay: &Overlay, peer: &PeerId, record: &DnsRecord) -> bool {
-    !overlay.unrouted.contains(peer) && in_subnet_of(overlay.peers.get(peer), &record.ipv4)
+    overlay
+        .routes
+        .get(peer)
+        .is_some_and(|s| route_core::subnet_of(u32::from(record.ipv4)) == *s)
 }
 
 /// The claims of the peers on each name (in lower case: names are not
-/// case sensitive), in the order the table holds the peers in.
+/// case sensitive), whether the table answers from them or not.
 fn claims_of(overlay: &Overlay) -> HashMap<String, Vec<(PeerId, &DnsRecord)>> {
     let mut claims: HashMap<String, Vec<(PeerId, &DnsRecord)>> = HashMap::new();
     for (peer, records) in &overlay.dns_records {
-        for record in records.iter().filter(|r| answers_from(overlay, peer, r)) {
+        for record in records {
             claims
                 .entry(record.name.to_ascii_lowercase())
                 .or_default()
@@ -203,24 +189,42 @@ fn claims_of(overlay: &Overlay) -> HashMap<String, Vec<(PeerId, &DnsRecord)>> {
 }
 
 /// The record `name` (in lower case) answers with, among the claims on it:
-/// the one of the peer the name belongs to.
-fn owned_record<'a>(
+/// the overlay-route core settles it, over the records in the order of the
+/// smaller container id (what the peer says it is: this decides the same on
+/// every node what no node has seen first, it protects nothing, the owner
+/// does) and then the smaller peer.
+fn decide<'a>(
     overlay: &Overlay,
     name: &str,
-    claims: &[(PeerId, &'a DnsRecord)],
+    mut claims: Vec<(PeerId, &'a DnsRecord)>,
 ) -> Option<(PeerId, &'a DnsRecord)> {
+    claims.sort_by(|a, b| {
+        a.1.container_id
+            .cmp(&b.1.container_id)
+            .then_with(|| a.0.cmp(&b.0))
+    });
     let owner = overlay.owners.get(name);
-    claims
+    let judged: Vec<NameClaim> = claims
         .iter()
-        .copied()
-        .filter(|(p, _)| owner.is_none_or(|o| p == o))
-        .reduce(better_record)
+        .map(|(p, r)| NameClaim {
+            owners: owner == Some(p),
+            answers: answers_from(overlay, p, r),
+        })
+        .collect();
+    route_core::settle(&judged).map(|i| claims[i])
 }
 
-/// The answer to a name, among the remote records the peers announced.
+/// The answer to a name, among the remote records the peers announced: only
+/// the records of that name are looked at.
 fn chosen_record<'a>(overlay: &'a Overlay, name: &str) -> Option<(PeerId, &'a DnsRecord)> {
     let name = name.to_ascii_lowercase();
-    owned_record(overlay, &name, claims_of(overlay).get(&name)?)
+    let claims: Vec<(PeerId, &DnsRecord)> = overlay
+        .dns_records
+        .iter()
+        .flat_map(|(p, records)| records.iter().map(move |r| (*p, r)))
+        .filter(|(_, r)| r.name.eq_ignore_ascii_case(&name))
+        .collect();
+    decide(overlay, &name, claims)
 }
 
 /// The record of `name` that the peer `peer` (its id in any case: a DNS
@@ -277,7 +281,6 @@ impl OverlayGossip {
                         return;
                     }
                     overlay.peers.insert(from, peer_info.clone());
-                    overlay.settle();
                 }
 
                 if let Some(events) = self.overlay_events.get() {
@@ -309,7 +312,7 @@ impl OverlayGossip {
         {
             let mut overlay = self.overlay.write().await;
             overlay.peers.remove(peer);
-            overlay.unrouted.remove(peer);
+            overlay.routes.remove(peer);
             overlay.dns_records.remove(peer);
             overlay.settle();
         }
@@ -318,16 +321,20 @@ impl OverlayGossip {
         }
     }
 
-    /// Whether the router has a route to the subnet of the peer: when it
-    /// has not (it refused the claim, or another peer claims the subnet
-    /// too), no name of the peer is answered.
-    pub async fn set_tun_overlay_routed(&self, peer: &PeerId, routed: bool) {
+    /// The routes the router has now, the peers and their subnets: the
+    /// names answer only from these, and all of them at once (what is not
+    /// listed has no route, so there is nothing to forget peer by peer).
+    pub async fn set_routes(&self, routes: Vec<(PeerId, ipnet::Ipv4Net)>) {
+        let routes: HashMap<PeerId, u32> = routes
+            .into_iter()
+            .map(|(peer, subnet)| (peer, u32::from(subnet.network())))
+            .collect();
         let mut overlay = self.overlay.write().await;
-        if routed {
-            overlay.unrouted.remove(peer);
-        } else {
-            overlay.unrouted.insert(*peer);
+        // (the same routes settle the same names: nothing to do)
+        if overlay.routes == routes {
+            return;
         }
+        overlay.routes = routes;
         overlay.settle();
     }
 
@@ -435,14 +442,12 @@ impl OverlayGossip {
             .map(|r| r.name.to_ascii_lowercase())
             .collect();
         let overlay = self.overlay.read().await;
-        let claims = claims_of(&overlay);
-        let mut names: Vec<&String> = claims
-            .keys()
-            .filter(|n| !local_names.contains(*n))
-            .collect();
+        let mut claims = claims_of(&overlay);
+        claims.retain(|n, _| !local_names.contains(n));
+        let mut names: Vec<&String> = claims.keys().collect();
         names.sort_unstable();
         all_records.extend(names.into_iter().filter_map(|name| {
-            owned_record(&overlay, name, &claims[name]).map(|(_, r)| r.clone())
+            decide(&overlay, name, claims[name].clone()).map(|(_, r)| r.clone())
         }));
 
         all_records
@@ -455,6 +460,18 @@ mod tests {
 
     fn record(name: &str, ip: &str) -> DnsRecord {
         record_of("c1", name, ip)
+    }
+
+    /// What the router tells at its change: these peers have a route to
+    /// these subnets.
+    async fn grant(g: &OverlayGossip, routes: &[(PeerId, &str)]) {
+        g.set_routes(
+            routes
+                .iter()
+                .map(|(p, s)| (*p, s.parse().unwrap()))
+                .collect(),
+        )
+        .await;
     }
 
     /// A record with its container id (`c1` when it is left out): the id,
@@ -487,11 +504,16 @@ mod tests {
             },
         )
         .await;
+        assert!(
+            g.resolve_dns("web").await.is_none(),
+            "not before the router says"
+        );
+        grant(&g, &[(a, "10.200.2.0/24")]).await;
         assert!(g.resolve_dns("web").await.is_some());
-        g.set_tun_overlay_routed(&a, false).await;
+        grant(&g, &[]).await;
         assert!(g.resolve_dns("web").await.is_none());
         assert!(g.get_all_dns_records().await.is_empty());
-        g.set_tun_overlay_routed(&a, true).await;
+        grant(&g, &[(a, "10.200.2.0/24")]).await;
         assert!(g.resolve_dns("web").await.is_some());
     }
 
@@ -505,6 +527,7 @@ mod tests {
         };
         g.handle_gossip_message(a, announce("10.200.2.0/24")).await;
         g.handle_gossip_message(b, announce("10.200.3.0/24")).await;
+        grant(&g, &[(a, "10.200.2.0/24"), (b, "10.200.3.0/24")]).await;
         // `a` names its own container, one of b's and garbage.
         g.handle_gossip_message(
             a,
@@ -575,6 +598,7 @@ mod tests {
                 let logged = velarx_wire::logcapture::capture(tracing::Level::WARN);
                 g.handle_gossip_message(a, announce("10.200.2.0/24")).await;
                 g.handle_gossip_message(b, announce("10.200.3.0/24")).await;
+                grant(&g, &[(a, "10.200.2.0/24"), (b, "10.200.3.0/24")]).await;
                 // (the later claim has the smaller container id)
                 let (own, late) = if first == a {
                     (("zz", "10.200.2.5"), ("aa", "10.200.3.5"))
@@ -615,6 +639,21 @@ mod tests {
             assert_eq!(g.resolve_dns("web").await.unwrap().container_id, "aa");
             g.handle_gossip_message(first, announce("10.200.9.0/24"))
                 .await;
+            grant(
+                &g,
+                &[
+                    (first, "10.200.9.0/24"),
+                    (
+                        second,
+                        if second == a {
+                            "10.200.2.0/24"
+                        } else {
+                            "10.200.3.0/24"
+                        },
+                    ),
+                ],
+            )
+            .await;
             g.handle_gossip_message(first, announce_web("0", "10.200.9.5"))
                 .await;
             assert_eq!(g.resolve_dns("web").await.unwrap().container_id, "aa");
@@ -623,6 +662,15 @@ mod tests {
         // container id of the others
         let g = OverlayGossip::default();
         let _events = g.overlay_events();
+        grant(
+            &g,
+            &[
+                (a, "10.200.2.0/24"),
+                (b, "10.200.3.0/24"),
+                (c, "10.200.4.0/24"),
+            ],
+        )
+        .await;
         for (peer, subnet, id, ip_of) in [
             (a, "10.200.2.0/24", "m", "10.200.2.5"),
             (b, "10.200.3.0/24", "z", "10.200.3.5"),
@@ -635,6 +683,109 @@ mod tests {
         g.handle_gossip_message(a, GossipMessage::DnsRecordAnnounce { records: vec![] })
             .await;
         assert_eq!(g.resolve_dns("web").await.unwrap().ipv4, ip("10.200.4.5"));
+    }
+
+    /// A peer whose subnet the router did not judge yet has no name: it
+    /// may announce a subnet as wide as the whole address space, and its
+    /// names would point anywhere.
+    #[tokio::test]
+    async fn a_name_is_not_answered_before_the_router_granted_the_subnet() {
+        let g = OverlayGossip::default();
+        let _events = g.overlay_events();
+        let a = PeerId::random();
+        g.handle_gossip_message(
+            a,
+            GossipMessage::TunOverlayAnnounce {
+                node_subnet: "0.0.0.0/0".parse().unwrap(),
+            },
+        )
+        .await;
+        g.handle_gossip_message(
+            a,
+            GossipMessage::DnsRecordAnnounce {
+                records: vec![record("metadata", "169.254.169.254")],
+            },
+        )
+        .await;
+        assert!(g.resolve_dns("metadata").await.is_none());
+        assert!(g.get_all_dns_records().await.is_empty());
+    }
+
+    /// A member whose subnet collides with the subnet of a victim makes the
+    /// victim unrouted; a third peer that announces the victim's name then
+    /// must not keep it when the victim is routed again.
+    #[tokio::test]
+    async fn a_name_is_not_taken_from_its_owner_by_unrouting_it() {
+        let g = OverlayGossip::default();
+        let _events = g.overlay_events();
+        let (victim, thief) = (PeerId::random(), PeerId::random());
+        let announce = |subnet: &str| GossipMessage::TunOverlayAnnounce {
+            node_subnet: subnet.parse().unwrap(),
+        };
+        let web = |id: &str, ip: &str| GossipMessage::DnsRecordAnnounce {
+            records: vec![record_of(id, "web", ip)],
+        };
+        g.handle_gossip_message(victim, announce("10.200.2.0/24"))
+            .await;
+        g.handle_gossip_message(thief, announce("10.200.3.0/24"))
+            .await;
+        grant(&g, &[(victim, "10.200.2.0/24")]).await;
+        g.handle_gossip_message(victim, web("zz", "10.200.2.5"))
+            .await;
+        // (a collision takes the victim's route away)
+        grant(&g, &[]).await;
+        g.handle_gossip_message(thief, web("aa", "10.200.3.5"))
+            .await;
+        grant(&g, &[(victim, "10.200.2.0/24"), (thief, "10.200.3.0/24")]).await;
+        assert_eq!(g.resolve_dns("web").await.unwrap().container_id, "zz");
+    }
+
+    /// The memory of the peers that have no route does not grow with the
+    /// peers that came and went.
+    #[tokio::test]
+    async fn the_peers_that_went_leave_nothing_of_their_routes() {
+        let g = OverlayGossip::default();
+        let _events = g.overlay_events();
+        for _ in 0..100 {
+            let a = PeerId::random();
+            g.handle_gossip_message(
+                a,
+                GossipMessage::TunOverlayAnnounce {
+                    node_subnet: "10.200.2.0/24".parse().unwrap(),
+                },
+            )
+            .await;
+            g.remove_peer(&a).await;
+            // (what the overlay task does at the event of a peer gone)
+            grant(&g, &[]).await;
+        }
+        assert_eq!(g.overlay.read().await.routes.len(), 0);
+    }
+
+    /// A peer that leaves and comes back has no name until the router
+    /// grants it a route again.
+    #[tokio::test]
+    async fn a_peer_that_returns_has_no_name_until_it_is_routed_again() {
+        let g = OverlayGossip::default();
+        let _events = g.overlay_events();
+        let a = PeerId::random();
+        let announce = GossipMessage::TunOverlayAnnounce {
+            node_subnet: "10.200.2.0/24".parse().unwrap(),
+        };
+        let web = GossipMessage::DnsRecordAnnounce {
+            records: vec![record("web", "10.200.2.5")],
+        };
+        g.handle_gossip_message(a, announce.clone()).await;
+        grant(&g, &[(a, "10.200.2.0/24")]).await;
+        g.handle_gossip_message(a, web.clone()).await;
+        assert!(g.resolve_dns("web").await.is_some());
+        g.remove_peer(&a).await;
+        assert!(g.resolve_dns("web").await.is_none());
+        g.handle_gossip_message(a, announce).await;
+        g.handle_gossip_message(a, web).await;
+        assert!(g.resolve_dns("web").await.is_none());
+        grant(&g, &[(a, "10.200.2.0/24")]).await;
+        assert!(g.resolve_dns("web").await.is_some());
     }
 
     #[tokio::test]

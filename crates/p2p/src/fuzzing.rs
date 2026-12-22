@@ -111,17 +111,21 @@ pub fn overlay(data: &[u8]) {
     for change in changes.as_chunks::<3>().0 {
         let peer = u64::from(change[1] % 8);
         let subnet = 0x0ac8_0000 | (u32::from(change[2] % 4) << 8);
-        let before: Vec<bool> = (0..8).map(|p| core::has_route(&claims, 0, p)).collect();
-        let routed = if change[0] % 2 == 0 {
-            core::claim(&mut claims, 0, peer, subnet)
+        if change[0] % 2 == 0 {
+            core::claim(&mut claims, 0, peer, subnet);
         } else {
-            core::remove(&mut claims, 0, peer)
-        };
+            core::remove(&mut claims, 0, peer);
+        }
+        // the claims that have a route: one subnet, one claimant, not the node
+        let routed = core::routes(&claims, 0);
         for p in 0..8u64 {
-            let after = core::has_route(&claims, 0, p);
-            assert_eq!(routed.withdrawn.contains(&p), before[p as usize] && !after);
-            assert_eq!(routed.restored.contains(&p), !before[p as usize] && after);
             assert!(claims.iter().filter(|c| c.peer == p).count() <= 1);
+            let route = routed.iter().find(|c| c.peer == p);
+            let claimed = claims.iter().find(|c| c.peer == p);
+            let alone = claimed.is_some_and(|c| {
+                p != 0 && claims.iter().all(|o| o.subnet != c.subnet || o.peer == p)
+            });
+            assert_eq!(route.is_some(), alone);
         }
     }
     let own = 0x0ac8_0105;
@@ -136,6 +140,19 @@ pub fn overlay(data: &[u8]) {
         assert_eq!(packet[16..20], dest.to_be_bytes());
         let src = u32::from_be_bytes([packet[12], packet[13], packet[14], packet[15]]);
         assert_eq!(core::holder(&claims, 0, core::subnet_of(src)), Some(peer));
+    }
+    // the bytes as the records of a name: a record answers only if it
+    // says so, and the owner's does while the owner has one
+    let records: Vec<core::NameClaim> = packet
+        .iter()
+        .map(|b| core::NameClaim {
+            owners: b & 1 == 1,
+            answers: b & 2 == 2,
+        })
+        .collect();
+    if let Some(i) = core::settle(&records) {
+        assert!(records[i].answers);
+        assert!(records[i].owners || !records.iter().any(|r| r.owners));
     }
     let mac = [2, 0, 0, 0, 0, 1];
     if let Some(reply) = core::arp_reply(packet, 0x0ac8_0101, mac) {

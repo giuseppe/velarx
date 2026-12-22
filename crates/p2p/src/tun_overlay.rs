@@ -30,7 +30,7 @@ use velarx_overlay_route_core as route_core;
 
 use crate::dns_server::DnsHandler;
 use crate::overlay_helper::{Client as Helper, Reply, Request};
-use crate::overlay_router::{OverlayRouter, Routed};
+use crate::overlay_router::OverlayRouter;
 use crate::{OverlayEvent, P2PNode};
 
 /// Container overlay network information
@@ -515,19 +515,20 @@ impl TunOverlayManager {
             .ok_or_else(|| std::io::Error::other("the overlay events are taken already"))?;
         tokio::spawn(async move {
             while let Some(event) = announced_rx.recv().await {
-                let routed = match event {
-                    OverlayEvent::Peer(peer, info) => {
-                        Self::handle_peer_announcement(&router, peer, info.node_subnet).await
+                // (the events that wait are taken before the routes are
+                // given: the names settle once for a burst, not for each)
+                let mut next = Some(event);
+                while let Some(event) = next {
+                    match event {
+                        OverlayEvent::Peer(peer, info) => {
+                            Self::handle_peer_announcement(&router, peer, info.node_subnet).await
+                        }
+                        OverlayEvent::Gone(peer) => router.remove_peer(&peer).await,
                     }
-                    OverlayEvent::Gone(peer) => router.remove_peer(&peer).await,
-                };
-                // (a peer without a route has no name for the DNS either)
-                for peer in routed.withdrawn {
-                    gossip.set_tun_overlay_routed(&peer, false).await;
+                    next = announced_rx.try_recv();
                 }
-                for peer in routed.restored {
-                    gossip.set_tun_overlay_routed(&peer, true).await;
-                }
+                // (the names of the peers answer from the routes only)
+                gossip.set_routes(router.routes().await).await;
             }
         });
 
@@ -988,37 +989,12 @@ impl TunOverlayManager {
     }
 
     /// The route to the containers a peer announced, if its subnet is one it
-    /// may have and no other peer claims it.  The peer is told apart from the
-    /// others in the result: `withdrawn` has the peers that have no route
-    /// now, `restored` those that have one.
-    async fn handle_peer_announcement(
-        router: &OverlayRouter,
-        peer_id: PeerId,
-        subnet: Ipv4Net,
-    ) -> Routed {
-        // (a peer whose newest claim is refused has no subnet: the one it
-        // claimed before goes, and a subnet it contested may be routed
-        // again)
-        let refused = |routed: Routed| {
-            let mut routed = routed;
-            if !routed.withdrawn.contains(&peer_id) {
-                routed.withdrawn.push(peer_id);
-            }
-            routed
-        };
-        match router.add_route(peer_id, subnet).await {
-            Ok(mut routed) => {
-                // (a peer that claims a contested subnet is not in the
-                // difference: it had no route before and has none now)
-                if !router.has_route(&peer_id).await && !routed.withdrawn.contains(&peer_id) {
-                    routed.withdrawn.push(peer_id);
-                }
-                routed
-            }
-            Err(e) => {
-                debug!("Overlay announcement of peer {} ignored: {}", peer_id, e);
-                refused(router.remove_peer(&peer_id).await)
-            }
+    /// may have and no other peer claims it.  A peer whose newest claim is
+    /// refused has no subnet: the one it claimed before goes.
+    async fn handle_peer_announcement(router: &OverlayRouter, peer_id: PeerId, subnet: Ipv4Net) {
+        if let Err(e) = router.add_route(peer_id, subnet).await {
+            debug!("Overlay announcement of peer {} ignored: {}", peer_id, e);
+            router.remove_peer(&peer_id).await;
         }
     }
 
@@ -1455,32 +1431,22 @@ mod tests {
         let subnet = crate::overlay_router::subnet_for(base, &peer, 0);
         let dest = subnet.hosts().nth(6).unwrap();
         assert!(router.lookup_route(dest).await.is_err());
-        let routed = TunOverlayManager::handle_peer_announcement(&router, peer, subnet).await;
-        assert_eq!(routed.restored, vec![peer]);
-        assert!(routed.withdrawn.is_empty());
+        TunOverlayManager::handle_peer_announcement(&router, peer, subnet).await;
+        assert!(router.routes().await.contains(&(peer, subnet)));
         assert_eq!(router.lookup_route(dest).await.ok(), Some(peer));
         // a subnet that is not one of a peer is ignored, and the peer is
         // not one that has a subnet
         let other = PeerId::random();
-        let routed = TunOverlayManager::handle_peer_announcement(
-            &router,
-            other,
-            "10.0.0.0/8".parse().unwrap(),
-        )
-        .await;
-        assert_eq!(routed.withdrawn, vec![other]);
+        TunOverlayManager::handle_peer_announcement(&router, other, "10.0.0.0/8".parse().unwrap())
+            .await;
+        assert!(router.routes().await.iter().all(|(p, _)| *p != other));
         assert!(router
             .lookup_route(Ipv4Addr::new(10, 1, 1, 1))
             .await
             .is_err());
         // a peer whose newest claim is refused loses the subnet it had
-        let routed = TunOverlayManager::handle_peer_announcement(
-            &router,
-            peer,
-            "10.0.0.0/8".parse().unwrap(),
-        )
-        .await;
-        assert_eq!(routed.withdrawn, vec![peer]);
+        TunOverlayManager::handle_peer_announcement(&router, peer, "10.0.0.0/8".parse().unwrap())
+            .await;
         assert!(router.lookup_route(dest).await.is_err());
     }
 
