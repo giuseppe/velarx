@@ -276,6 +276,53 @@ pub struct TunOverlayManager {
     /// has one veth per id, and the runtime's entry and the helper's must
     /// change in the same order.
     operations: Arc<IdLocks>,
+    /// The addresses the helper may still hold a veth for: kept reserved
+    /// until its Cleanup succeeded.
+    unreleased: Arc<Unreleased>,
+}
+
+/// The addresses of the containers whose veth the helper may still have,
+/// for each id: an address goes back to the router only when the helper
+/// has deleted the veth (else a new container would be given an address
+/// the helper refuses, for ever).  An entry stays when the Cleanup failed
+/// or the operation was cancelled: the next cleanup or prepare of the id
+/// takes it up.
+#[derive(Default)]
+struct Unreleased {
+    held: std::sync::Mutex<HashMap<String, Vec<Ipv4Addr>>>,
+}
+
+impl Unreleased {
+    fn add(&self, id: &str, ip: Ipv4Addr) {
+        self.held
+            .locked()
+            .entry(id.to_string())
+            .or_default()
+            .push(ip);
+    }
+
+    fn forget(&self, id: &str, ip: Ipv4Addr) {
+        let mut held = self.held.locked();
+        if let Some(ips) = held.get_mut(id) {
+            ips.retain(|i| *i != ip);
+            if ips.is_empty() {
+                held.remove(id);
+            }
+        }
+    }
+
+    fn of(&self, id: &str) -> Vec<Ipv4Addr> {
+        self.held.locked().get(id).cloned().unwrap_or_default()
+    }
+
+    /// The addresses of `id`, given back to `router` one at a time (one
+    /// that is not yet stays held if the task is dropped).
+    async fn release(&self, router: &OverlayRouter, id: &str, except: Option<Ipv4Addr>) {
+        for ip in self.of(id).into_iter().filter(|ip| Some(*ip) != except) {
+            router.remove_container_ip(&ip).await;
+            self.forget(id, ip);
+        }
+    }
 }
 
 /// The packets of other nodes that wait to be delivered to a container.
@@ -288,9 +335,14 @@ struct IdLocks {
     locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
+/// The lock of an id, held.  An exchange with the helper keeps a clone, so
+/// the lock outlives a caller that is dropped while its request is under
+/// way: the next operation of the id cannot pass it at the helper.
+type Held = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 impl IdLocks {
     /// The lock of `id`, waited for.
-    async fn lock(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    async fn lock(&self, id: &str) -> Held {
         let lock = {
             let mut locks = self.locks.locked();
             // (a name nobody holds or waits for is forgotten: the map
@@ -298,7 +350,7 @@ impl IdLocks {
             locks.retain(|_, l| Arc::strong_count(l) > 1);
             locks.entry(id.to_string()).or_default().clone()
         };
-        lock.lock_owned().await
+        Arc::new(lock.lock_owned().await)
     }
 }
 
@@ -310,47 +362,67 @@ async fn release(
     router: &OverlayRouter,
     helper: &Arc<Helper>,
     operations: &IdLocks,
+    unreleased: &Unreleased,
     container_id: &str,
     reader: Option<&Arc<OwnedFd>>,
 ) -> std::io::Result<()> {
     info!("Cleaning up overlay for container {}", container_id);
-    let _one_at_a_time = operations.lock(container_id).await;
-    // (the map is not held while the helper works)
-    let entry = {
+    let one_at_a_time = operations.lock(container_id).await;
+    // (the map is not held while the helper works; the address is held
+    // as unreleased in the same step that takes the entry out)
+    let owns = {
         let mut containers = containers.write().await;
         match (containers.get(container_id), reader) {
-            (Some(e), Some(r)) if !Arc::ptr_eq(&e.overlay.packets, r) => None,
-            _ => containers.remove(container_id),
+            (Some(e), Some(r)) if !Arc::ptr_eq(&e.overlay.packets, r) => false,
+            _ => {
+                if let Some(entry) = containers.remove(container_id) {
+                    unreleased.add(container_id, entry.overlay.overlay_ip);
+                }
+                true
+            }
         }
     };
-    if let Some(entry) = entry {
-        router.remove_container_ip(&entry.overlay.overlay_ip).await;
-        // The host side goes (and the container's with it).
+    if owns && !unreleased.of(container_id).is_empty() {
+        // The host side goes (and the container's with it); the addresses
+        // go back to the router only when it has.
         let request = Request::Cleanup {
             id: container_id.to_string(),
         };
-        ask(helper, request).await?;
+        ask(helper, &one_at_a_time, request).await?;
+        unreleased.release(router, container_id, None).await;
     }
     info!("Cleaned up overlay for container {}", container_id);
     Ok(())
 }
 
-/// Ask the helper (a blocking exchange) from the runtime.
-async fn ask(helper: &Arc<Helper>, req: Request) -> std::io::Result<(Reply, Option<OwnedFd>)> {
-    ask_with(helper, req, None).await
+/// Ask the helper (a blocking exchange) from the runtime, for the holder of
+/// the lock of the id the request is about.
+async fn ask(
+    helper: &Arc<Helper>,
+    held: &Held,
+    req: Request,
+) -> std::io::Result<(Reply, Option<OwnedFd>)> {
+    ask_with(helper, Some(held), req, None).await
 }
 
 /// [`ask`], the request carrying the descriptor FD.
 async fn ask_with(
     helper: &Arc<Helper>,
+    held: Option<&Held>,
     req: Request,
     fd: Option<OwnedFd>,
 ) -> std::io::Result<(Reply, Option<OwnedFd>)> {
     use std::os::fd::AsFd;
     let helper = helper.clone();
-    tokio::task::spawn_blocking(move || helper.call_with(&req, fd.as_ref().map(|f| f.as_fd())))
-        .await
-        .map_err(std::io::Error::other)?
+    let held = held.cloned();
+    tokio::task::spawn_blocking(move || {
+        // (the lock is let go when the exchange ends, not when the caller
+        // is dropped)
+        let _held = held;
+        helper.call_with(&req, fd.as_ref().map(|f| f.as_fd()))
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// The Ethernet frame of an IPv4 packet as from the gateway (`host_mac`,
@@ -378,7 +450,7 @@ impl TunOverlayManager {
     /// Enable IP forwarding on the host (the helper's job): routing
     /// between the containers of the host.
     async fn enable_ip_forwarding(&self) -> std::io::Result<()> {
-        ask(&self.helper, Request::Forwarding).await?;
+        ask_with(&self.helper, None, Request::Forwarding, None).await?;
         info!("Enabled IPv4 forwarding for overlay network");
         Ok(())
     }
@@ -409,6 +481,7 @@ impl TunOverlayManager {
             shutdown_tx: None,
             helper,
             operations: Arc::default(),
+            unreleased: Arc::default(),
         }
     }
 
@@ -510,16 +583,15 @@ impl TunOverlayManager {
         container_id: &str,
     ) -> std::io::Result<(ContainerOverlay, NetDeviceConfig)> {
         info!("Preparing overlay network for container {}", container_id);
-        let _one_at_a_time = self.operations.lock(container_id).await;
+        let one_at_a_time = self.operations.lock(container_id).await;
         // An entry of the id is a leftover (a stop that never came): its
-        // reader and its address go, the helper replaces its veth.
-        if self.containers.read().await.contains_key(container_id) {
-            warn!("Container {container_id} was prepared already: its overlay is replaced");
-            let old = self.containers.write().await.remove(container_id);
-            if let Some(old) = old {
-                self.router
-                    .remove_container_ip(&old.overlay.overlay_ip)
-                    .await;
+        // reader goes, the helper replaces its veth, and its address goes
+        // back after that, not before.
+        {
+            let mut containers = self.containers.write().await;
+            if let Some(old) = containers.remove(container_id) {
+                warn!("Container {container_id} was prepared already: its overlay is replaced");
+                self.unreleased.add(container_id, old.overlay.overlay_ip);
             }
         }
         let overlay_ip = self.router.allocate_container_ip().await.ok_or_else(|| {
@@ -528,16 +600,23 @@ impl TunOverlayManager {
                 "no overlay IPs available",
             )
         })?;
-        let prepared = self.prepare_with_ip(container_id, overlay_ip).await;
-        if prepared.is_err() {
-            self.router.remove_container_ip(&overlay_ip).await;
-        }
-        prepared
+        // (held until the helper has the veth, or has none)
+        self.unreleased.add(container_id, overlay_ip);
+        let prepared = self
+            .prepare_with_ip(&one_at_a_time, container_id, overlay_ip)
+            .await?;
+        // (the helper replaced the veth of the id: the addresses of the
+        // earlier ones are free)
+        self.unreleased
+            .release(&self.router, container_id, Some(overlay_ip))
+            .await;
+        Ok(prepared)
     }
 
     /// `prepare_container` once OVERLAY_IP is reserved.
     async fn prepare_with_ip(
         &self,
+        held: &Held,
         container_id: &str,
         overlay_ip: Ipv4Addr,
     ) -> std::io::Result<(ContainerOverlay, NetDeviceConfig)> {
@@ -545,8 +624,15 @@ impl TunOverlayManager {
             id: container_id.to_string(),
             ip: overlay_ip,
         };
-        let (veth_host, veth_container, host_mac, packets) =
-            match ask(&self.helper, request).await? {
+        let asked = ask(&self.helper, held, request).await;
+        let (veth_host, veth_container, host_mac, packets) = match asked {
+            Err(e) => {
+                // (the helper may have made the veth and the reply been
+                // lost: it is cleaned up before the address goes back)
+                self.undo_prepare(held, container_id).await;
+                return Err(e);
+            }
+            Ok(reply) => match reply {
                 (
                     Reply::Prepared {
                         veth_host,
@@ -560,17 +646,13 @@ impl TunOverlayManager {
                         "the overlay helper did not prepare the veth",
                     ))
                 }
-            };
+            },
+        };
         // (the DNS sockets are the helper's to make: port 53, on the veth)
-        let dns = match self.dns_sockets(container_id).await {
+        let dns = match self.dns_sockets(held, container_id).await {
             Ok(dns) => dns,
             Err(e) => {
-                let cleanup = Request::Cleanup {
-                    id: container_id.to_string(),
-                };
-                if let Err(c) = ask(&self.helper, cleanup).await {
-                    warn!("Cleaning up the veth of container {container_id}: {c}");
-                }
+                self.undo_prepare(held, container_id).await;
                 return Err(e);
             }
         };
@@ -586,13 +668,18 @@ impl TunOverlayManager {
             packets: Arc::new(packets),
         };
         let (stop, stopped) = oneshot::channel();
-        self.containers.write().await.insert(
-            container_id.to_string(),
-            Entry {
-                overlay: overlay_info.clone(),
-                _stop: stop,
-            },
-        );
+        {
+            let mut containers = self.containers.write().await;
+            containers.insert(
+                container_id.to_string(),
+                Entry {
+                    overlay: overlay_info.clone(),
+                    _stop: stop,
+                },
+            );
+            // (the entry holds the address now)
+            self.unreleased.forget(container_id, overlay_ip);
+        }
         // Ready for the ARP and DNS queries before the container starts.
         self.start_veth_packet_reader(&overlay_info, dns, stopped);
         info!(
@@ -608,15 +695,32 @@ impl TunOverlayManager {
         ))
     }
 
+    /// A prepare that failed: the helper deletes what it made for the id,
+    /// and the addresses of the id go back to the router only when it
+    /// has (else they stay held for the next cleanup or prepare).
+    async fn undo_prepare(&self, held: &Held, container_id: &str) {
+        let cleanup = Request::Cleanup {
+            id: container_id.to_string(),
+        };
+        match ask(&self.helper, held, cleanup).await {
+            Ok(_) => {
+                self.unreleased
+                    .release(&self.router, container_id, None)
+                    .await
+            }
+            Err(c) => warn!("Cleaning up the veth of container {container_id}: {c}"),
+        }
+    }
+
     /// The UDP and the TCP socket for the DNS of CONTAINER_ID, from the
     /// helper.
-    async fn dns_sockets(&self, container_id: &str) -> std::io::Result<DnsSockets> {
+    async fn dns_sockets(&self, held: &Held, container_id: &str) -> std::io::Result<DnsSockets> {
         let socket = |tcp| async move {
             let request = Request::Dns {
                 id: container_id.to_string(),
                 tcp,
             };
-            match ask(&self.helper, request).await? {
+            match ask(&self.helper, held, request).await? {
                 (Reply::Ok, Some(fd)) => Ok(fd),
                 _ => Err(std::io::Error::other(
                     "the overlay helper did not make the DNS socket",
@@ -644,7 +748,7 @@ impl TunOverlayManager {
             "Container {} started, finalizing network (default_route={})",
             container_id, add_default_route
         );
-        let _one_at_a_time = self.operations.lock(container_id).await;
+        let one_at_a_time = self.operations.lock(container_id).await;
         if !self.containers.read().await.contains_key(container_id) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -656,7 +760,7 @@ impl TunOverlayManager {
             default_route: add_default_route,
             ifname,
         };
-        let mac = match ask_with(&self.helper, request, Some(netns)).await? {
+        let mac = match ask_with(&self.helper, Some(&one_at_a_time), request, Some(netns)).await? {
             (Reply::Started { mac }, _) => mac,
             _ => {
                 return Err(std::io::Error::other(
@@ -748,6 +852,7 @@ impl TunOverlayManager {
             &self.router,
             &self.helper,
             &self.operations,
+            &self.unreleased,
             container_id,
             None,
         )
@@ -826,10 +931,11 @@ impl TunOverlayManager {
         let container_id_owned = container_id.to_string();
         let router = self.router.clone();
         let p2p_node = self.p2p_node.clone();
-        let (containers, helper, operations) = (
+        let (containers, helper, operations, unreleased) = (
             self.containers.clone(),
             self.helper.clone(),
             self.operations.clone(),
+            self.unreleased.clone(),
         );
         let reader_packets = packets.clone();
 
@@ -864,6 +970,7 @@ impl TunOverlayManager {
                     &router,
                     &helper,
                     &operations,
+                    &unreleased,
                     &container_id_owned,
                     Some(&reader_packets),
                 )
@@ -1375,5 +1482,347 @@ mod tests {
         .await;
         assert_eq!(routed.withdrawn, vec![peer]);
         assert!(router.lookup_route(dest).await.is_err());
+    }
+
+    /// A helper that has the rule of the real one: a veth name or an
+    /// address of another container is refused.  Its Cleanup waits for
+    /// the verdict the test sends (true: done, false: fails), and tells
+    /// the test when it was asked.
+    struct SlowCleanup {
+        manager: Arc<TunOverlayManager>,
+        asked: Option<std::sync::mpsc::Receiver<()>>,
+        verdict: std::sync::mpsc::Sender<bool>,
+        fake: std::thread::JoinHandle<()>,
+    }
+
+    async fn slow_cleanup_helper() -> SlowCleanup {
+        use crate::overlay_helper::{recv, send};
+        use std::os::fd::AsFd;
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("swarm.key");
+        crate::control::generate_swarm_key(&key).unwrap();
+        let node = Arc::new(
+            P2PNode::with_config(crate::P2PConfig {
+                role: crate::Role::Overlay,
+                dial: crate::dial_filter::Rules::on_one_host(),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+                enable_mdns: false,
+                private_key_path: Some(key),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        );
+        let (mine, theirs) = crate::overlay_helper::socketpair().unwrap();
+        let (asked_tx, asked) = std::sync::mpsc::channel::<()>();
+        let (verdict, verdict_rx) = std::sync::mpsc::channel::<bool>();
+        let fake = std::thread::spawn(move || {
+            let (mut made, mut peers) = (HashMap::<String, Ipv4Addr>::new(), Vec::new());
+            while let Some((req, _)) = recv::<Request>(theirs.as_fd()).unwrap() {
+                let (reply, fd): (Reply, OwnedFd) = match &req {
+                    Request::Prepare { id, ip } => {
+                        let other = made.iter().any(|(i, a)| i != id && a == ip);
+                        match other {
+                            true => (
+                                Reply::Error {
+                                    message: format!("{ip} is of another container"),
+                                },
+                                std::fs::File::open("/dev/null").unwrap().into(),
+                            ),
+                            false => {
+                                made.insert(id.clone(), *ip);
+                                let (packets, peer) = datagrams();
+                                peers.push(peer);
+                                let reply = Reply::Prepared {
+                                    veth_host: "veth0123abcd".into(),
+                                    veth_container: "veth0123abcdc".into(),
+                                    host_mac: [2, 0, 0, 0, 0, 0xee],
+                                };
+                                (reply, Arc::try_unwrap(packets).unwrap())
+                            }
+                        }
+                    }
+                    Request::Dns { tcp: false, .. } => (
+                        Reply::Ok,
+                        std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
+                    ),
+                    Request::Dns { tcp: true, .. } => (
+                        Reply::Ok,
+                        std::net::TcpListener::bind("127.0.0.1:0").unwrap().into(),
+                    ),
+                    Request::Cleanup { id } => {
+                        asked_tx.send(()).unwrap();
+                        let done = verdict_rx.recv().unwrap_or(true);
+                        let reply = match done {
+                            true => {
+                                made.remove(id);
+                                Reply::Ok
+                            }
+                            false => Reply::Error {
+                                message: "the veth cannot be deleted".into(),
+                            },
+                        };
+                        (reply, std::fs::File::open("/dev/null").unwrap().into())
+                    }
+                    _ => (Reply::Ok, std::fs::File::open("/dev/null").unwrap().into()),
+                };
+                send(theirs.as_fd(), &reply, Some(fd.as_fd())).unwrap();
+            }
+        });
+        let manager = Arc::new(TunOverlayManager::new(
+            node.peer_id(),
+            "10.200.0.0/16".parse().unwrap(),
+            "10.200.1.0/24".parse().unwrap(),
+            node,
+            Arc::new(Helper::new(mine)),
+            Vec::new(),
+        ));
+        SlowCleanup {
+            manager,
+            asked: Some(asked),
+            verdict,
+            fake,
+        }
+    }
+
+    /// Ask for the cleanup of `id` and give the helper its `verdict`: the
+    /// answer of the cleanup.
+    async fn cleanup_with(
+        slow: &mut SlowCleanup,
+        id: &'static str,
+        done: bool,
+    ) -> std::io::Result<()> {
+        let stop = tokio::spawn({
+            let m = slow.manager.clone();
+            async move { m.cleanup_container(id).await }
+        });
+        let asked = slow.asked.take().unwrap();
+        slow.asked = Some(
+            tokio::task::spawn_blocking(move || {
+                asked.recv().unwrap();
+                asked
+            })
+            .await
+            .unwrap(),
+        );
+        slow.verdict.send(done).unwrap();
+        stop.await.unwrap()
+    }
+
+    /// The address of a container goes back to the router only once the
+    /// helper has deleted its veth: when the Cleanup failed, another
+    /// container is given another address (the helper refuses one of a veth
+    /// it still has, and the containers that ask would never start), and a
+    /// later cleanup frees it.
+    #[tokio::test]
+    async fn an_address_is_free_only_when_the_helper_deleted_its_veth() {
+        let mut slow = slow_cleanup_helper().await;
+        let manager = slow.manager.clone();
+        let ip = manager
+            .prepare_container("0123abcdef")
+            .await
+            .unwrap()
+            .0
+            .overlay_ip;
+        assert!(cleanup_with(&mut slow, "0123abcdef", false).await.is_err());
+        let other = manager
+            .prepare_container("1123abcdef")
+            .await
+            .unwrap()
+            .0
+            .overlay_ip;
+        assert_ne!(other, ip, "the address of a veth still there was given");
+        cleanup_with(&mut slow, "0123abcdef", true).await.unwrap();
+        let reused = manager
+            .prepare_container("2123abcdef")
+            .await
+            .unwrap()
+            .0
+            .overlay_ip;
+        assert_eq!(reused, ip, "the freed address was not given again");
+        drop((manager, slow.asked, slow.verdict));
+        // (the readers of the containers left hold the helper: the fake
+        // one ends with the process)
+        drop((slow.manager, slow.fake));
+    }
+
+    /// A cleanup that is dropped while the helper works (and fails) leaves
+    /// the address held, not given to another container.
+    #[tokio::test]
+    async fn a_cleanup_that_is_dropped_leaves_its_address_held() {
+        let mut slow = slow_cleanup_helper().await;
+        let manager = slow.manager.clone();
+        let ip = manager
+            .prepare_container("0123abcdef")
+            .await
+            .unwrap()
+            .0
+            .overlay_ip;
+        let stop = tokio::spawn({
+            let m = manager.clone();
+            async move { m.cleanup_container("0123abcdef").await }
+        });
+        let asked = slow.asked.take().unwrap();
+        let asked = tokio::task::spawn_blocking(move || {
+            asked.recv().unwrap();
+            asked
+        })
+        .await
+        .unwrap();
+        slow.asked = Some(asked);
+        stop.abort();
+        let _ = stop.await;
+        // (the helper answers the Cleanup that nobody waits for any more:
+        // it failed)
+        slow.verdict.send(false).unwrap();
+        let other = manager
+            .prepare_container("1123abcdef")
+            .await
+            .unwrap()
+            .0
+            .overlay_ip;
+        assert_ne!(other, ip, "the address of a veth still there was given");
+        cleanup_with(&mut slow, "0123abcdef", true).await.unwrap();
+        drop((manager, slow.asked, slow.verdict));
+        // (the readers of the containers left hold the helper: the fake
+        // one ends with the process)
+        drop((slow.manager, slow.fake));
+    }
+
+    /// A caller that is dropped while its request is with the helper (the
+    /// client hung up, or its time ran out) does not let go of the id: the
+    /// next operation of the id waits for the request, or its Cleanup
+    /// could reach the helper before the older Prepare, which would then
+    /// leave a veth holding an address the router gave back.  The helper
+    /// here is busy with another container, so the Prepare of "a" is queued
+    /// behind it.
+    #[tokio::test]
+    async fn the_id_is_held_while_a_dropped_request_is_with_the_helper() {
+        use crate::overlay_helper::{recv, send};
+        use futures::FutureExt;
+        use std::os::fd::AsFd;
+        const A: &str = "0123abcdef";
+        const B: &str = "1123abcdef";
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("swarm.key");
+        crate::control::generate_swarm_key(&key).unwrap();
+        let node = Arc::new(
+            P2PNode::with_config(crate::P2PConfig {
+                role: crate::Role::Overlay,
+                dial: crate::dial_filter::Rules::on_one_host(),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+                enable_mdns: false,
+                private_key_path: Some(key),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        );
+        let (mine, theirs) = crate::overlay_helper::socketpair().unwrap();
+        let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let _fake = std::thread::spawn(move || {
+            let (mut made, mut peers) = (HashMap::<String, Ipv4Addr>::new(), Vec::new());
+            while let Some((req, _)) = recv::<Request>(theirs.as_fd()).unwrap() {
+                let null = || -> OwnedFd { std::fs::File::open("/dev/null").unwrap().into() };
+                let (reply, fd): (Reply, OwnedFd) = match &req {
+                    Request::Prepare { id, ip } => {
+                        log.lock().unwrap().push(format!("Prepare {id}"));
+                        if id == B {
+                            entered_tx.send(()).unwrap();
+                            gate.recv().unwrap();
+                        }
+                        match made.iter().any(|(i, a)| i != id && a == ip) {
+                            true => (
+                                Reply::Error {
+                                    message: format!("{ip} is of another container"),
+                                },
+                                null(),
+                            ),
+                            false => {
+                                made.insert(id.clone(), *ip);
+                                let (packets, peer) = datagrams();
+                                peers.push(peer);
+                                let reply = Reply::Prepared {
+                                    veth_host: "veth0123abcd".into(),
+                                    veth_container: "veth0123abcdc".into(),
+                                    host_mac: [2, 0, 0, 0, 0, 0xee],
+                                };
+                                (reply, Arc::try_unwrap(packets).unwrap())
+                            }
+                        }
+                    }
+                    Request::Dns { tcp: false, .. } => (
+                        Reply::Ok,
+                        std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
+                    ),
+                    Request::Dns { tcp: true, .. } => (
+                        Reply::Ok,
+                        std::net::TcpListener::bind("127.0.0.1:0").unwrap().into(),
+                    ),
+                    Request::Cleanup { id } => {
+                        log.lock().unwrap().push(format!("Cleanup {id}"));
+                        made.remove(id);
+                        (Reply::Ok, null())
+                    }
+                    _ => (Reply::Ok, null()),
+                };
+                send(theirs.as_fd(), &reply, Some(fd.as_fd())).unwrap();
+            }
+        });
+        let manager = Arc::new(TunOverlayManager::new(
+            node.peer_id(),
+            "10.200.0.0/16".parse().unwrap(),
+            "10.200.1.0/24".parse().unwrap(),
+            node,
+            Arc::new(Helper::new(mine)),
+            Vec::new(),
+        ));
+        // the helper is in the Prepare of b, and holds it
+        let b = tokio::spawn({
+            let m = manager.clone();
+            async move { m.prepare_container(B).await.map(|_| ()) }
+        });
+        tokio::task::spawn_blocking(move || {
+            entered.recv().unwrap();
+            entered
+        })
+        .await
+        .unwrap();
+        // the Prepare of a is asked and waits for the helper (the test
+        // runs on one thread: the task goes as far as its request before
+        // the test goes on)
+        let a = tokio::spawn({
+            let m = manager.clone();
+            async move { m.prepare_container(A).await.map(|_| ()) }
+        });
+        tokio::task::yield_now().await;
+        // the caller of a goes away
+        a.abort();
+        let _ = a.await;
+        assert!(
+            manager.operations.lock(A).now_or_never().is_none(),
+            "the id was let go while its request is with the helper"
+        );
+        // the stop of a comes, and then the helper is free
+        let stop = tokio::spawn({
+            let m = manager.clone();
+            async move { m.cleanup_container(A).await }
+        });
+        open.send(()).unwrap();
+        b.await.unwrap().unwrap();
+        stop.await.unwrap().unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                format!("Prepare {B}"),
+                format!("Prepare {A}"),
+                format!("Cleanup {A}")
+            ]
+        );
+        // and the next container starts
+        manager.prepare_container("2123abcdef").await.unwrap();
     }
 }

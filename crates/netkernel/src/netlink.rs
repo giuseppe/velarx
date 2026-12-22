@@ -488,14 +488,15 @@ impl Netlink {
     }
 
     /// A route to DST/PREFIX on the link INDEX, through GATEWAY if any
-    /// (`onlink`: the gateway is on the link whatever its address); no
-    /// error if it is there.
+    /// (`onlink`: the gateway is on the link whatever its address); when
+    /// the route is there already, that is no error only with `may_exist`.
     pub fn route_add(
         &mut self,
         dst: Ipv4Addr,
         prefix: u8,
         gateway: Option<Ipv4Addr>,
         index: u32,
+        may_exist: bool,
     ) -> io::Result<()> {
         const RT_SCOPE_LINK: u8 = 253;
         const RTNH_F_ONLINK: u32 = 4;
@@ -516,7 +517,7 @@ impl Netlink {
             m.attr(RTA_GATEWAY, &gw.octets());
         }
         m.attr_u32(RTA_OIF, index);
-        self.checked(m, true, &format!("add the route {dst}/{prefix}"))
+        self.checked(m, may_exist, &format!("add the route {dst}/{prefix}"))
     }
 
     /// The link of the IPv4 default route of the main table, 0 if none.

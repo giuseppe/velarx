@@ -38,12 +38,19 @@
 //!   knows where to send the container's packets;
 //! * `Cleanup { id }`: the host side deleted.
 //!
-//! Nothing else: no command, no path, no interface name comes from the
-//! service.  The names derive from the container id (checked), the
-//! addresses must be in the node's subnet the helper was started with, and
-//! `Started` only touches a namespace whose `eth0` is the peer of the veth
-//! the helper made for that container (not the host's, nor another
-//! container's).  The namespace is a descriptor, never a pid, so no other
+//! Nothing else: no command and no path come from the service.  The names
+//! of the veth pair derive from the container id (checked), and two
+//! containers never have the same names or address.  The only other name
+//! the service sends is the `ifname` of `Started`, which the kernel checks
+//! when it renames the link.  The addresses must be in the node's subnet the
+//! helper was started with.  `Started` touches only the veth the helper made
+//! for that container (not the host's, nor another container's): when the
+//! runtime moved it into the namespace, only if that namespace's `eth0` is
+//! its peer; when it is still on the host, it is moved into the namespace
+//! passed, whichever it is (the helper cannot tell whose it is: nothing of
+//! the veth is there to check before the move), and only then checked
+//! to be the veth's peer, the namespace being not the helper's own.  The
+//! namespace is a descriptor, never a pid, so no other
 //! process's namespace is touched when a pid is reused.  The helper
 //! confines itself: no new privileges, only the
 //! capabilities above, Landlock (`/proc` read, `/proc/sys/net` written),
@@ -58,6 +65,7 @@ use std::net::Ipv4Addr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use velarx_base::sync::Locked;
 use velarx_netkernel::netlink::Netlink;
+use velarx_overlay_helper_core as checks;
 use velarx_sys::allow::{self, Allow};
 
 /// The largest message either side sends.
@@ -192,6 +200,8 @@ pub(crate) fn recv<T: for<'a> Deserialize<'a>>(
 
 /// What the helper made for a container.
 struct Made {
+    /// The 8 hexadecimal digits of the id, as a number: they name the pair
+    name: u32,
     veth_host: String,
     veth_container: String,
     ip: Ipv4Addr,
@@ -251,12 +261,12 @@ impl DnsRouting {
     /// are the kernel's; a rule of priority 0 is the local table's and one
     /// of 32766 or more the main table's.
     pub(crate) fn check(table: u32, rule_priority: u32) -> io::Result<DnsRouting> {
-        if matches!(table, 0 | 253..=255) || table == u32::MAX {
+        if !checks::dns_routing(table, 1) {
             return Err(invalid(format!(
                 "the routing table {table} is the kernel's"
             )));
         }
-        if !(1..32766).contains(&rule_priority) {
+        if !checks::dns_routing(table, rule_priority) {
             return Err(invalid(format!(
                 "the rule priority {rule_priority} is not between 1 and 32765"
             )));
@@ -321,6 +331,14 @@ fn route(
     Ok(())
 }
 
+/// The numbers of a subnet, as the core reads them.
+fn net_of(net: ipnet::Ipv4Net) -> checks::Net {
+    checks::Net {
+        address: u32::from(net.network()),
+        bits: u32::from(net.prefix_len()),
+    }
+}
+
 fn handle(
     req: &Request,
     fd: Option<OwnedFd>,
@@ -343,18 +361,13 @@ fn handle(
         if node.is_some() {
             return Err(invalid("the node's subnet is set already".into()));
         }
-        if node_subnet.prefix_len() < all.prefix_len()
-            || node_subnet.prefix_len() > 30
-            || !all.contains(&node_subnet.network())
-        {
-            return Err(invalid(format!(
-                "the subnet {node_subnet} is not one of the overlay {all}"
-            )));
-        }
-        let node_ip = node_subnet
-            .hosts()
-            .next()
-            .ok_or_else(|| invalid("an empty subnet".into()))?;
+        let node_ip = checks::node_address(net_of(all), net_of(*node_subnet))
+            .map(Ipv4Addr::from)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "the subnet {node_subnet} is not one of the overlay {all}"
+                ))
+            })?;
         let mut nl = Netlink::open()?;
         if let Err(e) = route(&mut nl, node_ip, dns, all, true) {
             // (what was made of it goes)
@@ -380,13 +393,26 @@ fn handle(
         }
         Request::Prepare { id, ip } => {
             let (veth_host, veth_container) = veth_names(id)?;
-            if !overlay.node_subnet.contains(ip)
-                || *ip == overlay.node_ip
-                || *ip == overlay.node_subnet.network()
-                || *ip == overlay.node_subnet.broadcast()
-            {
+            if !checks::container_address(net_of(overlay.node_subnet), u32::from(*ip)) {
                 return Err(invalid(format!(
                     "the address {ip} is not one of a container"
+                )));
+            }
+            // (the names are the first 8 hexadecimal digits of the id: two
+            // ids may have them, and the helper deletes a veth by its name)
+            let name = u32::from_str_radix(&veth_host[4..], 16)
+                .map_err(|_| invalid(format!("invalid container id `{}`", printable(id))))?;
+            let others: Vec<checks::Made> = made
+                .iter()
+                .filter(|(other, _)| *other != id)
+                .map(|(_, m)| checks::Made {
+                    name: m.name,
+                    ip: u32::from(m.ip),
+                })
+                .collect();
+            if !checks::may_make(&others, name, u32::from(*ip)) {
+                return Err(invalid(format!(
+                    "the veth name or the address {ip} is of another container already"
                 )));
             }
             let mut nl = Netlink::open()?;
@@ -411,7 +437,7 @@ fn handle(
                 nl.link_up(host)?;
                 nl.addr_add(peer, *ip, 32)?;
                 nl.link_up(peer)?;
-                nl.route_add(*ip, 32, None, host)?;
+                nl.route_add(*ip, 32, None, host, false)?;
                 std::fs::write(
                     format!("/proc/sys/net/ipv4/conf/{veth_host}/proxy_arp"),
                     "1",
@@ -446,6 +472,7 @@ fn handle(
             made.insert(
                 id.clone(),
                 Made {
+                    name,
                     veth_host: veth_host.clone(),
                     veth_container: veth_container.clone(),
                     ip: *ip,
@@ -614,7 +641,7 @@ fn started(
         } else {
             (overlay.overlay.network(), overlay.overlay.prefix_len())
         };
-        nl.route_add(dst, prefix, Some(node_ip), eth.index)?;
+        nl.route_add(dst, prefix, Some(node_ip), eth.index, true)?;
         for f in [name.as_str(), "all"] {
             std::fs::write(format!("/proc/sys/net/ipv4/conf/{f}/rp_filter"), "0")?;
         }

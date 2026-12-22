@@ -512,6 +512,101 @@ fn a_prepare_replaces_the_veth_left_over() {
     let _ = child.wait();
 }
 
+/// A route to the address that another link has is a conflict the helper
+/// cannot judge: the container is not made, and no veth stays.
+#[test]
+fn a_route_of_another_link_refuses_the_address() {
+    let Some(_namespace) = usable() else {
+        return;
+    };
+    let init = Request::Init {
+        node_subnet: "10.213.97.0/24".into(),
+        dns_table: DnsRouting::DEFAULT.table,
+        dns_rule_priority: DnsRouting::DEFAULT.rule_priority,
+    };
+    let (client, mut child) = helper();
+    assert_eq!(client.call(&init).unwrap().0, Reply::Ok);
+    sh("ip link add shdummy0 type dummy; ip link set shdummy0 up; ip route add 10.213.97.2/32 dev shdummy0");
+    let e = client
+        .call(&Request::Prepare {
+            id: ID.into(),
+            ip: "10.213.97.2".parse().unwrap(),
+        })
+        .unwrap_err()
+        .to_string();
+    let links = sh("ip -o link");
+    let routes = sh("ip route");
+    sh("ip link del shdummy0");
+    assert!(e.contains("add the route"), "{e}");
+    assert!(!links.contains("veth"), "{links}");
+    assert!(routes.contains("10.213.97.2 dev shdummy0"), "{routes}");
+    drop(client);
+    let _ = child.wait();
+}
+
+/// Two ids that share their first 8 characters have the same veth names, and
+/// two containers may not have one address: the second Prepare is refused
+/// even when the first one's veth is gone (it vanished with its namespace
+/// and no Cleanup came), else a Cleanup of the first would delete the
+/// second's veth.  Once the first is cleaned up, the second is made.
+#[test]
+fn a_prepare_never_shares_the_names_or_the_address_of_another_container() {
+    let Some(_namespace) = usable() else {
+        return;
+    };
+    let init = Request::Init {
+        node_subnet: "10.213.96.0/24".into(),
+        dns_table: DnsRouting::DEFAULT.table,
+        dns_rule_priority: DnsRouting::DEFAULT.rule_priority,
+    };
+    let (client, mut child) = helper();
+    assert_eq!(client.call(&init).unwrap().0, Reply::Ok);
+    let other = "0123abcd9999999999";
+    let third = "ffff0000ffff0000";
+    let prepare = |id: &str, ip: &str| {
+        client.call(&Request::Prepare {
+            id: id.into(),
+            ip: ip.parse().unwrap(),
+        })
+    };
+    let (first, _packets) = prepare(ID, "10.213.96.2").unwrap();
+    let Reply::Prepared { veth_host, .. } = first else {
+        panic!("{first:?}");
+    };
+    // its veth is gone, its entry is not
+    sh(&format!("ip link del {veth_host}"));
+    let e = prepare(other, "10.213.96.3").unwrap_err().to_string();
+    assert!(e.contains("another container"), "{e}");
+    assert!(!sh("ip -o link").contains(&veth_host));
+    // one address for one container
+    let e = prepare(third, "10.213.96.2").unwrap_err().to_string();
+    assert!(e.contains("another container"), "{e}");
+    assert_eq!(
+        client.call(&Request::Cleanup { id: ID.into() }).unwrap().0,
+        Reply::Ok
+    );
+    // the first is gone: the others are made, and the cleanup of one leaves
+    // the other's veth
+    assert!(prepare(other, "10.213.96.3").is_ok());
+    assert_eq!(
+        client.call(&Request::Cleanup { id: ID.into() }).unwrap().0,
+        Reply::Ok
+    );
+    assert!(
+        sh("ip -o link").contains(&veth_host),
+        "{}",
+        sh("ip -o link")
+    );
+    assert!(prepare(third, "10.213.96.4").is_ok());
+    for id in [other, third] {
+        let cleanup = client.call(&Request::Cleanup { id: id.into() });
+        assert_eq!(cleanup.unwrap().0, Reply::Ok);
+    }
+    assert!(!sh("ip -o link").contains("veth"), "{}", sh("ip -o link"));
+    drop(client);
+    let _ = child.wait();
+}
+
 /// The table and the priority of the DNS routing are the ones asked for
 /// (the host may use the defaults), and the helper refuses the kernel's.
 #[test]
