@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use tracing::{debug, info};
-use velarx_policy_core::select;
+use velarx_policy_core::{select, select_path};
 
 /// Largest policy.json read.
 const MAX_POLICY_SIZE: u64 = 4 << 20;
@@ -211,6 +211,7 @@ impl SignaturePolicy {
                         "`{transport}:{scope}` must be a non empty list of requirements"
                     )));
                 }
+                check_path_scope(transport, scope)?;
             }
         }
         // the identity rules are checked once, here, as containers/image
@@ -276,10 +277,46 @@ impl SignaturePolicy {
     /// the scopes could match: the default of the transport, else the
     /// default.
     pub fn transport_requirements(&self, transport: &str) -> &[PolicyRequirement] {
-        self.transports
-            .get(transport)
-            .and_then(|scopes| scopes.get(""))
-            .unwrap_or(&self.default)
+        self.scoped_transport_requirements(transport).1
+    }
+
+    /// [`Self::transport_requirements`], with the scope that applies, as a
+    /// message names it.
+    pub fn scoped_transport_requirements(&self, transport: &str) -> (String, &[PolicyRequirement]) {
+        match self.transports.get(transport).and_then(|s| s.get("")) {
+            Some(reqs) => (format!("the default of the {transport} transport"), reqs),
+            None => ("the default".to_string(), &self.default),
+        }
+    }
+
+    /// The requirements for what a transport serves from a path (`oci`,
+    /// `oci-archive`, `dir`): the longest scope that covers `path`, then the
+    /// default of the transport, then the default.  With no path (None, or
+    /// one that is not absolute) only the scope of the transport applies.
+    /// The scope is named as [`Self::scoped_requirements_for`] does.
+    pub fn scoped_path_requirements(
+        &self,
+        transport: &str,
+        path: Option<&Path>,
+    ) -> (String, &[PolicyRequirement]) {
+        let Some(scopes) = self.transports.get(transport) else {
+            return ("the default".to_string(), &self.default);
+        };
+        let keys: Vec<&String> = scopes.keys().collect();
+        let bytes: Vec<Vec<u8>> = keys.iter().map(|k| k.as_bytes().to_vec()).collect();
+        let path = path
+            .filter(|p| p.is_absolute())
+            .map_or(&b""[..], |p| p.as_os_str().as_encoded_bytes());
+        if let Some(i) = select_path(&bytes, path) {
+            let scope = keys[i];
+            debug!("Policy scope `{scope}` applies to {transport}");
+            let scope_name = match scope.is_empty() {
+                true => format!("the default of the {transport} transport"),
+                false => format!("scope {scope}"),
+            };
+            return (scope_name, &scopes[scope]);
+        }
+        ("the default".to_string(), &self.default)
     }
 
     /// Like [`Self::requirements_for`], with the scope that applies, as a
@@ -307,8 +344,97 @@ impl SignaturePolicy {
     }
 }
 
+/// The scopes of the transports that name a path are the empty one or an
+/// absolute path as written by `realpath` would: no `.`, `..`, `//` or
+/// final `/`, and not `/`; those of `docker-archive` and `tarball` (nothing
+/// to name) only the empty one.  A scope that could never match would
+/// silently not apply.
+fn check_path_scope(transport: &str, scope: &str) -> SignatureResult<()> {
+    let bad = |why: &str| {
+        Err(SignatureError::InvalidFormat(format!(
+            "`{transport}:{scope}`: {why}"
+        )))
+    };
+    match transport {
+        "docker-archive" | "tarball" if !scope.is_empty() => bad("the only scope is the empty one"),
+        "oci" | "oci-archive" | "dir" if !scope.is_empty() => {
+            if !scope.starts_with('/') || scope == "/" || scope.ends_with('/') {
+                return bad("a scope is an absolute path without a final `/`");
+            }
+            if scope
+                .split('/')
+                .skip(1)
+                .any(|c| matches!(c, "" | "." | ".."))
+            {
+                return bad("a scope has no `.`, `..` or `//`");
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_scopes_of_a_path_are_exact_paths() {
+        for ok in ["", "/a", "/a/b.c", "/srv/images"] {
+            for t in ["oci", "oci-archive", "dir"] {
+                let json = format!(
+                    r#"{{"default": [{{"type": "reject"}}], "transports": {{"{t}": {{"{ok}": [{{"type": "insecureAcceptAnything"}}]}}}}}}"#
+                );
+                SignaturePolicy::parse(&json).unwrap_or_else(|e| panic!("{json}: {e}"));
+            }
+        }
+        for bad in [
+            "a", "/", "/a/", "/a//b", "/a/./b", "/a/..", "/../a", "./a", "~/a",
+        ] {
+            for t in ["oci", "oci-archive", "dir"] {
+                let json = format!(
+                    r#"{{"default": [{{"type": "reject"}}], "transports": {{"{t}": {{"{bad}": [{{"type": "reject"}}]}}}}}}"#
+                );
+                assert!(SignaturePolicy::parse(&json).is_err(), "{json}");
+            }
+        }
+        for t in ["docker-archive", "tarball"] {
+            let one = |scope: &str| {
+                SignaturePolicy::parse(&format!(
+                    r#"{{"default": [{{"type": "reject"}}], "transports": {{"{t}": {{"{scope}": [{{"type": "reject"}}]}}}}}}"#
+                ))
+            };
+            assert!(one("").is_ok());
+            assert!(one("/a").is_err(), "{t}");
+        }
+    }
+
+    #[test]
+    fn the_longest_scope_that_covers_a_path_applies_to_it() {
+        let p = SignaturePolicy::parse(
+            r#"{"default": [{"type": "insecureAcceptAnything"}], "transports": {"oci": {
+                "": [{"type": "insecureAcceptAnything"}],
+                "/srv": [{"type": "reject"}],
+                "/srv/ok": [{"type": "insecureAcceptAnything"}]}}}"#,
+        )
+        .unwrap();
+        let reject = |path: Option<&str>| {
+            let (_, reqs) = p.scoped_path_requirements("oci", path.map(Path::new));
+            matches!(reqs, [PolicyRequirement::Reject])
+        };
+        assert!(reject(Some("/srv/x")));
+        assert!(reject(Some("/srv")));
+        assert!(!reject(Some("/srv/ok/x")));
+        assert!(!reject(Some("/srvx")));
+        // no path, or one that is not absolute: the transport's own scope
+        assert!(!reject(None));
+        assert!(!reject(Some("srv/x")));
+        // another transport has no scope: the default
+        let (name, reqs) = p.scoped_path_requirements("dir", Some(Path::new("/srv/x")));
+        assert_eq!(name, "the default");
+        assert!(matches!(reqs, [PolicyRequirement::InsecureAcceptAnything]));
+        let (name, _) = p.scoped_path_requirements("oci", Some(Path::new("/srv/x")));
+        assert_eq!(name, "scope /srv");
+    }
+
     #[test]
     fn unknown_fields_and_bad_identities_refuse_the_policy() {
         for json in [
@@ -342,6 +468,33 @@ mod tests {
             p.requirements_for("docker", &dref("quay.io/a/b:1")),
             [PolicyRequirement::InsecureAcceptAnything]
         ));
+    }
+
+    #[test]
+    fn no_policy_file_accepts_every_transport() {
+        let p = SignaturePolicy::default();
+        let accepts = |reqs: &[PolicyRequirement]| {
+            matches!(reqs, [PolicyRequirement::InsecureAcceptAnything])
+        };
+        for transport in [
+            "oci",
+            "oci-archive",
+            "dir",
+            "docker-archive",
+            "docker-daemon",
+            "tarball",
+        ] {
+            assert!(accepts(p.scoped_transport_requirements(transport).1));
+            assert!(accepts(
+                p.scoped_path_requirements(transport, Some(Path::new("/a/b")))
+                    .1
+            ));
+            assert!(accepts(p.scoped_path_requirements(transport, None).1));
+            assert!(accepts(
+                p.scoped_requirements_for(transport, &dref("quay.io/a/b:1"))
+                    .1
+            ));
+        }
     }
 
     #[test]

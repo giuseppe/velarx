@@ -379,8 +379,42 @@ takes `keyPath`, `keyPaths`, `keyData` and `keyDatas`, and `signedIdentity`
 is applied whenever an image is pulled from a registry (`pull`, and `run`,
 `create` or `build` fetching one); `--signature-policy FILE` replaces the
 policy for the command (not with an engine service, which has its own).  An
-image loaded, imported or built is not judged then: the next section says
-how its containers are.
+image built or committed is not judged then, nor is one of `containers-storage:`:
+the next section says how its containers are.
+
+What comes from a path or a daemon is judged at the copy into the store, as
+podman does, by the entry of its transport in `transports`:
+
+| Source | Transport | Scopes |
+| --- | --- | --- |
+| `oci:DIR`, `load` of a layout directory | `oci` | the absolute path |
+| `oci-archive:FILE`, `load` of one | `oci-archive` | the absolute path |
+| `dir:DIR` | `dir` | the absolute path |
+| `docker-archive:FILE`, `load` of one | `docker-archive` | only `""` |
+| `docker-daemon:NAME` | `docker-daemon` | the name, with `:latest` added to one with no tag or digest (the daemon is asked for that same name); an id has only `""` |
+| `import`, `rootfs:PATH` | `tarball` | only `""` |
+
+`oci:`, `oci-archive:` and `docker-archive:` read the kind of archive their
+name says, whatever the transport of the file looks like: an archive of the
+other kind is refused, one that has both `index.json` and `manifest.json` is
+read as either.  `load` takes the kind from the files.
+
+The most specific scope applies (the longest path that covers the file or
+directory, as the kernel names it, not as the command line wrote it), then
+the `""` of the transport, then `default`.  A scope of a path is absolute,
+has no `.`, `..`, `//` or final `/`, and is not `/`.  Their signatures are not
+verified here, so `reject` and a requirement for a signature refuse the
+source.  Without a policy file nothing is refused.  A `default` of `reject`
+therefore needs entries to load and import:
+
+```json
+{"default": [{"type": "reject"}],
+ "transports": {"oci-archive": {"": [{"type": "insecureAcceptAnything"}]},
+                "tarball": {"": [{"type": "insecureAcceptAnything"}]}}}
+```
+
+The create of a container of such an image is still judged as the next
+section says.
 
 ## Require signatures for every container of a node
 

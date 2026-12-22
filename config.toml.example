@@ -340,7 +340,9 @@ docker_socket = "/var/run/docker.sock"
 # Signature policy, in the format of containers-policy.json(5) (default: the first
 # of ~/.config/velarx/policy.json (rootless only), /etc/velarx/policy.json;
 # without either file the built-in default accepts every image and verifies
-# nothing).  The signatures an image needs are looked for where registries.d
+# nothing).  `load`, `import` and the paths and daemon of `pull` are judged by the
+# transports `oci`, `oci-archive`, `dir`, `docker-archive`, `docker-daemon` and
+# `tarball`: with a `default` of `reject` they need an entry (docs/SIGNING.md).  The signatures an image needs are looked for where registries.d
 # says (`use-sigstore-attachments`: the cosign tag and the OCI referrers of the
 # image; `sigstore-attachments-write: cosign-tag | referrers | both`, default
 # cosign-tag, where a push that signs writes them).

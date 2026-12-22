@@ -1327,3 +1327,426 @@ async fn test_a_received_tarball_has_no_name() {
     drop(f);
     assert_eq!(e.staged_leftovers(), 0);
 }
+
+/// A service whose policy is `transports` (the JSON of the `transports`
+/// object) and whose default is `default`; the directory holds the file.
+async fn with_policy(default: &str, transports: &str) -> (tempfile::TempDir, Side) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("policy.json");
+    std::fs::write(
+        &file,
+        format!(r#"{{"default": [{{"type": "{default}"}}], "transports": {transports}}}"#),
+    )
+    .unwrap();
+    let side = side_with_pull(None, |pull| pull.policy_path = Some(file)).await;
+    (dir, side)
+}
+
+const ACCEPT: &str = r#"[{"type": "insecureAcceptAnything"}]"#;
+
+/// What every source is judged by: a load of either kind of archive and an
+/// import are refused by a default of `reject` that opens nothing, and
+/// each goes on once its own transport is opened (`oci-archive`,
+/// `docker-archive`, `tarball`).  A refusal stores nothing.
+#[tokio::test]
+async fn test_a_load_and_an_import_are_judged_by_the_policy_of_their_transport() {
+    let a = source().await;
+    let name = format!("{}/test:latest", a.host);
+    let oci = save(&a.service, &[&name]).await;
+    let docker = docker_archive(&oci);
+    let tar = rootfs_tar();
+
+    let (_d, closed) = with_policy("reject", "{}").await;
+    for (what, archive, transport) in [
+        ("oci", &oci, "oci-archive"),
+        ("docker", &docker, "docker-archive"),
+    ] {
+        let e = load(&closed.service, archive)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("signature policy") && e.contains(transport),
+            "{what}: {e}"
+        );
+    }
+    let e = closed
+        .service
+        .import_tar(spooled(&tar), Some("x"), &[], None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("signature policy") && e.contains("tarball"),
+        "{e}"
+    );
+    let e = pull_from(&closed.service, "rootfs:/x", spooled(&tar))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("signature policy") && e.contains("tarball"),
+        "{e}"
+    );
+    assert!(closed.db.list_images().await.unwrap().is_empty());
+
+    // only the kind that is opened goes on
+    let (_d, only_oci) =
+        with_policy("reject", &format!(r#"{{"oci-archive": {{"": {ACCEPT}}}}}"#)).await;
+    assert_eq!(load(&only_oci.service, &oci).await.unwrap().len(), 1);
+    let e = load(&only_oci.service, &docker)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("docker-archive"), "{e}");
+    let (_d, only_docker) = with_policy(
+        "reject",
+        &format!(r#"{{"docker-archive": {{"": {ACCEPT}}}}}"#),
+    )
+    .await;
+    assert_eq!(load(&only_docker.service, &docker).await.unwrap().len(), 1);
+    let e = load(&only_docker.service, &oci)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("oci-archive"), "{e}");
+    let (_d, tarball) = with_policy("reject", &format!(r#"{{"tarball": {{"": {ACCEPT}}}}}"#)).await;
+    tarball
+        .service
+        .import_tar(spooled(&tar), Some("x"), &[], None)
+        .await
+        .unwrap();
+    assert_eq!(tarball.db.list_images().await.unwrap().len(), 1);
+}
+
+/// The scope of a path is the path the kernel gives the descriptor: the
+/// directory above it refuses, also when the client opened the file
+/// through a link, and a path outside it does not.
+#[tokio::test]
+async fn test_the_scope_of_a_path_is_where_the_file_is() {
+    let a = source().await;
+    let name = format!("{}/test:latest", a.host);
+    let oci = save(&a.service, &[&name]).await;
+    let layout = tempfile::tempdir().unwrap();
+    tar::Archive::new(&oci[..]).unpack(layout.path()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let archive = root_path.join("a.tar");
+    std::fs::write(&archive, &oci).unwrap();
+    let link = root_path.join("link.tar");
+    std::os::unix::fs::symlink(&archive, &link).unwrap();
+    let layout_path = layout.path().canonicalize().unwrap();
+    let scoped = |transport: &str, scope: &std::path::Path, what: &str| {
+        format!(
+            r#"{{"{transport}": {{"": {ACCEPT}, "{}": [{{"type": "{what}"}}]}}}}"#,
+            scope.display()
+        )
+    };
+    let open = |p: &std::path::Path| std::fs::File::open(p).unwrap();
+
+    for (source, path) in [
+        ("oci-archive:/x", &archive),
+        ("oci-archive:/x", &link),
+        ("archive:/x", &archive),
+    ] {
+        let transport = "oci-archive";
+        let (_d, refused) = with_policy(
+            "insecureAcceptAnything",
+            &scoped(transport, &root_path, "reject"),
+        )
+        .await;
+        let e = pull_from(&refused.service, source, open(path))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&format!("scope {}", root_path.display())),
+            "{source} {e}"
+        );
+        assert!(refused.db.list_images().await.unwrap().is_empty());
+        // a scope beside it is not the file's
+        let (_d, beside) = with_policy(
+            "insecureAcceptAnything",
+            &scoped(transport, &layout_path, "reject"),
+        )
+        .await;
+        assert_eq!(
+            pull_from(&beside.service, source, open(path))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    // a directory: `oci:` and the load of a layout
+    for source in ["oci:/x", "archive:/x"] {
+        let (_d, refused) = with_policy(
+            "insecureAcceptAnything",
+            &scoped("oci", &layout_path, "reject"),
+        )
+        .await;
+        let e = pull_from(&refused.service, source, open(&layout_path))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&format!("scope {}", layout_path.display())),
+            "{source} {e}"
+        );
+        let (_d, beside) = with_policy(
+            "insecureAcceptAnything",
+            &scoped("oci", &root_path, "reject"),
+        )
+        .await;
+        assert_eq!(
+            pull_from(&beside.service, source, open(&layout_path))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    // an upload has no path: only the scope of the transport applies
+    let (_d, spooled_only) = with_policy(
+        "insecureAcceptAnything",
+        &scoped("oci-archive", &root_path, "reject"),
+    )
+    .await;
+    assert_eq!(load(&spooled_only.service, &oci).await.unwrap().len(), 1);
+}
+
+/// Without a policy file nothing is judged: every source is accepted.
+#[tokio::test]
+async fn test_without_a_policy_file_every_source_is_accepted() {
+    let a = source().await;
+    let name = format!("{}/test:latest", a.host);
+    let oci = save(&a.service, &[&name]).await;
+    let docker = docker_archive(&oci);
+    let layout = tempfile::tempdir().unwrap();
+    tar::Archive::new(&oci[..]).unpack(layout.path()).unwrap();
+    let open = |p: &std::path::Path| std::fs::File::open(p).unwrap();
+
+    let b = side().await;
+    assert_eq!(load(&b.service, &oci).await.unwrap().len(), 1);
+    assert_eq!(load(&b.service, &docker).await.unwrap().len(), 1);
+    assert_eq!(
+        pull_from(&b.service, "oci-archive:/x", spooled(&oci))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        pull_from(&b.service, "docker-archive:/x", spooled(&docker))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        pull_from(&b.service, "oci:/x", open(layout.path()))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        pull_from(&b.service, "rootfs:/x", spooled(&rootfs_tar()))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    b.service
+        .import_tar(spooled(&rootfs_tar()), Some("x"), &[], None)
+        .await
+        .unwrap();
+}
+
+/// `data` compressed by the system program `program` (`xz` or `bzip2`), or
+/// none when it is not installed.
+fn compressed(program: &str, data: &[u8]) -> Option<Vec<u8>> {
+    let mut child = std::process::Command::new(program)
+        .arg("-c")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let data = data.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&data));
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
+    out.status.success().then_some(out.stdout)
+}
+
+/// An archive for `load` and a root file system for `import` may be xz or
+/// bzip2 compressed, known by their first bytes: the image is the one the
+/// plain tar makes (the same id, the same layer), and a cut archive fails.
+#[tokio::test]
+async fn test_xz_and_bzip2_archives_are_loaded_and_imported() {
+    let a = source().await;
+    let name = format!("{}/test:latest", a.host);
+    let oci = save(&a.service, &[&name]).await;
+    let tar = rootfs_tar();
+    let plain = side().await;
+    let loaded = load(&plain.service, &oci).await.unwrap();
+    let id = plain
+        .service
+        .import_tar(spooled(&tar), None, &[], None)
+        .await
+        .unwrap();
+    let layers = plain.db.get_image_layers(&id).await.unwrap();
+    let mut tried = 0;
+    for program in ["xz", "bzip2"] {
+        let (Some(archive), Some(root)) = (compressed(program, &oci), compressed(program, &tar))
+        else {
+            eprintln!("skipped: no {program}");
+            continue;
+        };
+        tried += 1;
+        let b = side().await;
+        let got = load(&b.service, &archive).await.unwrap();
+        assert_eq!(got[0].id, loaded[0].id, "{program}");
+        let got = pull_from(&b.service, "oci-archive:/x", spooled(&archive))
+            .await
+            .unwrap();
+        assert_eq!(got[0].id, loaded[0].id, "{program}");
+        // an import: the layer is the plain tar
+        let imported = b
+            .service
+            .import_tar(spooled(&root), None, &[], None)
+            .await
+            .unwrap();
+        let theirs = b.db.get_image_layers(&imported).await.unwrap();
+        assert_eq!(theirs[0].diff_id, layers[0].diff_id, "{program}");
+        let digest_of = |image: velarx_db::ImageRecord| {
+            serde_json::from_str::<OciManifest>(&image.manifest)
+                .unwrap()
+                .layers[0]
+                .digest
+                .to_string()
+        };
+        assert_eq!(
+            digest_of(b.service.get(&imported).await.unwrap()),
+            digest_of(plain.service.get(&id).await.unwrap()),
+            "{program}: the layer is the plain tar"
+        );
+        let rootfs = pull_from(&b.service, "rootfs:/x", spooled(&root))
+            .await
+            .unwrap();
+        assert_eq!(rootfs.len(), 1);
+        // cut: the program says it
+        let cut = &archive[..archive.len() / 2];
+        let e = load(&b.service, cut).await.unwrap_err().to_string();
+        assert!(!e.is_empty(), "{program}: a cut archive is refused");
+    }
+    if tried == 0 {
+        eprintln!("skipped: neither xz nor bzip2 is installed");
+    }
+}
+
+/// The archive `a` with the members of `b` after its own.
+fn merged(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut out = tar::Builder::new(Vec::new());
+    for archive in [a, b] {
+        for entry in tar::Archive::new(archive).entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().to_string();
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body).unwrap();
+            let mut h = entry.header().clone();
+            out.append_data(&mut h, &path, &body[..]).unwrap();
+        }
+    }
+    out.into_inner().unwrap()
+}
+
+/// A scheme that names a kind reads that kind only, whatever the other
+/// files of the archive say: an OCI archive is no `docker-archive:`, a
+/// docker one no `oci-archive:`, and one with both files is either.
+#[tokio::test]
+async fn test_a_named_scheme_reads_the_kind_it_names() {
+    let a = source().await;
+    let name = format!("{}/test:latest", a.host);
+    let oci = save(&a.service, &[&name]).await;
+    let docker = docker_archive(&oci);
+    let both = merged(&oci, &docker);
+    for (scheme, wrong) in [("oci-archive:/x", &docker), ("docker-archive:/x", &oci)] {
+        let b = side().await;
+        let e = pull_from(&b.service, scheme, spooled(wrong))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!e.is_empty(), "{scheme}");
+        assert!(b.db.list_images().await.unwrap().is_empty(), "{scheme}");
+        // the policy of the word is the one that judges: a policy that
+        // rejects the other transport does not decide it
+        let right = if scheme == "oci-archive:/x" {
+            &oci
+        } else {
+            &docker
+        };
+        assert_eq!(
+            pull_from(&b.service, scheme, spooled(right))
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "{scheme}"
+        );
+        let c = side().await;
+        assert_eq!(
+            pull_from(&c.service, scheme, spooled(&both))
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "{scheme}: both files"
+        );
+    }
+}
+
+/// The reference the daemon is asked for is the one the policy judged: a
+/// bare name has `:latest` added once, a tag, a digest and an image id are
+/// as they are, and a short id is a name like another.
+#[tokio::test]
+async fn test_the_daemon_is_asked_for_the_reference_that_was_judged() {
+    let run = tempfile::tempdir().unwrap();
+    let socket = run.path().join("docker.sock");
+    let digest = format!("foo@sha256:{}", "ab".repeat(32));
+    let id = "cd".repeat(32);
+    let wanted = [
+        ("foo", "foo:latest"),
+        ("foo:bad", "foo:bad"),
+        (digest.as_str(), digest.as_str()),
+        (id.as_str(), id.as_str()),
+        ("abc123", "abc123:latest"),
+    ];
+    let daemon = fake_daemon(&socket, Vec::new(), wanted.len());
+    let b = side_with_pull(None, |pull| pull.docker_socket = socket.clone()).await;
+    for (selector, _) in wanted {
+        let e = pull_origin_of(&b.service, &format!("docker-daemon:{selector}"), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("No such image"), "{selector}: {e}");
+    }
+    let asked: Vec<String> = daemon.join().unwrap();
+    let expected: Vec<String> = wanted
+        .iter()
+        .map(|(_, sent)| format!("GET /images/{sent}/get HTTP/1.1"))
+        .collect();
+    assert_eq!(asked, expected);
+    // the policy judges the name that is asked for
+    let (_d, refused) = with_policy(
+        "insecureAcceptAnything",
+        &format!(r#"{{"docker-daemon": {{"": {ACCEPT}, "docker.io/library/foo:latest": [{{"type": "reject"}}]}}}}"#),
+    )
+    .await;
+    let e = pull_origin_of(&refused.service, "docker-daemon:foo", None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("docker.io/library/foo:latest"), "{e}");
+}

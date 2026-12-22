@@ -11,7 +11,7 @@
 use super::archive::{archive_name, archive_tag, qualified_name};
 use super::pull::{Incoming, PullNames};
 use super::*;
-use velarx_content::origin::{transport_of, Origin};
+use velarx_content::origin::{transport_of, Origin, PathScheme};
 use velarx_content::pull::net::origin::{OriginNet, PathOrigin};
 use velarx_content::pull::net::Net;
 
@@ -36,6 +36,60 @@ impl Via {
             Via::Path(_) => "dir",
             Via::Transport { scheme, .. } => scheme,
         }
+    }
+}
+
+/// What an `archive:` origin read its archive as, from the annotation of
+/// the index it serves: `oci` (a layout directory), `oci-archive` or
+/// `docker-archive`.  An index without one, or with another, is invalid.
+fn archive_kind(index: &[u8]) -> ImageResult<&'static str> {
+    let value: serde_json::Value = serde_json::from_slice(index)
+        .map_err(|e| ImageError::Manifest(format!("the index of the origin: {e}")))?;
+    let kind = value
+        .get("annotations")
+        .and_then(|a| a.get(velarx_content::dir_origin::ORIGIN_KIND))
+        .and_then(|k| k.as_str());
+    ["oci", "oci-archive", "docker-archive"]
+        .into_iter()
+        .find(|known| Some(*known) == kind)
+        .ok_or_else(|| {
+            ImageError::Manifest(
+                "the index of the origin does not say what kind of archive it is".into(),
+            )
+        })
+}
+
+/// Whether `name` is the id of an image (hexadecimal digits, 12 at least,
+/// with or without `sha256:`), which no scope of a name matches.
+fn is_image_id(name: &str) -> bool {
+    let hex = name.strip_prefix("sha256:").unwrap_or(name);
+    hex.len() >= 12 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The reference the daemon is asked for, and the policy asked about: the
+/// selector as it is, for an image id, a tag or a digest, else with `:latest`
+/// (the daemon takes a bare name for all its tags).
+fn daemon_reference(selector: &str) -> String {
+    let last = selector.rsplit('/').next().unwrap_or(selector);
+    if is_image_id(selector) || selector.contains('@') || last.contains(':') {
+        selector.to_string()
+    } else {
+        format!("{selector}:latest")
+    }
+}
+
+/// Where the descriptor of a path origin is, as the kernel says: absolute,
+/// without links, the file that is read.  None when it has no such path (a
+/// pipe, a file that was deleted, an upload that was spooled): then only the
+/// scope of the transport applies.
+fn scope_of_fd(fd: &std::os::fd::OwnedFd) -> OriginScope {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let proc = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    let unlinked = std::fs::metadata(&proc).map_or(true, |m| m.nlink() == 0);
+    match std::fs::read_link(&proc) {
+        Ok(path) if !unlinked && path.is_absolute() => OriginScope::Path(path),
+        _ => OriginScope::None,
     }
 }
 
@@ -142,13 +196,43 @@ impl ImageService {
             .map(Platform::parse)
             .transpose()
             .map_err(ImageError::Manifest)?;
+        let tagged;
+        let origin = match origin {
+            Origin::Path {
+                path,
+                scheme: PathScheme::DockerDaemon,
+                selector: Some(selector),
+            } => {
+                tagged = Origin::Path {
+                    path: path.clone(),
+                    scheme: PathScheme::DockerDaemon,
+                    selector: Some(daemon_reference(selector)),
+                };
+                &tagged
+            }
+            origin => origin,
+        };
+        let mut path_scope = OriginScope::None;
         let (net, via, transport_name) = match origin {
             Origin::Registry(_) => {
                 return Err(ImageError::Invalid(
                     "a registry is pulled by the registry fetcher, not as an origin".into(),
                 ))
             }
-            Origin::Path { path, scheme, .. } => {
+            Origin::Path {
+                path,
+                scheme,
+                selector,
+            } => {
+                if *scheme == PathScheme::DockerDaemon {
+                    self.check_origin_policy(
+                        "docker-daemon",
+                        match selector.as_deref() {
+                            Some(name) if !is_image_id(name) => OriginScope::Name(name.into()),
+                            _ => OriginScope::None,
+                        },
+                    )?;
+                }
                 let fd = match target {
                     Some(fd) => fd,
                     None if !scheme.is_path() => {
@@ -191,6 +275,21 @@ impl ImageService {
                         .into()
                     }
                 };
+                // (what the kernel says the descriptor is, not what the
+                // client wrote)
+                path_scope = scope_of_fd(&fd);
+                let judged = match scheme {
+                    PathScheme::Oci | PathScheme::OciArchive | PathScheme::Dir => {
+                        Some((scheme.name(), path_scope.clone()))
+                    }
+                    PathScheme::DockerArchive => Some(("docker-archive", OriginScope::None)),
+                    PathScheme::Rootfs => Some(("tarball", OriginScope::None)),
+                    // (judged once its kind is read, or before: the daemon)
+                    PathScheme::Archive | PathScheme::DockerDaemon => None,
+                };
+                if let Some((transport, scope)) = judged {
+                    self.check_origin_policy(transport, scope)?;
+                }
                 let started = PathOrigin::start(
                     self.origin()?,
                     &origin.source_text(),
@@ -237,15 +336,31 @@ impl ImageService {
         // transport's location is.
         let images = match &transport_name {
             // (an index that is not one: the origin's invalid content)
-            None => images_of(&net.path_index().await?).map_err(|e| match e {
-                ImageError::Manifest(why) => ImageError::transfer_of(
-                    "dir",
-                    "the index",
-                    velarx_proto::transfer::FailureClass::Invalid,
-                    why,
-                ),
-                e => e,
-            })?,
+            None => {
+                let index = net.path_index().await?;
+                if matches!(
+                    origin,
+                    Origin::Path {
+                        scheme: PathScheme::Archive,
+                        ..
+                    }
+                ) {
+                    let (transport, scope) = match archive_kind(&index)? {
+                        kind @ ("oci" | "oci-archive") => (kind, path_scope),
+                        kind => (kind, OriginScope::None),
+                    };
+                    self.check_origin_policy(transport, scope)?;
+                }
+                images_of(&index).map_err(|e| match e {
+                    ImageError::Manifest(why) => ImageError::transfer_of(
+                        "dir",
+                        "the index",
+                        velarx_proto::transfer::FailureClass::Invalid,
+                        why,
+                    ),
+                    e => e,
+                })?
+            }
             Some(_) => {
                 let (_, digest) = net.manifest_top("").await?;
                 vec![(digest, Vec::new())]

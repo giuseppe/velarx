@@ -208,7 +208,12 @@ pull () { sc image pull --tls-verify=false "$REPO/$1" 2>&1; }
     check_match "it says why" "Source image rejected" "$out"
     # an image that was not pulled is not checked, as by podman
     sed -i 's/"default": \[{"type": "insecureAcceptAnything"}\]/"default": [{"type": "reject"}]/' "$WORKDIR/policy.json"
+    out=$(sc image import "$WORKDIR/rootfs.tar" localhost/e2e-local:1 2>&1)
+    check "an import under a reject default is refused" 125 $?
+    check_match "it says which transport" "image of tarball" "$out"
+    sed -i 's/"transports": {/"transports": {\n    "tarball": {"": [{"type": "insecureAcceptAnything"}]},/' "$WORKDIR/policy.json"
     sc image import "$WORKDIR/rootfs.tar" localhost/e2e-local:1 > /dev/null
+    check "an import is made once the policy opens tarball" 0 $?
     sc container create --name c3 localhost/e2e-local:1 /etc/content > /dev/null 2>&1
     check "a container of a local image is made under a reject default" 0 $?
     sc container rm -t 0 -f c3 > /dev/null 2>&1

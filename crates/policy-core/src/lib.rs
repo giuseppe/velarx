@@ -280,6 +280,26 @@ pub fn select(scopes: &[Vec<u8>], image: &Ref) -> Option<usize> {
     best
 }
 
+/// The scope of policy.json that applies to the file or directory at
+/// `path`: the longest scope that covers it.  The empty scope covers every
+/// path and is the shortest; an empty `path` (none is known) is covered by
+/// the empty scope only.  None when no scope applies.
+pub fn select_path(scopes: &[Vec<u8>], path: &[u8]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut best_len = 0;
+    let mut i = 0;
+    while i < scopes.len() {
+        let len = scopes[i].len();
+        let applies = len == 0 || (!path.is_empty() && covers(&scopes[i], path));
+        if applies && (best.is_none() || len > best_len) {
+            best = Some(i);
+            best_len = len;
+        }
+        i += 1;
+    }
+    best
+}
+
 // (a function of its own so that the translator accepts the match)
 fn same_option(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>) -> bool {
     match (a, b) {
@@ -570,6 +590,36 @@ mod tests {
     /// The scope of `list` that applies to the reference, as a string.
     fn selected(list: &[&str], image: &Ref) -> Option<String> {
         select(&scopes(list), image).map(|i| list[i].to_string())
+    }
+
+    fn selected_path(list: &[&str], path: &str) -> Option<String> {
+        select_path(&scopes(list), path.as_bytes()).map(|i| list[i].to_string())
+    }
+
+    #[test]
+    fn the_longest_scope_that_covers_a_path_applies() {
+        let list = ["", "/a", "/a/b"];
+        assert_eq!(selected_path(&list, "/a/b/c").as_deref(), Some("/a/b"));
+        assert_eq!(selected_path(&list, "/a/b").as_deref(), Some("/a/b"));
+        assert_eq!(selected_path(&list, "/a/c").as_deref(), Some("/a"));
+        assert_eq!(selected_path(&list, "/a").as_deref(), Some("/a"));
+        // not a neighbour that shares the bytes
+        assert_eq!(selected_path(&list, "/ab").as_deref(), Some(""));
+        assert_eq!(selected_path(&list, "/x").as_deref(), Some(""));
+        // the order of the list does not matter
+        let shuffled = ["/a/b", "", "/a"];
+        assert_eq!(selected_path(&shuffled, "/a/b/c").as_deref(), Some("/a/b"));
+        assert_eq!(selected_path(&shuffled, "/a/z").as_deref(), Some("/a"));
+        // no scope covers it
+        assert_eq!(selected_path(&["/a"], "/b"), None);
+        assert_eq!(selected_path(&[], "/b"), None);
+    }
+
+    #[test]
+    fn a_path_that_is_not_known_has_only_the_empty_scope() {
+        assert_eq!(selected_path(&["", "/a"], "").as_deref(), Some(""));
+        assert_eq!(selected_path(&["/a"], ""), None);
+        assert_eq!(selected_path(&[""], "/a").as_deref(), Some(""));
     }
 
     #[test]
