@@ -1041,6 +1041,51 @@ mod tests {
         assert_eq!(normalize_path(".."), None);
     }
 
+    /// Every path of up to six characters of `a`, `.`, `/` and NUL: a name
+    /// that is accepted has no empty, `.` or `..` component and does not
+    /// begin or end with `/`, normalizing it again changes nothing, it keeps
+    /// the other components in their order, and a path is refused exactly
+    /// when it has a `..` component or no other one is left.
+    #[test]
+    fn test_normalize_path_of_every_short_path() {
+        let mut paths = vec![String::new()];
+        let mut last = paths.clone();
+        for _ in 0..6 {
+            last = last
+                .iter()
+                .flat_map(|p| ['a', '.', '/', '\0'].map(|c| format!("{p}{c}")))
+                .collect();
+            paths.extend(last.iter().cloned());
+        }
+        let (mut taken, mut refused) = (0, 0);
+        for path in &paths {
+            let parts: Vec<&str> = path.split('/').collect();
+            let kept: Vec<&str> = parts
+                .iter()
+                .copied()
+                .filter(|p| !p.is_empty() && *p != ".")
+                .collect();
+            match normalize_path(path) {
+                Some(name) => {
+                    taken += 1;
+                    assert!(!parts.contains(&".."), "{path:?}");
+                    assert_eq!(name.split('/').collect::<Vec<_>>(), kept, "{path:?}");
+                    assert!(
+                        name.split('/')
+                            .all(|c| !c.is_empty() && c != "." && c != ".."),
+                        "{path:?}"
+                    );
+                    assert_eq!(normalize_path(&name).as_deref(), Some(name.as_str()));
+                }
+                None => {
+                    refused += 1;
+                    assert!(parts.contains(&"..") || kept.is_empty(), "{path:?}");
+                }
+            }
+        }
+        assert!(taken > 1000 && refused > 200, "{taken} {refused}");
+    }
+
     /// Garbage never panics, whatever the bytes are.
     #[test]
     fn test_random_input_does_not_panic() {

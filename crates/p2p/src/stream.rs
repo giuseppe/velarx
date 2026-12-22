@@ -48,7 +48,7 @@ use tracing::{debug, info};
 use velarx_base::sync::Locked;
 
 /// The version of the header of a stream.
-const VERSION: u8 = 1;
+pub(crate) const VERSION: u8 = 1;
 
 /// The label of the exporter of the connection that the proofs sign.
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-velarx-stream";
@@ -214,9 +214,9 @@ impl Drop for Listening {
 }
 
 /// A header of a stream as it was proved.
-struct Proved {
-    peer: PeerId,
-    service: String,
+pub(crate) struct Proved {
+    pub(crate) peer: PeerId,
+    pub(crate) service: String,
 }
 
 impl Streams {
@@ -419,9 +419,12 @@ impl Streams {
     ) {
         let from = connection.remote_address();
         let timeout = self.limits.open_timeout;
-        let header = tokio::time::timeout(timeout, read_header(&connection, &mut recv))
-            .await
-            .unwrap_or_else(|_| Err(format!("no header in {} s", timeout.as_secs())));
+        let header = tokio::time::timeout(
+            timeout,
+            read_header(&mut recv, || exporter_of(&connection, b"open")),
+        )
+        .await
+        .unwrap_or_else(|_| Err(format!("no header in {} s", timeout.as_secs())));
         let Proved { peer, service } = match header {
             Ok(proved) => proved,
             Err(e) => {
@@ -569,7 +572,7 @@ fn exporter_of(connection: &quinn::Connection, side: &[u8]) -> Result<[u8; 32], 
 
 /// Append the public key of `key` and its signature of `statement`, each
 /// with its length.
-fn put_proof(out: &mut Vec<u8>, key: &Keypair, statement: &[u8]) {
+pub(crate) fn put_proof(out: &mut Vec<u8>, key: &Keypair, statement: &[u8]) {
     let public = key.public().encode_protobuf();
     let signature = key.sign(statement).expect("an ed25519 key signs");
     for field in [&public, &signature] {
@@ -579,7 +582,10 @@ fn put_proof(out: &mut Vec<u8>, key: &Keypair, statement: &[u8]) {
 }
 
 /// A field of at most `max` bytes, after its length (u16).
-async fn read_field(recv: &mut quinn::RecvStream, max: usize) -> Result<Vec<u8>, String> {
+async fn read_field<R: tokio::io::AsyncRead + Unpin>(
+    recv: &mut R,
+    max: usize,
+) -> Result<Vec<u8>, String> {
     let mut len = [0u8; 2];
     recv.read_exact(&mut len)
         .await
@@ -595,12 +601,18 @@ async fn read_field(recv: &mut quinn::RecvStream, max: usize) -> Result<Vec<u8>,
     Ok(field)
 }
 
-async fn read_text(recv: &mut quinn::RecvStream, max: usize) -> Result<String, String> {
+async fn read_text<R: tokio::io::AsyncRead + Unpin>(
+    recv: &mut R,
+    max: usize,
+) -> Result<String, String> {
     String::from_utf8(read_field(recv, max).await?).map_err(|_| "a text that is not UTF-8".into())
 }
 
 /// The peer whose key signed `statement`, as the proof that follows says.
-async fn read_proof(recv: &mut quinn::RecvStream, statement: &[u8]) -> Result<PeerId, String> {
+async fn read_proof<R: tokio::io::AsyncRead + Unpin>(
+    recv: &mut R,
+    statement: &[u8],
+) -> Result<PeerId, String> {
     let key = read_field(recv, MAX_PROOF).await?;
     let signature = read_field(recv, MAX_PROOF).await?;
     let key = PublicKey::try_decode_protobuf(&key).map_err(|_| "not a public key".to_string())?;
@@ -610,10 +622,11 @@ async fn read_proof(recv: &mut quinn::RecvStream, statement: &[u8]) -> Result<Pe
     Ok(key.to_peer_id())
 }
 
-/// The header of a stream opened on `connection`, proved.
-async fn read_header(
-    connection: &quinn::Connection,
-    recv: &mut quinn::RecvStream,
+/// The header of a stream, proved; `exporter` gives the exporter of the
+/// connection it was opened on, asked once the service is read.
+pub(crate) async fn read_header<R: tokio::io::AsyncRead + Unpin>(
+    recv: &mut R,
+    exporter: impl FnOnce() -> Result<[u8; 32], String>,
 ) -> Result<Proved, String> {
     let mut head = [0u8; 2];
     recv.read_exact(&mut head)
@@ -630,7 +643,7 @@ async fn read_header(
         .ok()
         .filter(|s| crate::broadcast::is_topic(s))
         .ok_or("not a service")?;
-    let exporter = exporter_of(connection, b"open")?;
+    let exporter = exporter()?;
     let peer = read_proof(
         recv,
         &velarx_signed_core::stream_open(&exporter, service.as_bytes()),

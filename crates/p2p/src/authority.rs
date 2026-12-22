@@ -525,7 +525,7 @@ impl RevocationList {
     }
 
     /// The issuer and the number a list says it has, not checked.
-    fn head(text: &str) -> Option<([u8; 32], u64)> {
+    pub(crate) fn head(text: &str) -> Option<([u8; 32], u64)> {
         let mut lines = text.lines().skip(1);
         let issuer = hex::decode(lines.next()?.strip_prefix("issuer ")?).ok()?;
         let number = lines.next()?.strip_prefix("number ")?.parse().ok()?;
@@ -1534,7 +1534,7 @@ where
 }
 
 /// The texts of a part of lists (each with its length), as they lie in it.
-fn list_texts(mut rest: &[u8]) -> Vec<&str> {
+pub(crate) fn list_texts(mut rest: &[u8]) -> Vec<&str> {
     let mut texts = Vec::new();
     while rest.len() >= 4 {
         let n = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
