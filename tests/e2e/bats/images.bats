@@ -273,6 +273,14 @@ rc=125" "$out"
     done
     $SH image remove localhost/e2e-saved:v1 > /dev/null
     check "load oci-archive from stdin" "Loaded image: localhost/e2e-saved:v1" "$($SH image load < "$WORKDIR/saved-oci.tar")"
+    for z in xz bzip2; do
+        command -v $z > /dev/null || continue
+        $z -c "$WORKDIR/saved.tar" > "$WORKDIR/saved.tar.$z"
+        $SH image remove localhost/e2e-saved:v1 > /dev/null
+        check "load -i of a $z archive" "Loaded image: localhost/e2e-saved:v1" "$($SH image load -i "$WORKDIR/saved.tar.$z")"
+        $SH image remove localhost/e2e-saved:v1 > /dev/null
+        check "load of a $z archive from stdin" "Loaded image: localhost/e2e-saved:v1" "$($SH image load < "$WORKDIR/saved.tar.$z")"
+    done
     printf junk > "$WORKDIR/random.tar"
     $SH image load -i "$WORKDIR/random.tar" > /dev/null 2>&1
     check "load of an invalid archive fails" 125 $?

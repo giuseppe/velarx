@@ -61,6 +61,12 @@ of ciphers instead of following the system's crypto policy.
 | `velarx-cri` | with `--with cri` (`RPM_ARGS="--with cri"`): the CRI frontend, needs `protobuf-compiler` |
 | `velarx-p2p` | with `--with p2p`: the peer-to-peer service |
 
+`xz` and `bzip2` are the programs that extract xz and bzip2 archives, in a
+confined child: `ADD` of such an archive, and `load`, `import`, `oci-archive:`,
+`docker-archive:` and `rootfs:` of such a file.  Without them these fail
+with a message that names the package; nothing else needs them (the layers of
+an image are never compressed so).
+
 Every package carries `LICENSE`, `NOTICE` and the `THIRD-PARTY-LICENSES` of
 its binaries (`%license`).  The package enables no unit: enable what you
 want, for example `systemctl enable --now velarx-engine.socket`.  An upgrade

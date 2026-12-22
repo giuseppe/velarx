@@ -303,6 +303,27 @@ fn read_origin(
     let meta = target
         .metadata()
         .map_err(|e| FetcherError::failed(e.to_string()))?;
+    // (the size of the file that was handed over: what it inflates to, in
+    // all its steps, is held to a ratio of this)
+    let original = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    // (an xz or bzip2 file is unpacked first: what is in it, the archive or
+    // the layer of an import, may be compressed again)
+    let (target, meta) = if scheme != PathScheme::DockerDaemon && meta.is_file() {
+        let max = if scheme == PathScheme::Rootfs {
+            layer
+        } else {
+            max
+        };
+        let limit = crate::pull::inflate_limit(original, ratio, floor, max);
+        let unpacked = crate::external::unpacked(target, staging, limit)
+            .map_err(|e| FetcherError::failed(e.to_string()))?;
+        let meta = unpacked
+            .metadata()
+            .map_err(|e| FetcherError::failed(e.to_string()))?;
+        (unpacked, meta)
+    } else {
+        (target, meta)
+    };
     // (`archive:` and `rootfs:` are of either kind: a load of a layout
     // directory or of a tar, a directory or a tar that is the layer)
     if scheme != PathScheme::Archive
@@ -333,22 +354,15 @@ fn read_origin(
                     selector.unwrap_or_default()
                 ),
             })?;
-        let inflate = |size: u64| {
-            crate::pull::inflate_limit(i64::try_from(size).unwrap_or(i64::MAX), ratio, floor, layer)
-        };
+        let inflate = |_: u64| crate::pull::inflate_limit(original, ratio, floor, layer);
         let (archive, image) = crate::rootfs::image(&target, staging, alg, inflate, layer)?;
         (archive, vec![image])
     } else {
         let archive = if meta.is_dir() {
             Archive::tree(target)
         } else {
-            Archive::open(target, staging, |size| {
-                crate::pull::inflate_limit(
-                    i64::try_from(size).unwrap_or(i64::MAX),
-                    ratio,
-                    floor,
-                    max,
-                )
+            Archive::open(target, staging, |_| {
+                crate::pull::inflate_limit(original, ratio, floor, max)
             })
         }?;
         let images = if scheme == PathScheme::Dir {

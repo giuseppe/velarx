@@ -1750,3 +1750,82 @@ async fn test_the_daemon_is_asked_for_the_reference_that_was_judged() {
         .to_string();
     assert!(e.contains("docker.io/library/foo:latest"), "{e}");
 }
+
+/// A tar of one file of `blocks` copies of one random block of 4 KiB:
+/// it compresses to little, and the compressed form again.
+fn repetitive_tar(blocks: usize) -> Vec<u8> {
+    let block: Vec<u8> = (0..4096u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+        .collect();
+    let data: Vec<u8> = block.iter().copied().cycle().take(4096 * blocks).collect();
+    tar_entries(&[("pad", data)])
+}
+
+fn gzipped(data: &[u8]) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    gz.write_all(data).unwrap();
+    gz.finish().unwrap()
+}
+
+/// What an xz file around a gzip one may inflate to is held to the size of
+/// the file that was handed over, not to the size of the gzip one: a small
+/// `.tar.gz.xz` whose whole ratio is over the limit is refused although each
+/// step of it is under, and a normal one loads.
+#[tokio::test]
+async fn test_a_compressed_archive_inside_xz_is_limited_by_the_file_handed_over() {
+    let a = source().await;
+    let name = format!("{}/test:latest", a.host);
+    let oci = save(&a.service, &[&name]).await;
+    let Some(normal) = compressed("xz", &gzipped(&oci)) else {
+        eprintln!("skipped: no xz");
+        return;
+    };
+    let ok = side().await;
+    assert_eq!(load(&ok.service, &normal).await.unwrap().len(), 1);
+    assert_eq!(
+        pull_from(
+            &ok.service,
+            "rootfs:/x",
+            spooled(&compressed("xz", &gzipped(&rootfs_tar())).unwrap())
+        )
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
+
+    const RATIO: u64 = 200;
+    let (padded, tar) = (merged(&oci, &repetitive_tar(256)), repetitive_tar(256));
+    for (what, tar) in [("an archive", padded), ("a root file system", tar)] {
+        let gz = gzipped(&tar);
+        let xz = compressed("xz", &gz).unwrap();
+        let (t, g, x) = (tar.len() as u64, gz.len() as u64, xz.len() as u64);
+        // each step alone is under the limit, the two together are not
+        assert!(g <= RATIO * x, "{what}: xz step {g} {x}");
+        assert!(t <= RATIO * g, "{what}: gzip step {t} {g}");
+        assert!(t > RATIO * x, "{what}: whole {t} {x}");
+        let b = side_with_pull(None, |pull| {
+            pull.max_inflate_ratio = RATIO;
+            pull.inflate_floor_mib = 0;
+        })
+        .await;
+        let source = if what == "an archive" {
+            "archive:/x"
+        } else {
+            "rootfs:/x"
+        };
+        let e = pull_from(&b.service, source, spooled(&xz))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("larger than") || e.contains("limit"),
+            "{what}: {e}"
+        );
+        // the gzip file alone is under its limit
+        assert!(
+            pull_from(&b.service, source, spooled(&gz)).await.is_ok(),
+            "{what}: the gzip alone"
+        );
+    }
+}

@@ -806,10 +806,8 @@ fn make_fifo(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
 pub(super) fn archive_kind(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(&[0x1f, 0x8b]) {
         Some("gzip")
-    } else if head.starts_with(b"BZh") {
-        Some("bzip2")
-    } else if head.starts_with(b"\xfd7zXZ\0") {
-        Some("xz")
+    } else if let Some(format) = velarx_content::external::format_of(head) {
+        Some(format)
     } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         Some("zstd")
     } else if head.len() >= 262 && &head[257..262] == b"ustar" {
