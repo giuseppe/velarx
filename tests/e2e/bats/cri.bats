@@ -716,9 +716,10 @@ JSON
     # (the engine writes the weight of the pod: 512 shares are 59 in the quadratic conversion
     # of limit-core's weight_of_shares, crun's convert_shares_to_weight, where 1024 is 100)
     check "cpu.weight of the cgroup of the pod" 59 "$(cat "$pcg/cpu.weight")"
-    # (the directory of a member is <id> in the engine's tree, velarx-<id>.scope in the slice;
-    # the pod shares no PID namespace: it has no infra container)
-    check "the container, alone, is below the cgroup of the pod" 1 "$(find "$pcg" -mindepth 2 -maxdepth 2 -name container | grep -c .)"
+    # (the directory of a member is <id> in the engine's tree, next to the `runtime` of the
+    # monitors of the pod, and velarx-<id>.scope in the slice; the pod shares no PID
+    # namespace: it has no infra container)
+    check "the container, alone, is below the cgroup of the pod" 1 "$(find "$pcg" -mindepth 1 -maxdepth 1 -type d ! -name runtime | grep -c .)"
     # the update of the sandbox replaces the limits of the cgroup of the pod
     varlinkctl call "unix:$ESOCK" org.velarx.Engine.PodUpdate \
         "{\"name\": \"$pod\", \"resources\": {\"memory\": 201326592, \"cpu_quota\": 25000, \"cpu_period\": 100000}}" > /dev/null

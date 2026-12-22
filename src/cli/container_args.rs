@@ -509,8 +509,9 @@ pub struct CreateArgs {
     /// cgroup is delegated (Delegate=yes), which a warning says when the
     /// option was given; an error, with the reason, where the caller may not
     /// write it; for the engine service, the default: the container is
-    /// `[POD-ID/]CTR-ID/container` next to the `engine` cgroup the service
-    /// split at its start, its monitor in `runtime` beside it; an error where
+    /// `CTR-ID/container` next to the `engine` cgroup the service split at
+    /// its start, its monitor in `runtime` beside it (a member of a pod
+    /// `POD-ID/CTR-ID`, its monitor in `POD-ID/runtime`); an error where
     /// the service has no delegated cgroup), scope (enabled, a systemd scope of
     /// its own for a container of the engine service, outside the engine's
     /// unit); enabled is `split` for the service unless [containers] cgroups

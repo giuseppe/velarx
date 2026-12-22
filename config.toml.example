@@ -38,10 +38,12 @@ shutdown_timeout_secs = 30
 # its cgroup <cgroup> when it starts (--cgroups=split, the default): it moves
 # to <cgroup>/engine, and a container is <cgroup>/<id>/container with its
 # monitor in <cgroup>/<id>/runtime, a container of a pod
-# <cgroup>/<pod id>/<id>/...; <id> is the full id, a memory or pids limit
-# applies to <id>/container, and the runtime and the daemon make the container
-# and the monitor in their cgroup directly (clone3 CLONE_INTO_CGROUP: no move,
-# no wait for the kernel).  <cgroup> is the daemon's own when a unit with
+# <cgroup>/<pod id>/<id> with the monitors of the containers of the pod in
+# <cgroup>/<pod id>/runtime; <id> is the full id, a memory or pids limit
+# applies to <id>/container (<id> in a pod), and the runtime and the daemon
+# make the container and the monitor in their cgroup directly (clone3
+# CLONE_INTO_CGROUP: no move, no wait for the kernel).  <cgroup> is the
+# daemon's own when a unit with
 # Delegate=yes holds it alone (systemctl status of the unit shows the whole
 # tree);
 # a daemon started from a session or a shell, in a cgroup it does not own,

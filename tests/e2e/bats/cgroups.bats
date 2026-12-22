@@ -2,9 +2,10 @@
 # The cgroups of the containers of the engine service.  `--cgroups=split`
 # (the default where the daemon owns a cgroup): the daemon splits its cgroup at
 # its start, itself in <cgroup>/engine, and with either manager a container is
-# <cgroup>/[<pod>/]<id>/container (the full ids; the runtime makes its init in
-# it, limits on it) with its monitor in <id>/runtime, which a stop or a
-# restart of the unit stops (KillMode=control-group, as the unit we ship:
+# <cgroup>/<id>/container (the full ids; the runtime makes its init in it,
+# limits on it) with its monitor in <id>/runtime, or in a pod <cgroup>/<pod>/<id>
+# with the monitors of the pod in <pod>/runtime, which a stop or a restart of
+# the unit stops (KillMode=control-group, as the unit we ship:
 # systemd could not start it again while the containers' cgroups use its
 # controllers; a reload keeps them); an error where the daemon owns no
 # cgroup.  `--cgroups=scope`: every container
@@ -253,7 +254,9 @@ unit_containers () {
     pid1=$("${U[@]}" container inspect u1 --format '{{.State.Pid}}')
     pid2=$("${U[@]}" container inspect u2 --format '{{.State.Pid}}')
     check "$UMGR: a container is <id>/container" "$UREL/$id1/container" "$(cgroup_of "$pid1")"
-    check "$UMGR: a container of a pod is <pod>/<id>/container" "$UREL/$pod/$id2/container" "$(cgroup_of "$pid2")"
+    check "$UMGR: a container of a pod is <pod>/<id>" "$UREL/$pod/$id2" "$(cgroup_of "$pid2")"
+    check "$UMGR: its monitor is <pod>/runtime, with those of the pod's other containers" "$UREL/$pod/runtime" \
+        "$(cgroup_of "$(cat "$WORKDIR/u-$UMGR/state/mon/${id2:0:12}/monitor.pid")")"
     check "$UMGR: the limits of the pod are on <pod>" 134217728 "$(cat "$UCG/$pod/memory.max")"
     mpid=$(cat "$WORKDIR/u-$UMGR/state/mon/${id1:0:12}/monitor.pid")
     check "$UMGR: its monitor is <id>/runtime" "$UREL/$id1/runtime" "$(cgroup_of "$mpid")"
@@ -710,13 +713,13 @@ unit_default () {
         "$(cgroup_of "$("${U[@]}" container inspect u1 --format '{{.State.Pid}}')")"
     check "$UMGR: the second is <id>/container" "$UREL/$id2/container" \
         "$(cgroup_of "$("${U[@]}" container inspect u2 --format '{{.State.Pid}}')")"
-    check "$UMGR: the member is <pod>/<id>/container" "$UREL/$pod/$id3/container" \
+    check "$UMGR: the member is <pod>/<id>" "$UREL/$pod/$id3" \
         "$(cgroup_of "$("${U[@]}" container inspect u3 --format '{{.State.Pid}}')")"
-    check "$UMGR: the monitor of a member is <pod>/<id>/runtime" "$UREL/$pod/$id3/runtime" \
+    check "$UMGR: the monitor of a member is <pod>/runtime" "$UREL/$pod/runtime" \
         "$(cgroup_of "$(cat "$WORKDIR/u-$UMGR/state/mon/${id3:0:12}/monitor.pid")")"
     check "$UMGR: --memory is on <id>/container" 67108864 "$(cat "$UCG/$id2/container/memory.max")"
     check "$UMGR: the infra container is in the pod too" 1 \
-        "$(find "$UCG/$pod" -mindepth 2 -maxdepth 2 -name container | wc -l | awk '{ print ($1 >= 2) }')"
+        "$(find "$UCG/$pod" -mindepth 1 -maxdepth 1 -type d ! -name runtime | wc -l | awk '{ print ($1 >= 2) }')"
     for c in u1 u2 u3; do
         pid=$("${U[@]}" container inspect $c --format '{{.State.Pid}}')
         printf -v "pid_$c" %s "$pid"

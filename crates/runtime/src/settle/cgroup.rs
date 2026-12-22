@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 /// holds the containers and the pods.
 pub const EXITING: &str = "exiting";
 
-/// The runtime's and the container's cgroups, below a container's.
+/// The runtime's and the container's cgroups, below a container's that is
+/// in no pod (the monitors of the containers of a pod are in one cgroup of
+/// the pod, which goes with it).
 const LEAVES: [&str; 2] = ["container", "runtime"];
 
 /// The cgroups of a container, as paths of the cgroup file system.
@@ -21,7 +23,9 @@ pub struct CgroupPlan {
     pub parent: PathBuf,
     /// The container's own
     pub dir: PathBuf,
-    /// The cgroup of its pod, which goes with the last container in it
+    /// The cgroup of its pod, removed when nothing is left in it (the
+    /// engine removes the `runtime` of the pod's monitors first, when no
+    /// member is left)
     pub pod_dir: Option<PathBuf>,
 }
 

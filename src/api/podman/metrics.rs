@@ -78,7 +78,7 @@ async fn container_of(
 
 /// The cgroup of the pod, when the pod has one of its own (a pod with
 /// limits): the pod's directory above the cgroup of its infra container
-/// (`<pod>/<infra>/container` in the server's tree) or its slice (the scope
+/// (`<pod>/<infra>` in the server's tree) or its slice (the scope
 /// of the infra container is in it).
 fn infra_pod_dir(state: &AppState, pod: &Pod, infra_pid: i32) -> Option<PathBuf> {
     let manager = state.container_service.cgroup_manager.as_ref()?;
