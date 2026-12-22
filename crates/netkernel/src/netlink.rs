@@ -573,7 +573,8 @@ impl Netlink {
     /// Set the alias of the link INDEX (the kernel ignores it at creation).
     pub fn link_set_alias(&mut self, index: u32, alias: &str) -> io::Result<()> {
         let mut m = Msg::new(RTM_NEWLINK, NLM_F_ACK, &ifinfomsg(index as i32, 0, 0));
-        m.attr_str(IFLA_IFALIAS, alias);
+        // (no NUL: the kernel takes 255 bytes of it, and counts the NUL in them)
+        m.attr(IFLA_IFALIAS, alias.as_bytes());
         self.checked(m, false, "set the alias of the link")
     }
 

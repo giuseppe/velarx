@@ -247,10 +247,28 @@ fn sane_dns_records(records: Vec<DnsRecord>) -> Vec<DnsRecord> {
         .collect()
 }
 
+/// The count of the changes of what is known of the peers' overlay, for
+/// whoever waits for one ([`OverlayGossip::changes`]).
+struct Changes(tokio::sync::watch::Sender<u64>);
+
+impl Default for Changes {
+    fn default() -> Self {
+        Changes(tokio::sync::watch::channel(0).0)
+    }
+}
+
+impl Changes {
+    fn happened(&self) {
+        self.0.send_modify(|n| *n += 1);
+    }
+}
+
 /// What the overlay node knows of the overlay of its peers, and tells them
 /// of its own.
 #[derive(Default)]
 pub struct OverlayGossip {
+    /// Told when a peer, a route or a name changed
+    changed: Changes,
     /// What is known of the overlay of the peers
     overlay: RwLock<Overlay>,
     /// Where the overlay events go (set once, by [`Self::overlay_events`])
@@ -282,6 +300,7 @@ impl OverlayGossip {
                     }
                     overlay.peers.insert(from, peer_info.clone());
                 }
+                self.changed.happened();
 
                 if let Some(events) = self.overlay_events.get() {
                     events.send(from, OverlayEvent::Peer(from, peer_info));
@@ -301,6 +320,8 @@ impl OverlayGossip {
                 }
                 overlay.dns_records.insert(from, records);
                 overlay.settle();
+                drop(overlay);
+                self.changed.happened();
             }
             _ => {}
         }
@@ -316,6 +337,7 @@ impl OverlayGossip {
             overlay.dns_records.remove(peer);
             overlay.settle();
         }
+        self.changed.happened();
         if let Some(events) = self.overlay_events.get() {
             events.send(*peer, OverlayEvent::Gone(*peer));
         }
@@ -336,6 +358,21 @@ impl OverlayGossip {
         }
         overlay.routes = routes;
         overlay.settle();
+        drop(overlay);
+        self.changed.happened();
+    }
+
+    /// Whether the router routes a subnet to `peer` (as `set_routes` last
+    /// said).
+    pub async fn has_route(&self, peer: &PeerId) -> bool {
+        self.overlay.read().await.routes.contains_key(peer)
+    }
+
+    /// A receiver whose value changes whenever a peer, a route or a name
+    /// does: a test or a caller that waits for one looks at the state, then
+    /// waits for the next change.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.0.subscribe()
     }
 
     /// The events of the TUN overlay peers (announced, gone), the last of

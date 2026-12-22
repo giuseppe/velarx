@@ -19,6 +19,10 @@ RuntimeDirectoryPreserve=yes
 StateDirectory=velarx/p2p
 StateDirectoryMode=0700
 
+# A restart of the unit leaves the containers' veths where they are: the next
+# service waits for its helper to end (a lock beside the socket, held by both)
+# and serves them again.
+#
 # The overlay node is a member of a swarm of its own, apart from the content
 # service (velarx-p2p.service): it carries the packets of the containers and
 # the gossip of their subnets and names, and nothing of the layers.  It

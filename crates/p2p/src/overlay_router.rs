@@ -296,6 +296,16 @@ impl OverlayRouter {
         self.local_container_ips.read().await.contains(ip)
     }
 
+    /// Reserve `ip`, the address of a container that is there already (it
+    /// ran through a restart of the service): false when it is no container
+    /// address of the subnet (not its own, its gateway, its broadcast) or is
+    /// reserved.
+    pub async fn reserve_container_ip(&self, ip: Ipv4Addr) -> bool {
+        let net = self.node_subnet;
+        let is_host = net.hosts().skip(1).any(|h| h == ip);
+        is_host && self.local_container_ips.write().await.insert(ip)
+    }
+
     /// Reserve the next available container IP in our subnet: the first
     /// free one is taken under the write lock, so two callers never get the
     /// same address.  `remove_container_ip` gives it back.

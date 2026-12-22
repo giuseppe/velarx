@@ -1510,12 +1510,15 @@ impl P2PNode {
     /// Add a DNS record for a container and announce it to peers
     pub async fn add_dns_record(&self, record: DnsRecord) -> P2PResult<()> {
         self.overlay.add_dns_record(record).await;
+        self.announce_names().await;
+        Ok(())
+    }
 
-        // Broadcast DNS records to all connected peers
+    /// Broadcast the DNS records of this node's containers to all connected
+    /// peers
+    pub async fn announce_names(&self) {
         let msg = self.overlay.get_dns_announce_message().await;
         self.tell(msg).await;
-
-        Ok(())
     }
 
     /// Remove a DNS record by container ID

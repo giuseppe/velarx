@@ -31,12 +31,25 @@
 //!   and sends from the address, which is not the host's), passed to the
 //!   service, which answers on it: the kernel does the TCP and the reverse
 //!   path of the UDP;
-//! * `Started { id, default_route }`, with a descriptor of the container's
+//! * `Started { id, default_route, ifname, name }`, with a descriptor of the container's
 //!   network namespace: in it, the loopback and `eth0` up, the route
 //!   through the node's address, no reverse path filter; the answer
 //!   carries the address (MAC) of that `eth0`, which is how the service
-//!   knows where to send the container's packets;
-//! * `Cleanup { id }`: the host side deleted.
+//!   knows where to send the container's packets; last, the mark of the veth
+//!   is written again with that address and the `name` (checked as a name
+//!   of a container first);
+//! * `Cleanup { id }`: the host side deleted;
+//! * `Adopt`: the next veth that the helper before this one made for a
+//!   container of the node (found at `Init`, by the `Mark` written as the
+//!   alias of its host side), with a packet socket bound to it, or `Ok`
+//!   when none is left.  A pair whose container's end is on the host has no
+//!   container, and `Init` deletes it.  The mark is no secret and no proof:
+//!   who may change the links of the host's namespace can write one, and
+//!   a veth is taken over only if its name, address and mark agree with
+//!   what `Prepare` would have made.  A service that took over from
+//!   another (the one before had `Started` to a container with another
+//!   name) can leave a name that is false until its container is
+//!   connected again.
 //!
 //! Nothing else: no command and no path come from the service.  The names
 //! of the veth pair derive from the container id (checked), and two
@@ -98,6 +111,10 @@ pub enum Request {
         default_route: bool,
         #[serde(default)]
         ifname: Option<String>,
+        /// The name the container announces, written on the veth with its
+        /// address (`Mark`)
+        #[serde(default)]
+        name: Option<String>,
     },
     /// A socket for the DNS of the container: UDP, or TCP and listening
     Dns {
@@ -107,6 +124,10 @@ pub enum Request {
     Cleanup {
         id: String,
     },
+    /// The next veth of a container that ran through the restart of the
+    /// service before this helper (found at `Init`), asked again until the
+    /// answer is `Ok`: with a packet socket bound to its host side.
+    Adopt,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,9 +140,35 @@ pub enum Reply {
         veth_container: String,
         host_mac: [u8; 6],
     },
+    /// The answer to `Adopt`, with a packet socket bound to `veth_host`:
+    /// what the helper before it wrote on the veth of the container `id`,
+    /// which has the address `ip`.  `mac` is that of the container's `eth0`
+    /// and `name` the one it announced, when they were known.
+    Adopted {
+        id: String,
+        ip: Ipv4Addr,
+        veth_host: String,
+        host_mac: [u8; 6],
+        mac: Option<[u8; 6]>,
+        name: Option<String>,
+    },
+    /// The answer to `Adopt` for a veth that could not be served (no
+    /// descriptor, no memory): it stays the container's and keeps its
+    /// address, and the service goes on to the next.
+    NotAdopted {
+        id: String,
+        ip: Ipv4Addr,
+        message: String,
+    },
     /// `Started` is done; `mac` is the address of the container's `eth0`
     Started {
         mac: [u8; 6],
+    },
+    /// The answer to `Prepare` when the host already has a route to the
+    /// address of another link (not the helper's): no veth is left, and the
+    /// service tries another address.
+    AddressInUse {
+        ip: Ipv4Addr,
     },
     Error {
         message: String,
@@ -198,6 +245,89 @@ pub(crate) fn recv<T: for<'a> Deserialize<'a>>(
     Ok(Some((msg, r.fds.into_iter().next())))
 }
 
+/// The word that opens the alias of a veth the helper made.
+const MARK: &str = "velarx-overlay";
+/// The most bytes the kernel takes for the alias of a link.
+const ALIAS_MAX: usize = 255;
+
+/// What the helper writes as the alias of the host's end of the veth of a
+/// container: `velarx-overlay ID IP MAC NAME`, five words with one space
+/// between them, `-` for a MAC or a name that is not known.  It is written
+/// when the pair is made (`ID IP - -`) and again when the container has
+/// started (all five), so that a helper that starts later finds what the one
+/// before made for whom, and what the service told it.  Only who may change
+/// the links of the host's network namespace can write one, and what is read
+/// is checked as if it came from the service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Mark {
+    pub id: String,
+    pub ip: Ipv4Addr,
+    pub mac: Option<[u8; 6]>,
+    pub name: Option<String>,
+}
+
+impl Mark {
+    /// The alias.  A name that does not fit in the 255 bytes (only one with
+    /// dots can be so long) is left out: its reverse lookup is all that is
+    /// lost with it.
+    pub(crate) fn alias(&self) -> String {
+        let word = |name: Option<&str>| {
+            let mac = self.mac.map_or_else(
+                || "-".to_string(),
+                |m| m.map(|b| format!("{b:02x}")).join(":"),
+            );
+            format!(
+                "{MARK} {} {} {mac} {}",
+                self.id,
+                self.ip,
+                name.unwrap_or("-")
+            )
+        };
+        let full = word(self.name.as_deref());
+        if full.len() <= ALIAS_MAX {
+            full
+        } else {
+            word(None)
+        }
+    }
+
+    /// The mark of a link: a veth whose alias is exactly what `alias`
+    /// writes, whose id `veth_names` accepts, and whose name is the one that
+    /// id gives.
+    pub(crate) fn of(link: &velarx_netkernel::netlink::Link) -> Option<Self> {
+        if link.kind != "veth" {
+            return None;
+        }
+        let words: Vec<&str> = link.alias.split(' ').collect();
+        let [MARK, id, ip, mac, name] = words.as_slice() else {
+            return None;
+        };
+        let (host, _) = veth_names(id).ok()?;
+        let mark = Mark {
+            id: (*id).to_string(),
+            ip: ip.parse().ok()?,
+            mac: match *mac {
+                "-" => None,
+                text => {
+                    let parts: Vec<&str> = text.split(':').collect();
+                    let bytes: Vec<u8> = parts
+                        .iter()
+                        .map(|p| u8::from_str_radix(p, 16).ok().filter(|_| p.len() == 2))
+                        .collect::<Option<_>>()?;
+                    Some(<[u8; 6]>::try_from(bytes).ok()?)
+                }
+            },
+            name: match *name {
+                "-" => None,
+                text if crate::limits::valid_dns_name(text) => Some(text.to_string()),
+                _ => return None,
+            },
+        };
+        // (the canonical form only: what was not written by `alias` is no mark)
+        (host == link.name && mark.alias() == link.alias).then_some(mark)
+    }
+}
+
 /// What the helper made for a container.
 struct Made {
     /// The 8 hexadecimal digits of the id, as a number: they name the pair
@@ -205,11 +335,16 @@ struct Made {
     veth_host: String,
     veth_container: String,
     ip: Ipv4Addr,
+    /// What the mark of an adopted veth says (a veth made by this helper
+    /// has neither: it is read at `Started`)
+    mac: Option<[u8; 6]>,
+    announced: Option<String>,
 }
 
 /// The helper's side: answer the requests on SOCK until it closes.
 pub fn serve(sock: OwnedFd, overlay: ipnet::Ipv4Net) -> io::Result<()> {
     let mut made: HashMap<String, Made> = HashMap::new();
+    let mut left: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut node: Option<Overlay> = None;
     loop {
         let served = (|| {
@@ -217,7 +352,13 @@ pub fn serve(sock: OwnedFd, overlay: ipnet::Ipv4Net) -> io::Result<()> {
                 return Ok(false);
             };
             let mut packet = None;
-            let reply = match handle(&req, fd, overlay, &mut node, &mut made, &mut packet) {
+            let reply = match handle(
+                &req,
+                fd,
+                overlay,
+                (&mut node, &mut made, &mut left),
+                &mut packet,
+            ) {
                 Ok(r) => r,
                 Err(e) => Reply::Error {
                     message: e.to_string(),
@@ -343,8 +484,11 @@ fn handle(
     req: &Request,
     fd: Option<OwnedFd>,
     all: ipnet::Ipv4Net,
-    node: &mut Option<Overlay>,
-    made: &mut HashMap<String, Made>,
+    (node, made, left): (
+        &mut Option<Overlay>,
+        &mut HashMap<String, Made>,
+        &mut std::collections::VecDeque<String>,
+    ),
     packet: &mut Option<OwnedFd>,
 ) -> io::Result<Reply> {
     if let Request::Init {
@@ -371,6 +515,13 @@ fn handle(
         let mut nl = Netlink::open()?;
         if let Err(e) = route(&mut nl, node_ip, dns, all, true) {
             // (what was made of it goes)
+            return Err(match route(&mut nl, node_ip, dns, all, false) {
+                Ok(()) => e,
+                Err(r) => io::Error::new(e.kind(), format!("{e}; removing it: {r}")),
+            });
+        }
+        // (without the list, an address would be given twice: Init fails)
+        if let Err(e) = find_leftovers(&mut nl, *node_subnet, made, left) {
             return Err(match route(&mut nl, node_ip, dns, all, false) {
                 Ok(()) => e,
                 Err(r) => io::Error::new(e.kind(), format!("{e}; removing it: {r}")),
@@ -427,17 +578,28 @@ fn handle(
                 made.remove(id);
             }
             nl.veth_pair_add(&veth_host, &veth_container)?;
+            let in_use = std::cell::Cell::new(false);
             let setup = (|| -> io::Result<([u8; 6], OwnedFd)> {
+                // (first: from here the pair is known for whom it is)
+                let host = nl.link_index(&veth_host)?;
+                let mark = Mark {
+                    id: id.clone(),
+                    ip: *ip,
+                    mac: None,
+                    name: None,
+                };
+                nl.link_set_alias(host, &mark.alias())?;
                 // (what the container sends goes through a packet socket to
                 // another node: its checksums are complete, not left to a
                 // device that never comes)
                 velarx_sys::packet::tx_checksum_off(&veth_container)?;
-                let host = nl.link_index(&veth_host)?;
                 let peer = nl.link_index(&veth_container)?;
                 nl.link_up(host)?;
                 nl.addr_add(peer, *ip, 32)?;
                 nl.link_up(peer)?;
-                nl.route_add(*ip, 32, None, host, false)?;
+                nl.route_add(*ip, 32, None, host, false).inspect_err(|e| {
+                    in_use.set(e.kind() == io::ErrorKind::AlreadyExists);
+                })?;
                 std::fs::write(
                     format!("/proc/sys/net/ipv4/conf/{veth_host}/proxy_arp"),
                     "1",
@@ -465,6 +627,9 @@ fn handle(
                     if let Ok(i) = nl.link_index(&veth_host) {
                         let _ = nl.link_del(i);
                     }
+                    if in_use.get() {
+                        return Ok(Reply::AddressInUse { ip: *ip });
+                    }
                     return Err(e);
                 }
             };
@@ -476,6 +641,8 @@ fn handle(
                     veth_host: veth_host.clone(),
                     veth_container: veth_container.clone(),
                     ip: *ip,
+                    mac: None,
+                    announced: None,
                 },
             );
             Ok(Reply::Prepared {
@@ -495,13 +662,87 @@ fn handle(
             id,
             default_route,
             ifname,
+            name,
         } => {
             let m = made
                 .get(id)
                 .ok_or_else(|| invalid("no veth for this container".into()))?;
+            if let Some(name) = name {
+                if !crate::limits::valid_dns_name(name) {
+                    return Err(invalid(format!("invalid name `{}`", printable(name))));
+                }
+            }
             let netns = fd.ok_or_else(|| invalid("the network namespace is not passed".into()))?;
             let mac = started(m, netns.as_fd(), *default_route, ifname.as_deref(), overlay)?;
+            // (last: a mark with a MAC is a container that is served)
+            let mut nl = Netlink::open()?;
+            let host = nl.link_index(&m.veth_host)?;
+            let mark = Mark {
+                id: id.clone(),
+                ip: m.ip,
+                mac: Some(mac),
+                name: name.clone(),
+            };
+            nl.link_set_alias(host, &mark.alias())?;
             Ok(Reply::Started { mac })
+        }
+        Request::Adopt => {
+            let mut nl = Netlink::open()?;
+            while let Some(id) = left.pop_front() {
+                let Some(m) = made.get(&id) else {
+                    continue;
+                };
+                let (ip, veth_host) = (m.ip, m.veth_host.clone());
+                // (read again: the container may have ended since; a veth
+                // that cannot be read is that container's alone to lose)
+                let link = match nl.link(&veth_host) {
+                    Ok(link) => link.filter(|l| l.kind == "veth"),
+                    Err(e) => {
+                        return Ok(Reply::NotAdopted {
+                            id,
+                            ip,
+                            message: e.to_string(),
+                        })
+                    }
+                };
+                let Some(link) = link else {
+                    made.remove(&id);
+                    continue;
+                };
+                let Some(host_mac) = link.mac else {
+                    return Ok(Reply::NotAdopted {
+                        id,
+                        ip,
+                        message: "the veth has no address".into(),
+                    });
+                };
+                match velarx_sys::packet::bound_socket(link.index) {
+                    Ok(sock) => {
+                        *packet = Some(sock);
+                        let m = &made[&id];
+                        return Ok(Reply::Adopted {
+                            id,
+                            ip,
+                            veth_host,
+                            host_mac,
+                            mac: m.mac,
+                            name: m.announced.clone(),
+                        });
+                    }
+                    // (the veth went between the two: its container is gone)
+                    Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {
+                        made.remove(&id);
+                    }
+                    Err(e) => {
+                        return Ok(Reply::NotAdopted {
+                            id,
+                            ip,
+                            message: e.to_string(),
+                        })
+                    }
+                }
+            }
+            Ok(Reply::Ok)
         }
         Request::Cleanup { id } => {
             if let Some(m) = made.get(id) {
@@ -514,6 +755,94 @@ fn handle(
             Ok(Reply::Ok)
         }
     }
+}
+
+/// The veths of the host's namespace that the helper before this one made
+/// for containers of this node (`Mark`), as `Init` finds them: a pair whose
+/// other end is still on the host has no container and is deleted (what
+/// cannot be deleted is kept, as a container's); the others are put in
+/// `made`, in the order of the list of links, and in `left`, for `Adopt`.
+/// A veth with no mark, with an address that is no container's of the
+/// subnet (another node on the host, an identity of the past) or that
+/// `may_make` refuses, is left alone.
+fn find_leftovers(
+    nl: &mut Netlink,
+    node_subnet: ipnet::Ipv4Net,
+    made: &mut HashMap<String, Made>,
+    left: &mut std::collections::VecDeque<String>,
+) -> io::Result<()> {
+    let links = nl.links()?;
+    for link in &links {
+        let Some(mark) = Mark::of(link) else {
+            continue;
+        };
+        if !checks::container_address(net_of(node_subnet), u32::from(mark.ip)) {
+            eprintln!(
+                "overlay helper: {} is marked with {}, which is no container's address of {node_subnet}: left alone",
+                link.name, mark.ip
+            );
+            continue;
+        }
+        let Ok((veth_host, veth_container)) = veth_names(&mark.id) else {
+            continue;
+        };
+        if pair_is_on_host(&links, link, &veth_container) {
+            match nl.link_del(link.index) {
+                Ok(()) => continue,
+                Err(e) => eprintln!(
+                    "overlay helper: cannot delete the pair {} that no container has: {e}",
+                    link.name
+                ),
+            }
+        }
+        let Ok(name) = u32::from_str_radix(&veth_host[4..], 16) else {
+            continue;
+        };
+        let others: Vec<checks::Made> = made
+            .values()
+            .map(|m| checks::Made {
+                name: m.name,
+                ip: u32::from(m.ip),
+            })
+            .collect();
+        if !checks::may_make(&others, name, u32::from(mark.ip)) {
+            eprintln!(
+                "overlay helper: {} with the address {} is of another container already: left alone",
+                link.name, mark.ip
+            );
+            continue;
+        }
+        left.push_back(mark.id.clone());
+        made.insert(
+            mark.id,
+            Made {
+                name,
+                veth_host,
+                veth_container,
+                ip: mark.ip,
+                mac: mark.mac,
+                announced: mark.name,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Whether the other end of the veth `link` is on the host too: a veth of
+/// the name `veth_container` that names `link` as its peer, as `link` names
+/// it.  A pair that was moved into a container's namespace has no such end
+/// here, the index in `link.link` being one of that namespace.
+fn pair_is_on_host(
+    links: &[velarx_netkernel::netlink::Link],
+    link: &velarx_netkernel::netlink::Link,
+    veth_container: &str,
+) -> bool {
+    links.iter().any(|other| {
+        other.kind == "veth"
+            && other.name == veth_container
+            && other.index == link.link
+            && other.link == link.index
+    })
 }
 
 /// The DNS socket of the veth VETH: UDP, or TCP and listening, on port 53 of
@@ -829,11 +1158,16 @@ pub fn main(args: &[String]) -> io::Result<()> {
 }
 
 /// Start the helper from EXE with SUBCOMMAND (`EXE SUBCOMMAND ARGS...`,
-/// the socket on its standard input): the client and the process.
+/// the socket on its standard input): the client and the process.  `lock`
+/// is the file of the service's lock (`overlay_service::only_service`),
+/// which the helper holds as its standard output until it ends: the lock is
+/// free only once the service and its helper are both gone, and the helper
+/// has taken the routes it made out.
 pub fn spawn(
     exe: &std::path::Path,
     subcommand: &[&str],
     overlay: &ipnet::Ipv4Net,
+    lock: &std::fs::File,
 ) -> io::Result<(Client, std::process::Child)> {
     let (mine, theirs) = socketpair()?;
     let child = std::process::Command::new(exe)
@@ -841,7 +1175,7 @@ pub fn spawn(
         .args(args(overlay))
         .env_clear()
         .stdin(std::process::Stdio::from(theirs))
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(lock.try_clone()?))
         .spawn()?;
     Ok((Client::new(mine), child))
 }
@@ -956,6 +1290,83 @@ mod tests {
         }
     }
 
+    fn link(name: &str, alias: &str) -> velarx_netkernel::netlink::Link {
+        velarx_netkernel::netlink::Link {
+            name: name.into(),
+            kind: "veth".into(),
+            alias: alias.into(),
+            ..Default::default()
+        }
+    }
+
+    /// What `alias` writes `of` reads back, and nothing else is a mark.
+    #[test]
+    fn a_mark_is_read_back_and_nothing_else_is_one() {
+        let id = "0123abcdef0123abcdef";
+        let mark = Mark {
+            id: id.into(),
+            ip: "10.213.90.2".parse().unwrap(),
+            mac: Some([2, 0xab, 0, 0, 0, 0xff]),
+            name: Some("web-1.c_a".into()),
+        };
+        let alias = mark.alias();
+        assert_eq!(
+            alias,
+            format!("velarx-overlay {id} 10.213.90.2 02:ab:00:00:00:ff web-1.c_a")
+        );
+        assert_eq!(Mark::of(&link("veth0123abcd", &alias)), Some(mark.clone()));
+        let bare = Mark {
+            mac: None,
+            name: None,
+            ..mark.clone()
+        };
+        assert_eq!(bare.alias(), format!("velarx-overlay {id} 10.213.90.2 - -"));
+        assert_eq!(Mark::of(&link("veth0123abcd", &bare.alias())), Some(bare));
+        for no in [
+            "velarx-overlay",
+            "velarx-overlay 0123abcdef 10.213.90.2 -",
+            "velarx-overlay 0123abcdef 10.213.90.2 - - -",
+            "velarx-overlay  0123abcdef 10.213.90.2 - -",
+            "velarx-overlay 0123abcdef 10.213.90.2 -  -",
+            "velarx-overlay 0123abcdef 10.213.90.2 - - ",
+            "velarx-overlay 0123abcdef 10.213.90.2 02:AB:00:00:00:FF -",
+            "velarx-overlay 0123abcdef 10.213.90.2 02:ab:00:00:00 -",
+            "velarx-overlay 0123abcdef 10.213.90.2 2:ab:0:0:0:ff -",
+            "velarx-overlay 0123abcdef 10.213.090.2 - -",
+            "velarx-overlay 0123abcdeg 10.213.90.2 - -",
+            "velarx-overlay 0123abc 10.213.90.2 - -",
+            "velarx-overlay 0123abcdef 10.213.90.2 - a/b",
+            "other 0123abcdef 10.213.90.2 - -",
+            "",
+        ] {
+            assert_eq!(Mark::of(&link("veth0123abcd", no)), None, "{no:?}");
+        }
+        // the link's name is the one the id gives, and it is a veth
+        assert_eq!(Mark::of(&link("veth0123abce", &alias)), None);
+        let mut dummy = link("veth0123abcd", &alias);
+        dummy.kind = "dummy".into();
+        assert_eq!(Mark::of(&dummy), None);
+    }
+
+    /// The alias is within the 255 bytes the kernel takes: the longest id
+    /// with a name of one label fits, and a name too long (one with dots)
+    /// is left out.
+    #[test]
+    fn a_mark_fits_the_alias_of_a_link() {
+        let id = "a".repeat(128);
+        let mut mark = Mark {
+            id,
+            ip: "255.255.255.255".parse().unwrap(),
+            mac: Some([0xff; 6]),
+            name: Some("n".repeat(63)),
+        };
+        assert!(mark.alias().len() <= ALIAS_MAX);
+        assert!(mark.alias().ends_with(&"n".repeat(63)));
+        mark.name = Some(format!("{}.{}", "n".repeat(63), "m".repeat(63)));
+        let alias = mark.alias();
+        assert!(alias.len() <= ALIAS_MAX && alias.ends_with(" -"), "{alias}");
+    }
+
     #[test]
     fn requests_and_replies_cross_with_a_descriptor() {
         let (a, b) = socketpair().unwrap();
@@ -963,6 +1374,7 @@ mod tests {
             id: "0123abcd".into(),
             default_route: true,
             ifname: None,
+            name: None,
         };
         send(a.as_fd(), &req, None).unwrap();
         let (got, fd) = recv::<Request>(b.as_fd()).unwrap().unwrap();
