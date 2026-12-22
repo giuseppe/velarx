@@ -58,14 +58,28 @@ impl HostCerts {
             );
         }
         if let (Some(cert), Some(key)) = (&raw.cert, &raw.key) {
+            let key = pkcs8(key).map_err(ImageError::Registry)?;
             certs.identity = Some(
-                Identity::from_pkcs8_pem(cert.as_bytes(), key.as_bytes()).map_err(|e| {
+                Identity::from_pkcs8_pem(cert.as_bytes(), &key).map_err(|e| {
                     ImageError::Registry(format!("invalid client certificate: {e}"))
                 })?,
             );
         }
         Ok(certs)
     }
+}
+
+/// A private key in PEM as PKCS#8: the key may be in the PKCS#1 or the SEC1
+/// form, with text or `EC PARAMETERS` before it.  An encrypted key is an
+/// error (the callback gives no password, so nothing asks on the terminal).
+fn pkcs8(key: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    let unreadable =
+        || "the key of the client certificate cannot be read (an encrypted key is not supported)";
+    let key = openssl::pkey::PKey::private_key_from_pem_callback(key.as_bytes(), |_| Ok(0))
+        .map_err(|_| unreadable())?;
+    key.private_key_to_pem_pkcs8()
+        .map(zeroize::Zeroizing::new)
+        .map_err(|_| unreadable().to_string())
 }
 
 pub use super::target::Scheme;
@@ -357,6 +371,84 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openssl::asn1::Asn1Time;
+    use openssl::ec::{EcGroup, EcKey};
+    use openssl::hash::MessageDigest;
+    use openssl::nid::Nid;
+    use openssl::pkey::{PKey, Private};
+    use openssl::rsa::Rsa;
+    use openssl::symm::Cipher;
+    use openssl::x509::{X509Builder, X509NameBuilder};
+
+    fn cert_of(key: &PKey<Private>) -> String {
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "client").unwrap();
+        let name = name.build();
+        let mut b = X509Builder::new().unwrap();
+        b.set_subject_name(&name).unwrap();
+        b.set_issuer_name(&name).unwrap();
+        b.set_pubkey(key).unwrap();
+        b.set_not_before(&Asn1Time::from_unix(1_000_000_000).unwrap())
+            .unwrap();
+        b.set_not_after(&Asn1Time::days_from_now(3).unwrap())
+            .unwrap();
+        b.sign(key, MessageDigest::sha256()).unwrap();
+        String::from_utf8(b.build().to_pem().unwrap()).unwrap()
+    }
+
+    fn identity(key: &PKey<Private>, key_pem: String) -> ImageResult<HostCerts> {
+        HostCerts::from_raw(&RawCerts {
+            ca: vec![],
+            cert: Some(cert_of(key)),
+            key: Some(key_pem),
+        })
+    }
+
+    #[test]
+    fn a_pkcs1_key_is_a_client_key() {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let pem = String::from_utf8(key.rsa().unwrap().private_key_to_pem().unwrap()).unwrap();
+        assert!(pem.contains("BEGIN RSA PRIVATE KEY"));
+        assert!(identity(&key, pem).unwrap().identity.is_some());
+    }
+
+    #[test]
+    fn a_sec1_key_with_parameters_is_a_client_key() {
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let ec = EcKey::generate(&group).unwrap();
+        let key = PKey::from_ec_key(ec.clone()).unwrap();
+        let pem = format!(
+            "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n{}",
+            String::from_utf8(ec.private_key_to_pem().unwrap()).unwrap()
+        );
+        assert!(pem.contains("BEGIN EC PRIVATE KEY"));
+        assert!(identity(&key, format!("some text\n{pem}"))
+            .unwrap()
+            .identity
+            .is_some());
+    }
+
+    #[test]
+    fn a_pkcs8_key_stays_a_client_key() {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let pem = String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        assert!(identity(&key, pem).unwrap().identity.is_some());
+    }
+
+    #[test]
+    fn an_encrypted_key_is_an_error_that_asks_nothing() {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let pem = String::from_utf8(
+            key.private_key_to_pem_pkcs8_passphrase(Cipher::aes_128_cbc(), b"secret")
+                .unwrap(),
+        )
+        .unwrap();
+        let err = match identity(&key, pem) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("an encrypted key was taken"),
+        };
+        assert!(err.contains("an encrypted key is not supported"), "{err}");
+    }
 
     #[test]
     fn test_invalid_ca_is_an_error() {

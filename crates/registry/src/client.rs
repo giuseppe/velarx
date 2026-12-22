@@ -169,6 +169,14 @@ struct Hinting {
     notices: Mutex<Notices>,
 }
 
+/// Every `WWW-Authenticate` line of an answer that is text.
+fn challenge_lines(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all("www-authenticate")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+}
+
 /// A text for a line of the user's terminal: no control characters, short.
 fn brief(text: &str) -> String {
     text.chars()
@@ -516,16 +524,7 @@ impl RegistryClient {
         let resp = self.host(t)?.client()?.get(&url).send().await?;
         let challenge = match resp.status() {
             s if s.is_success() => Challenge::None,
-            StatusCode::UNAUTHORIZED => {
-                let header = resp
-                    .headers()
-                    .get("www-authenticate")
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| {
-                        ImageError::Registry("Missing WWW-Authenticate header".into())
-                    })?;
-                Challenge::parse(header)?
-            }
+            StatusCode::UNAUTHORIZED => Challenge::first(challenge_lines(resp.headers()))?,
             s => {
                 return Err(ImageError::Registry(format!(
                     "Unexpected response from registry: {s}"
@@ -1173,7 +1172,8 @@ impl RegistryClient {
         let parsed: TokenResponse = serde_json::from_slice(&body)?;
         let value = parsed
             .token
-            .or(parsed.access_token)
+            .filter(|t| !t.is_empty())
+            .or(parsed.access_token.filter(|t| !t.is_empty()))
             .ok_or_else(|| ImageError::Registry("No token in response".into()))?;
         Ok(CachedToken {
             value,
@@ -1389,12 +1389,7 @@ impl RegistryClient {
     /// The challenge a registry gave to a request without a token, kept
     /// for it; false when it gave none that is understood.
     async fn learn(&self, t: &Target, resp: &Response) -> bool {
-        let Some(c) = resp
-            .headers()
-            .get("www-authenticate")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|h| Challenge::parse(h).ok())
-        else {
+        let Ok(c) = Challenge::first(challenge_lines(resp.headers())) else {
             return false;
         };
         self.challenges
@@ -2855,6 +2850,13 @@ mod tests {
             resolve_manifest(&r, None, lying).await,
             Err(ImageError::DigestMismatch { .. })
         ));
+        // (a tag takes the digest of the bytes, not the one the fetch reports)
+        let report_other = |_: String| {
+            let body = manifest.clone();
+            async move { Ok::<_, ImageError>((Bytes::from(body), sha256_of(b"other"))) }
+        };
+        let (_, digest, _) = resolve_manifest(&r, None, report_other).await.unwrap();
+        assert_eq!(digest, sha256_of(manifest.as_bytes()));
         let both = index_of(&manifest, &format!(",{config}"));
         let typed_manifest = index_of(&manifest, &format!(r#","mediaType":"{manifest_type}""#));
         let typed_index = format!(r#"{{"schemaVersion":2,"mediaType":"{index_type}",{config}}}"#);

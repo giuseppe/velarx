@@ -949,3 +949,92 @@ async fn an_endpoint_gives_its_own_credentials_to_its_realm_only() {
         [format!("{scope} {}", basic_of("primary-user", "p"))]
     );
 }
+
+/// A token service that answers `"token": ""` beside a real `access_token`
+/// gives that one; two empty ones are an error, not a header `Bearer `.
+#[tokio::test]
+async fn an_empty_token_is_none() {
+    let seen = Seen::default();
+    let host = serve("reg", &seen, |req, own| match path_of(req) {
+        "/token" => Reply::ok(br#"{"token":"","access_token":"T","expires_in":300}"#),
+        _ if req.auth.as_deref() == Some("Bearer T") => Reply::ok(MANIFEST),
+        _ => Reply::bearer_challenge(&format!("http://{own}/token")),
+    })
+    .await;
+    let (client, _dir) = client_of(&insecure(&[&host]), true, &[], &[]);
+    client
+        .get_manifest_raw(&reference(&host), None)
+        .await
+        .unwrap();
+
+    let empty = serve("empty", &seen, |req, own| match path_of(req) {
+        "/token" => Reply::ok(br#"{"token":"","access_token":""}"#),
+        _ => Reply::bearer_challenge(&format!("http://{own}/token")),
+    })
+    .await;
+    let (client, _dir) = client_of(&insecure(&[&empty]), true, &[], &[]);
+    let err = client
+        .get_manifest_raw(&reference(&empty), None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("No token in response"), "{err}");
+}
+
+/// A registry that sends a scheme this client does not know on a line of
+/// its own before the one it does: the line that is understood is used,
+/// as the probe of `/v2/` reads it.
+#[tokio::test]
+async fn every_challenge_line_is_read_and_the_first_usable_one_is_taken() {
+    let two = |reply: Reply| reply.with("WWW-Authenticate", "Basic realm=\"test\"");
+    let seen = Seen::default();
+    let host = serve("reg", &seen, move |req, _| match req.auth.as_deref() {
+        Some(a) if a == basic_of("u", "pw") => match path_of(req) {
+            "/v2/" => Reply::status(200),
+            _ => Reply::ok(MANIFEST),
+        },
+        _ => two(Reply::challenge("Negotiate")),
+    })
+    .await;
+    let (client, _dir) = client_of(&insecure(&[&host]), true, &[], &[(&host, user())]);
+    client
+        .get_manifest_raw(&reference(&host), None)
+        .await
+        .unwrap();
+    assert!(manifests(&seen, "reg")
+        .iter()
+        .any(|l| l.contains(&basic_of("u", "pw"))));
+
+    // with nothing usable, the error says what the registry asked for
+    let seen = Seen::default();
+    let host = serve("neg", &seen, |_, _| Reply::challenge("Negotiate")).await;
+    let (client, _dir) = client_of(&insecure(&[&host]), true, &[], &[(&host, user())]);
+    let err = client
+        .get_manifest_raw(&reference(&host), None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("negotiate"), "{err}");
+}
+
+/// A registry that answers the request itself with a 401 that has several
+/// challenge lines, the first of which is not understood: the one that is
+/// is used (`learn` reads them all, as the probe of `/v2/` does).
+#[tokio::test]
+async fn the_401_of_the_request_with_several_challenge_lines_is_read() {
+    let seen = Seen::default();
+    let host = serve("reg", &seen, |req, own| match path_of(req) {
+        "/v2/" => Reply::status(200),
+        "/token" => Reply::token(),
+        _ if req.auth.as_deref() == Some("Bearer T") => Reply::ok(MANIFEST),
+        _ => Reply::challenge("Negotiate").with(
+            "WWW-Authenticate",
+            format!("Bearer realm=\"http://{own}/token\",service=\"test\""),
+        ),
+    })
+    .await;
+    let (client, _dir) = client_of(&insecure(&[&host]), true, &[], &[]);
+    client
+        .get_manifest_raw(&reference(&host), None)
+        .await
+        .unwrap();
+    assert_eq!(got_under(&seen, "reg", "/token").len(), 1);
+}

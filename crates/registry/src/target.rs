@@ -260,6 +260,24 @@ fn auth_param(header: &str, from: usize, key: &str) -> Option<String> {
 }
 
 impl Challenge {
+    /// The challenge of the lines of the `WWW-Authenticate` headers of an
+    /// answer, one challenge a line: the first that is Basic, or a Bearer
+    /// with a realm, in the order of the registry; else the error of the
+    /// first line.
+    pub fn first<'a>(lines: impl Iterator<Item = &'a str>) -> ImageResult<Challenge> {
+        let mut first_error = None;
+        for line in lines {
+            match Challenge::parse(line) {
+                Ok(c) => return Ok(c),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        Err(first_error
+            .unwrap_or_else(|| ImageError::Registry("Missing WWW-Authenticate header".into())))
+    }
+
     pub fn parse(header: &str) -> ImageResult<Challenge> {
         let head = http_core::challenge_head(header.as_bytes());
         match head.scheme {
@@ -735,13 +753,17 @@ where
             return Err(ImageError::Manifest("No tag or digest specified".into()))
         }
     };
-    let (mut body, mut digest) = fetch(reference).await?;
+    let mut body = fetch(reference).await?.0;
     check_size(&body)?;
-    if let Some(pinned) = &image_ref.digest {
-        // fetched by a tag, the bytes are the digest's own algorithm to check
-        verify_digest(pinned, &body)?;
-        digest = *pinned;
-    }
+    // (the digest `fetch` reports is not taken: it is the pinned one, checked
+    // here, or for a tag the one of the bytes in the algorithm of the image)
+    let mut digest = match &image_ref.digest {
+        Some(pinned) => {
+            verify_digest(pinned, &body)?;
+            *pinned
+        }
+        None => Digest::of(image_algorithm(&body), &body),
+    };
     velarx_types::docker::refuse_manifest(&body)?;
     // An index: pick the instance for this platform (an index may list
     // indexes, two levels of them).
