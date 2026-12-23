@@ -57,91 +57,143 @@ type Platform = (Option<String>, Option<String>, Option<String>);
 /// manifest: each one's digest and size, for the debug log of the chain.
 type IndexPath = Vec<(Digest, usize)>;
 
-/// Whether the index `digest` (or one it names, `depth` levels deep) lists
-/// `target`, and for which platform.  The bytes of each index are hashed
-/// against the digest that named it.  The entry must be the one a pull for
-/// its platform takes ([`select_platform`]), in each index on the way; one
-/// that is not is passed over, and `other` says the first such: the index and
-/// the digest the pull takes.  (An entry without a platform is taken by no
-/// pull and has no other in its place: it is accepted.)
-fn lists(
-    digest: &Digest,
-    target: &Digest,
-    indexes: &HashMap<Digest, String>,
-    depth: usize,
-    refuse: &dyn Fn(String) -> ImageError,
-    chain: &Chain,
-    other: &mut Option<(Digest, String)>,
-) -> ImageResult<Option<(Platform, IndexPath)>> {
-    let Some(bytes) = indexes.get(digest) else {
-        return Ok(None);
-    };
-    let have = Digest::of(digest.alg(), bytes.as_bytes());
-    if have != *digest {
-        chain.broken(|| ("index".into(), digest.to_string(), have.to_string()));
-        return Err(refuse(format!(
-            "the stored index {digest} hashes to {have}: the store was modified; pull the image again"
-        )));
+/// The platform a configuration says it is of (the variant is not a field of
+/// the configuration this engine reads).
+#[derive(serde::Deserialize)]
+struct ConfigPlatform {
+    os: String,
+    architecture: String,
+    #[serde(default)]
+    variant: Option<serde_json::Value>,
+}
+
+impl ConfigPlatform {
+    fn variant(&self) -> Option<&str> {
+        self.variant.as_ref()?.as_str()
     }
-    let value: serde_json::Value = serde_json::from_str(bytes).map_err(|e| {
-        chain.broken(|| (format!("{digest} index"), "json".into(), "invalid".into()));
-        refuse(format!("the stored index {digest} is not valid: {e}"))
-    })?;
-    let entries = value
-        .get("manifests")
-        .and_then(|m| m.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let platform = |m: &serde_json::Value| -> Platform {
-        let field = |k: &str| {
-            m.get("platform")
-                .and_then(|p| p.get(k))
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        };
-        (field("os"), field("architecture"), field("variant"))
-    };
-    // (what a pull for the platform of the entry `m` takes instead of it)
-    let taken_instead = |m: &serde_json::Value| {
-        let (os, arch, variant) = platform(m);
-        let asked = velarx_registry::target::Platform {
-            os: os.unwrap_or_default(),
-            arch: arch.unwrap_or_default(),
-            variant,
-        };
-        select_platform(&entries, &asked)
-            .filter(|d| m.get("digest").and_then(|d| d.as_str()) != Some(d.as_str()))
-    };
-    let wanted = target.to_string();
-    for m in &entries {
-        if m.get("digest").and_then(|d| d.as_str()) != Some(wanted.as_str()) {
-            continue;
-        }
-        match taken_instead(m) {
-            None => return Ok(Some((platform(m), vec![(*digest, bytes.len())]))),
-            Some(first) => _ = other.get_or_insert((*digest, first)),
-        }
+
+    /// Whether an entry of an index for the platform `stated` may list the
+    /// image: what it does not state differs from nothing.
+    fn suits(&self, (os, architecture, variant): &Platform) -> bool {
+        let same = |stated: &Option<String>, own: &str| stated.as_deref().is_none_or(|s| s == own);
+        same(os, &self.os)
+            && architecture
+                .as_deref()
+                .is_none_or(|a| arch(a) == arch(&self.architecture))
+            && self.variant().is_none_or(|own| same(variant, own))
     }
-    if depth + 1 < MAX_INDEXES {
-        for m in entries.iter().take(MAX_ENTRIES) {
-            if let Some(d) = m
-                .get("digest")
-                .and_then(|d| d.as_str()?.parse::<Digest>().ok())
-            {
-                if let Some((found, mut path)) =
-                    lists(&d, target, indexes, depth + 1, refuse, chain, other)?
+}
+
+/// The search of the manifest `target` in the indexes of the store.
+struct Search<'a> {
+    target: Digest,
+    indexes: &'a HashMap<Digest, String>,
+    /// The platform of the configuration, not hashed yet: it only says which
+    /// of the entries that list the manifest is meant.
+    platform: Option<ConfigPlatform>,
+    refuse: &'a dyn Fn(String) -> ImageError,
+    chain: &'a Chain,
+    /// The first entry that is passed over: its index, and the digest a pull
+    /// takes instead
+    other: Option<(Digest, String)>,
+}
+
+impl Search<'_> {
+    /// Whether the index `digest` (or one it names, `depth` levels deep)
+    /// lists the manifest, and for which platform.  The bytes of each index
+    /// are hashed against the digest that named it.  The entry must be the
+    /// one a pull for its platform takes ([`select_platform`]), in each index
+    /// on the way; one that is not is passed over.  (An entry without a
+    /// platform is taken by no pull and has no other in its place: it is
+    /// accepted.)  An index may list one manifest for several platforms: the
+    /// entry is the one for the platform of the configuration, else the
+    /// first, which the caller refuses.
+    fn lists(
+        &mut self,
+        digest: &Digest,
+        depth: usize,
+    ) -> ImageResult<Option<(Platform, IndexPath)>> {
+        let (chain, refuse) = (self.chain, self.refuse);
+        let Some(bytes) = self.indexes.get(digest) else {
+            return Ok(None);
+        };
+        let have = Digest::of(digest.alg(), bytes.as_bytes());
+        if have != *digest {
+            chain.broken(|| ("index".into(), digest.to_string(), have.to_string()));
+            return Err(refuse(format!(
+                "the stored index {digest} hashes to {have}: the store was modified; pull the image again"
+            )));
+        }
+        let value: serde_json::Value = serde_json::from_str(bytes).map_err(|e| {
+            chain.broken(|| (format!("{digest} index"), "json".into(), "invalid".into()));
+            refuse(format!("the stored index {digest} is not valid: {e}"))
+        })?;
+        let entries = value
+            .get("manifests")
+            .and_then(|m| m.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let platform = |m: &serde_json::Value| -> Platform {
+            let field = |k: &str| {
+                m.get("platform")
+                    .and_then(|p| p.get(k))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            };
+            (field("os"), field("architecture"), field("variant"))
+        };
+        // (what a pull for the platform of the entry `m` takes instead of it)
+        let taken_instead = |m: &serde_json::Value| {
+            let (os, arch, variant) = platform(m);
+            let asked = velarx_registry::target::Platform {
+                os: os.unwrap_or_default(),
+                arch: arch.unwrap_or_default(),
+                variant,
+            };
+            select_platform(&entries, &asked)
+                .filter(|d| m.get("digest").and_then(|d| d.as_str()) != Some(d.as_str()))
+        };
+        let suits = |platform: &Option<ConfigPlatform>, stated: &Platform| {
+            platform.as_ref().is_none_or(|p| p.suits(stated))
+        };
+        let mut unsuited = None;
+        let wanted = self.target.to_string();
+        for m in &entries {
+            if m.get("digest").and_then(|d| d.as_str()) != Some(wanted.as_str()) {
+                continue;
+            }
+            if let Some(first) = taken_instead(m) {
+                self.other.get_or_insert((*digest, first));
+                continue;
+            }
+            let found = (platform(m), vec![(*digest, bytes.len())]);
+            if suits(&self.platform, &found.0) {
+                return Ok(Some(found));
+            }
+            unsuited.get_or_insert(found);
+        }
+        if depth + 1 < MAX_INDEXES {
+            for m in entries.iter().take(MAX_ENTRIES) {
+                if let Some(d) = m
+                    .get("digest")
+                    .and_then(|d| d.as_str()?.parse::<Digest>().ok())
                 {
-                    if let Some(first) = taken_instead(m) {
-                        other.get_or_insert((*digest, first));
-                        continue;
+                    if let Some((of, mut path)) = self.lists(&d, depth + 1)? {
+                        if let Some(first) = taken_instead(m) {
+                            self.other.get_or_insert((*digest, first));
+                            continue;
+                        }
+                        path.insert(0, (*digest, bytes.len()));
+                        if suits(&self.platform, &of) {
+                            return Ok(Some((of, path)));
+                        }
+                        unsuited.get_or_insert((of, path));
                     }
-                    path.insert(0, (*digest, bytes.len()));
-                    return Ok(Some((found, path)));
                 }
             }
         }
+        Ok(unsuited)
     }
-    Ok(None)
 }
 
 /// The platform an index states, as `os/arch[/variant]`.
@@ -316,9 +368,16 @@ fn verify_links(
     let platform: Option<Platform> = if have == *root {
         None
     } else {
-        let mut other = None;
-        let listed = lists(root, &have, indexes, 0, &refuse, chain, &mut other)?;
-        if let (None, Some((index, first))) = (&listed, other) {
+        let mut search = Search {
+            target: have,
+            indexes,
+            platform: serde_json::from_str(&image.config).ok(),
+            refuse: &refuse,
+            chain,
+            other: None,
+        };
+        let listed = search.lists(root, 0)?;
+        if let (None, Some((index, first))) = (&listed, search.other) {
             chain.broken(|| (format!("{index} index"), have.to_string(), first.clone()));
             return Err(refuse(format!(
                 "the index {index} lists {first} first for the platform of the stored manifest {have}: the store was modified; pull the image again"
@@ -384,31 +443,12 @@ fn verify_links(
         });
         refuse(format!("the stored configuration is not valid: {e}"))
     })?;
-    if let Some((os, architecture, variant)) = platform.clone() {
-        // (the variant is not a field of the configuration this engine reads)
-        #[derive(serde::Deserialize)]
-        struct Variant {
-            #[serde(default)]
-            variant: Option<String>,
-        }
-        let own_variant = serde_json::from_str::<Variant>(&image.config)
-            .ok()
-            .and_then(|v| v.variant);
-        let differs = |stated: &Option<String>, own: &str, f: fn(&str) -> &str| {
-            stated.as_deref().is_some_and(|s| f(s) != f(own))
-        };
-        if differs(&os, &config.os, |s| s)
-            || differs(&architecture, &config.architecture, arch)
-            || own_variant
-                .as_deref()
-                .is_some_and(|own| differs(&variant, own, |s| s))
-        {
-            let show = |os: &str, arch: &str, variant: Option<&str>| match variant {
-                Some(v) => format!("{os}/{arch}/{v}"),
-                None => format!("{os}/{arch}"),
-            };
-            let stated = show_platform(&(os, architecture, variant));
-            let own = show(&config.os, &config.architecture, own_variant.as_deref());
+    if let Some(platform) = platform {
+        let own: ConfigPlatform = serde_json::from_str(&image.config)?;
+        if !own.suits(&platform) {
+            let stated = show_platform(&platform);
+            let variant = own.variant().map(str::to_string);
+            let own = show_platform(&(Some(own.os), Some(own.architecture), variant));
             chain.broken(|| {
                 (
                     format!("{config_have} config platform"),
@@ -1090,11 +1130,17 @@ mod tests {
 
     /// Whether the check of a start finds `target` from the index `root`.
     fn found(root: &Digest, target: &Digest, indexes: &HashMap<Digest, String>) -> bool {
-        let refuse = |e: String| ImageError::Invalid(e);
-        let mut other = None;
-        lists(root, target, indexes, 0, &refuse, &Chain::off(), &mut other)
-            .unwrap()
-            .is_some()
+        Search {
+            target: *target,
+            indexes,
+            platform: None,
+            refuse: &ImageError::Invalid,
+            chain: &Chain::off(),
+            other: None,
+        }
+        .lists(root, 0)
+        .unwrap()
+        .is_some()
     }
 
     const ASKED: [&str; 9] = [
@@ -1238,6 +1284,55 @@ mod tests {
         let indexes = HashMap::from([(root, text), one, two]);
         assert!(!found(&root, &numbered(1), &indexes));
         assert!(found(&root, &numbered(2), &indexes));
+    }
+
+    /// An index may list one manifest for several platforms: a start accepts
+    /// it when an entry a pull takes is of the platform of the configuration,
+    /// in one index or in an index of indexes.
+    #[test]
+    fn a_manifest_listed_for_two_platforms_is_the_image_of_its_own() {
+        let f = fixture("A=1");
+        let own = f.image.manifest_digest;
+        let digest = |n: usize| if n == 0 { own } else { numbered(n) };
+        let check = |indexes: &[(Digest, String)]| {
+            let root = indexes[0].0;
+            let indexes = indexes
+                .iter()
+                .map(|(d, text)| (d.to_string(), text.clone()))
+                .collect();
+            run(&f, root, &indexes).map_err(|e| e.to_string())
+        };
+        let (arm64, amd64) = ("linux/arm64", "linux/amd64");
+        check(&[index_of(&[(arm64, false, 0), (amd64, false, 0)], digest)]).unwrap();
+        check(&[index_of(&[(amd64, false, 0), (arm64, false, 0)], digest)]).unwrap();
+        // for others only: the first is said
+        let e = check(&[index_of(
+            &[(arm64, false, 0), ("linux/s390x", false, 0)],
+            digest,
+        )])
+        .err()
+        .unwrap();
+        assert!(
+            e.contains("lists the manifest for linux/arm64, the configuration is of linux/amd64"),
+            "{e}"
+        );
+        // the entry of its platform is not the one a pull takes
+        let e = check(&[index_of(
+            &[(arm64, false, 0), (amd64, false, 1), (amd64, false, 0)],
+            digest,
+        )])
+        .err()
+        .unwrap();
+        assert!(e.contains("lists the manifest for linux/arm64"), "{e}");
+        // in an index of indexes, the first for another platform
+        let one = index_of(&[(arm64, false, 0)], digest);
+        let two = index_of(&[(amd64, false, 0)], digest);
+        let outer = |entries: &[Listed]| index_of(entries, |n| if n == 1 { one.0 } else { two.0 });
+        let both = outer(&[(arm64, false, 1), (amd64, false, 2)]);
+        check(&[both, one.clone(), two.clone()]).unwrap();
+        let first = outer(&[(arm64, false, 1)]);
+        let e = check(&[first, one.clone()]).err().unwrap();
+        assert!(e.contains("lists the manifest for linux/arm64"), "{e}");
     }
 
     fn container(f: &Fixture) -> (ContainerConfig, OciConfig) {

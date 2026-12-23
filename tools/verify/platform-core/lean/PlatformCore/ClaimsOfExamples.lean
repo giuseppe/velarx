@@ -16,32 +16,6 @@ open Aeneas Aeneas.Std Result velarx_platform_core
 
 namespace PlatformCore
 
-/-- **The entry that is best and first is the one chosen.**  If the entry at the place `i` of the
-index is an image matching the place `k` of the table, and every image entry that matches some
-place matches one that is not before `k`, and the ones that match `k` are not before `i`, then
-`choose` names `i`.  (From the three claims about what is chosen.) -/
-theorem the_best_and_first_entry_is_chosen (entries : Slice Entry) (want : Platform)
-    (i : Std.Usize) (k : Nat) (matches_i : ImageMatches entries want i.val k)
-    (best : ∀ j l : Nat, ImageMatches entries want j l → k ≤ l ∧ (l = k → i.val ≤ j)) :
-    choose entries want ⦃ r => r = some i ⦄ := by
-  have claims := WP.spec_and
-    (WP.spec_and (the_chosen_entry_is_an_acceptable_image entries want)
-      (the_chosen_entry_is_the_best_and_the_first entries want))
-    (nothing_is_chosen_exactly_when_nothing_matches entries want)
-  refine WP.spec_mono claims ?_
-  rintro r ⟨⟨acceptable, first⟩, nothing⟩
-  cases r with
-  | none => exact absurd matches_i (nothing.mp rfl i.val k)
-  | some chosen =>
-    obtain ⟨entry, at_chosen, image, same_os, same_arch, variant_in⟩ := acceptable chosen rfl
-    obtain ⟨k', at_k'⟩ := List.mem_iff_getElem?.mp variant_in
-    have matches_chosen : ImageMatches entries want chosen.val k' :=
-      ⟨entry, at_chosen, image, same_os, same_arch, at_k'⟩
-    have not_after := first chosen k' rfl matches_chosen i.val k matches_i
-    have chosen_best := best chosen.val k' matches_chosen
-    have : chosen.val = i.val := by omega
-    rw [Std.UScalar.eq_of_val_eq this]
-
 /-- **Nothing is chosen when no entry is an image**: an index of attestations only. -/
 theorem nothing_is_chosen_from_attestations (entries : Slice Entry) (want : Platform)
     (attestations : ∀ entry ∈ entries.val, entry.image = false) :

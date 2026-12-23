@@ -33,6 +33,9 @@
 //!    entry of another os or architecture, and an entry that is not an
 //!    image (an attestation, `unknown/unknown`), is never named, even
 //!    when it is the platform asked for.
+//! 6. Asked for the platform of the entry [`choose`] names, it names that
+//!    entry again: a start, which knows the entry but not the request of
+//!    the pull, accepts what the pull took.
 //!
 //! Not in the core: the detection of the variant of the host (the shell
 //! reads /proc/cpuinfo), and the names of the architectures (the shell

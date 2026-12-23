@@ -1,8 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: what `choose` answers, from what `best_of` answers for the whole index, and
 -- the proofs of the claims of Spec.lean about it: that it returns, that what it names is an
--- acceptable image, the best and the first of the best, and that it names nothing exactly when
--- nothing matches.
+-- acceptable image, the best and the first of the best, that it names nothing exactly when nothing
+-- matches, and that it names the same entry when the platform of that entry is asked for.
 -- Why it is needed: Theorems.lean ties each claim to its proof.
 -- Read before this file: Spec.lean, BestOfAPart.lean.
 -- Notation: `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns and its answer `r`
@@ -84,5 +84,62 @@ theorem nothing_is_chosen_exactly_when_nothing_matches :
     NothingIsChosenExactlyWhenNothingMatches := by
   intro entries want
   exact WP.spec_mono (choose_answers entries want) (fun _ ⟨_, nothing⟩ => nothing)
+
+/-- **The entry that is best and first is the one chosen.**  If the entry at the place `i` of the
+index is an image matching the place `k` of the table, and every image entry that matches some
+place matches one that is not before `k`, and the ones that match `k` are not before `i`, then
+`choose` names `i`.  (From the three claims about what is chosen.) -/
+theorem the_best_and_first_entry_is_chosen (entries : Slice Entry) (want : Platform)
+    (i : Std.Usize) (k : Nat) (matches_i : ImageMatches entries want i.val k)
+    (best : ∀ j l : Nat, ImageMatches entries want j l → k ≤ l ∧ (l = k → i.val ≤ j)) :
+    choose entries want ⦃ r => r = some i ⦄ := by
+  have claims := WP.spec_and
+    (WP.spec_and (the_chosen_entry_is_an_acceptable_image entries want)
+      (the_chosen_entry_is_the_best_and_the_first entries want))
+    (nothing_is_chosen_exactly_when_nothing_matches entries want)
+  refine WP.spec_mono claims ?_
+  rintro r ⟨⟨acceptable, first⟩, nothing⟩
+  cases r with
+  | none => exact absurd matches_i (nothing.mp rfl i.val k)
+  | some chosen =>
+    obtain ⟨entry, at_chosen, image, same_os, same_arch, variant_in⟩ := acceptable chosen rfl
+    obtain ⟨k', at_k'⟩ := List.mem_iff_getElem?.mp variant_in
+    have matches_chosen : ImageMatches entries want chosen.val k' :=
+      ⟨entry, at_chosen, image, same_os, same_arch, at_k'⟩
+    have not_after := first chosen k' rfl matches_chosen i.val k matches_i
+    have chosen_best := best chosen.val k' matches_chosen
+    have : chosen.val = i.val := by omega
+    rw [Std.UScalar.eq_of_val_eq this]
+
+/-- The variant asked for is the first of the acceptable ones. -/
+theorem the_variant_asked_for_is_the_first (arch variant : List Std.U8) :
+    (Acceptable arch variant)[0]? = some variant := by
+  unfold Acceptable
+  by_cases none_asked : variant = []
+  · simp [none_asked]
+  · by_cases known : variant ∈ Known arch
+    · have inside : (Known arch).idxOf variant < (Known arch).length :=
+        List.idxOf_lt_length_iff.mpr known
+      simp only [none_asked, known, ↓reduceIte]
+      rw [List.getElem?_append_left (by simp only [List.length_drop]; omega), List.getElem?_drop,
+        Nat.add_zero, List.getElem?_eq_getElem inside, List.getElem_idxOf]
+    · simp [none_asked, known]
+
+/-- Asked for the platform of the entry named, that entry matches the first place of the table; and
+an entry that matches the first place has the same platform, so it matched the first request as
+well as the entry named, which is the first of those. -/
+theorem what_a_pull_takes_the_start_accepts : WhatAPullTakesTheStartAccepts := by
+  intro entries want
+  refine WP.spec_mono (choose_answers entries want) ?_
+  intro r ⟨named, _⟩ i is_i
+  obtain ⟨k, ⟨entry, at_i, image, same_os, same_arch, at_k⟩, best⟩ := named i is_i
+  refine ⟨entry, at_i, the_best_and_first_entry_is_chosen entries entry.platform i 0
+    ⟨entry, at_i, image, rfl, rfl, the_variant_asked_for_is_the_first _ _⟩ ?_⟩
+  intro j l ⟨other, at_j, other_image, other_os, other_arch, at_l⟩
+  refine ⟨Nat.zero_le l, fun is_first => ?_⟩
+  rw [is_first, the_variant_asked_for_is_the_first] at at_l
+  have same_variant := Option.some.inj at_l
+  exact (best j k ⟨other, at_j, other_image, other_os.trans same_os, other_arch.trans same_arch,
+    by rw [← same_variant]; exact at_k⟩).2 rfl
 
 end PlatformCore
