@@ -2886,8 +2886,8 @@ async fn a_container_is_restored_from_the_archive_that_is_its_image() {
     );
 }
 /// A create from an archive that the kubelet gives up while the restore is
-/// staged leaves no container: its retry makes one of the same name.
-#[tokio::test]
+/// staged leaves no container when it does not ask again.
+#[tokio::test(start_paused = true)]
 async fn a_create_from_an_archive_dropped_while_it_is_staged_leaves_no_container() {
     let (mock, cri) = Mock::cri();
     let pod = run_pod(&cri).await;
@@ -2921,11 +2921,7 @@ async fn a_create_from_an_archive_dropped_while_it_is_staged_leaves_no_container
     assert_eq!(mock.st.lock().unwrap().containers.len(), 2);
     drop(call);
     gate.notify_one();
-    signalled(
-        &mock.removed,
-        "the container made for the archive is removed",
-    )
-    .await;
+    mock.removed.notified().await;
     assert_eq!(mock.st.lock().unwrap().containers.len(), 1);
 }
 
@@ -3269,38 +3265,268 @@ async fn a_create_container_that_is_dropped_still_rolls_back() {
     assert!(mock.st.lock().unwrap().containers.is_empty());
 }
 
-/// The same when the runtime makes it: a kubelet that gave up never learns
-/// of the container, and its retry makes one of the same name.
-#[tokio::test]
+/// What `CreateContainer` answers for the container `config` of the pod.
+async fn create(
+    cri: &velarx_cri::service::Cri<Mock>,
+    pod: &str,
+    config: ContainerConfig,
+) -> Result<String, tonic::Status> {
+    cri.create_container(Request::new(CreateContainerRequest {
+        pod_sandbox_id: pod.into(),
+        config: Some(config),
+        sandbox_config: Some(sandbox_config()),
+    }))
+    .await
+    .map(|r| r.into_inner().container_id)
+}
+
+/// The ids of the containers the kubelet is shown.
+async fn listed(cri: &velarx_cri::service::Cri<Mock>) -> Vec<String> {
+    let all = cri
+        .list_containers(Request::new(ListContainersRequest { filter: None }))
+        .await
+        .unwrap();
+    let all = all.into_inner().containers;
+    all.into_iter().map(|c| c.id).collect()
+}
+
+/// A create that the kubelet gives up while the runtime makes the container,
+/// which it goes on doing when the gate is notified.
+async fn dropped_create(
+    mock: &Mock,
+    cri: &velarx_cri::service::Cri<Mock>,
+    pod: &str,
+) -> std::sync::Arc<tokio::sync::Notify> {
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    mock.st.lock().unwrap().init_gate = Some(gate.clone());
+    let mut call = Box::pin(create(cri, pod, container_config()));
+    until_init_gated(mock, &mut call).await;
+    mock.st.lock().unwrap().init_gate = None;
+    gate
+}
+
+/// Everything that can go on without time passing has: the clock of the test
+/// is paused, and moves on only then.
+async fn settled() {
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+}
+
+fn other_config() -> ContainerConfig {
+    ContainerConfig {
+        args: vec!["601".into()],
+        ..container_config()
+    }
+}
+
+/// A kubelet that gave up while the container was made, and does not ask for
+/// it again, is not shown it, and it is removed in the end.
+#[tokio::test(start_paused = true)]
 async fn a_create_container_that_is_dropped_leaves_no_container() {
     let (mock, cri) = Mock::cri();
     let pod = run_pod(&cri).await;
-    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
-    mock.st.lock().unwrap().init_gate = Some(gate.clone());
-    let create = || {
-        cri.create_container(Request::new(CreateContainerRequest {
-            pod_sandbox_id: pod.clone(),
-            config: Some(container_config()),
-            sandbox_config: Some(sandbox_config()),
-        }))
-    };
-    let mut call = Box::pin(create());
-    until_init_gated(&mock, &mut call).await;
-    drop(call);
-    gate.notify_one();
-    signalled(&mock.removed, "the container is removed").await;
-    assert!(mock.calls().iter().any(|c| c.starts_with("container_init")));
+    let gate = dropped_create(&mock, &cri, &pod).await;
+    let id = mock.st.lock().unwrap().containers[0].id.clone();
+    for made in [false, true] {
+        if made {
+            gate.notify_one();
+            settled().await;
+            assert!(mock.calls().contains(&format!("container_init {id}")));
+        }
+        assert!(listed(&cri).await.is_empty(), "made: {made}");
+        let e = cri
+            .start_container(Request::new(StartContainerRequest {
+                container_id: id.clone(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Code::NotFound, "made: {made}");
+    }
+    mock.removed.notified().await;
     assert!(mock.st.lock().unwrap().containers.is_empty());
-    mock.st.lock().unwrap().init_gate = None;
-    create().await.unwrap();
+    assert_ne!(create(&cri, &pod, container_config()).await.unwrap(), id);
 }
 
-/// The same when the kubelet gives up after the container was handed to the
-/// call, before the call answered: it never learns of the container.  The
-/// call is polled with a waker of its own, which only the answer wakes once
-/// the call waits for it: woken, the container was handed over.
+/// The retries of a create that the kubelet gave up get its container: those
+/// that come while it is made (two at once too) and one that comes after.
+/// It is made once, and stays.
+#[tokio::test(start_paused = true)]
+async fn the_retry_of_a_create_container_gets_its_container() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let gate = dropped_create(&mock, &cri, &pod).await;
+    let mut dropped = Box::pin(create(&cri, &pod, container_config()));
+    assert!(futures::poll!(&mut dropped).is_pending());
+    drop(dropped);
+    let (one, two, ()) = tokio::join!(
+        create(&cri, &pod, container_config()),
+        create(&cri, &pod, container_config()),
+        async {
+            settled().await;
+            gate.notify_one();
+        }
+    );
+    let id = one.unwrap();
+    assert_eq!(id, two.unwrap());
+    assert_eq!(listed(&cri).await, std::slice::from_ref(&id));
+    // (it is the kubelet's from now on)
+    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+    assert_eq!(listed(&cri).await, std::slice::from_ref(&id));
+    assert_eq!(mock.st.lock().unwrap().container_creates.len(), 1);
+    cri.remove_container(Request::new(RemoveContainerRequest { container_id: id }))
+        .await
+        .unwrap();
+
+    let gate = dropped_create(&mock, &cri, &pod).await;
+    gate.notify_one();
+    settled().await;
+    let id = create(&cri, &pod, container_config()).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+    assert_eq!(listed(&cri).await, [id]);
+    assert_eq!(mock.st.lock().unwrap().container_creates.len(), 2);
+}
+
+/// The container of a create that the kubelet gave up is not given to a
+/// request for something else: that one is refused while the first is made,
+/// and then gets a container of its own in its place, also when the kubelet
+/// gives it up too.
+#[tokio::test(start_paused = true)]
+async fn another_request_does_not_get_the_container_of_a_dropped_create() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let gate = dropped_create(&mock, &cri, &pod).await;
+    let first = mock.st.lock().unwrap().containers[0].id.clone();
+    let e = create(&cri, &pod, other_config()).await.unwrap_err();
+    assert_eq!(e.code(), Code::AlreadyExists);
+    gate.notify_one();
+    settled().await;
+
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    mock.st.lock().unwrap().remove_gate = Some(gate.clone());
+    let mut dropped = Box::pin(create(&cri, &pod, other_config()));
+    tokio::select! {
+        _ = &mut dropped => panic!("the create did not wait for the removal"),
+        () = mock.remove_reached.notified() => {}
+    }
+    // (the one that goes is not shown, though a request waits for its place)
+    assert!(listed(&cri).await.is_empty());
+    drop(dropped);
+    gate.notify_one();
+    settled().await;
+    let other = create(&cri, &pod, other_config()).await.unwrap();
+    assert_ne!(other, first);
+    assert_eq!(listed(&cri).await, [other]);
+    assert_eq!(mock.st.lock().unwrap().containers.len(), 1);
+    assert_eq!(mock.st.lock().unwrap().container_creates.len(), 2);
+}
+
+/// The next attempt of a container means that no retry of the one before
+/// comes: what that one made is removed first, or as soon as it is made.
+#[tokio::test(start_paused = true)]
+async fn the_next_attempt_removes_the_container_of_a_dropped_create() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let mut next = container_config();
+    for made in [true, false] {
+        let gate = dropped_create(&mock, &cri, &pod).await;
+        let first = mock.st.lock().unwrap().containers[0].id.clone();
+        if made {
+            gate.notify_one();
+            settled().await;
+        }
+        next.metadata.as_mut().unwrap().attempt += 1;
+        let id = create(&cri, &pod, next.clone()).await.unwrap();
+        if !made {
+            gate.notify_one();
+            settled().await;
+        }
+        let left: Vec<_> = {
+            let st = mock.st.lock().unwrap();
+            st.containers.iter().map(|c| c.id.clone()).collect()
+        };
+        assert_eq!(left, std::slice::from_ref(&id), "{first}, made: {made}");
+        cri.remove_container(Request::new(RemoveContainerRequest { container_id: id }))
+            .await
+            .unwrap();
+    }
+}
+
+/// The container of a dropped create that went meanwhile (with its image, or
+/// by the command line) is not given to the retry, which gets another.
+#[tokio::test(start_paused = true)]
+async fn the_retry_does_not_get_a_container_that_is_gone() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    dropped_create(&mock, &cri, &pod).await.notify_one();
+    settled().await;
+    let gone = mock.st.lock().unwrap().containers.remove(0).id;
+    let id = create(&cri, &pod, container_config()).await.unwrap();
+    assert_ne!(id, gone);
+    assert_eq!(listed(&cri).await, [id]);
+}
+
+/// A container that no retry asked for is not shown while it is removed, and
+/// a retry that comes then gets another once its name is free.
+#[tokio::test(start_paused = true)]
+async fn a_retry_waits_for_the_removal_of_the_container_it_is_too_late_for() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    dropped_create(&mock, &cri, &pod).await.notify_one();
+    settled().await;
+    let first = mock.st.lock().unwrap().containers[0].id.clone();
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    mock.st.lock().unwrap().remove_gate = Some(gate.clone());
+    mock.remove_reached.notified().await;
+    assert!(listed(&cri).await.is_empty());
+    let mut retry = Box::pin(create(&cri, &pod, container_config()));
+    tokio::select! {
+        _ = &mut retry => panic!("the retry did not wait for the removal"),
+        () = settled() => {}
+    }
+    assert_eq!(mock.st.lock().unwrap().container_creates.len(), 1);
+    gate.notify_one();
+    let id = retry.await.unwrap();
+    assert_ne!(id, first);
+    assert_eq!(listed(&cri).await, [id]);
+}
+
+/// A create whose task panics answers its caller, and the retry is another.
+#[tokio::test(start_paused = true)]
+async fn a_create_that_panics_is_answered() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    mock.st.lock().unwrap().init_panics = true;
+    let call = create(&cri, &pod, container_config());
+    let limit = std::time::Duration::from_secs(3600);
+    let e = tokio::time::timeout(limit, call).await.expect("an answer");
+    assert_eq!(e.unwrap_err().code(), Code::Internal);
+    mock.st.lock().unwrap().init_panics = false;
+    create(&cri, &pod, container_config()).await.unwrap();
+}
+
+/// The sandbox of a create that the kubelet gave up is removed: the
+/// container goes with it, and the retry is refused.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_create_whose_sandbox_is_removed_is_not_given_to_a_retry() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let gate = dropped_create(&mock, &cri, &pod).await;
+    gate.notify_one();
+    settled().await;
+    cri.remove_pod_sandbox(Request::new(RemovePodSandboxRequest {
+        pod_sandbox_id: pod.clone(),
+    }))
+    .await
+    .unwrap();
+    assert!(mock.st.lock().unwrap().containers.is_empty());
+    let e = create(&cri, &pod, container_config()).await.unwrap_err();
+    assert_eq!(e.code(), Code::NotFound);
+}
+
+/// The kubelet that gives up after the container was made, before the call
+/// answered, gets it with its retry.  The call is polled with a waker of its
+/// own, which only the answer wakes once the call waits for it.
 #[tokio::test]
-async fn a_create_container_dropped_as_it_is_answered_leaves_no_container() {
+async fn a_create_container_dropped_as_it_is_answered_is_given_to_the_retry() {
     use std::future::Future;
     use std::task::{Context, Poll, Wake, Waker};
     struct Woken(tokio::sync::Notify);
@@ -3313,11 +3539,7 @@ async fn a_create_container_dropped_as_it_is_answered_leaves_no_container() {
     let pod = run_pod(&cri).await;
     let gate = std::sync::Arc::new(tokio::sync::Notify::new());
     mock.st.lock().unwrap().init_gate = Some(gate.clone());
-    let mut call = Box::pin(cri.create_container(Request::new(CreateContainerRequest {
-        pod_sandbox_id: pod.clone(),
-        config: Some(container_config()),
-        sandbox_config: Some(sandbox_config()),
-    })));
+    let mut call = Box::pin(create(&cri, &pod, container_config()));
     until_init_gated(&mock, &mut call).await;
     // (the call waits for the answer of its task, which is at the gate:
     // polled once more, with the waker of the test)
@@ -3326,8 +3548,45 @@ async fn a_create_container_dropped_as_it_is_answered_leaves_no_container() {
     let polled = call.as_mut().poll(&mut Context::from_waker(&waker));
     assert!(matches!(polled, Poll::Pending));
     gate.notify_one();
-    signalled(&woken.0, "the container is handed to the call").await;
+    signalled(&woken.0, "the container is made").await;
     drop(call);
-    signalled(&mock.removed, "the container is removed").await;
-    assert!(mock.st.lock().unwrap().containers.is_empty());
+    assert!(listed(&cri).await.is_empty());
+    let id = create(&cri, &pod, container_config()).await.unwrap();
+    assert_eq!(listed(&cri).await, [id]);
+    assert_eq!(mock.st.lock().unwrap().container_creates.len(), 1);
+}
+
+/// The events of a container the kubelet gave up are not relayed: it would
+/// count it as an attempt, and ask for the next one.
+#[tokio::test(start_paused = true)]
+async fn the_events_of_a_dropped_create_are_not_relayed() {
+    let (mock, cri) = Mock::cri();
+    mock.st.lock().unwrap().hold_events = true;
+    let mut events = cri
+        .get_container_events(Request::new(GetEventsRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    let engine = mock.st.lock().unwrap().events_held.take().unwrap();
+    let pod = run_pod(&cri).await;
+    let gate = dropped_create(&mock, &cri, &pod).await;
+    let c = mock.st.lock().unwrap().containers[0].clone();
+    let event = |action: &str| velarx_cri::engine::EngineEvent {
+        object: "container".into(),
+        container_id: c.id.clone(),
+        pod_id: pod.clone(),
+        action: action.into(),
+        time_ns: 1,
+        attributes: c.labels.clone(),
+    };
+    engine.send(event("create")).await.unwrap();
+    settled().await;
+    gate.notify_one();
+    create(&cri, &pod, container_config()).await.unwrap();
+    engine.send(event("start")).await.unwrap();
+    let ev = events.next().await.unwrap().unwrap();
+    assert_eq!(
+        ev.container_event_type,
+        ContainerEventType::ContainerStartedEvent as i32
+    );
 }

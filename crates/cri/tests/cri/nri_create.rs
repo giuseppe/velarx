@@ -31,9 +31,15 @@ const CREATE_AND_GONE: [Event; 3] = [
 ];
 
 async fn create(cri: &Cri<Mock>, pod: &str) -> Result<String, tonic::Status> {
+    create_attempt(cri, pod, 0).await
+}
+
+async fn create_attempt(cri: &Cri<Mock>, pod: &str, attempt: u32) -> Result<String, tonic::Status> {
+    let mut config = container_config();
+    config.metadata.as_mut().unwrap().attempt = attempt;
     cri.create_container(Request::new(CreateContainerRequest {
         pod_sandbox_id: pod.into(),
-        config: Some(container_config()),
+        config: Some(config),
         sandbox_config: Some(sandbox_config()),
     }))
     .await
@@ -416,10 +422,10 @@ async fn a_plugin_that_synchronizes_while_containers_are_made_loses_none() {
         async move { connect(&a, &m, "10", "late").await.0.map(|_| ()) }
     });
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let during: Vec<_> = (0..3)
-        .map(|_| {
+    let during: Vec<_> = (1..4)
+        .map(|attempt| {
             let (cri, pod) = (cri.clone(), pod.clone());
-            tokio::spawn(async move { create(&cri, &pod).await.unwrap() })
+            tokio::spawn(async move { create_attempt(&cri, &pod, attempt).await.unwrap() })
         })
         .collect();
     connecting.await.unwrap().unwrap();
@@ -448,4 +454,158 @@ async fn a_plugin_that_synchronizes_while_containers_are_made_loses_none() {
     let sync_at = calls.iter().position(|c| c == "Synchronize").unwrap();
     assert!(calls[..sync_at].iter().all(|c| c != "CreateContainer"));
     assert_eq!(mock.st.lock().unwrap().containers.len(), made.len());
+}
+
+/// A container whose create the kubelet gave up is told of once, whether
+/// the retry gets it or it is removed because none came.
+#[tokio::test(start_paused = true)]
+async fn the_plugins_are_told_once_of_a_container_whose_create_was_dropped() {
+    let (mock, cri, a) = cri_with_nri();
+    let m = Arc::new(MockPlugin::new(&[
+        Event::CreateContainer,
+        Event::PostCreateContainer,
+        Event::StopContainer,
+        Event::RemoveContainer,
+    ]));
+    connect(&a, &m, "10", "watcher").await.0.unwrap();
+    m.delay("CreateContainer", Duration::from_millis(1500));
+    let pod = run_pod(&cri).await;
+    let give_up = || async {
+        let given_up = Duration::from_millis(500);
+        tokio::time::timeout(given_up, create(&cri, &pod))
+            .await
+            .unwrap_err();
+    };
+    give_up().await;
+    give_up().await;
+    let id = create(&cri, &pod).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(names(&m), ["CreateContainer", "PostCreateContainer"]);
+    assert_eq!(mock.st.lock().unwrap().containers.len(), 1);
+
+    cri.remove_container(Request::new(RemoveContainerRequest { container_id: id }))
+        .await
+        .unwrap();
+    give_up().await;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    let once = [
+        "CreateContainer",
+        "PostCreateContainer",
+        "StopContainer",
+        "RemoveContainer",
+    ];
+    assert_eq!(names(&m), [once, once].concat());
+    assert!(mock.st.lock().unwrap().containers.is_empty());
+}
+
+/// A plugin that hears of the containers from their creation to their end,
+/// and of the end of their pod.
+async fn watcher(a: &velarx_cri::nri::Adaptation) -> Arc<MockPlugin> {
+    let m = Arc::new(MockPlugin::new(&[
+        Event::CreateContainer,
+        Event::StopContainer,
+        Event::RemoveContainer,
+        Event::RemovePodSandbox,
+    ]));
+    connect(a, &m, "10", "watcher").await.0.unwrap();
+    m
+}
+
+/// Create a container that waits in its initialization, for the gate; the
+/// call is given up.
+async fn give_up(mock: &Mock, cri: &Cri<Mock>, pod: &str) -> Arc<tokio::sync::Notify> {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    mock.st.lock().unwrap().init_gate = Some(gate.clone());
+    tokio::time::timeout(Duration::from_millis(500), create(cri, pod))
+        .await
+        .unwrap_err();
+    gate
+}
+
+const TOLD: [&str; 3] = ["CreateContainer", "StopContainer", "RemoveContainer"];
+
+/// The sandbox of a dropped create goes, named by its id or its name: the
+/// plugins are told that its container is removed, whether it was made by
+/// then or still being made.
+#[tokio::test(start_paused = true)]
+async fn the_plugins_are_told_the_container_of_a_dropped_create_goes_with_its_sandbox() {
+    for (made, by_name) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (mock, cri, a) = cri_with_nri();
+        let m = watcher(&a).await;
+        let mut pod = run_pod(&cri).await;
+        let gate = give_up(&mock, &cri, &pod).await;
+        if made {
+            gate.notify_one();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if by_name {
+            pod = mock.st.lock().unwrap().pods[0].name.clone();
+        }
+        cri.stop_pod_sandbox(Request::new(StopPodSandboxRequest {
+            pod_sandbox_id: pod.clone(),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(names(&m), TOLD[..2], "made: {made}, by name: {by_name}");
+        cri.remove_pod_sandbox(Request::new(RemovePodSandboxRequest {
+            pod_sandbox_id: pod.clone(),
+        }))
+        .await
+        .unwrap();
+        if made {
+            assert_eq!(names(&m), TOLD, "by name: {by_name}");
+            assert_eq!(m.methods().last().unwrap(), "RemovePodSandbox");
+        }
+        gate.notify_one();
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(names(&m), TOLD, "made: {made}, by name: {by_name}");
+    }
+}
+
+/// A RemoveContainer that comes while the container waits for a retry, while
+/// it is initialized, or while it is removed because no retry came: the
+/// plugins are told once that it is gone.
+#[tokio::test(start_paused = true)]
+async fn the_plugins_are_told_once_of_a_container_that_two_remove() {
+    for when in ["kept", "initialized", "removed"] {
+        let (mock, cri, a) = cri_with_nri();
+        let m = watcher(&a).await;
+        let pod = run_pod(&cri).await;
+        let gate = give_up(&mock, &cri, &pod).await;
+        let id = mock.st.lock().unwrap().containers[0].id.clone();
+        if when != "initialized" {
+            gate.notify_one();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if when == "removed" {
+            let removal = Arc::new(tokio::sync::Notify::new());
+            mock.st.lock().unwrap().remove_gate = Some(removal.clone());
+            mock.remove_reached.notified().await;
+            mock.st.lock().unwrap().remove_gate = None;
+            // (told slowly: the other finds them being told)
+            m.delay("StopContainer", Duration::from_millis(500));
+            removal.notify_one();
+        }
+        cri.remove_container(Request::new(RemoveContainerRequest { container_id: id }))
+            .await
+            .unwrap();
+        gate.notify_one();
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(names(&m), TOLD, "{when}");
+    }
+}
+
+/// The container of a dropped create that went from the engine with no call
+/// of the CRI (with its image, or by the command line): the plugins are told
+/// when its time for a retry is over.
+#[tokio::test(start_paused = true)]
+async fn the_plugins_are_told_of_a_kept_container_that_the_engine_lost() {
+    let (mock, cri, a) = cri_with_nri();
+    let m = watcher(&a).await;
+    let pod = run_pod(&cri).await;
+    give_up(&mock, &cri, &pod).await.notify_one();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    mock.st.lock().unwrap().containers.clear();
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(names(&m), TOLD);
 }

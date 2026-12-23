@@ -133,6 +133,10 @@ pub struct State {
     pub changed: u32,
     /// `container_create` fails with this
     pub init_fails: Option<Fail>,
+    /// `container_init` panics
+    pub init_panics: bool,
+    /// The removal of a container waits for this
+    pub remove_gate: Option<Arc<tokio::sync::Notify>>,
     /// `container_remove` fails with this
     pub remove_fails: Option<Fail>,
     /// A sandbox needs its infra image, which `pod_create` pulls when it is
@@ -158,6 +162,8 @@ pub struct Mock {
     pub init_reached: tokio::sync::Notify,
     /// Notified when a pull reached its gate
     pub pull_reached: tokio::sync::Notify,
+    /// Notified when the removal of a container reached its gate
+    pub remove_reached: tokio::sync::Notify,
     /// Notified when a container was removed
     pub removed: tokio::sync::Notify,
     /// Notified when a staging of a restore reached its gate
@@ -357,7 +363,7 @@ impl Engine for Mock {
     async fn pod_stop(&self, id: &str, timeout: u32) -> Result<()> {
         let mut s = self.st.lock().unwrap();
         s.calls.push(format!("pod_stop {id} {timeout}"));
-        match s.pods.iter_mut().find(|p| p.id == id) {
+        match s.pods.iter_mut().find(|p| p.id == id || p.name == id) {
             Some(p) => {
                 p.status = PodStatus::Exited;
                 if !p.infra_id.is_empty() {
@@ -372,11 +378,10 @@ impl Engine for Mock {
     async fn pod_remove(&self, id: &str) -> Result<()> {
         let mut s = self.st.lock().unwrap();
         s.calls.push(format!("pod_remove {id}"));
-        let before = s.pods.len();
-        s.pods.retain(|p| p.id != id);
-        if s.pods.len() == before {
+        let Some(at) = s.pods.iter().position(|p| p.id == id || p.name == id) else {
             return nf("pod", id);
-        }
+        };
+        let id = s.pods.remove(at).id;
         s.containers.retain(|c| c.pod_id != id);
         self.pod_removed.notify_one();
         Ok(())
@@ -389,7 +394,7 @@ impl Engine for Mock {
         }
         s.pods
             .iter()
-            .find(|p| p.id == id)
+            .find(|p| p.id == id || p.name == id)
             .cloned()
             .map_or_else(|| nf("pod", id), Ok)
     }
@@ -461,6 +466,8 @@ impl Engine for Mock {
             self.init_reached.notify_one();
             gate.notified().await;
         }
+        let panics = self.st.lock().unwrap().init_panics;
+        assert!(!panics, "the test asks for a panic");
         let mut s = self.st.lock().unwrap();
         s.calls.push(format!("container_init {id}"));
         if let Some(f) = &s.init_fails {
@@ -502,6 +509,11 @@ impl Engine for Mock {
     }
 
     async fn container_remove(&self, id: &str) -> Result<()> {
+        let gate = self.st.lock().unwrap().remove_gate.clone();
+        if let Some(gate) = gate {
+            self.remove_reached.notify_one();
+            gate.notified().await;
+        }
         let mut s = self.st.lock().unwrap();
         if let Some(f) = &s.remove_fails {
             return Err(f.error());

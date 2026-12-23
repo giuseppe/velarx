@@ -18,13 +18,22 @@ use velarx_proto::workload::RunState;
 struct State {
     pending: HashSet<String>,
     stopped_pods: HashSet<String>,
-    /// Whether the plugins were told the container stopped, by container:
+    /// What the plugins were told of the end of a container, by container:
     /// the lock keeps the stop and the removal of one container in order.
     containers: HashMap<String, Told>,
 }
 
+/// What the plugins were told of the end of a container.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum End {
+    #[default]
+    Untold,
+    Stopped,
+    Removed,
+}
+
 /// What the plugins were told of a container: held while they are told.
-pub type Told = Arc<tokio::sync::Mutex<bool>>;
+pub type Told = Arc<tokio::sync::Mutex<End>>;
 
 /// NRI as the CRI uses it: the plugins and what the CRI knows of what they
 /// were told.
@@ -88,6 +97,12 @@ impl Nri {
             .clone()
     }
 
+    /// [`Nri::told`] of a container that something is known of: from its
+    /// creation, when plugins saw it, until they were told it is removed.
+    pub fn known(&self, id: &str) -> Option<Told> {
+        self.state().containers.get(id).cloned()
+    }
+
     pub fn forget_pod(&self, id: &str) {
         self.state().stopped_pods.remove(id);
     }
@@ -118,7 +133,7 @@ impl Nri {
                 s.stopped_pods.insert(id);
             } else {
                 s.containers
-                    .insert(id, Arc::new(tokio::sync::Mutex::new(true)));
+                    .insert(id, Arc::new(tokio::sync::Mutex::new(End::Stopped)));
             }
         }
         Ok(())

@@ -85,6 +85,9 @@ setup_file () {
     cat >> "$XDG_CONFIG_HOME/velarx/config.toml" <<TOML
 [runtimes]
 logged = "$WORKDIR/logged-runtime"
+[runtimes.gated]
+path = "$WORKDIR/gated-runtime"
+infra_container = false
 [pull]
 policy_dir = "$WORKDIR/policies"
 [network.cni]
@@ -98,7 +101,16 @@ TOML
     # a runtime handler: a script that says what it is asked, then is crun
     CRUN=$(command -v crun)
     printf '#!/bin/sh\necho "$@" >> "%s/runtime.log"\nexec %s "$@"\n' "$WORKDIR" "$CRUN" > "$WORKDIR/logged-runtime"
-    chmod +x "$WORKDIR/logged-runtime"
+    # another: its create says it is there (gate.held) and waits for a line of
+    # the FIFO gate, when there is one
+    cat > "$WORKDIR/gated-runtime" <<SH
+#!/bin/sh
+case " \$* " in
+*" create "*) if [ -p "$WORKDIR/gate" ]; then : > "$WORKDIR/gate.held"; read -r _ < "$WORKDIR/gate"; fi ;;
+esac
+exec $CRUN "\$@"
+SH
+    chmod +x "$WORKDIR/logged-runtime" "$WORKDIR/gated-runtime"
     # the registry of the tests speaks plain HTTP (the engine has this environment)
     mkdir -p "$XDG_CONFIG_HOME/velarx"
     # (and REGISTRY_INSECURE, the registries of tests/cri/run-all.sh)
@@ -1403,7 +1415,7 @@ JSON
 
 @test "a runtime handler of the engine" {
     # a runtime handler of the engine's [runtimes]: the sandbox and its containers use it
-    check "the handlers are the default one, its name and the runtimes of the engine" ",crun,logged" \
+    check "the handlers are the default one, its name and the runtimes of the engine" ",crun,gated,logged" \
         "$(cc info | python3 -I -c 'import json, sys; print(",".join(h.get("name", "") for h in json.load(sys.stdin)["runtimeHandlers"]))')"
     pod2=$(cc runp --runtime logged "$WORKDIR/pod.json")
     check "runp with a runtime handler" 0 $?
@@ -1416,6 +1428,43 @@ JSON
     cc rmp "$pod2" > /dev/null
     check "and it is removed" "" "$(cc pods -q)"
     check "no pods left" "" "$(cc pods -q)"
+}
+
+@test "the retry of a create the kubelet gave up gets its container" {
+    local client first
+    cat > "$WORKDIR/gpod.json" <<JSON
+{"metadata": {"name": "gated", "namespace": "default", "uid": "u-gated", "attempt": 0},
+ "log_directory": "$WORKDIR/logs"}
+JSON
+    cat > "$WORKDIR/gctr.json" <<JSON
+{"metadata": {"name": "gc"}, "image": {"image": "$IMAGE"}, "log_path": "gc.log", "command": ["sleep", "300"]}
+JSON
+    pod=$(cc runp --runtime gated "$WORKDIR/gpod.json")
+    check "runp" 0 $?
+    mkfifo "$WORKDIR/gate"
+    crictl --timeout 120s -r "unix://$CRISOCK" -i "unix://$CRISOCK" create "$pod" \
+        "$WORKDIR/gctr.json" "$WORKDIR/gpod.json" > /dev/null 2>&1 3>&- &
+    client=$!
+    e2e_wait_path "$WORKDIR/gate.held" 30 || e2e_die "the runtime is not asked to make the container"
+    kill -KILL "$client"
+    wait "$client" 2> /dev/null
+    # (the runtime may be done before the retry comes or after: it gets the
+    # container either way)
+    cc create "$pod" "$WORKDIR/gctr.json" "$WORKDIR/gpod.json" > "$WORKDIR/gate.retry" 3>&- &
+    client=$!
+    echo go > "$WORKDIR/gate"
+    wait "$client"
+    check "the retry is answered" 0 $?
+    first=$(cat "$WORKDIR/gate.retry")
+    check "with the one container there is" "$first" "$(cc ps -aq --no-trunc --pod "$pod")"
+    cc start "$first" > /dev/null
+    check "which starts" 0 $?
+    # (once answered, a create of the same name is a name in use)
+    cc create "$pod" "$WORKDIR/gctr.json" "$WORKDIR/gpod.json" > /dev/null
+    check "a create after the answer is refused" 1 $(( $? != 0 ? 1 : 0 ))
+    rm -f "$WORKDIR/gate" "$WORKDIR/gate.held"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
 }
 
 # A sandbox whose infra container died lost what it held: its members, in

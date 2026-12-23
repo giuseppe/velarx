@@ -25,7 +25,7 @@ oci_artifacts.bats	artifact pinned status should update after config reload	a re
 oci_artifacts.bats	artifact pinned status should be removed after config reload	a reload of the configuration of crio (SIGHUP)
 oci_artifacts.bats	should treat bare tag in OCI layout as unknown reference	CRI-O's own artifact store layout (its directory)
 oci_artifacts.bats	should pull multi-architecture image	CRI-O mounts an image volume that is not readonly: velarx-cri requires readonly, which the kubelet always sets (an index of artifacts is pulled as the artifact of the host's platform: tests/integration/pull_tests.rs)
-timeout.bats	*	CRI-O's answer to a request repeated after the kubelet's timeout (the same sandbox or container again)
+timeout.bats	*	slows CRI-O down with its conmon and pinns, which velarx-cri has not, and asks for a sandbox or a container in use again: refused, as containerd does (the retry of a create that timed out: tests/e2e/bats/cri.bats)
 default_mounts.bats	*	CRI-O's default mounts file (mounts.conf)
 pod_annotations_capability.bats	*	a second RunPodSandbox of a name in use: CRI-O answers with the sandbox, containerd refuses the name as velarx-cri does (the kubelet never repeats one)
 critest.bats	*	critest itself: run by make cri-tests (tests/cri/critest.sh)
