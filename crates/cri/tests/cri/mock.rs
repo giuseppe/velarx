@@ -46,7 +46,7 @@ pub struct State {
     pub pull_unlisted: bool,
     /// What `image_pull` answers when it is set (and adds no image)
     pub pull_answer: Option<String>,
-    /// What `exec_resize` fails with
+    /// What `exec_resize` and `container_resize` fail with
     pub resize_fails: Option<Fail>,
     pub pods: Vec<PodRecord>,
     pub containers: Vec<ContainerRecord>,
@@ -166,6 +166,8 @@ pub struct Mock {
     pub remove_reached: tokio::sync::Notify,
     /// Notified when a container was removed
     pub removed: tokio::sync::Notify,
+    /// Notified when the terminal of a container was resized
+    pub resized: tokio::sync::Notify,
     /// Notified when a staging of a restore reached its gate
     pub stage_reached: tokio::sync::Notify,
 }
@@ -719,7 +721,7 @@ impl Engine for Mock {
             }
         });
         Ok(ExecStream {
-            id: "exec1".into(),
+            of: StreamOf::Exec("exec1".into()),
             framed: !tty,
             io: Box::new(ours),
         })
@@ -747,6 +749,16 @@ impl Engine for Mock {
         }
     }
 
+    async fn container_resize(&self, id: &str, w: u16, h: u16) -> Result<()> {
+        let mut s = self.st.lock().unwrap();
+        s.calls.push(format!("resize container {id} {w}x{h}"));
+        self.resized.notify_one();
+        match &s.resize_fails {
+            Some(f) => Err(f.error()),
+            None => Ok(()),
+        }
+    }
+
     async fn attach_open(
         &self,
         id: &str,
@@ -754,14 +766,14 @@ impl Engine for Mock {
         _stdin_once: bool,
         tty: bool,
     ) -> Result<ExecStream> {
-        self.exec_open(
-            id,
-            &ExecSpec {
-                tty,
-                ..Default::default()
-            },
-        )
-        .await
+        let spec = ExecSpec {
+            tty,
+            ..Default::default()
+        };
+        Ok(ExecStream {
+            of: StreamOf::Container(id.into()),
+            ..self.exec_open(id, &spec).await?
+        })
     }
 
     async fn image_list(&self) -> Result<Vec<ImageRecord>> {

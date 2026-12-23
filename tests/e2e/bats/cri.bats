@@ -1110,6 +1110,37 @@ JSON
     cc rmp "$pod" > /dev/null
 }
 
+@test "an attach with a terminal gives the container the size of the client's, over SPDY and WebSocket" {
+    cat > "$WORKDIR/tpod.json" <<JSON
+{"metadata": {"name": "term", "namespace": "default", "uid": "u-term", "attempt": 0},
+ "log_directory": "$WORKDIR/logs"}
+JSON
+    pod=$(cc runp "$WORKDIR/tpod.json")
+    check "runp" 0 $?
+    local transport out rc
+    for transport in spdy websocket; do
+        # (it writes the size at each change of it, and ends with a ^C)
+        cat > "$WORKDIR/tctr.json" <<JSON
+{"metadata": {"name": "term-$transport"}, "image": {"image": "$IMAGE"}, "log_path": "term-$transport.log",
+ "command": ["sh", "-c", "trap 'echo size \$(stty size).' WINCH; trap 'exit 0' INT; echo ready; while :; do sleep 1000 & wait; done"],
+ "tty": true, "stdin": true}
+JSON
+        ctr=$(cc create "$pod" "$WORKDIR/tctr.json" "$WORKDIR/tpod.json")
+        cc start "$ctr" > /dev/null
+        check "start" 0 $?
+        e2e_wait_line "$WORKDIR/logs/term-$transport.log" ready
+        out=$(python3 -I "$E2E_DIR/pty_run.py" --size 30,100 --expect "size 30 100." --resize 41,121 \
+            --expect "size 41 121." --input '\x03' -- \
+            crictl -r "unix://$CRISOCK" -i "unix://$CRISOCK" attach -it --transport "$transport" "$ctr")
+        rc=$?
+        check_match "the size at the start and the new one, over $transport" "size 30 100\..*size 41 121\." \
+            "$(tr '\r\n' '  ' <<< "$out")"
+        check "the attach ended with the container" 0 "$rc"
+    done
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+}
+
 @test "hugepage limits: the zero limits the kubelet sends; a limit needs the hugetlb controller" {
     cc pull "$IMAGE" > /dev/null
     cat > "$WORKDIR/hgpod.json" <<JSON

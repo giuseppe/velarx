@@ -357,11 +357,11 @@ impl Varlink {
         .map(|_| ())
     }
 
-    fn stream(session: velarx_proto::stream::Session, id: String) -> Result<ExecStream> {
+    fn stream(session: velarx_proto::stream::Session, of: StreamOf) -> Result<ExecStream> {
         let framed = !session.tty();
         let io = velarx_proto::stream::connect(session, true).map_err(other)?;
         Ok(ExecStream {
-            id,
+            of,
             framed,
             io: Box::new(io),
         })
@@ -773,7 +773,7 @@ impl Engine for Varlink {
         };
         let exec = call!(self.exec_create(id, typed))?.id;
         let session = self.session_of_exec(&exec, true).await?;
-        Self::stream(session, exec)
+        Self::stream(session, StreamOf::Exec(exec))
     }
 
     async fn exec_exit_code(&self, exec_id: &str) -> Result<i32> {
@@ -796,6 +796,10 @@ impl Engine for Varlink {
         call!(self.exec_resize(exec_id, i64::from(height), i64::from(width), true)).map(|_| ())
     }
 
+    async fn container_resize(&self, id: &str, width: u16, height: u16) -> Result<()> {
+        call!(self.container_resize(id, i64::from(height), i64::from(width))).map(|_| ())
+    }
+
     async fn attach_open(
         &self,
         id: &str,
@@ -816,7 +820,7 @@ impl Engine for Varlink {
         };
         let (name, conn) = (id.to_string(), self.conn().await?);
         let opened = velarx_proto::session_call!(conn, container_attach(&name, opts)).await;
-        Self::stream(self.session(opened)?, String::new())
+        Self::stream(self.session(opened)?, StreamOf::Container(id.to_string()))
     }
 
     async fn image_list(&self) -> Result<Vec<ImageRecord>> {

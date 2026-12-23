@@ -581,7 +581,9 @@ tracker's gap analysis.
 
 The RPCs answer with a URL of the streaming server of `velarx-cri`
 (`--stream-address`, `127.0.0.1:0` by default, its only TCP listener); a URL
-is good once and for a minute.  The streams are SPDY/3.1 or WebSocket.  A
+is good once and for a minute.  The streams are SPDY/3.1 or WebSocket.  The
+size of the client's terminal is that of the command of an `exec`, or of the
+container of an `attach`, as it changes.  A
 port-forward session idle for `--stream-idle-timeout` seconds (1800; 0:
 never) is closed.  With `--stream-tls-cert` and `--stream-tls-key` (PEM files,
 read at the start) the server speaks TLS 1.3 and the URLs are `https`, as with
