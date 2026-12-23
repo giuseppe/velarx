@@ -1916,7 +1916,10 @@ type VolumeSpec (
 	labels: [string]string,
 	# The options of the driver (`type`, `device`, `o`, `copy`, `uid`,
 	# `gid`...)
-	options: [string]string
+	options: [string]string,
+	# It goes with the last container that uses it, as the volumes made for
+	# a container do
+	anonymous: bool
 )
 
 # A volume.

@@ -280,6 +280,11 @@ The environment variable \fBPODMAN_SYSTEMD_UNIT\fR names the unit that runs
 the play: a label of its containers, which
 .B auto\-update
 reads.
+.PP
+An \fIemptyDir\fR is a volume named \fIPOD\fB\-\fIVOLUME\fR, which the containers
+of the pod share and which is removed with them.  The annotations
+\fBvolume.podman.io/\fR\fIdriver\fR, \fItype\fR, \fIdevice\fR, \fImount\-options\fR,
+\fIuid\fR and \fIgid\fR of a claim are the options of its volume.
 .SH OPTIONS OF GENERATE
 .TP
 .B \-s, \-\-service

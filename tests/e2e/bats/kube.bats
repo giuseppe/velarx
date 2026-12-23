@@ -45,7 +45,7 @@ setup_file () {
 teardown () {
     set +e
     [ ! -f "$WORKDIR/addr.yaml" ] || kc down "$WORKDIR/addr.yaml" > /dev/null 2>&1
-    sc pod rm -t 0 -f -i kaddr1 kaddr2 kdflt1 kdflt2 kval krep-pod krep-pod-0 krep-pod-1 > /dev/null 2>&1
+    sc pod rm -t 0 -f -i kaddr1 kaddr2 kdflt1 kdflt2 kempty kval krep-pod krep-pod-0 krep-pod-1 > /dev/null 2>&1
     sc network rm -t 0 -f kaddrnet podman-default-kube-network > /dev/null 2>&1
     return 0
 }
@@ -555,6 +555,56 @@ YAML
     check "io.podman.annotations.init: an init is PID 1" 1 \
         "$(test "$(sc container exec kinit-main cat /proc/1/comm 2>&1)" != sh && echo 1)"
     kc down --force "$WORKDIR/init.yaml" > /dev/null
+}
+
+@test "kube play: an emptyDir is one volume of the pod, and goes with it" {
+    cat > "$WORKDIR/empty.yaml" <<YAML
+kind: Pod
+metadata:
+  name: kempty
+  annotations: {some.key: some-value}
+spec:
+  initContainers:
+  - name: first
+    image: $IMAGE
+    command: [sh, -c, 'mkdir /e/sub; echo init > /e/sub/f']
+    volumeMounts: [{name: e, mountPath: /e}]
+  containers:
+  - name: w
+    image: $IMAGE
+    command: [sh, -c, 'echo shared > /m/f; trap "exit 0" TERM; sleep 1000 & wait']
+    volumeMounts: [{name: e, mountPath: /e}, {name: m, mountPath: /m}]
+  - name: r
+    image: $IMAGE
+    command: [sh, -c, 'trap "exit 0" TERM; sleep 1000 & wait']
+    volumeMounts: [{name: e, mountPath: /e, subPath: sub}, {name: m, mountPath: /m, readOnly: true}]
+  volumes:
+  - {name: e, emptyDir: {}}
+  - {name: m, emptyDir: {medium: Memory, sizeLimit: 1Mi}}
+YAML
+    out=$(kc play "$WORKDIR/empty.yaml" 2>&1)
+    check "a pod with emptyDirs" 0 $?
+    wait_file kempty-w /m/f || { echo "FAIL the file does not appear: $out" >&2; exit 1; }
+    check "one container reads what the other wrote" shared "$(sc container exec kempty-r cat /m/f 2>&1)"
+    check_match "and cannot write, with readOnly" "Read-only" "$(sc container exec kempty-r touch /m/g 2>&1)"
+    check "a subPath of what the init container wrote" init "$(sc container exec kempty-r cat /e/f 2>&1)"
+    check "in memory it is a tmpfs of the size" "tmpfs 1024" \
+        "$(sc container exec kempty-w sh -c 'grep " /m " /proc/mounts | cut -d" " -f3; df -k /m | tail -1 | awk "{print \$2}"' 2>&1 | tr '\n' ' ' | sed 's/ $//')"
+    check "an annotation of the pod is the container's too" some-value \
+        "$(lp http://d/v5.0.0/libpod/containers/kempty-w/json | jq -r '.Config.Annotations["some.key"]')"
+    check "generate writes two emptyDirs" "[{}, {'medium': 'Memory'}]" \
+        "$(kc generate kempty | y '[v["emptyDir"] for v in d[0]["spec"]["volumes"] if "emptyDir" in v]')"
+    kc play --replace "$WORKDIR/empty.yaml" > /dev/null
+    check "--replace makes them again" "0 204" "$? $(exists volumes kempty-e)"
+    kc down "$WORKDIR/empty.yaml" > /dev/null
+    check "kube down removes them" "404 404" "$(exists volumes kempty-e) $(exists volumes kempty-m)"
+    # a volume of the user is left alone
+    sc volume create kempty-e > /dev/null
+    out=$(kc play "$WORKDIR/empty.yaml" 2>&1)
+    check "a volume of that name fails the play" 125 $?
+    check_match "naming it" "kempty-e" "$out"
+    check "and stays" "404 204" "$(exists pods kempty) $(exists volumes kempty-e)"
+    sc volume rm kempty-e > /dev/null
 }
 
 @test "a failing init container and an annotation that is not supported" {

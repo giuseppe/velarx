@@ -402,6 +402,14 @@ impl Engine {
         call!(self, volume_import(name, vec![upload])).map(|_| ())
     }
 
+    /// Remove the volume if it goes with its containers and none uses it.
+    pub async fn volume_discard(&self, name: &str) -> Result<()> {
+        match self.volume(name).await? {
+            Some(v) if v.anonymous => call!(self, volume_remove(name, false, None)).map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
     pub async fn volume_remove(&self, name: &str) -> Result<()> {
         call!(self, volume_remove(name, true, None)).map(|_| ())
     }

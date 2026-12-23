@@ -1685,6 +1685,9 @@ pub struct VolumeSpec {
     /// The options of the driver (`type`, `device`, `o`, `copy`, `uid`,
     /// `gid`...)
     pub options: BTreeMap<String, String>,
+    /// It goes with the last container that uses it, as the volumes made for
+    /// a container do
+    pub anonymous: bool,
 }
 
 /// A volume.

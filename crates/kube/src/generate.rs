@@ -26,6 +26,8 @@ pub enum Source {
     Host(String),
     /// A tmpfs: an emptyDir in memory
     Tmpfs,
+    /// A volume that goes with its containers: an emptyDir, `memory` or not
+    Empty { volume: String, memory: bool },
     /// An image (`--mount type=image`)
     Image(String),
 }
@@ -170,6 +172,7 @@ fn volume_name(m: &Mount, n: usize) -> String {
         Source::Volume(name) => format!("{}-pvc", dns_label(name)),
         Source::Host(path) => format!("{}-host-{n}", dns_label(path)),
         Source::Tmpfs => format!("{}-tmpfs-{n}", dns_label(&m.target)),
+        Source::Empty { .. } => format!("{}-empty-{n}", dns_label(&m.target)),
         Source::Image(_) => format!("{}-image-{n}", dns_label(&m.target)),
     };
     // room for the suffixes, still a label
@@ -294,7 +297,10 @@ fn container_doc(
                     let source = match &m.source {
                         Source::Volume(v) => json!({"persistentVolumeClaim": {"claimName": v}}),
                         Source::Host(p) => json!({"hostPath": {"path": p, "type": "Directory"}}),
-                        Source::Tmpfs => json!({"emptyDir": {"medium": "Memory"}}),
+                        Source::Tmpfs | Source::Empty { memory: true, .. } => {
+                            json!({"emptyDir": {"medium": "Memory"}})
+                        }
+                        Source::Empty { .. } => json!({"emptyDir": {}}),
                         Source::Image(r) => json!({"image": {"reference": r}}),
                     };
                     let mut v = source.as_object().cloned().unwrap_or_default();

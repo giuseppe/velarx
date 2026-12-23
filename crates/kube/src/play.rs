@@ -84,6 +84,8 @@ pub fn cpu_millis(q: &str) -> Result<i64, String> {
 pub struct VolumePlan {
     pub name: String,
     pub labels: BTreeMap<String, String>,
+    pub driver: String,
+    pub options: BTreeMap<String, String>,
     /// The files of a ConfigMap or Secret volume: (path, content, mode),
     /// written into it at each play
     pub files: Option<Vec<(String, Vec<u8>, u32)>>,
@@ -198,6 +200,9 @@ pub struct PodPlan {
     pub containers: Vec<ContainerPlan>,
     /// The host paths the containers mount, checked or made first
     pub host_paths: Vec<HostPath>,
+    /// The volumes of its emptyDirs, `POD-VOLUME`: made with it, they go
+    /// with its containers
+    pub empty_dirs: Vec<VolumePlan>,
 }
 
 impl PodPlan {
@@ -501,10 +506,7 @@ pub fn check_together(pods: &[PodPlan], start: bool, sockets: bool) -> Result<()
             continue;
         }
         for m in list(&p.spec, "portmappings") {
-            // (0 is a port picked at the start)
-            let Some(port) = m["host_port"].as_u64().filter(|p| *p != 0) else {
-                continue;
-            };
+            let port = m["host_port"].as_u64().unwrap_or(0);
             let proto = text(m, "protocol");
             let ip = match text(m, "host_ip").trim_matches(['[', ']']) {
                 "" => None,
@@ -663,9 +665,9 @@ fn volume_files(
 
 /// The volumes of a pod spec: what a mount of each name becomes.
 enum PodVolume {
+    /// A claim, or the volume of an emptyDir
     Claim(String),
     Host(HostPath),
-    Tmpfs(Option<i64>),
     Anonymous,
     Files(String),
     Image(String),
@@ -673,12 +675,16 @@ enum PodVolume {
 
 /// `pod` starts the names of the volumes of files: the replicas of a
 /// Deployment share them (they are read-only).
+/// `name` is the pod's own, of its emptyDirs, which are the second answer.
 fn pod_volumes(
     spec: &Value,
     pod: &str,
+    name: &str,
     look: &Lookup<'_>,
     plan: &mut Plan,
-) -> Result<HashMap<String, PodVolume>, String> {
+) -> Result<(HashMap<String, PodVolume>, Vec<VolumePlan>), String> {
+    let own = name;
+    let mut empty_dirs = Vec::new();
     let mut out = HashMap::new();
     for v in list(spec, "volumes") {
         let name = text(v, "name");
@@ -743,15 +749,22 @@ fn pod_volumes(
                 kind,
             })
         } else if let Some(e) = v.get("emptyDir") {
+            let mut options = BTreeMap::new();
             if text(e, "medium") == "Memory" {
-                let size = match text(e, "sizeLimit") {
-                    "" => None,
-                    s => Some(memory_bytes(s)?),
-                };
-                PodVolume::Tmpfs(size)
-            } else {
-                PodVolume::Anonymous
+                options.insert("type".into(), "tmpfs".into());
+                options.insert("device".into(), "tmpfs".into());
+                if !text(e, "sizeLimit").is_empty() {
+                    let size = memory_bytes(text(e, "sizeLimit"))?;
+                    options.insert("o".into(), format!("size={size}"));
+                }
             }
+            let volume = format!("{own}-{name}");
+            empty_dirs.push(VolumePlan {
+                name: volume.clone(),
+                options,
+                ..Default::default()
+            });
+            PodVolume::Claim(volume)
         } else if let Some(c) = v.get("configMap") {
             let cm = text(c, "name");
             files_volume(plan, c, look.configmap(cm), "ConfigMap", cm)?
@@ -771,7 +784,38 @@ fn pod_volumes(
         };
         out.insert(name.to_string(), vol);
     }
-    Ok(out)
+    Ok((out, empty_dirs))
+}
+
+/// The options a claim gives its volume in podman's annotations.
+fn claim_options(volume: &mut VolumePlan, ann: &BTreeMap<String, String>) -> Result<(), String> {
+    for (k, v) in ann {
+        let Some(key) = k.strip_prefix("volume.podman.io/") else {
+            continue;
+        };
+        let option = match key {
+            "driver" => {
+                volume.driver = v.clone();
+                continue;
+            }
+            "type" | "device" => key,
+            "mount-options" => "o",
+            "uid" | "gid" => {
+                v.parse::<u32>()
+                    .map_err(|_| format!("invalid {k} `{v}` of {}", volume.name))?;
+                key
+            }
+            "import-source" | "image" => {
+                return Err(format!(
+                    "the annotation {k} of the PersistentVolumeClaim {} is not supported",
+                    volume.name
+                ))
+            }
+            _ => continue,
+        };
+        volume.options.insert(option.into(), v.clone());
+    }
+    Ok(())
 }
 
 /// The object `k` of `v`, none when it is null.
@@ -1038,14 +1082,11 @@ const PODMAN_ANNOTATIONS: &str = "io.podman.annotations.";
 /// that a play applies.  The pod's `ulimit` and `init.container.type` are
 /// for every container without its own; `userns` may name the pod.
 const POD_ANNOTATIONS: [&str; 4] = ["userns", "infra.name", "ulimit", "init.container.type"];
-const CONTAINER_ANNOTATIONS: [&str; 11] = [
+const CONTAINER_ANNOTATIONS: [&str; 8] = [
     "userns",
     "init",
-    "seccomp",
     "label",
-    "apparmor",
     "autoremove",
-    "privileged",
     "ulimit",
     "pids-limit",
     "cpuset",
@@ -1053,7 +1094,9 @@ const CONTAINER_ANNOTATIONS: [&str; 11] = [
 ];
 
 /// Those podman's play applies and this one does not: refused.  The others
-/// have no effect in podman's play either.
+/// have no effect in podman's play either (`privileged`, `seccomp` and
+/// `apparmor` are only shown by its inspect: the securityContext says what
+/// a container has).
 const POD_ANNOTATIONS_REFUSED: [&str; 2] = ["volumes-from", "autoremove-image"];
 const CONTAINER_ANNOTATIONS_REFUSED: [&str; 6] = [
     "volumes-from",
@@ -1131,30 +1174,13 @@ fn apply_container_annotations(
     s: &mut Map<String, Value>,
     cname: &str,
     ann: &BTreeMap<String, String>,
-    seccomp_root: &str,
 ) -> Result<(), String> {
     let truthy = |v: &str| v.eq_ignore_ascii_case("true");
     if let Some(v) = container_annotation(ann, "init", cname) {
         s.insert("init".into(), json!(truthy(v)));
     }
-    if let Some(v) = container_annotation(ann, "privileged", cname) {
-        if truthy(v) {
-            s.insert("privileged".into(), json!(true));
-        }
-    }
     if let Some(v) = container_annotation(ann, "autoremove", cname) {
         s.insert("remove".into(), json!(truthy(v)));
-    }
-    if let Some(v) = container_annotation(ann, "seccomp", cname) {
-        if let Some(p) = seccomp_path(v, seccomp_root, cname)? {
-            s.insert("seccomp_profile_path".into(), json!(p));
-        }
-    }
-    if let Some(v) = container_annotation(ann, "apparmor", cname) {
-        if v.contains(['\0', '\n']) {
-            return Err(format!("invalid apparmor profile of {cname}"));
-        }
-        s.insert("apparmor_profile".into(), json!(v));
     }
     if let Some(v) = container_annotation(ann, "label", cname) {
         // podman writes the options of --security-opt label=..., comma
@@ -1298,23 +1324,23 @@ fn container_plan(
         s.insert("use_image_hostname".into(), json!(true));
     }
     for p in list(c, "ports") {
-        let cp: u16 = text(p, "containerPort")
-            .parse()
-            .map_err(|_| format!("invalid containerPort of {cname}"))?;
-        // as podman: only a port with a hostPort is published, or with
-        // publishAllPorts every port, on the same port of the host
-        let host_port = match text(p, "hostPort") {
-            "" if ctx.opts.publish_all => Some(cp.to_string()),
-            "" => None,
-            h => Some(h.to_string()),
+        let port = |k: &str| match text(p, k) {
+            "" => Ok(0),
+            v => v
+                .parse::<u16>()
+                .map_err(|_| format!("invalid {k} of {cname}")),
         };
-        if let Some(hp) = host_port {
-            let hp: u16 = hp
-                .parse()
-                .map_err(|_| format!("invalid hostPort of {cname}"))?;
-            let proto = match text(p, "protocol") {
-                "" | "TCP" => "tcp",
-                "UDP" => "udp",
+        // as podman: only a port with a hostPort (0 is none) is published,
+        // or with publishAllPorts every port, on the same port of the host
+        let (cp, hp) = match (port("containerPort")?, port("hostPort")?) {
+            (0, hp) => (hp, hp),
+            (cp, 0) if ctx.opts.publish_all => (cp, cp),
+            ports => ports,
+        };
+        if hp != 0 {
+            let proto = match text(p, "protocol").to_ascii_lowercase().as_str() {
+                "" | "tcp" => "tcp",
+                "udp" => "udp",
                 pr => return Err(format!("the protocol {pr} is not supported")),
             };
             ports.push(json!({"container_port": cp, "host_port": hp, "host_ip": text(p, "hostIP"), "protocol": proto}));
@@ -1364,13 +1390,7 @@ fn container_plan(
         }
     };
     // (a whole block of the container's, else the pod's)
-    let inherited = |k: &str| {
-        if sc.get(k).is_some() {
-            &sc[k]
-        } else {
-            &ctx.pod_sc[k]
-        }
-    };
+    let inherited = |k: &str| given(sc, k).unwrap_or(&ctx.pod_sc[k]);
     if flag(sc, "privileged") {
         s.insert("privileged".into(), json!(true));
     }
@@ -1460,31 +1480,30 @@ fn container_plan(
     if !selinux.is_empty() {
         s.insert("selinux_opts".into(), json!(selinux));
     }
-    let seccomp = inherited("seccompProfile");
     let root = ctx
         .opts
         .seccomp_profile_root
         .as_deref()
         .unwrap_or(SECCOMP_PROFILE_ROOT);
-    let profile = match text(seccomp, "type") {
-        // Kubernetes' annotations of before the field: the container's,
-        // else the pod's
-        "" => match ctx
-            .annotations
-            .get(&format!("{SECCOMP_CONTAINER_ANNOTATION}{cname}"))
-            .or_else(|| ctx.annotations.get(SECCOMP_POD_ANNOTATION))
-        {
-            Some(v) => seccomp_path(v, root, cname)?,
-            None => None,
-        },
-        "RuntimeDefault" => None,
-        "Unconfined" => Some("unconfined".to_string()),
-        "Localhost" => Some(localhost_profile(
-            root,
-            text(seccomp, "localhostProfile"),
-            cname,
-        )?),
-        t => return Err(format!("the seccompProfile type {t} is not supported")),
+    let field = |p: &Value| match text(p, "type") {
+        "RuntimeDefault" => Ok(None),
+        "Unconfined" => Ok(Some("unconfined".to_string())),
+        "Localhost" => localhost_profile(root, text(p, "localhostProfile"), cname).map(Some),
+        t => Err(format!("the seccompProfile type {t} is not supported")),
+    };
+    // Kubernetes' annotations of before the field come after it, for the
+    // container and then for the pod, as in podman
+    let annotation = |k: &str| ctx.annotations.get(k);
+    let profile = if let Some(p) = given(sc, "seccompProfile") {
+        field(p)?
+    } else if let Some(v) = annotation(&format!("{SECCOMP_CONTAINER_ANNOTATION}{cname}")) {
+        seccomp_path(v, root, cname)?
+    } else if let Some(p) = given(ctx.pod_sc, "seccompProfile") {
+        field(p)?
+    } else if let Some(v) = annotation(SECCOMP_POD_ANNOTATION) {
+        seccomp_path(v, root, cname)?
+    } else {
+        None
     };
     if let Some(p) = profile {
         s.insert("seccomp_profile_path".into(), json!(p));
@@ -1573,17 +1592,31 @@ fn container_plan(
         }
         s.insert("log_configuration".into(), Value::Object(lc));
     }
-    if !ctx.opts.annotations.is_empty() {
-        s.insert("annotations".into(), json!(ctx.opts.annotations));
+    // (podman's own are read here, they are nothing to the runtime)
+    let annotations: Map<String, Value> = ctx
+        .annotations
+        .iter()
+        .filter(|(k, _)| !k.starts_with(PODMAN_ANNOTATIONS))
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
+    if !annotations.is_empty() {
+        s.insert("annotations".into(), Value::Object(annotations));
     }
     let (mut mounts, mut volumes, mut images) = (Vec::new(), Vec::new(), Vec::new());
     for m in list(c, "volumeMounts") {
         let vname = text(m, "name");
-        let dest = text(m, "mountPath");
-        if !dest.starts_with('/') {
-            return Err(format!("the mountPath of {vname} is not absolute"));
+        // as podman: DIR, or DIR:OPTION[,OPTION...]
+        let (dest, path_options) = match text(m, "mountPath").split_once(':') {
+            Some((dest, options)) => (dest, options),
+            None => (text(m, "mountPath"), ""),
+        };
+        if !dest.starts_with('/') || path_options.contains(':') {
+            return Err(format!(
+                "the mountPath of {vname} is not absolute, or not DIR[:OPTIONS]"
+            ));
         }
-        let ro = flag(m, "readOnly");
+        let path_options: Vec<&str> = path_options.split(',').filter(|o| !o.is_empty()).collect();
+        let ro = flag(m, "readOnly") || path_options.contains(&"ro");
         let sub = text(m, "subPath");
         if !sub.is_empty() {
             check_rel(sub)?;
@@ -1606,7 +1639,13 @@ fn container_plan(
             }
             r => return Err(format!("invalid recursiveReadOnly `{r}` of {vname}")),
         };
-        let ro_opt = |o: &mut Vec<Value>| {
+        let ro_opt = |o: &mut Vec<Value>, ro: bool| {
+            o.extend(
+                path_options
+                    .iter()
+                    .filter(|p| **p != "ro" && !(ro && **p == "rw"))
+                    .map(|p| json!(p)),
+            );
             if ro {
                 o.push(json!("ro"));
             }
@@ -1628,11 +1667,9 @@ fn container_plan(
         match ctx.volumes.get(vname) {
             None => return Err(format!("no volume {vname} for the mount at {dest}")),
             Some(PodVolume::Claim(claim)) | Some(PodVolume::Files(claim)) => {
+                let files = matches!(ctx.volumes.get(vname), Some(PodVolume::Files(_)));
                 let mut o = Vec::new();
-                if matches!(ctx.volumes.get(vname), Some(PodVolume::Files(_))) && !ro {
-                    o.push(json!("ro"));
-                }
-                ro_opt(&mut o);
+                ro_opt(&mut o, ro || files);
                 let mut v = json!({"Name": claim, "Dest": dest, "Options": o});
                 if !sub.is_empty() {
                     v["SubPath"] = json!(sub);
@@ -1640,31 +1677,33 @@ fn container_plan(
                 volumes.push(v);
             }
             Some(PodVolume::Anonymous) => {
-                plain("emptyDir")?;
                 volumes.push(json!({"Name": "", "Dest": dest, "IsAnonymous": true}));
             }
             Some(PodVolume::Host(h)) => {
                 let mut o = vec![json!("rbind")];
-                ro_opt(&mut o);
+                ro_opt(&mut o, ro);
+                // (podman's `kube generate` says so that a bind is relabelled)
+                if let Some((_, option)) = ctx
+                    .annotations
+                    .get("bind-mount-options")
+                    .and_then(|v| v.rsplit_once(':'))
+                    .filter(|(source, _)| *source == h.path)
+                {
+                    if !matches!(option, "z" | "Z") {
+                        return Err(format!(
+                            "the option `{option}` of the annotation bind-mount-options is not supported"
+                        ));
+                    }
+                    if !path_options.iter().any(|p| matches!(*p, "z" | "Z")) {
+                        o.push(json!(option));
+                    }
+                }
                 let mut m =
                     json!({"type": "bind", "source": h.path, "destination": dest, "options": o});
                 if !sub.is_empty() {
                     m["subpath"] = json!(sub);
                 }
                 mounts.push(m);
-            }
-            Some(PodVolume::Tmpfs(size)) => {
-                if rro {
-                    plain("emptyDir")?;
-                }
-                let mut o = vec![json!("rw")];
-                if let Some(sz) = size {
-                    o.push(json!(format!("size={sz}")));
-                }
-                ro_opt(&mut o);
-                mounts.push(
-                    json!({"type": "tmpfs", "source": "tmpfs", "destination": dest, "options": o}),
-                );
             }
             Some(PodVolume::Image(r)) => {
                 plain("image")?;
@@ -1685,7 +1724,7 @@ fn container_plan(
     if !images.is_empty() {
         s.insert("image_volumes".into(), json!(images));
     }
-    apply_container_annotations(&mut s, cname, ctx.annotations, root)?;
+    apply_container_annotations(&mut s, cname, ctx.annotations)?;
     let sdnotify = sdnotify_of(ctx.object_annotations, cname, ctx.init)?;
     let mut labels: Map<String, Value> = ctx
         .labels
@@ -1849,7 +1888,7 @@ fn pod_plan(
     object_annotations.extend(opts.annotations.clone());
     // (the value of the pod is checked even when each container has its own)
     sdnotify_check(&object_annotations)?;
-    let volumes = pod_volumes(spec, &object_pod, look, plan)?;
+    let (volumes, empty_dirs) = pod_volumes(spec, &object_pod, &name, look, plan)?;
     let host_paths = volumes
         .values()
         .filter_map(|v| match v {
@@ -2044,6 +2083,7 @@ fn pod_plan(
         init_containers,
         containers,
         host_paths,
+        empty_dirs,
     })
 }
 
@@ -2151,11 +2191,18 @@ pub fn plan(
                     &format!("the labels of the PersistentVolumeClaim {name}"),
                 )?;
                 labels.extend(opts.labels.clone());
-                plan.volumes.push(VolumePlan {
+                let mut volume = VolumePlan {
                     name: name.to_string(),
                     labels,
-                    files: None,
-                });
+                    ..Default::default()
+                };
+                let mut annotations = strings_of(
+                    &d["metadata"]["annotations"],
+                    &format!("the annotations of the PersistentVolumeClaim {name}"),
+                )?;
+                annotations.extend(opts.annotations.clone());
+                claim_options(&mut volume, &annotations)?;
+                plan.volumes.push(volume);
             }
             k if POD_KINDS.contains(&k) => {
                 for p in pod_plans(kind, d, &look, opts, &mut plan)? {
@@ -2465,7 +2512,7 @@ spec:
         );
         assert!(vols
             .iter()
-            .any(|v| v["IsAnonymous"] == true && v["Dest"] == "/disk"));
+            .any(|v| v["Name"] == "kweb-pod-disk" && v["Dest"] == "/disk"));
         assert!(vols
             .iter()
             .any(|v| v["Name"] == "kweb-pod-conf" && v["Options"] == json!(["ro"])));
@@ -2474,7 +2521,6 @@ spec:
         // a sub path of a host directory is looked up inside it at each
         // start, so the source is the directory itself
         assert!(mounts.contains(&json!({"type": "bind", "source": "/srv/web", "destination": "/hostsub", "options": ["rbind", "ro"], "subpath": "web/x"})));
-        assert!(mounts.contains(&json!({"type": "tmpfs", "source": "tmpfs", "destination": "/scratch", "options": ["rw", "size=16777216"]})));
         assert_eq!(pod_names(&docs), ["kweb-pod"]);
         assert_eq!(volume_names(&docs), ["kubeplayvol"]);
         let docs = crate::yaml::parse_documents(
@@ -2657,6 +2703,143 @@ spec:
         of("io.podman.annotations.memory-nodes: x, io.podman.annotations.cid-file: x").unwrap();
     }
 
+    /// The plan of the pod `p` with the container `c`: its spec, and that
+    /// of the container.
+    fn one(meta: &str, spec: &str, c: &str) -> Result<PodPlan, String> {
+        let y = format!("kind: Pod\nmetadata: {{name: p{meta}}}\nspec:\n{spec}  containers:\n  - name: c\n    image: i:1\n{c}");
+        plan(
+            &parse_documents(&y).unwrap(),
+            &Options::default(),
+            &stored(),
+        )
+        .map(|mut p| p.pods.remove(0))
+    }
+
+    #[test]
+    fn an_empty_dir_is_a_volume_of_the_pod() {
+        let docs = parse_documents(concat!(
+            "kind: Deployment\nmetadata: {name: d}\nspec:\n  replicas: 2\n  template:\n    spec:\n",
+            "      volumes: [{name: e, emptyDir: {}}, {name: m, emptyDir: {medium: Memory, sizeLimit: 1Mi}}]\n",
+            "      containers:\n",
+            "      - {name: a, image: i, volumeMounts: [{name: e, mountPath: /e}, {name: m, mountPath: /m}]}\n",
+            "      - {name: b, image: i, volumeMounts: [{name: e, mountPath: /e, readOnly: true, subPath: s}]}\n",
+        ))
+        .unwrap();
+        let opts = Options {
+            multiple_pods: true,
+            ..Default::default()
+        };
+        let p = plan(&docs, &opts, &stored()).unwrap();
+        assert!(p.volumes.is_empty());
+        let pod = &p.pods[1];
+        let names: Vec<&str> = pod.empty_dirs.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["d-pod-1-e", "d-pod-1-m"]);
+        assert!(pod.empty_dirs[0].options.is_empty());
+        assert_eq!(pod.empty_dirs[1].options["type"], "tmpfs");
+        assert_eq!(pod.empty_dirs[1].options["o"], "size=1048576");
+        assert_eq!(
+            pod.containers[1].spec["volumes"],
+            json!([{"Name": "d-pod-1-e", "Dest": "/e", "Options": ["ro"], "SubPath": "s"}])
+        );
+    }
+
+    #[test]
+    fn the_sources_of_the_confinement_of_a_container() {
+        // a null of the container is not given: the pod's holds
+        let p = one(
+            "",
+            "  securityContext: {seccompProfile: {type: Unconfined}, seLinuxOptions: {level: s0}, appArmorProfile: {type: Unconfined}}\n",
+            "    securityContext: {seccompProfile: null, seLinuxOptions: null, appArmorProfile: null}\n",
+        )
+        .unwrap();
+        let s = &p.containers[0].spec;
+        assert_eq!(s["seccomp_profile_path"], "unconfined");
+        assert_eq!(s["selinux_opts"], json!(["level:s0"]));
+        assert_eq!(s["apparmor_profile"], "unconfined");
+        // the container's field, its annotation, the pod's field, its annotation
+        let ann = format!(", annotations: {{{SECCOMP_CONTAINER_ANNOTATION}c: runtime/default, {SECCOMP_POD_ANNOTATION}: localhost/pod.json}}");
+        let pod_ann = format!(", annotations: {{{SECCOMP_POD_ANNOTATION}: localhost/pod.json}}");
+        let pod = "  securityContext: {seccompProfile: {type: Unconfined}}\n";
+        let own = "    securityContext: {seccompProfile: {type: Localhost, localhostProfile: own.json}}\n";
+        let file = |f: &str| json!(format!("{SECCOMP_PROFILE_ROOT}/{f}"));
+        for (meta, spec, c, want) in [
+            (&ann, pod, own, file("own.json")),
+            (&ann, pod, "", Value::Null),
+            (&pod_ann, pod, "", json!("unconfined")),
+            (&pod_ann, "", "", file("pod.json")),
+        ] {
+            let p = one(meta, spec, c).unwrap();
+            assert_eq!(
+                p.containers[0].spec["seccomp_profile_path"], want,
+                "{meta} {spec} {c}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_options_of_the_mounts_and_the_ports() {
+        let vols = "  volumes: [{name: h, hostPath: {path: /srv}}, {name: v, persistentVolumeClaim: {claimName: c}}]\n";
+        let mount = |m: &str| format!("    volumeMounts: [{{{m}}}]\n");
+        let of =
+            |ann: &str, m: &str| one(ann, vols, &mount(m)).map(|p| p.containers[0].spec.clone());
+        let s = of("", "name: v, mountPath: '/v:ro,z'").unwrap();
+        assert_eq!(
+            s["volumes"],
+            json!([{"Name": "c", "Dest": "/v", "Options": ["z", "ro"]}])
+        );
+        let bind = ", annotations: {bind-mount-options: '/srv:Z'}";
+        let s = of(bind, "name: h, mountPath: /h").unwrap();
+        assert_eq!(s["mounts"][0]["options"], json!(["rbind", "Z"]));
+        let s = of(bind, "name: h, mountPath: '/h:z'").unwrap();
+        assert_eq!(s["mounts"][0]["options"], json!(["rbind", "z"]));
+        assert!(of(
+            ", annotations: {bind-mount-options: '/srv:U'}",
+            "name: h, mountPath: /h"
+        )
+        .is_err());
+        assert!(of("", "name: v, mountPath: '/v:ro:z'").is_err());
+
+        let p = one("", "", "    ports: [{containerPort: 80, hostPort: 0}, {hostPort: 81, protocol: udp}, {name: x}]\n").unwrap();
+        assert_eq!(
+            p.spec["portmappings"],
+            json!([{"container_port": 81, "host_port": 81, "host_ip": "", "protocol": "udp"}])
+        );
+    }
+
+    #[test]
+    fn the_annotations_of_a_claim_are_options_of_its_volume() {
+        let of = |ann: &str| {
+            let y = format!(
+                "kind: PersistentVolumeClaim\nmetadata: {{name: v, annotations: {{{ann}}}}}\n"
+            );
+            plan(
+                &parse_documents(&y).unwrap(),
+                &Options::default(),
+                &stored(),
+            )
+        };
+        let p = of("volume.podman.io/driver: local, volume.podman.io/type: tmpfs, volume.podman.io/device: tmpfs, volume.podman.io/mount-options: size=1m, volume.podman.io/uid: 5, other: x").unwrap();
+        let v = &p.volumes[0];
+        assert_eq!(v.driver, "local");
+        let options: Vec<_> = v
+            .options
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                ("device", "tmpfs"),
+                ("o", "size=1m"),
+                ("type", "tmpfs"),
+                ("uid", "5")
+            ]
+        );
+        for bad in ["import-source: /x.tar", "image: x", "gid: staff"] {
+            assert!(of(&format!("volume.podman.io/{bad}")).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn a_configmap_file_has_configmaps_the_yaml_does_not() {
         let docs = |y: &str| crate::validate::documents(y).unwrap();
@@ -2772,7 +2955,6 @@ spec:
             pod("  containers:\n  - name: c\n    image: i\n    resources:\n      limits: {memory: lots}\n"),
             pod("  initContainers:\n  - name: c\n    image: i\n  containers:\n  - name: c\n    image: i\n"),
             "kind: Pod\nmetadata:\n  name: p\n  annotations:\n    io.podman.annotations.volumes-from/c: x\nspec:\n  containers:\n  - name: c\n    image: i\n".to_string(),
-            "kind: Pod\nmetadata:\n  name: p\n  annotations:\n    io.podman.annotations.seccomp/c: localhost/../x.json\nspec:\n  containers:\n  - name: c\n    image: i\n".to_string(),
             pod("  volumes:\n  - name: v\n    persistentVolumeClaim: {claimName: c}\n  containers:\n  - name: c\n    image: i\n    volumeMounts:\n    - {name: v, mountPath: /x, subPath: ../up}\n"),
             "kind: Pod\nmetadata:\n  name: ../x\nspec:\n  containers:\n  - name: c\n    image: i\n".to_string(),
         ];
@@ -2860,7 +3042,6 @@ spec:
             (pod("", "    securityContext: {procMount: Hidden}\n"), "procMount"),
             (pod("", "    securityContext: {appArmorProfile: {type: Other}}\n"), "appArmorProfile"),
             (pod("", "    securityContext: {seccompProfile: {type: Localhost, localhostProfile: /etc/x.json}}\n"), "localhost seccomp profile"),
-            (pod("  volumes:\n  - {name: v, emptyDir: {}}\n", "    volumeMounts:\n    - {name: v, mountPath: /v, mountPropagation: Bidirectional}\n"), "propagation"),
             (pod("  volumes:\n  - {name: v, emptyDir: {}}\n", "    volumeMounts:\n    - {name: v, mountPath: /v, mountPropagation: Sideways}\n"), "mountPropagation"),
             (pod("  volumes:\n  - {name: v, hostPath: {path: /x}}\n", "    volumeMounts:\n    - {name: v, mountPath: /v, recursiveReadOnly: Enabled}\n"), "must be readOnly"),
             (pod("  securityContext: {runAsNonRoot: true, runAsUser: 0}\n", ""), "runAsNonRoot"),
@@ -2971,9 +3152,12 @@ spec:
         assert_eq!(
             a.spec["mounts"],
             json!([
-                {"type": "bind", "source": "/srv", "destination": "/h", "options": ["rbind", "ro", "rro", "rslave"]},
-                {"type": "tmpfs", "source": "tmpfs", "destination": "/e", "options": ["rw", "rshared"]},
-            ])
+            {"type": "bind", "source": "/srv", "destination": "/h", "options": ["rbind", "ro", "rro", "rslave"]},
+                        ])
+        );
+        assert_eq!(
+            a.spec["volumes"],
+            json!([{"Name": format!("{}-e", pod.name), "Dest": "/e", "Options": ["rshared"]}])
         );
         // a startup check alone: a health check that passes at its pace
         assert_eq!(
@@ -3315,7 +3499,7 @@ spec:
 
     #[test]
     fn annotations_and_init_containers() {
-        let y = "kind: Pod\nmetadata:\n  name: p\n  annotations:\n    io.podman.annotations.init/c: \"true\"\n    io.podman.annotations.autoremove/c: \"TRUE\"\n    io.podman.annotations.label/c: type:spc_t,level:s0\n    io.podman.annotations.seccomp/c: unconfined\n    io.podman.annotations.apparmor/c: unconfined\n    io.podman.annotations.ulimit/c: nofile=1024:2048,core=-1\n    io.podman.annotations.pids-limit/c: \"100\"\n    io.podman.annotations.cpuset/c: 0-1\n    io.podman.annotations.userns: auto\n    io.podman.annotations.infra.name: p-infra\n    other.annotation: ignored\nspec:\n  initContainers:\n  - name: setup\n    image: i:1\n    command: [touch, /v/ready]\n  containers:\n  - name: c\n    image: i:1\n";
+        let y = "kind: Pod\nmetadata:\n  name: p\n  annotations:\n    io.podman.annotations.init/c: \"true\"\n    io.podman.annotations.autoremove/c: \"TRUE\"\n    io.podman.annotations.label/c: type:spc_t,level:s0\n    io.podman.annotations.seccomp/c: unconfined\n    io.podman.annotations.apparmor/c: unconfined\n    io.podman.annotations.privileged/c: \"true\"\n    io.podman.annotations.ulimit/c: nofile=1024:2048,core=-1\n    io.podman.annotations.pids-limit/c: \"100\"\n    io.podman.annotations.cpuset/c: 0-1\n    io.podman.annotations.userns: auto\n    io.podman.annotations.infra.name: p-infra\n    other.annotation: ignored\nspec:\n  initContainers:\n  - name: setup\n    image: i:1\n    command: [touch, /v/ready]\n  containers:\n  - name: c\n    image: i:1\n";
         let p = plan(&parse_documents(y).unwrap(), &Options::default(), &stored()).unwrap();
         let pod = &p.pods[0];
         assert_eq!(pod.spec["userns"], json!({"nsmode": "auto", "value": ""}));
@@ -3329,8 +3513,12 @@ spec:
             (Some(true), Some(true))
         );
         assert_eq!(c["selinux_opts"], json!(["type:spc_t", "level:s0"]));
-        assert_eq!(c["seccomp_profile_path"], "unconfined");
-        assert_eq!(c["apparmor_profile"], "unconfined");
+        // (podman's inspect shows these, they change nothing)
+        for k in ["seccomp_profile_path", "apparmor_profile", "privileged"] {
+            assert!(c.get(k).is_none(), "{k}");
+        }
+        // those that are not podman's go to the runtime
+        assert_eq!(c["annotations"], json!({"other.annotation": "ignored"}));
         assert_eq!(
             c["r_limits"],
             json!([{"type": "RLIMIT_NOFILE", "soft": 1024, "hard": 2048}, {"type": "RLIMIT_CORE", "soft": -1, "hard": -1}])

@@ -68,6 +68,18 @@ fn half(name: &str) -> VolumeError {
     ))
 }
 
+/// Label the directory of a volume for every container: the file type at the
+/// level s0.
+fn label_for_all(dir: &Path) -> VolumeResult<()> {
+    use crate::container::selinux;
+    if selinux::enabled() {
+        let c = selinux::Contexts::host();
+        let label = format!("{}:{}:{}:s0", c.file_user, c.file_role, c.file_type);
+        selinux::relabel_path(dir, &label, &[])?;
+    }
+    Ok(())
+}
+
 /// Move the directory `from` to `to`, which must not be there.
 fn move_into_place(from: &Path, to: &Path, name: &str) -> VolumeResult<()> {
     velarx_sys::unnamed::rename_noreplace_path(from, to).map_err(|e| match e.raw_os_error() {
@@ -350,13 +362,7 @@ impl VolumeService {
             if uid.is_some() || gid.is_some() {
                 std::os::unix::fs::chown(&data, uid, gid)?;
             }
-            // what every container can use: the file type at the level s0
-            if crate::container::selinux::enabled() {
-                use crate::container::selinux;
-                let c = selinux::Contexts::host();
-                let label = format!("{}:{}:{}:s0", c.file_user, c.file_role, c.file_type);
-                selinux::relabel_path(&data, &label, &[])?;
-            }
+            label_for_all(&data)?;
             VolumeMeta::of(&volume).write(&building)?;
             Ok(())
         };
@@ -772,6 +778,10 @@ impl VolumeService {
         if let Some(m) = local_volume_mount(&volume.options)? {
             if !is_mount_point(&volume.mountpoint)? {
                 mount_volume(&m, &volume.mountpoint)?;
+                // (a new tmpfs has the label of tmpfs, no container's)
+                if m.fstype == "tmpfs" {
+                    label_for_all(&volume.mountpoint)?;
+                }
             }
         }
         Ok(volume.mountpoint)

@@ -495,6 +495,15 @@ pub async fn play(engine: &Engine, prepared: &Prepared, access: &Resolved) -> Re
         builds,
     } = prepared;
     let replace = args.replace;
+    // (a volume of the user is never taken for an emptyDir)
+    for v in plan.pods.iter().flat_map(|p| &p.empty_dirs) {
+        if engine.volume(&v.name).await?.is_some_and(|v| !v.anonymous) {
+            return Err(Error::new(format!(
+                "a volume named {} is there already: it is the name of an emptyDir",
+                v.name
+            )));
+        }
+    }
     // (a play with and one without `multiplePods` name the pods of a
     // Deployment otherwise: both are replaced)
     for name in plan.pods.iter().map(|p| &p.name).chain(replaced) {
@@ -518,6 +527,8 @@ pub async fn play(engine: &Engine, prepared: &Prepared, access: &Resolved) -> Re
             let spec = VolumeSpec {
                 name: v.name.clone(),
                 labels: v.labels.clone(),
+                driver: v.driver.clone(),
+                options: v.options.clone(),
                 ..Default::default()
             };
             engine.volume_create(&spec).await?;
@@ -575,19 +586,39 @@ pub async fn play(engine: &Engine, prepared: &Prepared, access: &Resolved) -> Re
                 | velarx_proto::podgen::SpecError::NotImplemented(m) => m,
             })
         })?;
-        let pod_id = engine
-            .pod_create(serde_json::to_vec(&pod_spec).map_err(|e| Error::new(e.to_string()))?)
-            .await?;
-        match populate(engine, p, &pod_id, args.start, &digests).await {
-            Ok(containers) => report.pods.push(PlayedPod {
-                id: pod_id,
+        let pod_spec = serde_json::to_vec(&pod_spec).map_err(|e| Error::new(e.to_string()))?;
+        let mut pod = None;
+        let made = async {
+            for v in &p.empty_dirs {
+                // (one that a play which was killed left)
+                engine.volume_discard(&v.name).await?;
+                let spec = VolumeSpec {
+                    name: v.name.clone(),
+                    options: v.options.clone(),
+                    anonymous: true,
+                    ..Default::default()
+                };
+                engine.volume_create(&spec).await?;
+            }
+            let id = pod.insert(engine.pod_create(pod_spec).await?);
+            populate(engine, p, id, args.start, &digests).await
+        }
+        .await;
+        match (made, pod) {
+            (Ok(containers), Some(id)) => report.pods.push(PlayedPod {
+                id,
                 containers,
                 sdnotify: p.containers.iter().map(|c| c.sdnotify.clone()).collect(),
             }),
-            Err(e) => {
+            (made, pod) => {
                 // what this play made of the pod goes
-                let _ = engine.pod_remove(&pod_id, STOP_TIMEOUT).await;
-                return Err(e);
+                if let Some(id) = pod {
+                    let _ = engine.pod_remove(&id, STOP_TIMEOUT).await;
+                }
+                for v in &p.empty_dirs {
+                    let _ = engine.volume_discard(&v.name).await;
+                }
+                made?;
             }
         }
     }

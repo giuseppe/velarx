@@ -64,6 +64,7 @@ pub(crate) async fn create_of(
             name: (!spec.name.is_empty()).then(|| spec.name.clone()),
             labels: spec.labels.clone().into_iter().collect(),
             options: spec.options.clone().into_iter().collect(),
+            anonymous: spec.anonymous,
             ..Default::default()
         })
         .await
