@@ -516,6 +516,8 @@ pub(crate) async fn list_of(state: &AppState, filters: &Filters) -> ApiResult<Ve
             out.push(n.record(m));
         }
     }
+    // (podman's order)
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
 

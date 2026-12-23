@@ -582,7 +582,44 @@ impl Firewall {
                 b.add_elements(&t, &set, &elems);
             }
         }
-        Nft::open()?.apply(b)
+        let mut nft = Nft::open()?;
+        nft.apply(b).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => self.port_in_use(&mut nft, c).unwrap_or(e),
+            _ => e,
+        })
+    }
+
+    /// The published port of C that another container has (an element with
+    /// its key and another value), as the error of a bind to it.
+    fn port_in_use(&self, nft: &mut Nft, c: &BridgeContainer) -> Option<io::Error> {
+        for f in [Fam::V4, Fam::V6] {
+            for (set, elems) in self.port_elements(c, f) {
+                if set == "published" {
+                    continue;
+                }
+                let there = nft.elements(&self.tab(f), &set).ok()?;
+                let taken = elems
+                    .iter()
+                    .find(|e| there.iter().any(|p| p.key == e.key && p.data != e.data));
+                if let Some(e) = taken {
+                    // (the port ends the key, padded to 4 bytes in a
+                    // concatenation with the address)
+                    let port = match set.starts_with("dnat_ip_") {
+                        true => &e.key[e.key.len() - 4..],
+                        false => &e.key[..],
+                    };
+                    let port = u16::from_be_bytes([port[0], port[1]]);
+                    let proto = set.rsplit('_').next().unwrap_or_default();
+                    return Some(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "cannot publish the host port {port}/{proto}: address already in use"
+                        ),
+                    ));
+                }
+            }
+        }
+        None
     }
 
     /// Delete the ports of C and the chains of its networks whose REMOVE
@@ -1040,8 +1077,27 @@ mod tests {
         let mut b = container(false);
         b.attachments[0].ip = "10.88.7.6".parse().unwrap();
         // The same host ports, other address: the transaction fails whole.
-        assert!(fw().setup(&b).is_err());
+        // (one of an address first: the key has the address before the port)
+        let e = fw().setup(&b).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(
+            e.to_string(),
+            "cannot publish the host port 53/udp: address already in use"
+        );
         assert_eq!(elements(Fam::V4, "dnat_tcp").len(), 2);
+        let all = std::mem::take(&mut b.ports);
+        b.ports = all
+            .iter()
+            .filter(|p| p.host_ip.is_none())
+            .cloned()
+            .collect();
+        let e = fw().setup(&b).unwrap_err().to_string();
+        let port = b.ports[0].host_port;
+        assert_eq!(
+            e,
+            format!("cannot publish the host port {port}/tcp: address already in use")
+        );
+        b.ports = all;
         // The teardown of b removes what is b's (nothing), and a keeps its
         // ports.
         fw().teardown(&b, &[false]).unwrap();

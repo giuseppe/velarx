@@ -82,6 +82,7 @@ pub(super) fn announce_exit(
         labels.clone(),
         info.code,
         info.timed_out,
+        info.oom,
     );
     let cleaned = cleanup.then(|| {
         labels

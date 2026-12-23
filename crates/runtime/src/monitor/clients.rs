@@ -139,6 +139,8 @@ pub(super) struct Client {
     pub hung_up: bool,
     /// A call with `more` is being answered.
     pub stream: bool,
+    /// It asked for a pause that lasts as long as its connection.
+    pub held_pause: bool,
     /// The descriptors that came with its calls, taken by [`Self::take_received`].
     received: Vec<OwnedFd>,
     /// The last reply of the stream, once the pipes are written out.
@@ -242,6 +244,7 @@ impl Client {
             input_eof_asked: false,
             hung_up: false,
             stream: false,
+            held_pause: false,
             received: Vec::new(),
             last: None,
             stalled: None,

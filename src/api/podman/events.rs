@@ -164,10 +164,11 @@ fn filter_value_matches(key: &str, value: &str, ev: &Event) -> bool {
         }
         "container" | "volume" | "network" | "pod" | "artifact" => {
             if key == "pod" && ev.kind != EventKind::Pod {
-                return ev
-                    .attributes
-                    .get("podId")
-                    .is_some_and(|p| name_or_id_matches(value, "", p));
+                return ev.kind == EventKind::Container
+                    && ev
+                        .attributes
+                        .get("podId")
+                        .is_some_and(|p| name_or_id_matches(value, "", p));
             }
             // a volume by a prefix of its name, as podman
             if key == "volume" {

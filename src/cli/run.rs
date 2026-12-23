@@ -820,6 +820,16 @@ pub fn run_container(
     if args.kernel_memory {
         eprintln!("The --kernel-memory flag is no longer supported. This flag is a noop.");
     }
+    if args.tty
+        && args.interactive
+        && !args.detach
+        && !args.create_only
+        && !std::io::IsTerminal::is_terminal(&std::io::stdin())
+    {
+        client::warn(
+            "The input device is not a TTY. The --tty and --interactive flags might not work properly",
+        );
+    }
     if !args.decryption_key.is_empty() {
         anyhow::bail!("--decryption-key is not supported: velarx pulls no encrypted image");
     }

@@ -3488,7 +3488,9 @@ method VolumeRemove(name: string, force: bool, timeout: ?int) -> (warnings: []st
 
 # Remove the volumes no container uses that the filters select
 # (podman's filters of `volume prune`): their names and the bytes
-# they had.  With `dry_run`, only those: nothing is removed.
+# they had.  With `dry_run`, only those: nothing is removed.  Without a
+# filter only the anonymous volumes are candidates; `all`, or any other
+# filter, makes candidates of the named ones too.
 method VolumePrune(filters: []Filter, dry_run: bool) -> (removed: []PrunedVolume)
 
 # Mount what the options of a volume ask for (a device, a file
@@ -3973,7 +3975,12 @@ method ContainerAmend(name: string, spec: UpdateSpec) -> (id: string)
 
 # Run the health check of a container that runs now: its health
 # after it (the result last in its log).
-method ContainerHealthcheck(name: string) -> (health: HealthState)
+method ContainerHealthcheck(name: string) -> (
+	health: HealthState,
+	# How this check ended, as podman's `healthcheck run` says it:
+	# `starting` for a startup check that failed in the start period
+	result: HealthStatus
+)
 
 # Checkpoint a container.  `archive` names a descriptor the client
 # opened: an empty regular file open for writing (not appending), in

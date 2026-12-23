@@ -526,8 +526,7 @@ async fn commit(mut call: Call) -> ApiResult {
         author: call.q("author").map(str::to_string),
         comment: call.q("comment").map(str::to_string),
         changes,
-        // Docker pauses by default, podman does not.
-        pause: call.q_bool("pause", !call.libpod)?,
+        pause: call.q_bool("pause", true)?,
         include_volumes: call.q_bool("include-volumes", false)?,
         squash: call.q_bool("squash", false)?,
         digest: None,
@@ -538,7 +537,10 @@ async fn commit(mut call: Call) -> ApiResult {
     let id = match call.engine.container_commit(spec, body, stream).await? {
         Ok(id) => id,
         Err(message) => {
-            return Ok(reply::json(200, &json!({"error": {"message": message}})));
+            return Ok(reply::json(
+                200,
+                &json!({"errorDetail": {"message": message}, "error": message}),
+            ));
         }
     };
     if stream {

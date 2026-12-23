@@ -138,6 +138,20 @@ setup () { api_setup; }
     pm volume rm keepnamed > /dev/null
 }
 
+# (podman's API: with a filter but `all` every unused volume is a candidate)
+@test "volume prune with a label or until filter takes the named volumes it selects" {
+    for v in libpod compat; do
+        p=http://d/v5.0.0/libpod/volumes; [ $v = libpod ] || p=http://d/v1.41/volumes
+        for n in a b; do pm volume create --label "sel=$n" "prune$n" > /dev/null; done
+        api -X POST "$p/prune?filters=%7B%22label%22%3A%5B%22sel%3Da%22%5D%7D" > /dev/null
+        check "$v: the label" "pruneb" "$(pm volume ls -q --filter name=prune)"
+        api -X POST "$p/prune?filters=%7B%22label%22%3A%5B%5D%7D" > /dev/null
+        check "$v: a filter without a value is none" "pruneb" "$(pm volume ls -q --filter name=prune)"
+        api -X POST "$p/prune?filters=%7B%22until%22%3A%5B%225000000000%22%5D%7D" > /dev/null
+        check "$v: until" "" "$(pm volume ls -q --filter name=prune)"
+    done
+}
+
 @test "volume rename" {
     pm volume create renvol > /dev/null
     out=$(api -o /dev/null -w '%{http_code}' -X POST 'http://d/v5.0.0/libpod/volumes/renvol/rename?newName=renvol2')

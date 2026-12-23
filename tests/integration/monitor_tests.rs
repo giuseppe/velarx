@@ -2086,6 +2086,103 @@ fn a_container_is_paused_and_resumed() {
     stop(&fx, m);
 }
 
+/// A held pause ends with its connection, whatever became of its client, or
+/// with a resume; a pause somebody made after it is not its holder's to end.
+#[test]
+fn a_held_pause_ends_with_its_client() {
+    use velarx_wire::monitor::client;
+    let (fx, m) = running_fixture();
+    let state = || client::status(&fx.run_dir).unwrap().state;
+    let held = client::pause_held(&fx.run_dir).unwrap();
+    assert_eq!(state(), RunState::Paused);
+    held.release().unwrap();
+    assert_eq!(state(), RunState::Running);
+    // (dropped: the connection closes.  A call that comes with that may be
+    // answered just before the thaw, the one after it is not)
+    drop(client::pause_held(&fx.run_dir).unwrap());
+    state();
+    assert_eq!(state(), RunState::Running);
+    // (somebody resumed it and paused it again: that pause stays)
+    let held = client::pause_held(&fx.run_dir).unwrap();
+    client::resume(&fx.run_dir).unwrap();
+    client::pause(&fx.run_dir).unwrap();
+    held.release().unwrap();
+    assert_eq!(state(), RunState::Paused);
+    client::resume(&fx.run_dir).unwrap();
+    stop(&fx, m);
+}
+
+/// A stop that comes while a client holds the container frozen does not thaw
+/// it: it is done once the pause ended.
+#[test]
+fn a_stop_waits_for_a_held_pause() {
+    use velarx_wire::monitor::{client, iface};
+    let (fx, mut m) = running_fixture();
+    let held = client::pause_held(&fx.run_dir).unwrap();
+    let mut stops = client::connect(&fx.run_dir).unwrap();
+    stops
+        .send_method(
+            &iface::StopParams {
+                signal: None,
+                timeout_ms: None,
+            },
+            &[],
+        )
+        .unwrap();
+    // (a call after it: the stop was read)
+    let state = client::status(&fx.run_dir).unwrap().state;
+    assert_eq!(state, RunState::Paused);
+    held.release().unwrap();
+    fx.wait_for_exit(&mut m);
+    let calls = std::fs::read_to_string(fx.root.join("calls")).unwrap();
+    assert_eq!(calls, "pause abcdef123456\nresume abcdef123456\n");
+}
+
+/// The thaw of a pause whose client is gone is tried again when the runtime
+/// failed: what waits for the end of the pause goes on.
+#[test]
+fn a_thaw_that_failed_is_tried_again() {
+    use velarx_wire::monitor::client;
+    let (fx, mut m) = running_fixture();
+    std::fs::write(fx.root.join("nothaw"), "").unwrap();
+    drop(client::pause_held(&fx.run_dir).unwrap());
+    client::stop(&fx.run_dir, None, None).unwrap();
+    fx.wait_for_exit(&mut m);
+    let calls = std::fs::read_to_string(fx.root.join("calls")).unwrap();
+    assert_eq!(
+        calls,
+        "pause abcdef123456\nresume abcdef123456\nresume abcdef123456\n"
+    );
+}
+
+/// A thaw runs only a check that came due while the container was frozen:
+/// none of a container whose checks are disabled.
+#[test]
+fn a_thaw_runs_no_check_that_was_not_due() {
+    use velarx_wire::monitor::client;
+    let dir = tempfile::tempdir().unwrap();
+    let mut fx = health_fixture(
+        &dir.path().join("none"),
+        velarx_proto::health::OnFailure::None,
+    );
+    fx.config.health.as_mut().unwrap().interval_disabled = true;
+    let m = fx.start_monitor();
+    assert!(ctl(&fx.run_dir, &Ctl::Start { attach_wait_ms: 0 }).ok);
+    client::pause_held(&fx.run_dir).unwrap().release().unwrap();
+    let reply = ctl(&fx.run_dir, &Ctl::HealthRun);
+    assert_eq!(reply.health.unwrap().log.len(), 1, "only the one asked for");
+    // one that was asked for while it was frozen runs with the thaw
+    let held = client::pause_held(&fx.run_dir).unwrap();
+    let mut asks = client::connect(&fx.run_dir).unwrap();
+    asks.send_method(&velarx_wire::monitor::iface::RunHealthCheck {}, &[])
+        .unwrap();
+    assert_eq!(client::status(&fx.run_dir).unwrap().state, RunState::Paused);
+    held.release().unwrap();
+    assert_eq!(next_health(&m.events).log.len(), 1);
+    assert_eq!(next_health(&m.events).log.len(), 2);
+    stop(&fx, m);
+}
+
 /// A stop thaws a frozen container first: it would not get the signal.
 #[test]
 fn a_stop_thaws_a_paused_container() {

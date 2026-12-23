@@ -130,6 +130,21 @@ pub async fn status(state: &AppState, rec: &ContainerRecord) -> Status {
     status_from(state, rec, asked).await
 }
 
+/// [`status`] for what does not work on a paused container: when a commit
+/// has it paused, its status once the commit ended.
+pub async fn status_after_commit(state: &AppState, rec: &ContainerRecord) -> Status {
+    let st = status(state, rec).await;
+    if st.state != typed::RunState::Paused {
+        return st;
+    }
+    let _pauses = state
+        .container_service
+        .wait_commit_pause(&rec.id)
+        .await
+        .inspect_err(|e| tracing::warn!("cannot wait for the commit of container {}: {e}", rec.id));
+    status(state, rec).await
+}
+
 /// The status of a container given the state its OCI runtime has for it
 /// (none: the runtime was not asked, could not tell, or has no such
 /// container).
@@ -234,7 +249,7 @@ pub async fn start(
     rec: &ContainerRecord,
     check: &StartCheck,
 ) -> ApiResult<Started> {
-    let status = status(state, rec).await;
+    let status = status_after_commit(state, rec).await;
     if status.started() || (!status.alive() && monitor_runs(state, &rec.id).await) {
         check.refuse_running(
             rec.name.as_deref().unwrap_or(&rec.id),
@@ -285,7 +300,7 @@ pub async fn read_log(loc: &velarx_wire::wire::LogLocation) -> Snapshot {
 pub use velarx_core::services::{parse_signal, signal_name};
 
 pub async fn kill(state: &Arc<AppState>, rec: &ContainerRecord, sig: i32) -> ApiResult<()> {
-    let st = status(state, rec).await;
+    let st = status_after_commit(state, rec).await;
     if !st.alive() {
         return Err(ApiError::invalid_state(format!(
             "can only kill running containers. {} is in state {}: container state improper",
@@ -908,7 +923,7 @@ pub async fn remove_with_timeout(
     volumes: bool,
     timeout: Option<u64>,
 ) -> ApiResult<Option<String>> {
-    let st = status(state, rec).await;
+    let st = status_after_commit(state, rec).await;
     let mut warning = None;
     if st.alive() {
         if !force {

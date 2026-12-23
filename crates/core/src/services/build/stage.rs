@@ -328,7 +328,7 @@ impl<'a> Build<'a> {
             return Err(BuildError::Cancelled);
         }
         match i.keyword.as_str() {
-            "RUN" => self.run_step(st, i).await,
+            "RUN" => Box::pin(self.run_step(st, i)).await,
             "COPY" | "ADD" => self.copy_step(st, i).await,
             _ => self.metadata(st, i).await,
         }

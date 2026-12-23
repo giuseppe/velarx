@@ -144,6 +144,25 @@ impl ContainerError {
         })
     }
 
+    /// The network of a container that is started could not be made (a
+    /// published port in use, a pasta that failed): it is not started.  What
+    /// has a kind of its own (no pasta, a network that is not there) keeps it.
+    pub(crate) fn network_failed(
+        e: velarx_netkernel::error::NetworkError,
+        named: Option<&str>,
+    ) -> Self {
+        use velarx_netkernel::error::NetworkError as N;
+        let why = match e {
+            N::Netlink(m) => m,
+            N::Io(e) => e.to_string(),
+            e => return Self::Network(e),
+        };
+        Self::not_started(match named {
+            Some(named) => format!("Network setup failed for '{named}': {why}"),
+            None => why,
+        })
+    }
+
     /// The cause the error is told with, when the condition is not enough
     /// to tell it from the others of its kind.
     pub fn cause(&self) -> Option<&'static str> {
@@ -856,6 +875,15 @@ mod tests {
         });
         assert_eq!(old.condition(), Some(Condition::NoPasta));
         assert_eq!(sctp.to_string(), "can't forward protocol: sctp");
+        // (a published port in use: the container is there and not started)
+        let busy = || velarx_netkernel::error::NetworkError::Netlink("port in use".into());
+        let e = ContainerError::network_failed(busy(), None);
+        assert_eq!(e.condition(), Some(Condition::NotStarted));
+        assert_eq!(e.to_string(), "port in use");
+        let e = ContainerError::network_failed(busy(), Some("web"));
+        assert_eq!(e.to_string(), "Network setup failed for 'web': port in use");
+        let gone = velarx_netkernel::error::NetworkError::NotFound("web".into());
+        assert_eq!(ContainerError::network_failed(gone, None).condition(), None);
         let words = ContainerError::InvalidArgument(
             "crun: x: OCI runtime attempted to invoke a command that was not found".into(),
         );

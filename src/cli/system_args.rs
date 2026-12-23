@@ -746,7 +746,10 @@ pub enum PodCommands {
 
 #[derive(Subcommand, Clone)]
 pub enum VolumeCommands {
-    #[command(about = "Create a volume")]
+    #[command(
+        about = "Create a volume",
+        long_about = "Create a volume. One without a name is anonymous, as podman's: `volume prune` removes it once no container uses it, and `--rm` or `rm -v` of a container that has it removes it if no other uses it."
+    )]
     Create {
         /// Do not fail if the volume exists
         #[arg(long)]
@@ -845,7 +848,7 @@ pub enum VolumeCommands {
 
     #[command(
         about = "Remove unused volumes",
-        long_about = "Remove unused volumes. By default only anonymous (unnamed) unused volumes are removed: the ones made with a container (`run -v /path`). Use --all (or --filter all=true) to remove all unused volumes, named ones too.\n\nThe filters only narrow what is removed, they never widen it: with a filter but without --all the named volumes are still kept (podman considers every unused volume once a filter other than `all` is given)."
+        long_about = "Remove unused volumes. By default only anonymous (unnamed) unused volumes are removed: the ones made with a container (`run -v /path`). Use --all (or --filter all=true) to remove all unused volumes, named ones too.\n\nThe filters only narrow what is removed, they never widen it: with a filter but without --all the named volumes are still kept, but for --filter anonymous=false (podman, and the REST API, consider every unused volume once a filter other than `all` is given)."
     )]
     Prune {
         /// Remove all unused volumes, both anonymous and named

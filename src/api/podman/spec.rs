@@ -1158,9 +1158,10 @@ fn other_fields(spec: &Value, req: &mut CreateContainerRequest) -> ApiResult<()>
         };
         if let Some(action) = action {
             let Some(hc) = req.healthcheck.as_mut() else {
-                return Err(ApiError::bad_request(
-                    "an on-failure action needs a health check",
-                ));
+                return Err(ApiError::bad_request(format!(
+                    "cannot set on-failure action to {} without a health check",
+                    action.word()
+                )));
             };
             hc.on_failure = action;
         }

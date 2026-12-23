@@ -210,6 +210,10 @@ impl ContainerNetworks {
         let spec = self.spec(id).await?.unwrap_or_default();
         let live = self.live_netns(id).await;
         // (the networks of drivers on a socket are the drivers' own)
+        let container_name = match container_name {
+            "" => id,
+            name => name,
+        };
         let mut rows = self.db.net_attachments_of_container(id).await?;
         rows.retain(|r| r.remote.is_none());
         let attached = rows.iter().any(|r| r.network_id == n.id);

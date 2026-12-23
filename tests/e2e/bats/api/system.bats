@@ -24,7 +24,7 @@ setup () { api_setup; }
     out=$(pm version --format '{{.Server.APIVersion}}')
     check_match "version" "^[5-9]\." "$out"
     out=$(pm info --format '{{.Host.RemoteSocket.Path}}')
-    check "info remote socket" "$SOCK" "$out"
+    check "info remote socket" "unix://$SOCK" "$out"
     out=$(pm info --format '{{.Host.OS}} {{.Store.GraphDriverName}}')
     check_match "info" "^linux " "$out"
     out=$(api http://d/v1.41/info | jq -r .OSType)

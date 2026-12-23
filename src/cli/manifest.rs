@@ -164,6 +164,9 @@ pub enum ManifestCommands {
         tls_verify: bool,
         #[command(flatten)]
         access: RegistryAccessArgs,
+        /// Accepted, as podman's (a Docker option without an effect)
+        #[arg(long, short, hide = true)]
+        verbose: bool,
         list: String,
     },
 
@@ -418,6 +421,7 @@ pub fn run(cmd: ManifestCommands, client: &EngineClient, access: &AccessFn) -> a
         ManifestCommands::Inspect {
             tls_verify,
             access: a,
+            verbose: _,
             list,
         } => {
             let req = ManifestRequest {
@@ -494,7 +498,9 @@ pub fn run(cmd: ManifestCommands, client: &EngineClient, access: &AccessFn) -> a
             }
         }
         ManifestCommands::Rm { ignore, lists } => {
-            let mut failed = None;
+            // (podman's: 1 when the only failures are lists that are not
+            // there, 125 for any other)
+            let mut status = 0;
             crate::cli::run::each_item(
                 lists,
                 |l| {
@@ -509,12 +515,19 @@ pub fn run(cmd: ManifestCommands, client: &EngineClient, access: &AccessFn) -> a
                     Ok(())
                 },
                 |l, e| {
-                    eprintln!("{}", crate::cli::error_line(format!("{l}: {e}")));
-                    failed = Some(e);
+                    let why = match e.is_not_found() {
+                        true => format!("{l}: image not known"),
+                        false => e.to_string(),
+                    };
+                    eprintln!("{}", crate::cli::error_line(why));
+                    status = match status {
+                        0 | 1 if e.is_not_found() => 1,
+                        _ => 125,
+                    };
                 },
             )?;
-            if let Some(e) = failed {
-                return Err(e.into());
+            if status != 0 {
+                std::process::exit(status);
             }
         }
         ManifestCommands::Remove { list, digest } => {

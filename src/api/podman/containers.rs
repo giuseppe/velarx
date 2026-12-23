@@ -702,7 +702,10 @@ pub(crate) async fn stop_of(
     };
     // a service manager's stop resumes a paused container, a user's is
     // refused
-    if !service && lifecycle::status_from(state, &rec, asked).await.state == RunState::Paused {
+    if !service
+        && lifecycle::status_from(state, &rec, asked).await.state == RunState::Paused
+        && lifecycle::status_after_commit(state, &rec).await.state == RunState::Paused
+    {
         return Err(ApiError::invalid_state(format!(
             "container {} is running or paused, refusing to clean up: container state improper",
             rec.id
@@ -776,7 +779,7 @@ pub(crate) async fn restart_of(
     check: &StartCheck,
 ) -> ApiResult<()> {
     let rec = lifecycle::resolve(state, name).await?;
-    if lifecycle::status(state, &rec).await.state == RunState::Paused {
+    if lifecycle::status_after_commit(state, &rec).await.state == RunState::Paused {
         return Err(ApiError::invalid_state(
             "unable to restart a container in a paused or unknown state: container state improper",
         )
@@ -1603,7 +1606,7 @@ pub(crate) async fn processes_of(
     ps_args: &[String],
 ) -> ApiResult<(velarx_db::ContainerRecord, velarx_wire::wire::TopResult)> {
     let rec = lifecycle::resolve(state, name).await?;
-    let st = lifecycle::status(state, &rec).await;
+    let st = lifecycle::status_after_commit(state, &rec).await;
     if !st.alive() || st.state == RunState::Paused {
         return Err(ApiError::invalid_state(
             "top can only be used on running containers",
@@ -1619,12 +1622,17 @@ pub(crate) async fn log_reopen_of(state: &AppState, name: &str) -> ApiResult<()>
     Ok(state.container_service.reopen_log(&rec.id).await?)
 }
 
-/// Run the health check of the container `name` now: its health after it.
+/// Run the health check of the container `name` now: its health after it,
+/// and how the check ended.
 pub(crate) async fn healthcheck_of(
     state: &Arc<AppState>,
     name: &str,
-) -> ApiResult<velarx_proto::health::Health> {
+) -> ApiResult<(
+    velarx_proto::health::Health,
+    velarx_proto::health::HealthStatus,
+)> {
     let rec = lifecycle::resolve(state, name).await?;
+    lifecycle::status_after_commit(state, &rec).await;
     let info = cinfo::load(state, rec).await?;
     if !info.req().is_some_and(|r| r.healthcheck.is_some()) {
         return Err(ApiError::invalid_state(format!(
@@ -1638,11 +1646,23 @@ pub(crate) async fn healthcheck_of(
             info.rec.id
         )));
     }
-    state
+    let asked_ns = velarx_wire::events::now_nanos();
+    let health = state
         .container_service
         .run_health_check(&info.rec.id)
         .await
-        .map_err(|e| ApiError::internal(format!("healthcheck: {e}")))
+        .map_err(|e| ApiError::internal(format!("healthcheck: {e}")))?;
+    let in_period = info
+        .req()
+        .and_then(|r| r.healthcheck.as_ref())
+        .is_some_and(|h| {
+            let period = i64::try_from(h.start_period_ns).unwrap_or(i64::MAX);
+            h.startup.is_some()
+                && health.status == velarx_proto::health::HealthStatus::Starting
+                && asked_ns < info.status.started_ns.saturating_add(period)
+        });
+    let result = health.last_check(in_period);
+    Ok((health, result))
 }
 
 /// A file of the engine's for an archive in transit (not /tmp: it holds
@@ -2197,6 +2217,11 @@ fn health_update(cur: Option<&Healthcheck>, u: &UpdateHealth) -> ApiResult<Optio
             st.successes = n;
         }
         h.startup = Some(st);
+        if !has_test(Some(&h)) {
+            return Err(ApiError::internal(
+                "cannot set a startup healthcheck when there is no regular healthcheck",
+            ));
+        }
     }
     if let Some(d) = u.log_destination.as_deref() {
         match d {
@@ -2877,6 +2902,14 @@ mod tests {
         assert!(e.message.contains("healthcheck command is not set"));
         let e = health_update(None, &health(|h| h.startup_retries = Some(5))).unwrap_err();
         assert!(e.message.contains("healthcheck command is not set"));
+        // a startup check without a regular one
+        for cur in [None, Some(&Healthcheck::default())] {
+            let e = health_update(cur, &health(|h| h.startup_cmd = Some("true".into())));
+            assert!(e
+                .unwrap_err()
+                .message
+                .contains("when there is no regular healthcheck"));
+        }
         // a new check with podman's defaults, and its startup check
         let h = health_update(
             None,

@@ -317,7 +317,7 @@ two" "$(sh_ container logs lc1)"
     out=$(sh_ stats --no-stream --format json ff)
     check "stats --format json: podman's keys" "avg_cpu block_io cpu_percent cpu_time id mem_percent mem_usage name net_io pids" \
         "$(echo "$out" | python3 -I -c 'import json, sys; print(" ".join(sorted(json.load(sys.stdin)[0])))')"
-    check "ps: the labels are a map" "b map[a:b]" "$(sh_ ps --filter name=ff --format '{{index .Labels "a"}} {{.Labels}}')"
+    check "ps: the labels are a text" 'b a=b "a=b"' "$(sh_ ps --filter name=ff --format '{{.Label "a"}} {{.Labels}} {{json .Labels}}')"
     check "ps: the exposed ports" "9000-9002/tcp map[9000:[tcp] 9001:[tcp] 9002:[tcp]]" \
         "$(sh_ ps --filter name=ff --format '{{.Ports}} {{.ExposedPorts}}')"
     check_match "ps --size: .Size" "^[0-9.]+[kMG]?B \(virtual [0-9.]+[kMG]?B\)$" "$(sh_ ps --size --filter name=ff --format '{{.Size}}')"

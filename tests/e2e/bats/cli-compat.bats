@@ -1191,3 +1191,255 @@ hello gz
     out=$(sh_ generate systemd hk 2>&1)
     check "generate systemd stays refused" 125 $?
 }
+
+@test "build -f without a context takes the directory of the file, not the current one" {
+    mkdir -p "$WORKDIR/fctx/sub" "$WORKDIR/fhere"
+    printf 'FROM %s\nCOPY . /ctx\n' "$IMAGE" > "$WORKDIR/fctx/Cf"
+    echo secret > "$WORKDIR/fhere/not-this"
+    (cd "$WORKDIR/fhere" && sh_ build -q -t localhost/fctx:1 -f ../fctx/Cf) > /dev/null 2>&1
+    check "build -f FILE" 0 $?
+    check "the context is the directory of the file" "Cf sub" \
+        "$(sh_ run --rm --network none localhost/fctx:1 ls /ctx | xargs)"
+    printf 'FROM %s\nCOPY . /ctx\n' "$IMAGE" |
+        (cd "$WORKDIR/fhere" && sh_ build -q -t localhost/fctx:2 -f -) > /dev/null 2>&1
+    check "build -f -" 0 $?
+    check "nothing of the current directory is in it" "" \
+        "$(sh_ run --rm --network none localhost/fctx:2 ls /ctx | grep not-this)"
+    printf 'RUN echo joined > /j\n' | (cd "$WORKDIR/fhere" &&
+        sh_ build -q -t localhost/fctx:3 -f ../fctx/Cf -f -) > /dev/null 2>&1
+    check "-f FILE -f -: both, in the directory of FILE" "joined Cf sub" \
+        "$(sh_ run --rm --network none localhost/fctx:3 sh -c 'cat /j; ls /ctx' | xargs)"
+    (cd "$WORKDIR/fhere" && sh_ build -q -t localhost/fctx:4 -f /dev/stdin < ../fctx/Cf) > /dev/null 2>&1
+    check "-f /dev/stdin: an empty context" 0 \
+        "$(sh_ run --rm --network none localhost/fctx:4 ls /ctx | grep -c -e not-this -e Cf)"
+    out=$(sh_ build -f "$WORKDIR/fctx" 2>&1)
+    check "-f DIR" "125 Error: containerfile: \"$WORKDIR/fctx\" cannot be path to a directory" "$? $out"
+    sh_ rmi localhost/fctx:1 localhost/fctx:2 localhost/fctx:3 localhost/fctx:4 > /dev/null
+}
+
+@test "BUILDAH_LAYERS is the default of build --layers" {
+    mkdir -p "$WORKDIR/lctx"
+    printf 'FROM %s\nRUN echo layers > /l\n' "$IMAGE" > "$WORKDIR/lctx/Containerfile"
+    sh_ build -t localhost/lctx:1 "$WORKDIR/lctx" > /dev/null 2>&1
+    check_match "the cache is used" "Using cache" "$(sh_ build -t localhost/lctx:1 "$WORKDIR/lctx" 2>&1)"
+    check "BUILDAH_LAYERS=false: it is not" 0 \
+        "$(BUILDAH_LAYERS=false sh_ build -t localhost/lctx:1 "$WORKDIR/lctx" 2>&1 | grep -c 'Using cache')"
+    check_match "--layers wins" "Using cache" \
+        "$(BUILDAH_LAYERS=false sh_ build --layers=1 -t localhost/lctx:1 "$WORKDIR/lctx" 2>&1)"
+    sh_ rmi localhost/lctx:1 > /dev/null
+}
+
+@test "--secret source=NAME, in any order" {
+    printf hidden | sh_ secret create ssrc - > /dev/null
+    check "source= after the target" hidden \
+        "$(sh_ run --rm --network none --secret target=/run/x,source=ssrc "$IMAGE" cat /run/x)"
+    check "type=env" hidden \
+        "$(sh_ run --rm --network none --secret source=ssrc,type=env,target=V "$IMAGE" printenv V)"
+    sh_ secret rm ssrc > /dev/null
+}
+
+@test "volume create without a name is anonymous: volume prune takes it, and asks nothing with nothing to take" {
+    sh_ volume prune -f > /dev/null
+    v=$(sh_ volume create)
+    sh_ volume create --label l=1 vkeep > /dev/null
+    check "anonymous" "true false" \
+        "$(sh_ volume inspect --format '{{.Anonymous}}' "$v" vkeep | xargs)"
+    check "a filter of the command only narrows" "" "$(sh_ volume prune -f --filter label=l)"
+    check "volume prune" "$v" "$(sh_ volume prune -f)"
+    out=$(sh_ volume prune < /dev/null)
+    check "nothing to prune: no question" 0 $?
+    check_match "in podman's words" "No dangling anonymous volumes found$" "$out"
+    check "the labels are a text" 'l=1 "l=1"' "$(sh_ volume ls --filter name=vkeep --format '{{.Labels}} {{json .Labels}}')"
+    sh_ volume rm vkeep > /dev/null
+}
+
+@test "volume export and import of a volume with mount options: what is mounted" {
+    mkdir -p "$WORKDIR/vsrc" "$WORKDIR/vout"
+    echo data > "$WORKDIR/vsrc/f"
+    sh_ volume create -o type=bind -o o=bind -o device="$WORKDIR/vsrc" vopt > /dev/null
+    sh_ volume export vopt -o "$WORKDIR/v.tar"
+    check "the export has the files" f "$(tar tf "$WORKDIR/v.tar" | xargs)"
+    sh_ volume rm vopt > /dev/null
+    sh_ volume create -o type=bind -o o=bind -o device="$WORKDIR/vout" vopt2 > /dev/null
+    sh_ volume import vopt2 "$WORKDIR/v.tar"
+    check "the import writes to what is mounted" data "$(cat "$WORKDIR/vout/f")"
+    sh_ volume rm vopt2 > /dev/null
+    check "the removal of the volume leaves it" data "$(cat "$WORKDIR/vout/f")"
+}
+
+@test "events: the labels of a pod and of a volume, OOMKilled of an exit" {
+    since=$(date +%s)
+    sh_ volume create --label l=vol evv > /dev/null
+    sh_ volume rm evv > /dev/null
+    sh_ pod create --network none --label l=pod evp > /dev/null
+    sh_ pod rm -f -t 0 evp > /dev/null
+    sh_ run --name evo --network none --memory 20m "$IMAGE" sh -c 'x=a; while :; do x=$x$x$x$x; done' > /dev/null 2>&1
+    ev () { sh_ events --stream=false --since "$since" "$@" | xargs; }
+    check "volume" "vol vol" "$(ev --filter volume=evv --format '{{.Attributes.l}}')"
+    check "pod" "create pod remove pod" \
+        "$(ev --filter type=pod --filter pod=evp --format '{{.Status}} {{.Attributes.l}}')"
+    if [ "$(sh_ inspect --format '{{.State.OOMKilled}}' evo)" = true ]; then
+        check "died" true "$(ev --filter container=evo --filter event=died --format '{{.OOMKilled}}')"
+    fi
+    sh_ rm evo > /dev/null
+}
+
+@test "cp into a read-only mount of a container that does not run is refused, a subpath is the directory mounted" {
+    mkdir -p "$WORKDIR/cpro"
+    echo there > "$WORKDIR/cpro/f"
+    echo new > "$WORKDIR/cpnew"
+    sh_ volume create cpsub > /dev/null
+    sh_ run --rm --network none -v cpsub:/d "$IMAGE" sh -c 'mkdir /d/sub; echo root > /d/p; echo sub > /d/sub/p' > /dev/null
+    sh_ create --name cpr --network none -v "$WORKDIR/cpro:/ro:ro" \
+        --mount type=volume,source=cpsub,target=/data,subpath=sub "$IMAGE" true > /dev/null
+    sh_ cp cpr:/ro/f "$WORKDIR/cpgot"
+    check "out of it" there "$(cat "$WORKDIR/cpgot")"
+    out=$(sh_ cp "$WORKDIR/cpnew" cpr:/ro/new 2>&1)
+    check "into it" 125 $?
+    check_match "in podman's words" "cannot copy into a read-only mount" "$out"
+    tar cf "$WORKDIR/cpnew.tar" -C "$WORKDIR" cpnew
+    check "a tar into it too" "Error: cannot copy into a read-only mount" \
+        "$(sh_ cp - cpr:/ro < "$WORKDIR/cpnew.tar" 2>&1)"
+    check "nothing was written" f "$(ls "$WORKDIR/cpro")"
+    sh_ cp cpr:/data/p "$WORKDIR/cpgot"
+    check "out of the subpath" sub "$(cat "$WORKDIR/cpgot")"
+    sh_ cp "$WORKDIR/cpnew" cpr:/data/new
+    check "into the subpath" new "$(sh_ run --rm --network none -v cpsub:/d "$IMAGE" cat /d/sub/new)"
+    sh_ create --name cpi --network none --mount "type=image,source=$IMAGE,target=/mnt" "$IMAGE" true > /dev/null
+    check "into an image mount" "Error: cannot copy into an image mount without its writable overlay" \
+        "$(sh_ cp "$WORKDIR/cpnew" cpi:/mnt/new 2>&1)"
+    sh_ rm cpr cpi > /dev/null
+    sh_ volume rm cpsub > /dev/null
+}
+
+@test "podman's words and status: health checks, manifest rm, a terminal, a published port in use" {
+    check "--sdnotify=healthy" 'Error: invalid argument: sdnotify policy "healthy" requires a healthcheck to be set' \
+        "$(sh_ create --sdnotify=healthy "$IMAGE" true 2>&1)"
+    out=$(sh_ manifest rm localhost/nomani:1 2>&1)
+    check "manifest rm: no such list" "1 Error: localhost/nomani:1: image not known" "$? $out"
+    sh_ manifest create localhost/mani:1 > /dev/null
+    sh_ manifest inspect -v localhost/mani:1 > /dev/null
+    check "manifest inspect -v" 0 $?
+    sh_ manifest annotate --index --subject "containers-storage:$IMAGE" localhost/mani:1 > /dev/null
+    check "a subject of the store" "$(sh_ image inspect --format '{{.Digest}}' "$IMAGE")" \
+        "$(sh_ manifest inspect localhost/mani:1 | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["subject"]["digest"])')"
+    echo art > "$WORKDIR/art"
+    sh_ manifest add --artifact --artifact-subject "containers-storage:$IMAGE" localhost/mani:1 "$WORKDIR/art" > /dev/null
+    check "and of an artifact" 0 $?
+    sh_ manifest create localhost/mani:2 > /dev/null
+    sh_ manifest add --artifact --artifact-subject "containers-storage:$IMAGE" localhost/mani:2 "$WORKDIR/art" > /dev/null
+    check "which is the one of its list too" "$(sh_ image inspect --format '{{.Digest}}' "$IMAGE")" \
+        "$(sh_ manifest inspect localhost/mani:2 | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["subject"]["digest"])')"
+    sh_ manifest rm localhost/mani:2 > /dev/null
+    sh_ manifest rm localhost/mani:1 > /dev/null
+    out=$(sh_ run -t -i --rm --network none "$IMAGE" true < /dev/null 2>&1)
+    check_match "-t -i without a terminal" "The input device is not a TTY" "$out"
+    check "networks in the order of their names" "neta netb netc podman" "$(
+        for n in netb neta netc; do sh_ network create "$n" > /dev/null; done
+        sh_ network ls -q | grep -v kube | xargs)"
+    sh_ network rm neta netb netc > /dev/null
+}
+
+@test "a pull in a unit of Type=notify extends the start timeout" {
+    python3 -I -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(sys.argv[1]); s.settimeout(60)
+print("ready", flush=True); print(s.recv(200).decode(), flush=True)' "$WORKDIR/ntf.sock" > "$WORKDIR/ntf.out" 3>&- &
+    e2e_wait_line "$WORKDIR/ntf.out" '^ready$' 30
+    NOTIFY_SOCKET=$WORKDIR/ntf.sock sh_ pull -q "$IMAGE" > /dev/null 2>&1
+    e2e_wait_line "$WORKDIR/ntf.out" '^EXTEND_TIMEOUT_USEC=30000000$' 30
+    check "EXTEND_TIMEOUT_USEC" 0 $?
+}
+
+@test "a build whose context has the store of its own engine leaves the store out, and keeps what it built" {
+    local d=$WORKDIR/own
+    mkdir -p "$d/run" "$d/ctx" "$d/home"
+    chmod 700 "$d/run"
+    printf 'storage.root = "%s"\n[server]\nstate_dir = "%s"\nroot_dir = "%s"\n' \
+        "$d/ctx/store" "$d/run/velarx" "$d/ctx/store" > "$d/config.toml"
+    # (no engine service: the engine is in the process of the command)
+    own () { env -u VELARX_SOCKET HOME="$d/home" XDG_RUNTIME_DIR="$d/run" "$SH" --config "$d/config.toml" "$@"; }
+    own pull -q "$IMAGE" > /dev/null
+    printf 'FROM %s\nCOPY . /c\n' "$IMAGE" > "$d/ctx/Containerfile"
+    own build -t localhost/own:1 "$d/ctx" > "$d/out" 2>&1
+    check "build" 0 $?
+    check "the image is in the store" 0 "$(own image exists localhost/own:1; echo $?)"
+    check_match "the build says so" "store of velarx, store, is left out" "$(cat "$d/out")"
+    own build -t localhost/own:2 -f "$d/ctx/Containerfile" "$d/ctx/store" > "$d/out" 2>&1
+    check "the store is no context" 125 $?
+    check_match "and the build says why" "is in the store of velarx" "$(cat "$d/out")"
+    check "the store is not in the image" "Containerfile" "$(own run --rm --network none localhost/own:1 ls /c | xargs)"
+    own rmi -a -f > /dev/null
+}
+
+@test "commit pauses a running container by default, which runs again after it" {
+    sh_ run -d --name cpause --network none "$IMAGE" sleep 300 > /dev/null
+    sh_ commit -q cpause localhost/cpause:1 > /dev/null
+    check "commit" 0 $?
+    check "it runs" running "$(sh_ inspect --format '{{.State.Status}}' cpause)"
+    sh_ commit -q --change 'BOGUS x' cpause localhost/cpause:2 > /dev/null 2>&1
+    check "a commit that fails" 125 $?
+    check "it runs after it too" running "$(sh_ inspect --format '{{.State.Status}}' cpause)"
+    sh_ stop -t 0 cpause > /dev/null
+    sh_ commit -q cpause localhost/cpause:1 > /dev/null
+    check "one that does not run is committed as it is" 0 $?
+    # (nothing to freeze: podman's refusal, unless the pause is not asked for)
+    sh_ run -d --name cnofreeze --cgroups=disabled --network none "$IMAGE" sleep 300 > /dev/null
+    out=$(sh_ commit -q cnofreeze localhost/cpause:3 2>&1)
+    check "without a cgroup" 125 $?
+    check_match "the error names the option" "to commit: .*--pause=false" "$out"
+    sh_ commit -q --pause=false cnofreeze localhost/cpause:3 > /dev/null
+    check "--pause=false" 0 $?
+    sh_ rm -f -t 0 cpause cnofreeze > /dev/null
+    sh_ rmi localhost/cpause:1 localhost/cpause:3 > /dev/null
+}
+
+@test "what does not work on a paused container waits for the commit that paused it" {
+    local store=$XDG_DATA_HOME/velarx
+    # held FUNCTION: run it while a commit of chold holds it paused (the
+    # commit waits for the lock of the store, which is let go after)
+    held () {
+        exec 8> "$store/storage.lock"
+        flock 8
+        (sh_ commit -q chold localhost/chold:1 > /dev/null 2>&1; echo "commit $?" >> "$WORKDIR/held") 8>&- &
+        sh_ wait --condition=paused chold > /dev/null 8>&-
+        "$1"
+        # (it waits; by now what was started before it does too)
+        timeout 2 "$SH" exec chold true > /dev/null 2>&1 3>&- 8>&-
+        check "exec waits" 124 $?
+        check "$1: the container stays paused" paused "$(sh_ inspect --format '{{.State.Status}}' chold 8>&-)"
+        exec 8>&-
+        wait
+    }
+    bg () { (out=$(sh_ "$@" 2>&1); echo "$1 $? $out" >> "$WORKDIR/held") 8>&- & }
+    others () {
+        bg exec chold echo hi
+        bg commit -q chold localhost/chold:2
+        bg unpause chold
+    }
+    pauses () { bg pause chold; }
+    stops () { bg stop -t 1 chold; }
+    : > "$WORKDIR/held"
+    id=$(sh_ run -d --name chold --network none "$IMAGE" sleep 300)
+    held others
+    check_match "the commit" "^commit 0$" "$(cat "$WORKDIR/held")"
+    check_match "an exec runs after it" "^exec 0 hi$" "$(cat "$WORKDIR/held")"
+    check_match "a second commit too" "^commit 0 [0-9a-f]{64}$" "$(cat "$WORKDIR/held")"
+    check_match "an unpause finds nothing to do" "^unpause 125 .*is not paused" "$(cat "$WORKDIR/held")"
+    check "it runs" running "$(sh_ inspect --format '{{.State.Status}}' chold)"
+    : > "$WORKDIR/held"
+    held pauses
+    check_match "a pause is not lost" "^pause 0" "$(cat "$WORKDIR/held")"
+    check "it is paused" paused "$(sh_ inspect --format '{{.State.Status}}' chold)"
+    out=$(sh_ stop chold 2>&1)
+    check "a stop of a container the user paused is refused, as before" 125 $?
+    sh_ commit -q chold localhost/chold:1 > /dev/null
+    check "a commit leaves the user's pause" "0 paused" "$? $(sh_ inspect --format '{{.State.Status}}' chold)"
+    sh_ unpause chold > /dev/null
+    : > "$WORKDIR/held"
+    held stops
+    check_match "the commit" "^commit 0$" "$(cat "$WORKDIR/held")"
+    check_match "the stop, with the time to obey" "^stop 0 .*in 1 seconds, resorting to SIGKILL" "$(cat "$WORKDIR/held")"
+    check "it is stopped" exited "$(sh_ inspect --format '{{.State.Status}}' chold)"
+    sh_ rm chold > /dev/null
+    sh_ rmi localhost/chold:1 localhost/chold:2 > /dev/null
+}

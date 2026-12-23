@@ -1557,17 +1557,14 @@ pub struct SecretRef {
 }
 
 impl SecretRef {
-    /// `name[,type=mount|env][,target=T][,uid=N][,gid=N][,mode=OCTAL]`
+    /// `name[,type=mount|env][,target=T][,uid=N][,gid=N][,mode=OCTAL]`, the
+    /// name also as `source=name`, at any place
     pub fn parse(s: &str) -> Result<Self, String> {
-        let mut parts = s.split(',');
-        let name = parts.next().unwrap_or_default();
-        if name.is_empty() || name.contains('=') {
-            return Err(format!("invalid secret `{s}`: the name comes first"));
+        let mut parts = s.split(',').peekable();
+        let mut r = Self::default();
+        if let Some(name) = parts.next_if(|p| !p.contains('=')) {
+            r.name = name.to_string();
         }
-        let mut r = Self {
-            name: name.to_string(),
-            ..Default::default()
-        };
         for opt in parts {
             let (k, v) = opt
                 .split_once('=')
@@ -1583,12 +1580,16 @@ impl SecretRef {
                         _ => return Err(format!("invalid secret type `{v}`")),
                     }
                 }
+                "source" => r.name = v.to_string(),
                 "target" => r.target = v.to_string(),
                 "uid" => r.uid = num(v, 10)?,
                 "gid" => r.gid = num(v, 10)?,
                 "mode" => r.mode = num(v, 8)?,
                 _ => return Err(format!("invalid secret option `{k}`")),
             }
+        }
+        if r.name.is_empty() {
+            return Err(format!("invalid secret `{s}`: no source"));
         }
         Ok(r)
     }

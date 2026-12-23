@@ -24,7 +24,11 @@ impl Monitor {
         let Some(command) = command else {
             return;
         };
-        if self.health_run.is_some() || !self.running() || self.paused {
+        if self.paused {
+            self.health_due = true;
+            return;
+        }
+        if self.health_run.is_some() || !self.running() {
             return;
         }
         self.exec_seq += 1;

@@ -16,6 +16,12 @@ fn docker_action(ev: &Event) -> &str {
     }
 }
 
+/// Whether the event has the exit code of a container, not a label of that
+/// name.
+fn ends(ev: &Event) -> bool {
+    ev.kind == EventKind::Container && matches!(ev.action.as_str(), "died" | "remove")
+}
+
 /// The JSON of an event for the API flavour of the client (`libpod`:
 /// podman's); Docker's API 1.52 (`modern`) dropped `status`, `id` and
 /// `from`.
@@ -26,20 +32,27 @@ pub fn document(ev: &Event, libpod: bool, modern: bool) -> Value {
         docker_action(ev)
     };
     let id = if ev.id.is_empty() { &ev.name } else { &ev.id };
-    let mut attrs = Map::new();
-    // as podman: the clients parse containerExitCode unconditionally
-    if libpod {
-        attrs.insert("containerExitCode".into(), json!("0"));
-        attrs.insert("podId".into(), json!(""));
-    }
+    // (the fields of the event over its attributes: those of a container, a
+    // pod or a volume are its labels, which take any name)
+    let mut attrs: Map<String, Value> = ev
+        .attributes
+        .iter()
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
     if !ev.name.is_empty() || libpod {
         attrs.insert("name".into(), json!(ev.name));
     }
     if !ev.image.is_empty() || libpod {
         attrs.insert("image".into(), json!(ev.image));
     }
-    for (k, v) in &ev.attributes {
-        attrs.insert(k.clone(), json!(v));
+    // as podman: the clients parse containerExitCode unconditionally
+    if libpod {
+        if !ends(ev) || !attrs.contains_key("containerExitCode") {
+            attrs.insert("containerExitCode".into(), json!("0"));
+        }
+        if ev.kind != EventKind::Container || !attrs.contains_key("podId") {
+            attrs.insert("podId".into(), json!(""));
+        }
     }
     if !libpod && action == "die" {
         if let Some(code) = ev.attributes.get("containerExitCode") {
@@ -88,8 +101,11 @@ pub fn other_attributes(ev: &Event) -> impl Iterator<Item = (&String, &String)> 
 pub fn podman_cli(ev: &Event) -> Value {
     let attr = |k: &str| ev.attributes.get(k).map_or("", String::as_str);
     let mut o = Map::new();
-    if let Ok(code) = attr("containerExitCode").parse::<i64>() {
+    if let (true, Ok(code)) = (ends(ev), attr("containerExitCode").parse::<i64>()) {
         o.insert("ContainerExitCode".into(), json!(code));
+    }
+    if ends(ev) && ev.action == "died" && attr("oomKilled") == "true" {
+        o.insert("OOMKilled".into(), json!(true));
     }
     if !ev.id.is_empty() {
         o.insert("ID".into(), json!(ev.id));
@@ -108,15 +124,16 @@ pub fn podman_cli(ev: &Event) -> Value {
         o.insert("timeNano".into(), json!(ev.time_ns));
     }
     o.insert("Type".into(), json!(ev.kind.word()));
-    if !attr("podId").is_empty() {
+    if ev.kind == EventKind::Container && !attr("podId").is_empty() {
         o.insert("PodID".into(), json!(attr("podId")));
     }
     // (the health status is a field of podman's event, not an attribute)
-    if let Some(h) = ev.attributes.get("health_status") {
+    let health = ev.action == "health_status";
+    if let (true, Some(h)) = (health, ev.attributes.get("health_status")) {
         o.insert("health_status".into(), json!(h));
     }
     let attributes: Map<String, Value> = other_attributes(ev)
-        .filter(|(k, _)| k.as_str() != "health_status")
+        .filter(|(k, _)| !health || k.as_str() != "health_status")
         .map(|(k, v)| (k.clone(), json!(v)))
         .collect();
     o.insert("Attributes".into(), Value::Object(attributes));
@@ -126,6 +143,45 @@ pub fn podman_cli(ev: &Event) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The labels of a volume or a pod do not replace the fields of its
+    /// events, nor say how it ended.
+    #[test]
+    fn a_label_is_no_field_of_the_event() {
+        let labels = [
+            ("name", "evil"),
+            ("image", "evil"),
+            ("podId", "evil"),
+            ("containerExitCode", "7"),
+            ("oomKilled", "true"),
+            ("health_status", "evil"),
+            ("fine", "yes"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        for kind in [EventKind::Volume, EventKind::Pod, EventKind::Container] {
+            let ev = Event {
+                kind,
+                action: "create".into(),
+                id: "abc".into(),
+                name: "real".into(),
+                attributes: labels.clone().into(),
+                ..Default::default()
+            };
+            let attrs = document(&ev, true, true)["Actor"]["Attributes"].clone();
+            assert_eq!(attrs["name"], "real");
+            assert_eq!(attrs["image"], "");
+            assert_eq!(attrs["containerExitCode"], "0");
+            assert_eq!(attrs["fine"], "yes");
+            let v = podman_cli(&ev);
+            for field in ["ContainerExitCode", "OOMKilled", "health_status"] {
+                assert_eq!(v[field], Value::Null, "{field} of {kind:?}");
+            }
+            if kind != EventKind::Container {
+                assert_eq!(attrs["podId"], "");
+                assert_eq!(v["PodID"], Value::Null);
+            }
+        }
+    }
 
     #[test]
     fn the_health_status_is_a_field_of_podman_s_event() {

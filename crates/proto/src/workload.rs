@@ -253,6 +253,9 @@ pub struct ContainerMount {
 #[cfg_attr(feature = "proxy", derive(zlink::introspect::Type))]
 pub struct HealthChecked {
     pub health: Health,
+    /// How this check ended, as podman's `healthcheck run` says it:
+    /// `starting` for a startup check that failed in the start period
+    pub result: crate::health::HealthStatus,
 }
 
 /// What CRIU reports of a dump or a restore (`stats-dump`,

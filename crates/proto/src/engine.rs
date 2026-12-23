@@ -2129,7 +2129,9 @@ pub trait EngineProxy {
     ) -> zlink::Result<Result<VolumeRemoved, EngineError>>;
 
     /// Remove the volumes no container uses that the filters select: their
-    /// names and the bytes they had (with `dry_run`, only those).
+    /// names and the bytes they had (with `dry_run`, only those).  Without a
+    /// filter only the anonymous ones are candidates; `all`, or any other
+    /// filter, makes candidates of the named ones too (podman's rule).
     async fn volume_prune(
         &mut self,
         filters: Vec<Filter>,

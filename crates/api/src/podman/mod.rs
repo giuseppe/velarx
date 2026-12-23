@@ -242,7 +242,7 @@ pub async fn dispatch(State(engine): State<Engine>, req: Request) -> Response {
     let upgrade = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
     let hold = parts.extensions.remove::<call::Hold>();
     let peer = parts.extensions.remove::<call::PeerFd>();
-    let socket = parts.extensions.remove::<call::LocalSocket>();
+    let socket = parts.extensions.remove::<call::ListenAddress>();
     let raw_path = parts.uri.path().to_string();
     let query = parts.uri.query().unwrap_or("").to_string();
 

@@ -718,11 +718,9 @@ fn containers_once(
             let mut ports = ports;
             ports.extend(exposed_ports(&c["Ports"], &c["ExposedPorts"]));
             v.insert("Ports".into(), json!(ports.join(", ")));
-            // (maps, as podman's: `{{index .Labels "k"}}`)
-            for k in ["Labels", "ExposedPorts"] {
-                if c[k].is_null() {
-                    v.insert(k.into(), json!({}));
-                }
+            v.insert("Labels".into(), labels_text(&c["Labels"]));
+            if c["ExposedPorts"].is_null() {
+                v.insert("ExposedPorts".into(), json!({}));
             }
             v.insert(
                 "Size".into(),
@@ -1004,6 +1002,18 @@ fn image_rows(
     Ok((list, items, default))
 }
 
+/// The labels of a list entry as a template sees them (podman's
+/// FormatLabels): `k=v,k2=v2` by key.
+fn labels_text(labels: &Value) -> Value {
+    let list: Vec<String> = labels
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| format!("{k}={}", template::text(v)))
+        .collect();
+    json!(list.join(","))
+}
+
 /// `volume ls`.
 pub fn volumes(client: &EngineClient, out: &ListOutput) -> anyhow::Result<()> {
     let list = client.podman_list(Kind::Volume, false, &out.filter)?;
@@ -1018,6 +1028,7 @@ pub fn volumes(client: &EngineClient, out: &ListOutput) -> anyhow::Result<()> {
             let data = v.clone();
             v["InspectVolumeData"] = data.clone();
             v["VolumeConfigResponse"] = json!({ "InspectVolumeData": data });
+            v["Labels"] = labels_text(&v["Labels"]);
             v
         })
         .collect();
@@ -1160,6 +1171,7 @@ pub fn pods(client: &EngineClient, out: &ListOutput, ps: &PodPsArgs) -> anyhow::
                 .map(template::text)
                 .collect();
             v.insert("Networks".into(), json!(networks.join(",")));
+            v.insert("Labels".into(), labels_text(&p["Labels"]));
             if let Some(created) = p["Created"]
                 .as_str()
                 .and_then(|c| chrono::DateTime::parse_from_rfc3339(c).ok())

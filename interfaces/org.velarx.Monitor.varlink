@@ -546,10 +546,16 @@ method Update(
 ) -> ()
 
 # Freeze the container with the runtime (`InvalidState` when it does not
-# run); the health checks wait while it is paused.
-method Pause() -> (status: Status)
+# run); the health checks wait while it is paused.  With `held` it is
+# thawed when this connection closes, whatever became of the client;
+# a `Resume` of anybody ends that.
+method Pause(
+	# Until this connection ends: the container is thawed when it closes
+	held: bool
+) -> (status: Status)
 
-# Thaw a paused container (`InvalidState` else).
+# Thaw a paused container (`InvalidState` else, and for a client whose
+# held pause somebody ended).
 method Resume() -> (status: Status)
 
 # Run the health check now; the reply comes with its result.

@@ -2533,7 +2533,8 @@ impl ContainerService {
                     config.uid_mappings.is_empty(),
                 ),
             )
-            .await?;
+            .await
+            .map_err(|e| ContainerError::network_failed(e, None))?;
             if let Some(ip) = made.address {
                 self.update_hosts_address(&bundle_path, &config.hostname, &ip.to_string())
                     .await;

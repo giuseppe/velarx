@@ -171,6 +171,10 @@ impl Monitor {
         CONTAINER_PIDFD.store(-1, Ordering::Relaxed);
         self.init = None;
         self.exited = None;
+        self.paused = false;
+        self.pause_holder = None;
+        self.thaw_again = None;
+        self.health_due = false;
         self.oom = false;
         self.oom_watch = None;
         self.timed_out = false;

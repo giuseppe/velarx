@@ -64,7 +64,7 @@ pub(super) fn run_volume_command(cmd: VolumeCommands, inv: &Invocation<'_>) -> a
                 None => {
                     use std::io::IsTerminal;
                     if std::io::stdout().is_terminal() {
-                        anyhow::bail!("refusing to write the archive to a terminal, use --output");
+                        anyhow::bail!("cannot write to terminal, use command-line redirection or the --output flag");
                     }
                     to_stdout(&mut stream, "exporting the volume")?;
                 }
@@ -146,15 +146,22 @@ pub(super) fn run_volume_command(cmd: VolumeCommands, inv: &Invocation<'_>) -> a
             if dry_run && force {
                 anyhow::bail!("--force and --dry-run cannot be used together");
             }
-            if all {
-                filter.push("all=true".to_string());
-            }
             // (`all=true` of a --filter is --all, read as the engine reads
             // it: 1 or true, in any case)
-            let named_too = filter.iter().any(|f| {
-                f.strip_prefix("all=")
-                    .is_some_and(|v| matches!(v.to_lowercase().as_str(), "true" | "1"))
-            });
+            let named_too = all
+                || filter.iter().any(|f| {
+                    f.strip_prefix("all=")
+                        .is_some_and(|v| matches!(v.to_lowercase().as_str(), "true" | "1"))
+                });
+            if all {
+                filter.retain(|f| !f.starts_with("all="));
+                filter.push("all=true".to_string());
+            }
+            // (the filters of the command only narrow; those of the engine,
+            // podman's, take the named volumes too)
+            if !named_too && !filter.iter().any(|f| f.starts_with("anonymous=")) {
+                filter.push("anonymous=true".to_string());
+            }
             if dry_run {
                 println!("Volumes that would be pruned:");
                 for name in client.prune_volumes(&filter, true)? {
@@ -163,11 +170,29 @@ pub(super) fn run_volume_command(cmd: VolumeCommands, inv: &Invocation<'_>) -> a
                 return Ok(());
             }
             if !force {
+                // (`--filter anonymous=false` without --all: the named ones)
+                let anonymous = filter.iter().any(|f| {
+                    f.strip_prefix("anonymous=")
+                        .is_some_and(|v| matches!(v.to_lowercase().as_str(), "true" | "1"))
+                });
                 let mut warning = format!(
                     "WARNING! This will remove {} not used by at least one container. The following volumes will be removed:",
-                    if named_too { "all volumes" } else { "anonymous local volumes" }
+                    match (named_too, anonymous) {
+                        (true, _) => "all volumes",
+                        (false, true) => "anonymous local volumes",
+                        (false, false) => "named local volumes",
+                    }
                 );
-                for name in client.prune_volumes(&filter, true)? {
+                let names = client.prune_volumes(&filter, true)?;
+                if names.is_empty() {
+                    println!("{warning}");
+                    println!(
+                        "No dangling {}volumes found",
+                        if anonymous { "anonymous " } else { "" }
+                    );
+                    return Ok(());
+                }
+                for name in names {
                     warning.push('\n');
                     warning.push_str(&name);
                 }

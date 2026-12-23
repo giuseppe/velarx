@@ -183,10 +183,13 @@ async fn wait_docker(call: Call) -> ApiResult {
 }
 
 /// libpod's `GET /containers/{name}/healthcheck`: run it, podman's
-/// HealthCheckResults after it.
+/// HealthCheckResults after it, with the result of this check as the status
+/// (podman's client prints it, and exits with 1 when it is not `healthy`).
 async fn healthcheck(call: Call) -> ApiResult {
-    let health = engine_call!(call.engine, container_healthcheck(call.param(0)))?.health;
-    Ok(reply::json(200, &velarx_shape::container::health(&health)))
+    let checked = engine_call!(call.engine, container_healthcheck(call.param(0)))?;
+    let mut shown = velarx_shape::container::health(&checked.health);
+    shown["Status"] = serde_json::json!(checked.result.word());
+    Ok(reply::json(200, &shown))
 }
 
 /// podman's options of a checkpoint or restore that velarx has no

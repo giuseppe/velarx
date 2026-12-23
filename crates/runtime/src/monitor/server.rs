@@ -90,6 +90,8 @@ const RESTART_SPEC: &str = "restart.json";
 /// (runc, youki): the restart spec as its `config.json`, the root file
 /// system by its absolute path.
 const RESTART_BUNDLE: &str = "restart-bundle";
+/// How long after a thaw that failed the runtime is asked again.
+const THAW_RETRY: Duration = Duration::from_secs(1);
 /// A runtime command that does not return in this time is killed.
 const RUNTIME_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -335,6 +337,8 @@ pub struct Monitor {
     extend_next: Option<Instant>,
     tracker: Option<Tracker>,
     health_next: Option<Instant>,
+    /// A check came due, or was asked for, while the container was frozen.
+    health_due: bool,
     /// The check that is running.
     health_run: Option<HealthRun>,
     /// Clients waiting for the result of a check they asked for.
@@ -353,6 +357,14 @@ pub struct Monitor {
     killed: bool,
     /// The runtime froze the container.
     paused: bool,
+    /// The client whose connection the pause lasts as long as (`held`).
+    pause_holder: Option<u64>,
+    /// When the thaw of a pause whose holder is gone is tried again: the
+    /// runtime failed.
+    thaw_again: Option<Instant>,
+    /// The stops and removals that came while a client holds a pause, with
+    /// the client that asked: they are done once it ended.
+    deferred: Vec<(u64, Call)>,
     /// What happens at the exit for good.
     plan: proto::ExitPlan,
     health_restart: bool,
@@ -511,6 +523,8 @@ impl Monitor {
             self.tick();
             self.detach_abandoned_execs();
             self.clients.retain(|c| !c.gone);
+            self.end_abandoned_pause();
+            self.do_deferred();
         }
     }
 
@@ -522,6 +536,7 @@ impl Monitor {
         want(until(self.exited.and_then(|e| e.drain_until), at));
         want(until(self.run_deadline, at));
         want(until(self.health_next, at));
+        want(until(self.thaw_again, at));
         want(until(self.extend_next, at));
         want(until(self.stop_kill_at, at));
         want(until(self.restart.as_ref().map(|r| r.at), at));
@@ -564,7 +579,9 @@ impl Monitor {
         let waiting = self.health_waiters.contains(&c.id)
             || self.stop_waiters.contains(&c.id)
             || self.wait_waiters.contains(&c.id)
-            || self.remove_waiters.contains(&c.id);
+            || self.remove_waiters.contains(&c.id)
+            || self.pause_holder == Some(c.id)
+            || self.deferred.iter().any(|(id, _)| *id == c.id);
         velarx_monitor_core::idle_limited(
             matches!(c.kind, Kind::Fresh),
             c.stream,

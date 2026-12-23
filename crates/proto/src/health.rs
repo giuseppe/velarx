@@ -75,6 +75,21 @@ pub struct Health {
     pub log: Vec<HealthResult>,
 }
 
+impl Health {
+    /// How the check that was just run ended, as podman's `healthcheck
+    /// run` says it: not the health of the container, which stays what it
+    /// is until enough checks fail.  `in_period`: it was a startup check, in
+    /// the start period, where a failure is no failure yet.
+    pub fn last_check(&self, in_period: bool) -> HealthStatus {
+        match (self.status, self.log.last()) {
+            (HealthStatus::Stopped, _) | (_, None) => self.status,
+            (_, Some(r)) if r.exit_code == 0 => HealthStatus::Healthy,
+            _ if in_period => HealthStatus::Starting,
+            _ => HealthStatus::Unhealthy,
+        }
+    }
+}
+
 /// Results kept (podman's default HealthMaxLogCount).
 pub const LOG_ENTRIES: u32 = 5;
 
@@ -372,6 +387,31 @@ pub mod stored_restart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The result of a check that was run is its own, not the health of the
+    /// container (one failure of three is no unhealthy container).
+    #[test]
+    fn the_last_check_is_not_the_health() {
+        let after = |status, codes: &[i64]| Health {
+            status,
+            failing_streak: 0,
+            log: codes
+                .iter()
+                .map(|c| HealthResult {
+                    exit_code: *c,
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        use HealthStatus::*;
+        assert_eq!(after(Starting, &[1]).last_check(false), Unhealthy);
+        assert_eq!(after(Starting, &[1]).last_check(true), Starting);
+        assert_eq!(after(Starting, &[0]).last_check(true), Healthy);
+        assert_eq!(after(Healthy, &[0, 1]).last_check(false), Unhealthy);
+        assert_eq!(after(Starting, &[1, 0]).last_check(false), Healthy);
+        assert_eq!(after(Stopped, &[0]).last_check(false), Stopped);
+        assert_eq!(after(Starting, &[]).last_check(false), Starting);
+    }
 
     #[test]
     fn test_commands() {

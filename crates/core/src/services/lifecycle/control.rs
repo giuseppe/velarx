@@ -49,6 +49,30 @@ impl ContainerService {
         .map_err(|e| monitor_failure(id, e))
     }
 
+    /// Freeze the container for as long as what is returned lives (see
+    /// [`client::HeldPause`]).
+    pub(in crate::services) async fn freeze_held(
+        &self,
+        id: &str,
+    ) -> ContainerResult<client::HeldPause> {
+        let dir = self.mon_dir(id);
+        tokio::task::spawn_blocking(move || client::pause_held(&dir))
+            .await
+            .map_err(|e| io_error(io::Error::other(e)))?
+            .map_err(|e| monitor_failure(id, e))
+    }
+
+    /// Thaw what [`Self::freeze_held`] froze.  A failure is logged: the
+    /// connection closes with it, which thaws the container too.
+    pub(in crate::services) async fn end_held_pause(&self, id: &str, held: client::HeldPause) {
+        let released = tokio::task::spawn_blocking(move || held.release())
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e)));
+        if let Err(e) = released {
+            warn!("Cannot unpause {id} after the commit: {e}");
+        }
+    }
+
     /// Set the size of the terminal of the container: `InvalidState` when it
     /// has none.
     pub async fn resize_terminal(&self, id: &str, rows: u16, cols: u16) -> ContainerResult<()> {

@@ -113,6 +113,7 @@ fn template(t: &str, v: &Value) -> String {
     for (field, key, zero) in [
         // (a pointer: nil unless the container exited)
         ("ContainerExitCode", "ContainerExitCode", json!(NIL)),
+        ("OOMKilled", "OOMKilled", json!(NIL)),
         ("ID", "ID", json!("")),
         ("Image", "Image", json!("")),
         ("Name", "Name", json!("")),
@@ -221,6 +222,11 @@ mod tests {
         created.attributes.clear();
         let f = Format::new(Some("{{.ContainerExitCode}}"), false);
         assert_eq!(f.render(&created), "<nil>");
+        let mut killed = died();
+        let f = Format::new(Some("{{.OOMKilled}}"), false);
+        assert_eq!(f.render(&killed), "<nil>");
+        killed.attributes.insert("oomKilled".into(), "true".into());
+        assert_eq!(f.render(&killed), "true");
     }
 
     /// A field that podman's event does not have fails as Go's.

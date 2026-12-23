@@ -100,7 +100,7 @@ fn session(state: &AppState, id: &str) -> ApiResult<Arc<Session>> {
 /// Create the session of `spec`: its id.
 pub async fn create_of(state: &Arc<AppState>, name: &str, spec: &ExecSpec) -> ApiResult<String> {
     let rec = lifecycle::resolve(state, name).await?;
-    let status = lifecycle::status(state, &rec).await;
+    let status = lifecycle::status_after_commit(state, &rec).await;
     if !status.alive() || status.state == RunState::Paused {
         return Err(ApiError::invalid_state(
             "can only create exec sessions on running containers: container state improper",

@@ -249,7 +249,9 @@ pub(super) fn image_load(
             .map_err(|e| anyhow::anyhow!("cannot open `{}`: {e}", path.display()))?,
         None => {
             if std::io::stdin().is_terminal() {
-                anyhow::bail!("no archive on standard input, use --input");
+                anyhow::bail!(
+                    "cannot read from terminal, use command-line redirection or the --input flag"
+                );
             }
             cli::transport::open_source("archive:", std::path::Path::new("/dev/stdin"), false)?
         }
@@ -299,6 +301,35 @@ pub(super) fn confirm_prune(warning: &str) -> anyhow::Result<bool> {
     Ok(answer.to_lowercase().starts_with('y'))
 }
 
+/// In a unit of `Type=notify` (`NOTIFY_SOCKET`), ask systemd for more time to
+/// start until what is returned is dropped, as podman does during a pull: 30
+/// seconds, every 25, ten times at most (a pull that hangs still fails the
+/// unit).
+fn extend_start_timeout() -> Option<std::sync::mpsc::Sender<()>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let socket = std::env::var_os("NOTIFY_SOCKET")
+        .or_else(velarx_wire::sdnotify::notify_socket)
+        .filter(|s| !s.is_empty())?;
+    let extend =
+        move || velarx_wire::sdnotify::notify_to(socket.as_bytes(), "EXTEND_TIMEOUT_USEC=30000000");
+    if let Err(e) = extend() {
+        tracing::warn!("cannot extend the start timeout of the unit: {e}");
+        return None;
+    }
+    let (pulling, done) = channel::<()>();
+    std::thread::spawn(move || {
+        for _ in 1..10 {
+            let wait = std::time::Duration::from_secs(25);
+            if done.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+            let _ = extend();
+        }
+    });
+    Some(pulling)
+}
+
 /// Pull `image`, its progress shown by `renderer`.
 pub(super) fn stream_pull(
     client: &client::EngineClient,
@@ -306,6 +337,7 @@ pub(super) fn stream_pull(
     ask: &client::PullOptions<'_>,
     renderer: &mut Renderer,
 ) -> client::ClientResult<client::PullResponse> {
+    let _extended = extend_start_timeout();
     let result = client.pull_image_progress(image, ask, &mut |p| renderer.event(p));
     renderer.finish();
     result
@@ -1624,12 +1656,16 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
                 }
             }
             let (access, auth) = build_access(&access)?;
+            let (context, file, pipe) = match context {
+                Some(context) => (context, file, None),
+                None => default_context(file)?,
+            };
             // `-`: the context is a tar on the standard input, or a
             // Containerfile with an empty context
-            let stdin = if context.as_os_str() == "-" {
-                Some(StdinContext::read()?)
-            } else {
-                None
+            let stdin = match pipe {
+                Some(text) => Some(StdinContext::Containerfile(text)),
+                None if context.as_os_str() == "-" => Some(StdinContext::read()?),
+                None => None,
             };
             // (an URL or a git repository: the engine fetches it, and the
             // Containerfile is a file of it)
@@ -1975,18 +2011,25 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
                     split.switch(&format!("linux/{}", cli::layout::host_go_arch()))?;
                 }
             }
+            let own = store_directories(inv)?;
+            if stdin.is_none() && remote.is_none() {
+                for dir in std::iter::once(&context).chain(named_dirs.iter().map(|(_, d)| d)) {
+                    not_in_the_store(dir, &own)?;
+                }
+            }
             let mut shown = shown_unless(quiet);
             let built = client.build_image(
                 &req,
                 Box::new(|w| match stdin {
                     Some(s) => s.write(w),
                     None if remote.is_some() => Ok(()),
-                    None => context_tar(
+                    None => context_tar_without(
                         &context,
                         ignorefile.as_deref().or(cf_ignore.as_deref()),
                         extras,
                         &keep,
                         &named_dirs,
+                        &own,
                         w,
                     )
                     .map_err(std::io::Error::other),
@@ -2087,6 +2130,78 @@ fn containerfile_ignore(files: &[std::path::PathBuf]) -> Option<std::path::PathB
     })
 }
 
+/// The context of a build that names none, and its `-f` files, as podman: the
+/// directory of the first file (not the current one, which may be a whole
+/// home); with `-f -` alone the standard input (a Containerfile or a tar); the
+/// current directory without `-f`.  A file that is a descriptor (/dev/fd,
+/// /dev/stdin) has no directory: the text of the files is the last value, the
+/// Containerfile of an empty context.
+#[allow(clippy::type_complexity)]
+fn default_context(
+    files: Vec<std::path::PathBuf>,
+) -> anyhow::Result<(std::path::PathBuf, Vec<std::path::PathBuf>, Option<Vec<u8>>)> {
+    match files.as_slice() {
+        [] => return Ok((".".into(), files, None)),
+        [f] if f.as_os_str() == "-" => return Ok(("-".into(), Vec::new(), None)),
+        _ => {}
+    }
+    let local = files.iter().find(|f| {
+        f.as_os_str() != "-"
+            && !f
+                .to_str()
+                .is_some_and(velarx_wire::buildopts::is_remote_file)
+    });
+    let Some(first) = local else {
+        anyhow::bail!("no context directory and no Containerfile specified");
+    };
+    not_a_directory(first)?;
+    let first = std::path::absolute(first)
+        .map_err(|e| anyhow::anyhow!("the Containerfile {}: {e}", first.display()))?;
+    if !is_descriptor(&first) {
+        return Ok((first.parent().unwrap_or(&first).to_path_buf(), files, None));
+    }
+    let mut text = Vec::new();
+    for f in &files {
+        not_a_directory(f)?;
+        let part = if f.as_os_str() == "-" {
+            use std::io::Read;
+            let mut part = Vec::new();
+            std::io::stdin().read_to_end(&mut part)?;
+            part
+        } else {
+            std::fs::read(f)
+                .map_err(|e| anyhow::anyhow!("the Containerfile {}: {e}", f.display()))?
+        };
+        text.extend_from_slice(part.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&part));
+        if files.len() > 1 && !text.ends_with(b"\n") {
+            text.push(b'\n');
+        }
+    }
+    Ok((".".into(), Vec::new(), Some(text)))
+}
+
+/// Whether the absolute path `f` names a descriptor of a process.
+fn is_descriptor(f: &std::path::Path) -> bool {
+    let dir = f.parent().and_then(std::path::Path::to_str).unwrap_or("");
+    f.as_os_str() == "/dev/stdin"
+        || dir == "/dev/fd"
+        || dir
+            .strip_prefix("/proc/")
+            .is_some_and(|d| d.ends_with("/fd") && !d.contains("/root/"))
+}
+
+/// podman's refusal of a directory as the Containerfile, before its parent
+/// is sent as the context.
+fn not_a_directory(f: &std::path::Path) -> anyhow::Result<()> {
+    if f.is_dir() {
+        anyhow::bail!(
+            "containerfile: {:?} cannot be path to a directory",
+            f.display().to_string()
+        );
+    }
+    Ok(())
+}
+
 /// Whether `-f` names a pipe (a process substitution): it has no path to
 /// canonicalize, and is read once.
 fn is_pipe(f: &std::path::Path) -> bool {
@@ -2100,7 +2215,8 @@ fn containerfile_path(
     f: &std::path::Path,
     context: &std::path::Path,
 ) -> anyhow::Result<std::path::PathBuf> {
-    f.canonicalize()
+    let path = f
+        .canonicalize()
         .or_else(|e| context.join(f).canonicalize().map_err(|_| e))
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => anyhow::anyhow!(
@@ -2108,7 +2224,9 @@ fn containerfile_path(
                 f.display()
             ),
             _ => anyhow::anyhow!("the Containerfile {}: {e}", f.display()),
-        })
+        })?;
+    not_a_directory(&path)?;
+    Ok(path)
 }
 
 /// A Containerfile named `*.in` run through cpp(1) with buildah's options
@@ -2278,16 +2396,73 @@ impl StdinContext {
     }
 }
 
-/// Write the tar of a build context to `out`: links as links, nothing
-/// followed out of it, what `.containerignore` (or `.dockerignore`) leaves
-/// out not sent (but the ignore file and the Containerfile, `keep`);
-/// `extra` is added at the top.
+/// The directories of the store of this command's engine (device, inode),
+/// which a context they are in (`build ~`) is sent without: an engine in this
+/// process holds the locks of its databases, and the close of any other
+/// descriptor of a database, once read, would drop them (fcntl(2)): what the
+/// build stores would be lost.
+fn store_directories(inv: &Invocation<'_>) -> anyhow::Result<Vec<(u64, u64)>> {
+    #[cfg(feature = "engine")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let config = crate::engine::load_config(&inv.global.config)?;
+        let dirs = [&config.server.root_dir, &config.storage.root];
+        Ok(dirs
+            .into_iter()
+            .filter_map(|d| std::fs::metadata(d).ok())
+            .map(|m| (m.dev(), m.ino()))
+            .collect())
+    }
+    #[cfg(not(feature = "engine"))]
+    {
+        let _ = inv;
+        Ok(Vec::new())
+    }
+}
+
+/// Refuse a build context that is the store of the engine, or is in it (see
+/// [`store_directories`]).
+fn not_in_the_store(context: &std::path::Path, own: &[(u64, u64)]) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let real = context.canonicalize()?;
+    for dir in real.ancestors() {
+        let m = std::fs::metadata(dir)?;
+        if own.contains(&(m.dev(), m.ino())) {
+            anyhow::bail!(
+                "the build context {} is in the store of velarx ({})",
+                context.display(),
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// [`context_tar_without`] that leaves no directory out.
+#[cfg(test)]
 pub(super) fn context_tar(
     dir: &std::path::Path,
     ignorefile: Option<&std::path::Path>,
     extra: Vec<(String, Vec<u8>)>,
     keep: &[String],
     named: &[(String, std::path::PathBuf)],
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    context_tar_without(dir, ignorefile, extra, keep, named, &[], out)
+}
+
+/// Write the tar of a build context to `out`: links as links, nothing
+/// followed out of it, what `.containerignore` (or `.dockerignore`) leaves
+/// out not sent (but the ignore file and the Containerfile, `keep`);
+/// `extra` is added at the top.  The directories `own` (device and inode)
+/// are left out, with a warning.
+fn context_tar_without(
+    dir: &std::path::Path,
+    ignorefile: Option<&std::path::Path>,
+    extra: Vec<(String, Vec<u8>)>,
+    keep: &[String],
+    named: &[(String, std::path::PathBuf)],
+    own: &[(u64, u64)],
     out: &mut dyn std::io::Write,
 ) -> anyhow::Result<()> {
     use std::io::Read;
@@ -2325,6 +2500,7 @@ pub(super) fn context_tar(
     struct Walk<'a> {
         ignore: Ignore,
         keep: &'a [String],
+        own: &'a [(u64, u64)],
     }
     impl Walk<'_> {
         fn sent(&self, rel: &str) -> bool {
@@ -2409,6 +2585,12 @@ pub(super) fn context_tar(
             let tar = &mut *self.tar;
             let other = |e: anyhow::Error| std::io::Error::other(e.to_string());
             if ft == rustix::fs::FileType::Directory {
+                if self.walk.own.contains(&(st.st_dev, st.st_ino)) {
+                    client::warn(&format!(
+                        "the store of velarx, {child}, is left out of the build context"
+                    ));
+                    return Ok(None);
+                }
                 if sent {
                     append_xattrs(tar, &path).map_err(other)?;
                     tar.append_dir(&child, &path)?;
@@ -2480,7 +2662,7 @@ pub(super) fn context_tar(
         h.set_entry_type(tar::EntryType::Regular);
         tar.append_data(&mut h, name, &content[..])?;
     }
-    Walk { ignore, keep }.add(&mut tar, dir, "")?;
+    Walk { ignore, keep, own }.add(&mut tar, dir, "")?;
     // the named contexts at the top, under the names the request gives
     // them (the ignore file is the main context's)
     for (name, path) in named {
@@ -2488,6 +2670,7 @@ pub(super) fn context_tar(
         Walk {
             ignore: Ignore::default(),
             keep: &[],
+            own,
         }
         .add(&mut tar, path, name)?;
     }
@@ -2519,6 +2702,69 @@ mod push_format_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `build -f FILE` without a context: the directory of FILE, never the
+    /// current one.
+    #[test]
+    fn the_default_context_is_the_directory_of_the_first_file() {
+        use std::path::{Path, PathBuf};
+        let of = |files: &[&str]| {
+            default_context(files.iter().map(PathBuf::from).collect())
+                .map(|(context, files, _)| (context, files.len()))
+        };
+        assert_eq!(of(&[]).unwrap(), (".".into(), 0));
+        assert_eq!(of(&["/a/b/Cf"]).unwrap(), ("/a/b".into(), 1));
+        assert_eq!(
+            of(&["https://h/Cf", "/a/Cf", "/b/Cf"]).unwrap(),
+            ("/a".into(), 3)
+        );
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(of(&["sub/Cf"]).unwrap(), (here.join("sub"), 1));
+        // (the standard input is the context, not a file of it)
+        assert_eq!(of(&["-"]).unwrap(), ("-".into(), 0));
+        assert_eq!(of(&["-", "/a/Cf"]).unwrap(), ("/a".into(), 2));
+        assert!(of(&["-", "-"]).is_err());
+        assert!(of(&["https://h/Cf"]).is_err());
+        // (its parent would be sent before the build fails)
+        let e = of(&["/usr/bin"]).unwrap_err().to_string();
+        assert!(e.contains("cannot be path to a directory"), "{e}");
+        // a descriptor has no directory: an empty context, and the text of
+        // all the files
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "FROM x").unwrap();
+        let fd = std::fs::File::open(file.path()).unwrap();
+        let n = std::os::fd::AsRawFd::as_raw_fd(&fd);
+        for path in [
+            format!("/dev/fd/{n}"),
+            format!("/proc/self/fd/{n}"),
+            format!("/proc/{}/fd/{n}", std::process::id()),
+        ] {
+            let (_, files, text) = default_context(vec![Path::new(&path).into()]).unwrap();
+            assert!(files.is_empty());
+            assert_eq!(text.as_deref(), Some(&b"FROM x"[..]), "{path}");
+        }
+        let both = vec![format!("/dev/fd/{n}").into(), file.path().into()];
+        let (_, files, text) = default_context(both).unwrap();
+        assert!(files.is_empty());
+        assert_eq!(text.as_deref(), Some(&b"FROM x\nFROM x\n"[..]));
+        assert!(is_descriptor(Path::new("/dev/stdin")));
+        assert!(!is_descriptor(Path::new("/dev/shm/Cf")));
+    }
+
+    #[test]
+    fn a_context_in_the_store_is_refused() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("store");
+        std::fs::create_dir_all(store.join("sub")).unwrap();
+        let m = std::fs::metadata(&store).unwrap();
+        let own = [(m.dev(), m.ino())];
+        assert!(not_in_the_store(d.path(), &own).is_ok());
+        for dir in [store.clone(), store.join("sub")] {
+            let e = not_in_the_store(&dir, &own).unwrap_err().to_string();
+            assert!(e.contains("is in the store of velarx"), "{e}");
+        }
+    }
 
     #[test]
     fn the_metadata_of_a_build_has_buildx_keys() {
