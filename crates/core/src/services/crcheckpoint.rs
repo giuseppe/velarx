@@ -1382,6 +1382,7 @@ pub(crate) fn import_request(
         resources: a.resources,
         pids_limit: a.pids_limit,
         shm_size: a.shm_size,
+        no_read_only_tmpfs: a.no_read_only_tmpfs,
         stop_signal: a.stop_signal,
         stop_timeout: a.stop_timeout,
         restart_policy: a.restart_policy,
@@ -1584,6 +1585,23 @@ mod tests {
         let l = r.log_config.unwrap();
         assert_eq!(l.driver, "k8s-file");
         assert_eq!(l.config.keys().collect::<Vec<_>>(), ["max-size"]);
+    }
+
+    /// A read-only container comes back with the writable directories it
+    /// had, and without those it had not.
+    #[test]
+    fn an_import_keeps_whether_a_read_only_container_has_a_tmpfs() {
+        for none in [false, true] {
+            let r = import_request(
+                dumped(|r| {
+                    r.read_only_rootfs = true;
+                    r.no_read_only_tmpfs = none;
+                }),
+                &RestoreOptions::default(),
+            )
+            .unwrap();
+            assert_eq!((r.read_only_rootfs, r.no_read_only_tmpfs), (true, none));
+        }
     }
 
     #[test]

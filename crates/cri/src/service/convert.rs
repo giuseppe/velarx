@@ -712,6 +712,9 @@ pub fn container_create_of(
         tty: cfg.tty,
         stdin_open: cfg.stdin,
         stop_signal: signal_name(cfg.stop_signal).to_string(),
+        // (a read-only root file system is read-only everywhere, as with
+        // CRI-O: a pod that writes mounts an emptyDir)
+        no_read_only_tmpfs: true,
         // (the kubelet manages the cgroups of a pod: `[containers] cgroups`
         // of the configuration is not the CRI's)
         cgroups: CgroupsMode::Enabled,
@@ -2274,6 +2277,7 @@ mod tests {
         );
         assert!(c.groups_image_first);
         assert!(c.read_only_rootfs && c.security_opt.no_new_privileges && !c.privileged);
+        assert!(c.no_read_only_tmpfs, "nothing writable is added to it");
         assert_eq!(
             (c.cap_add.clone(), c.cap_drop.clone(), c.cap_ambient.clone()),
             (
