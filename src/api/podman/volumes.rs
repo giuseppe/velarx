@@ -304,25 +304,27 @@ pub(crate) async fn unmount_of(state: &AppState, name: &str) -> ApiResult<()> {
     Ok(state.volume_service.unmount(name).await?)
 }
 
-/// Whether the `all` filter of a prune asks for the named volumes too
-/// (podman's and Docker's: without it only the anonymous ones are
-/// candidates), and the other filters.
+/// Whether a prune takes the named volumes too, and its filters but `all`:
+/// podman's NormalizeVolumePruneFilters, the same for libpod and Docker's
+/// API.  Only the anonymous ones are candidates of a prune with no filter;
+/// `all` (its first value) or any other filter makes candidates of all.  A
+/// filter without a value is none.
 fn split_all_filter(filters: &Filters) -> ApiResult<(bool, Filters)> {
     let mut all = false;
     let mut rest = Vec::new();
-    for (key, values) in &filters.0 {
+    for (key, values) in filters.0.iter().filter(|(_, values)| !values.is_empty()) {
         if key == "all" {
-            all |= bool_filter(key, values)?.contains(&true);
+            all = bool_filter(key, values)?.first() == Some(&true);
         } else {
             rest.push((key.clone(), values.clone()));
         }
     }
-    Ok((all, Filters(rest)))
+    Ok((all || !rest.is_empty(), Filters(rest)))
 }
 
 /// Remove the volumes no container uses that `filters` selects: their names and
-/// the bytes they had.  Only the anonymous ones, unless the `all` filter is
-/// true.  With `dry_run`, only say which: nothing is removed.
+/// the bytes they had.  Without a filter only the anonymous ones
+/// ([`split_all_filter`]).  With `dry_run`, only say which: nothing is removed.
 pub(crate) async fn prune_of(
     state: &Arc<AppState>,
     filters: &Filters,
@@ -491,8 +493,9 @@ pub(crate) async fn export_of(
     state: &AppState,
     name: &str,
 ) -> ApiResult<crate::api::ops::ByteStream> {
-    let v = state.volume_service.get(name).await?;
-    Ok(export_stream(v.mountpoint.clone()))
+    // (what its options mount is its content: a volume no container mounted
+    // yet has an empty directory)
+    Ok(export_stream(state.volume_service.mount(name).await?))
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -742,8 +745,8 @@ pub(crate) async fn import_of(
     name: &str,
     input: crate::api::ops::ByteStream,
 ) -> ApiResult<()> {
-    let v = state.volume_service.get(name).await?;
-    import_stream(&v.mountpoint, input)
+    let dir = state.volume_service.mount(name).await?;
+    import_stream(&dir, input)
         .await
         .map_err(|e| match e.kind() {
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
@@ -819,15 +822,72 @@ mod tests {
         );
         assert!(exists_of(&state, "named").await.is_ok());
         assert!(exists_of(&state, "anon").await.is_err());
-        // a filter narrows the candidates of `all`, it does not widen the
-        // default: the named volume matches `label!=nosuch` and stays
-        let label = Filters(vec![("label!".into(), vec!["nosuch".into()])]);
-        assert!(prune_of(&state, &label, false).await.unwrap().is_empty());
-        assert!(exists_of(&state, "named").await.is_ok());
+        // another filter makes candidates of the named ones too, as podman's
+        // API: only those it selects go
+        let other = Filters(vec![("label".into(), vec!["nosuch".into()])]);
+        assert!(prune_of(&state, &other, false).await.unwrap().is_empty());
+        // (`label!=keep*` is podman's pattern)
+        let keep = VolumeSpec {
+            name: "kept".into(),
+            labels: [("keep-this".to_string(), String::new())].into(),
+            ..Default::default()
+        };
+        create_of(&state, &keep, false).await.unwrap();
+        let not = Filters(vec![("label!".into(), vec!["keep*".into()])]);
         assert_eq!(
-            names(prune_of(&state, &all, false).await.unwrap()),
+            names(prune_of(&state, &not, true).await.unwrap()),
             ["named"]
         );
+        remove_of(&state, "kept", false, None).await.unwrap();
+        // (with `anonymous`, the command's, they are not)
+        let label = || ("label!".to_string(), vec!["nosuch".to_string()]);
+        let anonymous = Filters(vec![
+            label(),
+            ("anonymous".into(), vec!["true".into()]),
+            ("all".into(), vec!["false".into()]),
+        ]);
+        assert!(prune_of(&state, &anonymous, false)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(exists_of(&state, "named").await.is_ok());
+        let label = Filters(vec![label()]);
+        assert_eq!(
+            names(prune_of(&state, &label, false).await.unwrap()),
+            ["named"]
+        );
+    }
+
+    /// A volume created without a name is anonymous (a prune takes it), one
+    /// with a name is not; the events of both have their labels.
+    #[tokio::test]
+    async fn a_volume_without_a_name_is_anonymous() {
+        use crate::api::podman::test_store;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_store::state_in(dir.path()).await;
+        let spec = |name: &str| VolumeSpec {
+            name: name.into(),
+            labels: [("l".to_string(), "v".to_string())].into(),
+            ..Default::default()
+        };
+        let anon = create_of(&state, &spec(""), false).await.unwrap();
+        assert!(anon.anonymous);
+        assert!(
+            !create_of(&state, &spec("n"), false)
+                .await
+                .unwrap()
+                .anonymous
+        );
+        let gone = prune_of(&state, &Filters(Vec::new()), false).await.unwrap();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].0, anon.name);
+        rename_of(&state, "n", "m").await.unwrap();
+        remove_of(&state, "m", false, None).await.unwrap();
+        let (events, _) = state.podman.events.subscribe();
+        assert_eq!(events.len(), 5);
+        for e in events {
+            assert_eq!(e.attributes["l"], "v", "{} {}", e.action, e.name);
+        }
     }
 
     /// A volume whose file has no `anonymous` field is a named one: kept
@@ -871,12 +931,21 @@ mod tests {
             (vec!["true"], true),
             (vec!["1"], true),
             (vec!["false"], false),
+            // (podman reads the first value)
+            (vec!["false", "true"], false),
             (vec![], false),
         ] {
-            let (all, rest) = split_all_filter(&filters(&given)).unwrap();
-            assert_eq!(all, named, "{given:?}");
+            let mut f = filters(&given);
+            // (any other filter widens it too)
+            let (all, rest) = split_all_filter(&f).unwrap();
+            assert!(all, "{given:?}");
             assert_eq!(rest.0.len(), 1);
             assert_eq!(rest.0[0].0, "label");
+            // but not one without a value
+            f.0[0].1.clear();
+            let (all, rest) = split_all_filter(&f).unwrap();
+            assert_eq!(all, named, "{given:?}");
+            assert!(rest.0.is_empty());
         }
         assert!(split_all_filter(&filters(&["maybe"])).is_err());
         assert!(!split_all_filter(&Filters(Vec::new())).unwrap().0);

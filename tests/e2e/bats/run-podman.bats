@@ -149,8 +149,8 @@ teardown_file () {
     check "volume rm -f of a missing volume is silent" "0:" "$?:$out"
     sh_ volume create povp > /dev/null
     out=$(sh_ volume prune < /dev/null 2>&1)
-    check "volume prune asks about the anonymous volumes, and the end of the input is no" "WARNING! This will remove anonymous local volumes not used by at least one container. The following volumes will be removed:
-Are you sure you want to continue? [y/N] Error: EOF 125" "$out $?"
+    check "volume prune with no anonymous volume asks nothing" "WARNING! This will remove anonymous local volumes not used by at least one container. The following volumes will be removed:
+No dangling anonymous volumes found 0" "$out $?"
     check "volume prune keeps the named volumes" "pov
 povp" "$(sh_ volume prune -f 2>&1; sh_ volume ls -q --filter name=pov | sort)"
     out=$(sh_ volume prune --all < /dev/null 2>&1)

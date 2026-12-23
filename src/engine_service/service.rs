@@ -388,7 +388,9 @@ impl Engine {
 
     /// Remove the volumes no container uses that the filters select
     /// (podman's filters of `volume prune`): their names and the bytes
-    /// they had.  With `dry_run`, only those: nothing is removed.
+    /// they had.  With `dry_run`, only those: nothing is removed.  Without a
+    /// filter only the anonymous volumes are candidates; `all`, or any other
+    /// filter, makes candidates of the named ones too.
     async fn volume_prune(
         &self,
         filters: Vec<Filter>,

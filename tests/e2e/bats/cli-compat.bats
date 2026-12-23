@@ -1238,6 +1238,35 @@ hello gz
     sh_ secret rm ssrc > /dev/null
 }
 
+@test "volume create without a name is anonymous: volume prune takes it, and asks nothing with nothing to take" {
+    sh_ volume prune -f > /dev/null
+    v=$(sh_ volume create)
+    sh_ volume create --label l=1 vkeep > /dev/null
+    check "anonymous" "true false" \
+        "$(sh_ volume inspect --format '{{.Anonymous}}' "$v" vkeep | xargs)"
+    check "a filter of the command only narrows" "" "$(sh_ volume prune -f --filter label=l)"
+    check "volume prune" "$v" "$(sh_ volume prune -f)"
+    out=$(sh_ volume prune < /dev/null)
+    check "nothing to prune: no question" 0 $?
+    check_match "in podman's words" "No dangling anonymous volumes found$" "$out"
+    check "the labels are a text" 'l=1 "l=1"' "$(sh_ volume ls --filter name=vkeep --format '{{.Labels}} {{json .Labels}}')"
+    sh_ volume rm vkeep > /dev/null
+}
+
+@test "volume export and import of a volume with mount options: what is mounted" {
+    mkdir -p "$WORKDIR/vsrc" "$WORKDIR/vout"
+    echo data > "$WORKDIR/vsrc/f"
+    sh_ volume create -o type=bind -o o=bind -o device="$WORKDIR/vsrc" vopt > /dev/null
+    sh_ volume export vopt -o "$WORKDIR/v.tar"
+    check "the export has the files" f "$(tar tf "$WORKDIR/v.tar" | xargs)"
+    sh_ volume rm vopt > /dev/null
+    sh_ volume create -o type=bind -o o=bind -o device="$WORKDIR/vout" vopt2 > /dev/null
+    sh_ volume import vopt2 "$WORKDIR/v.tar"
+    check "the import writes to what is mounted" data "$(cat "$WORKDIR/vout/f")"
+    sh_ volume rm vopt2 > /dev/null
+    check "the removal of the volume leaves it" data "$(cat "$WORKDIR/vout/f")"
+}
+
 @test "events: the labels of a pod and of a volume, OOMKilled of an exit" {
     since=$(date +%s)
     sh_ volume create --label l=vol evv > /dev/null

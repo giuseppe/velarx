@@ -31,7 +31,8 @@ pub fn parse_bool(v: &str) -> Option<bool> {
 /// podman's label match (MatchLabelFilters) of a label filter as the
 /// engine keeps it ([`engine_label_spec`]): `KEY` is a label that is there,
 /// `KEY=VALUE` one with that value; an empty VALUE is any value, a NUL alone
-/// the empty one.
+/// the empty one.  A KEY with a `*` is a pattern found anywhere in the name of
+/// a label (`matchPattern`).
 pub fn label_matches<K: AsRef<str>, V: AsRef<str>>(
     labels: impl IntoIterator<Item = (K, V)>,
     spec: &str,
@@ -39,9 +40,83 @@ pub fn label_matches<K: AsRef<str>, V: AsRef<str>>(
     let (k, v) = spec.split_once('=').unwrap_or((spec, ""));
     let any = v.is_empty();
     let v = v.strip_prefix('\0').unwrap_or(v);
-    labels
-        .into_iter()
-        .any(|(lk, lv)| lk.as_ref() == k && (any || v == lv.as_ref()))
+    labels.into_iter().any(|(lk, lv)| {
+        (any || v == lv.as_ref()) && (lk.as_ref() == k || key_pattern_matches(k, lk.as_ref()))
+    })
+}
+
+/// podman's `matchPattern`: Go's `filepath.Match` of `*PATTERN*`, where a
+/// slash is a character as any other; only a PATTERN with a `*` is one.
+fn key_pattern_matches(pattern: &str, name: &str) -> bool {
+    if !pattern.contains('*') {
+        return false;
+    }
+    let pattern: Vec<char> = format!("*{pattern}*").chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let (mut p, mut n) = (0, 0);
+    // the last `*` and the character it ends before: it takes one more when
+    // what follows it does not match
+    let mut star = None;
+    while n < name.len() || p < pattern.len() {
+        if pattern.get(p) == Some(&'*') {
+            star = Some((p, n));
+            p += 1;
+            continue;
+        }
+        if let Some(next) = name.get(n).and_then(|c| match_one(&pattern[p..], *c)) {
+            p += next;
+            n += 1;
+            continue;
+        }
+        match star {
+            Some((at, from)) if from < name.len() => {
+                star = Some((at, from + 1));
+                (p, n) = (at + 1, from + 1);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// How long the item at the start of a pattern of Go's `filepath.Match` is
+/// (a character, `?`, `[a-z]`, `[^a-z]`, a `\\` and what it escapes) if it
+/// matches `c`; none too for one that is not whole.
+fn match_one(pattern: &[char], c: char) -> Option<usize> {
+    // (the character at `i`, maybe escaped, and where the next one is)
+    let plain = |i: usize| match pattern.get(i)? {
+        '\\' => Some((*pattern.get(i + 1)?, i + 2)),
+        other => Some((*other, i + 1)),
+    };
+    match pattern.first()? {
+        '?' => Some(1),
+        '[' => {
+            let negated = pattern.get(1) == Some(&'^');
+            let mut i = 1 + usize::from(negated);
+            let (mut found, first) = (false, i);
+            loop {
+                match pattern.get(i)? {
+                    ']' if i > first => return (found != negated).then_some(i + 1),
+                    ']' | '-' => return None,
+                    _ => {}
+                }
+                let (low, next) = plain(i)?;
+                let mut high = low;
+                i = next;
+                if pattern.get(i) == Some(&'-') {
+                    if matches!(pattern.get(i + 1)?, ']' | '-') {
+                        return None;
+                    }
+                    (high, i) = plain(i + 1)?;
+                }
+                found |= low <= c && c <= high;
+            }
+        }
+        _ => {
+            let (want, next) = plain(0)?;
+            (want == c).then_some(next)
+        }
+    }
 }
 
 /// The label filter `spec` of a call as the engine keeps it: a VALUE of
@@ -305,6 +380,39 @@ mod tests {
     use super::*;
     use serde::Deserialize;
     use std::collections::HashMap;
+
+    /// A label key with a `*` is podman's pattern: a prune with
+    /// `label!=keep*` keeps every volume with a label that has `keep`.
+    #[test]
+    fn a_label_key_with_a_star_is_a_pattern() {
+        let has = |label: &str, spec: &str| {
+            let (k, v) = label.split_once('=').unwrap_or((label, ""));
+            label_matches([(k, v)], spec)
+        };
+        for (label, spec) in [
+            ("keep-this", "keep*"),
+            ("my.keep/it", "keep*"),
+            ("a/b/c", "a*c"),
+            ("keep=1", "ke*p=1"),
+            ("abc", "*"),
+            ("xb1y", "[a-c][^x]*"),
+            ("a*b", "a\\**"),
+        ] {
+            assert!(has(label, spec), "{label} {spec}");
+        }
+        for (label, spec) in [
+            // (no `*`: the name itself)
+            ("keep-this", "keep"),
+            ("keep-this", "kee?-this"),
+            ("kept", "keep*"),
+            ("keep=1", "ke*p=2"),
+            // (a pattern that is not one matches nothing)
+            ("keep", "keep*["),
+            ("keep", "[]*"),
+        ] {
+            assert!(!has(label, spec), "{label} {spec}");
+        }
+    }
 
     /// podman's label match, whatever map the labels are in: `KEY` is a
     /// label that is there (any value, the empty one too), `KEY=VALUE` one

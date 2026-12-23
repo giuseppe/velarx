@@ -276,9 +276,10 @@ impl VolumeService {
     }
 
     pub async fn create_with(&self, c: CreateVolume) -> VolumeResult<Volume> {
-        let name = match c.name {
-            Some(n) => n,
-            None => random_name(),
+        // (podman's: a volume nobody gave a name is anonymous)
+        let (name, anonymous) = match c.name {
+            Some(n) => (n, c.anonymous),
+            None => (random_name(), true),
         };
         if !valid_volume_name(&name) {
             return Err(VolumeError::InvalidName(name));
@@ -333,7 +334,7 @@ impl VolumeService {
                 // container does not change it.
                 needs_chown: uid.is_none() && gid.is_none(),
                 copied_up: false,
-                anonymous: c.anonymous,
+                anonymous,
                 container: c.container,
                 uid: uid.unwrap_or(0),
                 gid: gid.unwrap_or(0),
