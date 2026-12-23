@@ -845,7 +845,11 @@ fn definition() -> String {
          # tenant retains it.  What a tenant retains is what its last Collect kept\n\
          # (`keep`), what its last Sweep named (`live`), and what it Put since: the\n\
          # store notes a Put (its files, its layers and every file their images\n\
-         # name) before it links anything.  Collect, Sweep and\n\
+         # name) before it links anything.  HoldsObject retains nothing: a file\n\
+         # that a layer of a Put names, that the Put does not bring and that the\n\
+         # store has no more (another tenant ended it since) fails the Put with\n\
+         # `not_found`, nothing of it is noted or linked, and the engine brings\n\
+         # the file with the next one.  Collect, Sweep and\n\
          # RemoveFiles are about the tenant of the connection: they replace what it\n\
          # declared, end what it put since, and remove what no tenant retains\n\
          # (a dry run declares nothing).  Leftovers finds the files the caller\n\

@@ -366,7 +366,7 @@ impl LayerDone {
             let id = match (e.verity(), e.digest.as_deref()) {
                 (Some(id), _) => {
                     if !self.lazy && !committed.contains_key(&id) && !held.holds(&id, e.size)? {
-                        return Err(ImageError::Layer(format!(
+                        return Err(ImageError::Vanished(format!(
                             "`{}` ({id}) is not in the store",
                             e.name
                         )));

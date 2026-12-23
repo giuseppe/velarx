@@ -42,7 +42,7 @@
 //! question to it (`has_layers`).
 
 use crate::images::{write_layer_images_in, Durable, NewLayer};
-use crate::{LayerArtifact, LayerStore, Synced};
+use crate::{DriverErrorKind, LayerArtifact, LayerStore, Synced};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::os::fd::AsFd;
@@ -538,6 +538,9 @@ pub struct StoreHeld {
     store: Arc<dyn LayerStore>,
     sync: velarx_base::sync::SyncMode,
     others: bool,
+    /// Whether a pull counts on the files of the store; one that does not
+    /// stages a copy of each.
+    counted: bool,
 }
 
 impl StoreHeld {
@@ -552,12 +555,28 @@ impl StoreHeld {
             store,
             sync,
             others,
+            counted: true,
+        })
+    }
+
+    /// What `store` has, for a pull that names in it only files of its own:
+    /// it copies what the store has, so no collection of another engine can
+    /// take a file from under it (see [`ImageError::Vanished`]).
+    pub fn copied(store: Arc<dyn LayerStore>, sync: velarx_base::sync::SyncMode) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            sync,
+            others: true,
+            counted: false,
         })
     }
 }
 
 impl Held for StoreHeld {
     fn holds(&self, key: &str, size: u64) -> std::io::Result<bool> {
+        if !self.counted {
+            return Ok(false);
+        }
         self.store
             .holds_object(key, size)
             .map_err(|e| std::io::Error::other(e.to_string()))
@@ -704,19 +723,26 @@ async fn pull_session<R: Send + 'static>(
         for l in &mut pulled {
             l.settle(&objects, &*held)?;
         }
+        let gone = std::sync::atomic::AtomicBool::new(false);
         let at = |d: &str| match staged.get(d) {
             Some(path) => std::fs::File::open(path),
             None => held
                 .open(d)
                 .filter(|c| c.offset == 0)
                 .map(|c| c.file)
-                .ok_or_else(|| std::io::ErrorKind::NotFound.into()),
+                .ok_or_else(|| {
+                    gone.store(true, std::sync::atomic::Ordering::Relaxed);
+                    std::io::ErrorKind::NotFound.into()
+                }),
         };
         let Settlement {
             identities,
             held: inside,
             checked,
-        } = check(&mut pulled, &at)?;
+        } = check(&mut pulled, &at).map_err(|e| match gone.into_inner() {
+            true => ImageError::Vanished(e.to_string()),
+            false => e,
+        })?;
         verified.leave(&inside);
         session.commit_verified(verified).map_err(failed)?;
         // (the table of contents and the tar-split of each layer, which the
@@ -764,7 +790,10 @@ async fn pull_session<R: Send + 'static>(
         if !own.is_empty() {
             let put = std::fs::File::open(session.put_dir())
                 .map_err(|e| ImageError::Storage(e.to_string()))?;
-            store.put(put.as_fd(), &own)?;
+            store.put(put.as_fd(), &own).map_err(|e| match e.kind {
+                DriverErrorKind::NotFound => ImageError::Vanished(e.message().to_string()),
+                _ => e.into(),
+            })?;
             synced = store.sync()?;
         }
         let artifacts = apart

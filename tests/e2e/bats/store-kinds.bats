@@ -165,7 +165,7 @@ refused () {
     sed -i "s|^command = .*|command = [\"$python\", \"-I\", \"$E2E_DIR/future_store.py\", \"$WORKDIR/store.sock\", \"fd3\"]|" "$WORKDIR/command.toml"
     run "$BIN/velarx" --config "$WORKDIR/command.toml" image list
     [ "$status" != 0 ] || e2e_die "command: not refused: $output"
-    check_match "command: why" "the store composefs speaks org.velarx.Storage version 3, and this velarx speaks version 2" "$output"
+    check_match "command: why" "the store composefs speaks org.velarx.Storage version 4, and this velarx speaks version 3" "$output"
     ( setsid "$python" -I "$E2E_DIR/future_store.py" "$WORKDIR/store.sock" "$WORKDIR/future.sock" > "$WORKDIR/future.log" 2>&1 3>&- &
       echo $! > "$WORKDIR/future.pid" )
     e2e_wait_path "$WORKDIR/future.sock"
@@ -174,7 +174,7 @@ refused () {
     run "$BIN/velarx" --config "$WORKDIR/socket.toml" image list
     kill "$(cat "$WORKDIR/future.pid")"
     [ "$status" != 0 ] || e2e_die "socket: not refused: $output"
-    check_match "socket: why" "the store composefs speaks org.velarx.Storage version 3, and this velarx speaks version 2" "$output"
+    check_match "socket: why" "the store composefs speaks org.velarx.Storage version 4, and this velarx speaks version 3" "$output"
 }
 
 # start_engine NAME: a daemon of its own (its database, its engine directory
@@ -349,7 +349,7 @@ print(sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True).execute("select
     [ -n "$python" ] || skip "no python3"
     run "$BIN/store-conformance" --command "$python" -I "$E2E_DIR/future_store.py" "$WORKDIR/store.sock" fd3
     check "the exit status" 1 "$status"
-    check_match "why" "the store composefs speaks org.velarx.Storage version 3, and this velarx speaks version 2" "$output"
+    check_match "why" "the store composefs speaks org.velarx.Storage version 4, and this velarx speaks version 3" "$output"
 }
 
 @test "options are refused where the kind takes none" {
