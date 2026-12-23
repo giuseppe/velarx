@@ -212,8 +212,13 @@ lengths before allocating and verifies every digest.
   verity=enforce` or `[storage] composefs_digests = "require"` an image
   whose manifest does not state those digests is refused (the digest the
   engine recorded for a layer is no link: a writer could edit it with the
-  image), so the image, its record and the bundle cannot be changed
-  together and believed.  Signatures kept with the pull that no longer
+  image), so an image that was changed is not believed.  The settings of a
+  container are the store's own: what its record says the image gave (the
+  command, the user, a variable) is held to the configuration of the image,
+  and the process of the bundle to the record, but a writer of the record
+  can always claim that the user asked for the change, or for one more
+  variable, and the mounts, the capabilities, the hooks and the times of the
+  health check are compared with nothing.  Signatures kept with the pull that no longer
   verify refuse the start where the policy of now requires one.  A push
   (`image save` too) and a commit or a build on top of an image hash its
   stored manifest and configuration first, signed or not, and refuse an

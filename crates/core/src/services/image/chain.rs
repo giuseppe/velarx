@@ -21,6 +21,7 @@ use crate::container::{ContainerConfig, TakenSettings};
 use velarx_db::LayerRecord;
 use velarx_registry::target::select_platform;
 use velarx_types::digest::Digest;
+use velarx_types::OciImageConfig;
 use velarx_wire::chain::Chain;
 
 /// How many indexes are followed from the digest to the manifest: as many as
@@ -558,8 +559,8 @@ pub fn layers_differ(
 }
 
 /// The working directory the image gives.
-fn image_workdir(image: &OciConfig) -> String {
-    match image.config.working_dir.as_str() {
+fn image_workdir(working_dir: &str) -> String {
+    match working_dir {
         "" => "/".to_string(),
         dir => dir.to_string(),
     }
@@ -573,35 +574,55 @@ fn volume_target(path: &str) -> &str {
 }
 
 /// What `config`, the settings of a container just made, has from the
-/// configuration of its image `image` as the image gave it.
+/// configuration of its image `image` as the image gave it.  Each field of
+/// the configuration is named: one more does not compile until it is decided
+/// whether a start holds the container to it.
 pub fn taken_of(image: &OciConfig, config: &ContainerConfig) -> TakenSettings {
-    let img = &image.config;
+    let OciConfig {
+        architecture: _,
+        os: _,
+        config: settings,
+        rootfs: _,
+        history: _,
+    } = image;
+    let OciImageConfig {
+        user,
+        env,
+        entrypoint,
+        cmd,
+        volumes,
+        working_dir,
+        stop_signal,
+        healthcheck,
+        // (not held: they say how the container is shown and reached, not
+        // what runs in it)
+        labels: _,
+        exposed_ports: _,
+    } = settings;
     let same = |own: &[String], theirs: &Option<Vec<String>>| {
         theirs.clone().filter(|t| t.as_slice() == own)
     };
     TakenSettings {
         entrypoint: same(
             &config.entrypoint,
-            &Some(img.entrypoint.clone().unwrap_or_default()),
+            &Some(entrypoint.clone().unwrap_or_default()),
         ),
-        cmd: same(&config.command, &Some(img.cmd.clone().unwrap_or_default())),
-        env: img
-            .env
+        cmd: same(&config.command, &Some(cmd.clone().unwrap_or_default())),
+        env: env
             .iter()
             .filter(|e| config.env.contains(e))
             .cloned()
             .collect(),
-        user: Some(img.user.clone()).filter(|u| *u == config.user),
-        working_dir: Some(image_workdir(image)).filter(|d| *d == config.working_dir),
-        stop_signal: Some(img.stop_signal.clone())
+        user: Some(user.clone()).filter(|u| *u == config.user),
+        working_dir: Some(image_workdir(working_dir)).filter(|d| *d == config.working_dir),
+        stop_signal: Some(stop_signal.clone())
             .filter(|s| !s.is_empty() && *s == config.stop_signal),
-        healthcheck: img
-            .healthcheck
+        // (its times are not held)
+        healthcheck: healthcheck
             .as_ref()
             .map(|h| h.test.clone())
             .filter(|t| config.healthcheck.as_ref().is_some_and(|h| h.test == *t)),
-        volumes: img
-            .volumes
+        volumes: volumes
             .keys()
             .filter(|v| {
                 config
@@ -678,7 +699,7 @@ pub fn check_taken(
     one(
         "working directory",
         &taken.working_dir,
-        image_workdir(image),
+        image_workdir(&img.working_dir),
         &config.working_dir,
     )?;
     one(
