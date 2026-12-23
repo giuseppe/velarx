@@ -681,8 +681,12 @@ impl ImageService {
         if let Some(signing) = signing {
             signing.sink.check_signable(image.manifest_digest.alg())?;
         }
-        let manifest: OciManifest = serde_json::from_str(&image.manifest)?;
-        let config: OciConfig = serde_json::from_str(&image.config)?;
+        // the layers the image records, one for each of the manifest
+        let records = self.db.get_image_layers(&image.id).await?;
+        // (whether it is signed or not: the push puts a digest on what it
+        // sends, the one the image has or a new one)
+        let opened = super::seal::opened(image_ref, &image, &records)?;
+        let (manifest, config) = (opened.manifest(), opened.config());
         if manifest.layers.len() != config.rootfs.diff_ids.len() {
             return Err(ImageError::Manifest(format!(
                 "the image has {} layers and {} diff ids",
@@ -691,15 +695,6 @@ impl ImageService {
             )));
         }
 
-        // the layers the image records, one for each of the manifest
-        let records = self.db.get_image_layers(&image.id).await?;
-        if records.len() != manifest.layers.len() {
-            return Err(ImageError::Manifest(format!(
-                "the image has {} layers and its manifest {}",
-                records.len(),
-                manifest.layers.len()
-            )));
-        }
         // The layers, a few at a time; the manifest lists them in order.
         let worker = Arc::new(self.push_worker(options.progress.clone()));
 
@@ -762,8 +757,8 @@ impl ImageService {
         let layers = pushed;
 
         // The configuration is pushed as it was pulled.
-        let config_bytes = Bytes::from(image.config.clone().into_bytes());
-        let config_digest = Digest::of(manifest.config.digest.alg(), &config_bytes);
+        let config_bytes = config.bytes().clone();
+        let config_digest = config.digest();
         let config_known = worker
             .mount_sources(&config_digest, None, destination)
             .await;
@@ -786,17 +781,15 @@ impl ImageService {
         worker.record(destination, &[config_digest]).await;
 
         let alg = image.manifest_digest.alg();
-        let unchanged = Digest::of(alg, image.manifest.as_bytes()) == image.manifest_digest
-            && manifest_media_type(&manifest) == OCI_MANIFEST
-            && config_digest == manifest.config.digest
+        let unchanged = manifest_media_type(manifest) == OCI_MANIFEST
             && layers
                 .iter()
                 .zip(&manifest.layers)
                 .all(|(p, d)| p.descriptor.digest == d.digest);
         let (body, media_type) = if unchanged {
             (
-                Bytes::from(image.manifest.clone().into_bytes()),
-                manifest_media_type(&manifest).to_string(),
+                manifest.bytes().clone(),
+                manifest_media_type(manifest).to_string(),
             )
         } else {
             // a manifest made here states its merged EROFS

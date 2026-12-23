@@ -54,4 +54,5 @@ mod store_tenants_tests;
 mod store_tests;
 mod supervised_monitor_tests;
 mod toc_identity_tests;
+mod trust_tests;
 mod userns_tests;

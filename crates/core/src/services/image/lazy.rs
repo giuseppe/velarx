@@ -777,6 +777,13 @@ impl ImageService {
         let Some(pull) = area.pull(&read.id)? else {
             return Ok(());
         };
+        // (what the staging area kept is hashed again before it is an image
+        // of the store)
+        let staged = |named, text: &String| Checked::of(named, text.clone());
+        Image::new(
+            Parsed::read(staged(&pull.manifest_digest, &pull.manifest)?)?,
+            Parsed::read(staged(&pull.config_digest, &pull.config)?)?,
+        )?;
         let image = committed(pull.image_record());
         let tags: Vec<ImageTag> = pull
             .tags

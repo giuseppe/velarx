@@ -209,19 +209,34 @@ async fn test_completion_refuses_a_blob_that_changed() {
     assert_eq!(e.staged_leftovers(), 0);
 }
 
+/// What the staging area kept of a pull is hashed before it is an image of
+/// the store: a configuration changed there is not recorded.
+#[tokio::test]
+async fn test_a_completion_refuses_a_staged_configuration_that_changed() {
+    let (e, _, layer) = lazy_env().await;
+    let id = e.pull_lazy().await.unwrap().id;
+    let json = e.area().image_dir(&id).join("pull.json");
+    let text = std::fs::read_to_string(&json).unwrap();
+    let wrong = sha(b"another layer").to_string();
+    std::fs::write(&json, text.replace(&layer.diff_id.to_string(), &wrong)).unwrap();
+    let image_ref = format!("{}/test:latest", e.host);
+    assert!(e.service.complete_image(&image_ref).await.is_err());
+    assert!(e.db.list_images().await.unwrap().is_empty());
+}
+
 /// A layer of a table of contents is verified by that table and claims no
 /// diff id: a configuration that names another one does not stop the
 /// completion, and the stream of the layer is what tells when it is read
 /// back against that diff id.
 #[tokio::test]
 async fn test_a_toc_layer_claims_no_diff_id_and_its_stream_is_checked_when_read() {
-    let (e, layer_digest, layer) = lazy_env().await;
-    let result = e.pull_lazy().await.unwrap();
-    let (right, wrong) = (layer.diff_id.to_string(), sha(b"another layer"));
-    let json = e.area().image_dir(&result.id).join("pull.json");
-    let text = std::fs::read_to_string(&json).unwrap();
-    assert!(text.contains(&right));
-    std::fs::write(&json, text.replace(&right, &wrong.to_string())).unwrap();
+    let e = env().await;
+    let mut layer = build_chunked(&sample());
+    let wrong = sha(b"another layer");
+    layer.diff_id = wrong;
+    e.publish(&[&layer], &[ZSTD]);
+    let layer_digest = layer.key();
+    e.pull_lazy().await.unwrap();
     let image_ref = format!("{}/test:latest", e.host);
     e.service.complete_image(&image_ref).await.unwrap();
     assert_eq!(e.db.get_layer(&layer_digest).await.unwrap().diff_id, None);

@@ -356,11 +356,11 @@ impl ImageService {
         Ok(locks)
     }
 
-    /// Whether the store has the image of the manifest `digest`, with every
-    /// layer of it.
+    /// Whether the store has the image of the manifest `digest`, as it was
+    /// pulled, with every layer of it.
     pub(super) async fn image_stored(&self, digest: &Digest) -> bool {
         match self.db.get_image_by_digest(digest).await {
-            Ok(image) => self.layers_stored(&image).await,
+            Ok(image) => self.is_as_pulled(&image).await && self.layers_stored(&image).await,
             Err(_) => false,
         }
     }
@@ -413,6 +413,18 @@ impl ImageService {
             }
         }
         true
+    }
+
+    /// Whether a stored image is the one its digests name; one that was
+    /// changed in the store is pulled again, which writes its rows again.
+    async fn is_as_pulled(&self, image: &ImageRecord) -> bool {
+        let hashed = match self.db.get_image_layers(&image.id).await {
+            Ok(layers) => seal::hashed(image, &layers).map(|_| ()),
+            Err(e) => Err(e.to_string()),
+        };
+        hashed
+            .inspect_err(|why| warn!("{why}: the store was modified, its rows are written again"))
+            .is_ok()
     }
 
     /// For each layer of an image (`keys` are the keys the layers are looked
@@ -1022,7 +1034,7 @@ impl ImageService {
         let image = self.db.get_image_by_digest(&manifest.digest()).await.ok();
         velarx_lock_core::traced!(saw_store(|s| s.image = Some(image.is_some())));
         let layers = match &image {
-            Some(image) => self.layers_stored(image).await,
+            Some(image) => self.is_as_pulled(image).await && self.layers_stored(image).await,
             None => false,
         };
         velarx_lock_core::traced!(saw_store(|s| s.layer = Some(layers)));

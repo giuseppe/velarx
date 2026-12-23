@@ -349,21 +349,19 @@ impl ImageService {
     /// The descriptor of a local image for a list.
     async fn local_instance(&self, reference: &str) -> ImageResult<Value> {
         let image = self.get(reference).await?;
-        let manifest: Value = serde_json::from_str(&image.manifest)?;
-        let config: OciConfig = serde_json::from_str(&image.config)?;
-        let media_type = manifest["mediaType"]
-            .as_str()
-            .unwrap_or(OCI_MANIFEST)
-            .to_string();
+        // (the list is pushed, and may be signed, with what is said here)
+        let layers = self.db.get_image_layers(&image.id).await?;
+        let opened = super::seal::opened(reference, &image, &layers)?;
+        let (manifest, config) = (opened.manifest(), opened.config());
         let mut platform = json!({"architecture": config.architecture, "os": config.os});
-        let cfg: Value = serde_json::from_str(&image.config)?;
+        let cfg: Value = serde_json::from_slice(config.bytes())?;
         if let Some(v) = cfg["variant"].as_str().filter(|v| !v.is_empty()) {
             platform["variant"] = json!(v);
         }
         Ok(json!({
-            "mediaType": media_type,
-            "digest": image.manifest_digest,
-            "size": image.manifest.len(),
+            "mediaType": manifest.media_type.as_deref().unwrap_or(OCI_MANIFEST),
+            "digest": manifest.digest(),
+            "size": manifest.bytes().len(),
             "platform": platform,
         }))
     }

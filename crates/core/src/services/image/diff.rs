@@ -179,9 +179,12 @@ pub fn layer_changes(tocs: &[Toc]) -> Vec<(String, Change)> {
 }
 
 impl ImageService {
-    /// The tables of contents of the layers of an image, the lowest first.
+    /// The tables of contents of the layers of an image, the lowest first;
+    /// one that was changed in the store is refused (what is read of it goes
+    /// into the images that are built).
     pub async fn layer_tocs(&self, image: &ImageRecord) -> ImageResult<Vec<Toc>> {
         let layers = self.db.get_image_layers(&image.id).await?;
+        super::seal::opened("the layers are not read", image, &layers)?;
         stored_tocs(&self.db, &layers.iter().map(|l| l.key).collect::<Vec<_>>()).await
     }
 

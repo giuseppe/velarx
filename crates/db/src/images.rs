@@ -305,12 +305,15 @@ impl Database {
 
     /// Keep the bytes of the index `digest` (a pull of an image by the
     /// digest of an index): a start that verifies the image from that digest
-    /// hashes them again.  Bytes of one digest are always the same.
+    /// hashes them again.  Bytes of one digest are always the same: a row
+    /// with others was changed in the store, and is written again.
     pub async fn set_index(&self, digest: &Digest, bytes: &str) -> DbResult<()> {
         let (key, bytes) = (format!("index:{digest}"), bytes.to_string());
         self.call(move |conn| {
             conn.execute(
-                "INSERT OR IGNORE INTO store_settings (key, value) VALUES (?1, ?2)",
+                "INSERT INTO store_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                 WHERE value != excluded.value",
                 rusqlite::params![key, bytes],
             )?;
             Ok(())

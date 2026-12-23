@@ -188,12 +188,14 @@ pub(super) fn write_image(tx: &rusqlite::Transaction, pull: &PullCommit) -> rusq
     // descriptor may have taken the other route, whole or by its TOC, and
     // be another layer; an image made again from the same configuration
     // has the manifest and the layers of the last one made, the one its
-    // new names ask for)
+    // new names ask for; a row that was changed in the store since is
+    // written again whole)
     tx.execute(
         "INSERT INTO images (id, manifest_digest, config_digest, manifest, config, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(id) DO UPDATE SET
-             manifest_digest = excluded.manifest_digest, manifest = excluded.manifest",
+             manifest_digest = excluded.manifest_digest, manifest = excluded.manifest,
+             config_digest = excluded.config_digest, config = excluded.config",
         rusqlite::params![
             image.id,
             image.manifest_digest,
@@ -208,6 +210,13 @@ pub(super) fn write_image(tx: &rusqlite::Transaction, pull: &PullCommit) -> rusq
             "INSERT OR REPLACE INTO image_layers (image_id, layer_id, layer_index)
              VALUES (?1, ?2, ?3)",
             rusqlite::params![image.id, key, index as i32],
+        )?;
+    }
+    // (without layers, the names are added to an image that has its own)
+    if !pull.image_layers.is_empty() {
+        tx.execute(
+            "DELETE FROM image_layers WHERE image_id = ?1 AND layer_index >= ?2",
+            rusqlite::params![image.id, pull.image_layers.len() as i64],
         )?;
     }
     for source in &pull.sources {

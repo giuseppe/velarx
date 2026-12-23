@@ -462,6 +462,22 @@ fn verify_links(
     if let Some(e) = layers_differ(&manifest, layers, chain) {
         return Err(refuse(e));
     }
+    if let Some(why) = diff_ids_differ(&manifest, &config, layers, chain) {
+        return Err(refuse(format!("{why}: the store was modified")));
+    }
+    Image::new(manifest, config)
+}
+
+/// Whether the diff ids recorded for `layers`, the layers of `manifest`, are
+/// not those of its configuration `config`: the error, with the link that
+/// broke said by `chain`.  A layer with none recorded (one of a table of
+/// contents) is not compared.
+pub(super) fn diff_ids_differ(
+    manifest: &OciManifest,
+    config: &OciConfig,
+    layers: &[LayerRecord],
+    chain: &Chain,
+) -> Option<String> {
     if config.rootfs.diff_ids.len() != manifest.layers.len() {
         chain.broken(|| {
             (
@@ -470,11 +486,11 @@ fn verify_links(
                 config.rootfs.diff_ids.len().to_string(),
             )
         });
-        return Err(refuse(format!(
+        return Some(format!(
             "the configuration has {} diff ids for the {} layers of the manifest",
             config.rootfs.diff_ids.len(),
             manifest.layers.len()
-        )));
+        ));
     }
     for (i, (diff_id, layer)) in config.rootfs.diff_ids.iter().zip(layers).enumerate() {
         // (the recorded diff id of the algorithm of the configuration's: a
@@ -492,17 +508,17 @@ fn verify_links(
                         recorded.to_string(),
                     )
                 });
-                return Err(refuse(format!(
-                    "layer {} of {} ({}): its diff id is recorded as {recorded}, the configuration says {diff_id}: the store was modified",
+                return Some(format!(
+                    "layer {} of {} ({}): its diff id is recorded as {recorded}, the configuration says {diff_id}",
                     i + 1,
                     layers.len(),
                     layer.key
-                )));
+                ));
             }
             _ => {}
         }
     }
-    Image::new(manifest, config)
+    None
 }
 
 /// Whether the layers of the image, `layers`, are not those of `manifest`,
