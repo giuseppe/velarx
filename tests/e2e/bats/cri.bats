@@ -1051,6 +1051,32 @@ JSON
     cc rmp "$pod" > /dev/null
 }
 
+@test "the capabilities of a container start from CRI-O's nine" {
+    cc pull "$IMAGE" > /dev/null
+    echo '{"metadata": {"name": "caps", "namespace": "default", "uid": "ucaps", "attempt": 0}}' > "$WORKDIR/capod.json"
+    pod=$(cc runp "$WORKDIR/capod.json")
+    check "runp" 0 $?
+    local name want sc ctr zero=0000000000000000
+    # (the bounding, effective, inheritable and ambient sets of the process)
+    while read -r name want sc; do
+        cat > "$WORKDIR/cactr.json" <<JSON
+{"metadata": {"name": "$name"}, "image": {"image": "$IMAGE"}, "command": ["sleep", "300"], "linux": $sc}
+JSON
+        ctr=$(cc create "$pod" "$WORKDIR/cactr.json" "$WORKDIR/capod.json" < /dev/null)
+        cc start "$ctr" > /dev/null < /dev/null
+        check "start $name" 0 $?
+        check "the capabilities: $name" "$want" \
+            "$(cc exec -s "$ctr" cat /proc/1/status < /dev/null | awk '/^Cap/ { c[$1] = $2 } END { print c["CapBnd:"] "," c["CapEff:"] "," c["CapInh:"] "," c["CapAmb:"] }')"
+    done <<EOF
+none 00000000000005fb,00000000000005fb,$zero,$zero {}
+user 00000000000005fb,$zero,$zero,$zero {"security_context": {"run_as_user": {"value": 1000}}}
+named 00000000000025db,00000000000025db,$zero,$zero {"security_context": {"capabilities": {"add_capabilities": ["NET_RAW"], "drop_capabilities": ["KILL"]}}}
+dropped 0000000000002000,0000000000002000,$zero,$zero {"security_context": {"capabilities": {"add_capabilities": ["NET_RAW"], "drop_capabilities": ["ALL"]}}}
+EOF
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+}
+
 @test "masked and read-only paths: exactly the lists of the security context, empty ones mean none" {
     cc pull "$IMAGE" > /dev/null
     cat > "$WORKDIR/mpod.json" <<JSON

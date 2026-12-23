@@ -113,6 +113,12 @@ pub fn bounding_names() -> Vec<String> {
     bounding().map(|(n, _, _)| format!("CAP_{n}")).collect()
 }
 
+/// Whether the capabilities `names` are all among those of a container that
+/// asks for none.
+pub fn are_defaults(names: &[String]) -> bool {
+    matches!(parse_mask(names), Ok((mask, false)) if mask & !DEFAULT_CAPABILITIES == 0)
+}
+
 fn is_all(name: &str) -> bool {
     name.eq_ignore_ascii_case("all")
 }

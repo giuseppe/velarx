@@ -73,7 +73,6 @@ ctr.bats	ctr hostname env	exec in a container that was created and never started
 ctr.bats	ctr execsync conflicting with conmon env	exec in a container that was created and never started: CRI-O execs in the created state; containerd refuses it as velarx-cri does, and the kubelet execs in running containers only
 ctr.bats	ctr has gid in supplemental groups with Merge policy	exec in a container that was created and never started: CRI-O execs in the created state; containerd refuses it as velarx-cri does, and the kubelet execs in running containers only
 ctr.bats	ctr has only specified gid in supplemental groups with Strict policy	exec in a container that was created and never started: CRI-O execs in the created state; containerd refuses it as velarx-cri does, and the kubelet execs in running containers only
-ctr.bats	ctr with default list of capabilities from crio.conf	configures CRI-O (its configuration files or CONTAINER_* settings)
 ctr.bats	ctr with low memory configured should not be created	CRI-O's minimum memory of a container (container_min_memory, 12 MiB); containerd has none
 ctr.bats	annotations passed through	a second RunPodSandbox of a name in use: CRI-O answers with the sandbox, containerd refuses the name as velarx-cri does (the kubelet never repeats one)
 ctr.bats	ctr that fails to mount container storage as recursively read-only without readonly option	refused as by CRI-O, the test matches CRI-O's message
