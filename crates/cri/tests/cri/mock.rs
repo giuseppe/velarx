@@ -433,6 +433,18 @@ impl Engine for Mock {
             pid: 4243,
             oci_runtime: "crun".into(),
             privileged: spec.privileged,
+            resources: velarx_proto::workload::Resources {
+                hugepage_limits: spec
+                    .resources
+                    .iter()
+                    .flat_map(|r| &r.hugepage_limits)
+                    .map(|h| velarx_proto::workload::HugepageLimit {
+                        page_size: h.page_size.clone(),
+                        limit: h.limit,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
             process: velarx_proto::workload::ProcessConfig {
                 resolved_user: Some(velarx_proto::workload::ProcessUser {
                     uid: 1000,

@@ -920,8 +920,10 @@ does for the OCI `resources.unified` (the libpod REST update takes them too;
 else is refused with the name of the key, so `cgroup.*` files are never
 written.  The huge pages are not changed in a running container, in
 `hugepage_limits` or as `hugetlb.*` files, whoever asks (the kubelet, a
-plugin).  The settings are kept for the next start, and a limit of a later
-update (the memory limit, the CPU quota, ...) replaces the file of it that an
+plugin); the `hugepage_limits` the container was created with, which the
+kubelet sends with every update, are accepted.
+The settings are kept for the next start, and a limit of a later update
+(the memory limit, the CPU quota, ...) replaces the file of it that an
 earlier update set (a line of a device of `io.weight` or `io.max` stays,
 unless the update sets the same limit of that device).  The limits of the
 devices an update gives replace those of the same devices in what is kept, and
@@ -968,8 +970,8 @@ Nothing that cannot be given is ignored (but the OOM score of an update, see
   port that is only declared is accepted, as the kubelet sends every one);
 * `PullImage` for a `runtime_handler` (there is one image store);
 * a hugepage limit that is not 0 where the engine's cgroups have no
-  `hugetlb`, and in a sandbox or an update of a running container, and a
-  `hugetlb.*` file of the `unified` map of an update;
+  `hugetlb`, and in a sandbox, one that an update of a running container
+  changes, and a `hugetlb.*` file of the `unified` map of an update;
 * a `unified` file of a sandbox other than `memory.high`, `memory.min`,
   `memory.low` (and `memory.oom.group`, not written), and any of its overhead
   but `memory.oom.group`;

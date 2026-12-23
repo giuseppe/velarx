@@ -1685,6 +1685,57 @@ async fn hugepage_limits_need_the_hugetlb_controller() {
     );
 }
 
+/// The kubelet sends the hugepage limits a container has with every update:
+/// they are accepted, a change is refused.
+#[tokio::test]
+async fn an_update_keeps_the_hugepage_limits_of_the_container() {
+    let (mock, cri) = Mock::cri();
+    mock.st.lock().unwrap().controllers = vec!["memory".into(), "hugetlb".into()];
+    let pod = run_pod(&cri).await;
+    let limits = |limit| {
+        [("2MB", limit), ("1GB", 0)].map(|(page_size, limit)| HugepageLimit {
+            page_size: page_size.into(),
+            limit,
+        })
+    };
+    let mut cfg = container_config();
+    cfg.linux = Some(LinuxContainerConfig {
+        resources: Some(LinuxContainerResources {
+            hugepage_limits: limits(4 << 20).into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let id = cri
+        .create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod,
+            config: Some(cfg),
+            sandbox_config: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .container_id;
+    let update = |limit| {
+        cri.update_container_resources(Request::new(UpdateContainerResourcesRequest {
+            container_id: id.clone(),
+            linux: Some(LinuxContainerResources {
+                cpu_shares: 512,
+                hugepage_limits: limits(limit).into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    };
+    update(4 << 20).await.unwrap();
+    assert_eq!(mock.st.lock().unwrap().updates[0].1.cpu_shares, Some(512));
+    for changed in [8 << 20, 0] {
+        let e = update(changed).await.unwrap_err();
+        assert_eq!(e.code(), Code::Unimplemented, "{e}");
+    }
+    assert_eq!(mock.st.lock().unwrap().updates.len(), 1);
+}
+
 /// The pressure files of a cgroup: memory, and IO with a full line.
 pub fn pressure() -> velarx_proto::pod::Pressure {
     use velarx_proto::pod::{Psi, PsiData};
