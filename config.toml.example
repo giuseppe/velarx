@@ -761,9 +761,9 @@ log_follow_window_ms = 100
 # request does not say: an option of the command, a field of the API or of the
 # CRI wins.  A container keeps what it was made with; its clone is a new
 # container, which takes the defaults of today where the first was given
-# nothing.  One restored from
-# the archive of a checkpoint takes none.  A value that cannot be read is an
-# error when the configuration is loaded.
+# nothing.  One restored from the archive of a checkpoint takes none but
+# default_capabilities.  A value that cannot be read is an error when the
+# configuration is loaded.
 # The limits (--ulimit): NAME=SOFT[:HARD].  A limit given for a container
 # replaces the one of its name only (--ulimit host gives none, so these stay).
 # A limit above the hard limit of a rootless engine fails every container that
@@ -778,6 +778,11 @@ log_follow_window_ms = 100
 # with the IPC namespace of the host or of another container, or with none.
 # The RUN steps of a build have it too.  Empty: 64m
 # shm_size = "64m"
+# The capabilities a container has before --cap-add and --cap-drop change them
+# (names with or without CAP_; an empty list: none).  A privileged container
+# has all, whatever this says.  The RUN steps of a build have them too, and so
+# does a container restored from the archive of a checkpoint
+# default_capabilities = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"]
 
 [userns]
 # Ranges (START-END) that --userns=auto and private take their ids from when

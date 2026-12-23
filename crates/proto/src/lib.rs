@@ -39,6 +39,7 @@ pub mod build;
 pub mod buildspec;
 #[cfg(feature = "proxy")]
 pub mod byte_stream;
+pub mod caps;
 #[cfg(feature = "service")]
 pub mod confine;
 #[cfg(feature = "service")]

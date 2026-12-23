@@ -117,6 +117,10 @@ pub struct ContainersConfig {
     /// The size of /dev/shm of a container that gives none, as `--shm-size`
     /// has it (empty: 64m)
     pub shm_size: String,
+    /// The capabilities of a container before `--cap-add` and `--cap-drop`
+    /// (none: podman's default set; an empty list: no capability).  Not of a
+    /// privileged container, which has all
+    pub default_capabilities: Option<Vec<String>>,
 }
 
 /// The values of `[containers] cgroups` (podman's `--cgroups`, and `scope`:
@@ -205,6 +209,10 @@ impl ContainersConfig {
 
     /// Refuse the defaults of the containers that cannot be read.
     pub(crate) fn validate_defaults(&self) -> Result<(), String> {
+        for cap in self.default_capabilities.iter().flatten() {
+            velarx_proto::caps::number(cap)
+                .map_err(|e| format!("[containers] default_capabilities: {e}"))?;
+        }
         self.ulimits()?;
         self.sysctls()?;
         self.shm_bytes()?;
@@ -240,6 +248,7 @@ impl Default for ContainersConfig {
             default_ulimits: Vec::new(),
             default_sysctls: Vec::new(),
             shm_size: String::new(),
+            default_capabilities: None,
         }
     }
 }
@@ -332,6 +341,17 @@ mod tests {
     }
 
     #[test]
+    fn the_default_capabilities_are_unset_or_a_list() {
+        assert_eq!(ContainersConfig::default().default_capabilities, None);
+        let c = conf("default_capabilities = []");
+        assert_eq!(c.default_capabilities, Some(Vec::new()));
+        c.validate_defaults().unwrap();
+        conf("default_capabilities = [\"CHOWN\", \"cap_net_raw\"]")
+            .validate_defaults()
+            .unwrap();
+    }
+
+    #[test]
     fn the_default_limits_and_sysctls_are_read_as_the_flags() {
         let c = conf(
             "default_ulimits = [\"nofile=1024:2048\", \"core=-1\"]\n\
@@ -364,6 +384,8 @@ mod tests {
             "default_ulimits = [\"files=1\"]",
             "default_sysctls = [\"net.x\"]",
             "default_sysctls = [\"kernel.hostname=x\"]",
+            "default_capabilities = [\"NOPE\"]",
+            "default_capabilities = [\"ALL\"]",
             "shm_size = \"big\"",
             "shm_size = \"0\"",
         ] {

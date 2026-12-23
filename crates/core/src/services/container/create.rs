@@ -814,6 +814,7 @@ impl ContainerService {
         }
         let sysctls = validate_sysctls(&req.sysctls, &req)?;
         crate::container::caps::build_capabilities_with_ambient(
+            self.containers_config.default_capabilities.as_deref(),
             req.privileged,
             &req.cap_add,
             &req.cap_drop,
@@ -1087,6 +1088,8 @@ impl ContainerService {
             pinned_sources: Vec::new(),
             read_only_rootfs: req.read_only_rootfs,
             privileged: req.privileged,
+            // (of an import too: its archive is not asked what is the default)
+            default_caps: self.containers_config.default_capabilities.clone(),
             cap_add: req.cap_add.clone(),
             cap_drop: req.cap_drop.clone(),
             cap_ambient: req.cap_ambient.clone(),

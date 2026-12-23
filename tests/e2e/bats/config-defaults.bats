@@ -66,3 +66,24 @@ print(h["ShmSize"], "RLIMIT_NOFILE", u["Soft"], u["Hard"])')"
     out=$("$BIN/velarx" --config "$CONFIG.bad" varlink 2>&1)
     check_match "the key is named" '\[containers\] default_ulimits: ' "$out"
 }
+
+@test "the capabilities" {
+    bounding='grep CapBnd /proc/self/status | cut -f 2'
+    all=$(run_ --privileged "$IMAGE" sh -c "$bounding")
+    events_daemon '[containers]
+default_capabilities = ["CHOWN", "CAP_KILL"]'
+    check "the default set" 0000000000000021 "$(run_ "$IMAGE" sh -c "$bounding")"
+    check "--cap-add and --cap-drop start from it" 0000000000040001 \
+        "$(run_ --cap-add SYS_CHROOT --cap-drop KILL "$IMAGE" sh -c "$bounding")"
+    check "--cap-drop all" 0000000000040000 \
+        "$(run_ --cap-add SYS_CHROOT --cap-drop all "$IMAGE" sh -c "$bounding")"
+    sh_ container create --name kept --network none "$IMAGE" sh -c "$bounding" > /dev/null
+    # (the bounding set of the engine: what a privileged container has)
+    check_match "a mask" '^[0-9a-f]{16}$' "$all"
+    [ "$all" != 0000000000000021 ] || e2e_die "the engine has no more than the default set"
+    check "a privileged container has every capability" "$all" \
+        "$(run_ --privileged "$IMAGE" sh -c "$bounding")"
+    events_daemon ""
+    check "a container keeps the set it was made with" 0000000000000021 "$(sh_ container start -a kept 2>&1)"
+    sh_ container rm -f kept > /dev/null
+}

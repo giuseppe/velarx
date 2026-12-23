@@ -302,9 +302,16 @@ one given replaces that of its name; one above the hard limit of a rootless
 engine fails every container),
 the sysctls
 .RB ( default_sysctls ,
-left out for a namespace the container shares) and the size of
+left out for a namespace the container shares), the size of
 .I /dev/shm
-.RB ( shm_size ).
+.RB ( shm_size )
+and the capabilities
+.RB ( default_capabilities ,
+what
+.B \-\-cap\-add
+and
+.B \-\-cap\-drop
+start from).
 .TP
 .B userns
 The automatic user namespaces of the root: the ranges of the ids, the user

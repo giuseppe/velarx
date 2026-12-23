@@ -20,6 +20,7 @@ DEFAULTS = (
     "default_ulimits",
     "default_sysctls",
     "shm_size",
+    "default_capabilities",
 )
 
 
