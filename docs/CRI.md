@@ -213,8 +213,10 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   `velarx run`); the default of the engine, an anonymous volume each, stays
   that of the command line.
 * `/var/lib/kubelet/checkpoints` has to exist for checkpoints.
-* The pod network is the engine's default (a bridge network) unless
-  `--pod-network cni:` is given (below).
+* The pods are on the CNI network of the node, as with CRI-O
+  (`--pod-network cni:`, the default; "CNI" below).  `--pod-network=`, empty,
+  puts them on the engine's default network (a bridge network), which needs no
+  CNI configuration.
 * The root file system of a container with `readonly_rootfs` (the
   `readOnlyRootFilesystem` of a pod) is read-only everywhere, `/tmp`,
   `/var/tmp` and `/run` too, as with CRI-O: a pod that writes there mounts an
@@ -382,19 +384,22 @@ in use is refused, as containerd does.
 
 ## CNI
 
-`velarx-cri --pod-network cni:` (or `cni:NAME`) puts the pods on the CNI
-configuration of the engine's `[network.cni] conf_dir` (the first one by
-file name, or NAME).  The host name of a pod with no infra container is
-on its first IPv4 address in its `/etc/hosts` (on the loopback for a pod
-with IPv6 addresses only, or with an infra container).
+The pods are on the CNI configuration of the engine's `[network.cni]
+conf_dir`: the first one by file name (`--pod-network cni:`, the default of
+`velarx-cri`), or NAME (`--pod-network cni:NAME`).  The host name of a pod
+with no infra container is on its first IPv4 address in its `/etc/hosts` (on
+the loopback for a pod with IPv6 addresses only, or with an infra container).
 The engine runs the plugins as the CNI specification
 says (ADD in order with `prevResult`, DEL in reverse with the cached result
 of `[network.cni] cache_dir`); `CNI_ARGS` carries the identity of the pod.
-Under systemd: `systemctl edit velarx-cri.service`, `ExecStart=` emptied and
-set again with the option.
+An empty `--pod-network=` leaves CNI out: the pods are on the engine's default
+network.  Under systemd: `systemctl edit velarx-cri.service`, `ExecStart=`
+emptied and set again with the option.
 
-The runtime says `NetworkReady` false until the plugins' `STATUS` says they
-are ready (CNI 1.1; an older configuration is ready when it exists).  By
+The runtime says `NetworkReady` false (`NetworkPluginNotReady`) while there is
+no CNI configuration, and until the plugins' `STATUS` says they are ready (CNI
+1.1; an older configuration is ready when it exists): the kubelet keeps the
+node NotReady and starts only the pods on the host's network.  By
 the plugins' capabilities, the plugins get `portMappings`, `dns`, the
 sandbox annotations, the bandwidth annotations
 (`kubernetes.io/ingress-bandwidth`, `egress-bandwidth`) and the pod CIDR of

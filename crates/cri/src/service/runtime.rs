@@ -1144,7 +1144,8 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let (p, sm) = self.sandbox_meta(&req.get_ref().pod_sandbox_id).await?;
         let mut info = HashMap::new();
         if req.get_ref().verbose {
-            let network = self.pod_network.clone();
+            // (the pod's own: --pod-network may have been another then)
+            let network = p.spec.networks.first().map_or("default", String::as_str);
             info.insert(
                 "info".to_string(),
                 serde_json::json!({
@@ -1156,7 +1157,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                     "runtimeType": p.oci_runtime,
                     "netnsPath": p.netns_path,
                     "ips": p.ips,
-                    "network": if p.host_network { "host" } else if network.is_empty() { "default" } else { network.as_str() },
+                    "network": if p.host_network { "host" } else { network },
                     "logDirectory": sm.log_directory,
                 })
                 .to_string(),

@@ -51,7 +51,7 @@ nri_dir () {
 
 # start_cri: velarx-cri with NRI, on the files of this test
 start_cri () {
-    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
+    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
         --nri --nri-socket "$NRISOCK" --nri-plugin-dir "$WORKDIR/nri/plugins" \
         --nri-plugin-config-dir "$WORKDIR/nri/conf.d" > "$WORKDIR/cri.log" 2>&1 3>&- &
     echo $! > "$WORKDIR/cri.pid"
@@ -281,7 +281,7 @@ teardown_file () {
 
 @test "NRI can be turned off" {
     stop_cri
-    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --no-nri \
+    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= --no-nri \
         --nri-socket "$WORKDIR/off.sock" --nri-plugin-dir "$WORKDIR/nri/plugins" > "$WORKDIR/cri.log" 2>&1 3>&- &
     echo $! > "$WORKDIR/cri.pid"
     e2e_wait_path_of "$CRISOCK" "$(cat "$WORKDIR/cri.pid")" 60
@@ -291,7 +291,7 @@ teardown_file () {
     check "no plugin is started" 0 "$(pgrep -xc 10-logger)"
     stop_cri
     # a socket that cannot be bound is an error when NRI is asked for
-    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --nri --nri-socket /proc/nri/nri.sock \
+    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= --nri --nri-socket /proc/nri/nri.sock \
         > "$WORKDIR/cri.log" 2>&1 3>&- &
     pid=$!
     wait "$pid"

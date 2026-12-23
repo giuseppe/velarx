@@ -11,7 +11,8 @@ After=velarx-cri.socket velarx-engine.socket
 # started by a connection after each end: no start limit
 StartLimitIntervalSec=0
 [Service]
-ExecStart=/usr/bin/velarx-cri
+# (a rootless engine runs no CNI plugins: the pods are on its own network)
+ExecStart=/usr/bin/velarx-cri --pod-network=
 Restart=on-failure
 RestartSec=1
 NoNewPrivileges=yes

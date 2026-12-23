@@ -2427,7 +2427,7 @@ async fn the_image_and_container_file_systems_are_split_where_the_engine_says() 
 
 #[tokio::test]
 async fn the_verbose_status_calls_say_what_the_engine_knows() {
-    let (_, cri) = Mock::cri();
+    let (mock, cri) = Mock::cri();
     let pod = run_pod(&cri).await;
     let id = cri
         .create_container(Request::new(CreateContainerRequest {
@@ -2457,6 +2457,17 @@ async fn the_verbose_status_calls_say_what_the_engine_knows() {
     assert_eq!(i["runtimeType"], "crun");
     assert_eq!(i["ips"], serde_json::json!(["10.0.0.2"]));
     assert_eq!(i["network"], "default");
+    // (the network the pod was made on, not that of this process)
+    mock.st.lock().unwrap().pods[0].spec.networks = vec!["cni:k8s".into()];
+    let st = cri
+        .pod_sandbox_status(Request::new(PodSandboxStatusRequest {
+            pod_sandbox_id: pod.clone(),
+            verbose: true,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(info(st.info)["network"], "cni:k8s");
     let quiet = cri
         .pod_sandbox_status(Request::new(PodSandboxStatusRequest {
             pod_sandbox_id: pod.clone(),
