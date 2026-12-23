@@ -203,6 +203,20 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   file and no dependency; a collector by name or over TLS is not supported (the
   address is an IP, the filter of the process lets it connect to that port
   only).
+* A container starts from the capabilities of CRI-O's `default_capabilities`:
+  `CHOWN`, `DAC_OVERRIDE`, `FSETID`, `FOWNER`, `SETGID`, `SETUID`, `SETPCAP`,
+  `NET_BIND_SERVICE` and `KILL`.  The `add_capabilities` and
+  `drop_capabilities` of its security context are added to them and dropped
+  from them (`ALL` is every capability, or none to start from; dropped, it
+  wins over `ALL` added), and a privileged container has them all.  Without
+  `SYS_CHROOT` and `SETFCAP`, which `velarx run` gives as podman does, a
+  container that calls `chroot` or sets file capabilities has to ask for them.
+  There is no option for the list.  On an engine whose own bounding set lacks
+  one of the nine, the create of every container fails, naming the one that is
+  missing, unless the container is privileged or adds or drops `ALL`.  The
+  infra container of a sandbox keeps the defaults of the engine, these nine
+  and the two above, where CRI-O gives it the nine: it runs no code of the
+  user.
 * The `VOLUME`s of an image are directories of the container's root file
   system, as with CRI-O's default (`image_volumes = "mkdir"`): what is written
   there is the container's ephemeral storage and goes with it.  A directory the

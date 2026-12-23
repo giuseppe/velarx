@@ -1225,8 +1225,9 @@ fn import_volume(arg: &str, mount: bool) -> Result<String, String> {
 /// The request of a container made from an archive: what the archive
 /// may ask for, the rest left to the defaults.  It cannot ask for more than
 /// a container gets by default: privileges, host paths and devices,
-/// capabilities, the host's namespaces, looser confinement are refused;
-/// what names host files or other objects of the engine is dropped.
+/// capabilities that root does not have in such a container, the host's
+/// namespaces, looser confinement are refused; what names host files or
+/// other objects of the engine is dropped.
 pub(crate) fn import_request(
     mut a: CreateContainerRequest,
     opts: &RestoreOptions,
@@ -1263,8 +1264,13 @@ pub(crate) fn import_request(
     if a.privileged {
         return refuse("a privileged container");
     }
-    if !a.cap_add.is_empty() {
-        return refuse(&format!("capabilities ({})", a.cap_add.join(", ")));
+    // (those root has in a container by default may be named, as the CRI
+    // does.  A user that is not root may get them as its own, which it has
+    // not by default: no more than an archive that names root gets)
+    for caps in [&a.cap_add, &a.cap_ambient] {
+        if !crate::container::caps::are_defaults(caps) {
+            return refuse(&format!("capabilities ({})", caps.join(", ")));
+        }
     }
     if !a.devices.is_empty() || !a.device_cgroup_rules.is_empty() {
         return refuse("devices");
@@ -1407,7 +1413,11 @@ pub(crate) fn import_request(
         image_volume: a.image_volume,
         read_only_rootfs: a.read_only_rootfs,
         tmpfs: a.tmpfs,
+        cap_add: a.cap_add,
         cap_drop: a.cap_drop,
+        cap_ambient: a.cap_ambient,
+        // (without it a user that is not root gets those added as its own)
+        caps_any_user: a.caps_any_user,
         volumes,
         mount,
         // (the modes the container was made with, not the defaults of this
@@ -1602,6 +1612,38 @@ mod tests {
             )
             .unwrap();
             assert_eq!((r.read_only_rootfs, r.no_read_only_tmpfs), (true, none));
+        }
+    }
+
+    /// The capabilities of a container of the CRI: every one dropped, those
+    /// of the CRI named.
+    #[test]
+    fn an_import_keeps_the_capabilities_that_are_defaults() {
+        let import = |add: &[&str]| {
+            import_request(
+                dumped(|r| {
+                    r.cap_add = add.iter().map(|s| s.to_string()).collect();
+                    r.cap_drop = vec!["ALL".into()];
+                    r.caps_any_user = true;
+                }),
+                &RestoreOptions::default(),
+            )
+        };
+        let r = import(&["CHOWN", "cap_kill"]).unwrap();
+        assert_eq!(r.cap_add, ["CHOWN", "cap_kill"]);
+        assert_eq!(r.cap_drop, ["ALL"]);
+        assert!(r.caps_any_user);
+        let ambient = |cap: &str| {
+            import_request(
+                dumped(|r| r.cap_ambient = vec![cap.into()]),
+                &RestoreOptions::default(),
+            )
+        };
+        let r = ambient("NET_BIND_SERVICE").unwrap();
+        assert_eq!(r.cap_ambient, ["NET_BIND_SERVICE"]);
+        for more in ["NET_RAW", "all", "CHOWN,SYS_ADMIN", "nonsense"] {
+            assert!(import(&["CHOWN", more]).is_err(), "{more}");
+            assert!(ambient(more).is_err(), "{more}");
         }
     }
 
