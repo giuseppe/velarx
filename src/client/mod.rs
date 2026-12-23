@@ -260,6 +260,10 @@ mod secret_tests {
         let r = SecretRef::parse("key,target=/etc/key,mode=0600,uid=1,gid=2").unwrap();
         assert_eq!((r.mode, r.uid, r.gid, r.env), (0o600, 1, 2, false));
         assert_eq!(SecretRef::parse("plain").unwrap().name, "plain");
+        for s in ["source=db,target=/etc/db", "target=/etc/db,source=db"] {
+            let r = SecretRef::parse(s).unwrap();
+            assert_eq!((&*r.name, &*r.target), ("db", "/etc/db"), "{s}");
+        }
     }
 
     #[test]
@@ -271,6 +275,7 @@ mod secret_tests {
             "a,bogus",
             "a,x=1",
             "type=env",
+            "source=",
         ] {
             assert!(SecretRef::parse(bad).is_err(), "{bad}");
         }

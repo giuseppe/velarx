@@ -374,7 +374,7 @@ mod tests {
     /// says so.  A new one must be refused (`anyhow::bail!("--x is not
     /// supported ...")`) or used; one that is truly harmless goes here with
     /// its reason.
-    const DROPPED_OPTIONS: [(&str, &str, &str); 23] = [
+    const DROPPED_OPTIONS: [(&str, &str, &str); 24] = [
         (
             "commands/image.rs",
             "quiet",
@@ -460,6 +460,11 @@ mod tests {
             "commands/image.rs",
             "uncompressed",
             "`save` writes the layers uncompressed always",
+        ),
+        (
+            "manifest.rs",
+            "verbose",
+            "podman's `manifest inspect` takes it for Docker's scripts, without an effect",
         ),
         (
             "manifest.rs",

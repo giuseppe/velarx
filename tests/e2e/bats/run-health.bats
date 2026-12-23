@@ -188,7 +188,7 @@ teardown () {
     # The server cannot be in the cgroup of its client: it refuses.
     for mode in conmon container healthy; do
         out=$(sh_ --socket "$ESOCK" container run -d --sdnotify $mode --network none "$IMAGE" sleep 5 2>&1)
-        check_match "$mode through the server is refused" "needs the monitor to run in the caller's cgroup|needs a health check" "$out"
+        check_match "$mode through the server is refused" "needs the monitor to run in the caller's cgroup|requires a healthcheck" "$out"
     done
     # Under a service manager the client does not send it to the server...
     out=$(NOTIFY_SOCKET=$sock sh_ --socket "$ESOCK" container run --rm --network none "$IMAGE" true 2>&1)
@@ -208,7 +208,7 @@ print(s.recv(4096).decode(errors="replace").replace("\n", " "))
     out=$(NOTIFY_SOCKET=$sock sh_ container run --rm --sdnotify ignore --network none "$IMAGE" sh -c 'echo "[$NOTIFY_SOCKET]"')
     check "ignore: no socket for the container" "[]" "$out"
     out=$(sh_ container run -d --sdnotify healthy --network none "$IMAGE" sleep 5 2>&1)
-    check_match "healthy without a health check is refused" "needs a health check" "$out"
+    check_match "healthy without a health check is refused" "requires a healthcheck to be set" "$out"
 }
 
 @test "cgroups modes and limits without cgroups" {

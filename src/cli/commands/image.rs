@@ -249,7 +249,9 @@ pub(super) fn image_load(
             .map_err(|e| anyhow::anyhow!("cannot open `{}`: {e}", path.display()))?,
         None => {
             if std::io::stdin().is_terminal() {
-                anyhow::bail!("no archive on standard input, use --input");
+                anyhow::bail!(
+                    "cannot read from terminal, use command-line redirection or the --input flag"
+                );
             }
             cli::transport::open_source("archive:", std::path::Path::new("/dev/stdin"), false)?
         }
@@ -299,6 +301,35 @@ pub(super) fn confirm_prune(warning: &str) -> anyhow::Result<bool> {
     Ok(answer.to_lowercase().starts_with('y'))
 }
 
+/// In a unit of `Type=notify` (`NOTIFY_SOCKET`), ask systemd for more time to
+/// start until what is returned is dropped, as podman does during a pull: 30
+/// seconds, every 25, ten times at most (a pull that hangs still fails the
+/// unit).
+fn extend_start_timeout() -> Option<std::sync::mpsc::Sender<()>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let socket = std::env::var_os("NOTIFY_SOCKET")
+        .or_else(velarx_wire::sdnotify::notify_socket)
+        .filter(|s| !s.is_empty())?;
+    let extend =
+        move || velarx_wire::sdnotify::notify_to(socket.as_bytes(), "EXTEND_TIMEOUT_USEC=30000000");
+    if let Err(e) = extend() {
+        tracing::warn!("cannot extend the start timeout of the unit: {e}");
+        return None;
+    }
+    let (pulling, done) = channel::<()>();
+    std::thread::spawn(move || {
+        for _ in 1..10 {
+            let wait = std::time::Duration::from_secs(25);
+            if done.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+            let _ = extend();
+        }
+    });
+    Some(pulling)
+}
+
 /// Pull `image`, its progress shown by `renderer`.
 pub(super) fn stream_pull(
     client: &client::EngineClient,
@@ -306,6 +337,7 @@ pub(super) fn stream_pull(
     ask: &client::PullOptions<'_>,
     renderer: &mut Renderer,
 ) -> client::ClientResult<client::PullResponse> {
+    let _extended = extend_start_timeout();
     let result = client.pull_image_progress(image, ask, &mut |p| renderer.event(p));
     renderer.finish();
     result

@@ -347,7 +347,7 @@ impl ImageService {
     }
 
     /// The descriptor of a local image for a list.
-    async fn local_instance(&self, reference: &str) -> ImageResult<Value> {
+    pub(super) async fn local_instance(&self, reference: &str) -> ImageResult<Value> {
         let image = self.get(reference).await?;
         let manifest: Value = serde_json::from_str(&image.manifest)?;
         let config: OciConfig = serde_json::from_str(&image.config)?;
@@ -532,7 +532,10 @@ impl ImageService {
         };
         let subject = match subject.filter(|s| !s.is_empty()) {
             Some(subject) => {
-                let s = self.local_instance(subject).await?;
+                let local = subject
+                    .strip_prefix("containers-storage:")
+                    .unwrap_or(subject);
+                let s = self.local_instance(local).await?;
                 Some(json!({
                     "mediaType": s["mediaType"],
                     "digest": s["digest"],

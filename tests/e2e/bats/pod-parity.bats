@@ -234,8 +234,8 @@ running_pod () {
         "$(sh_ pod inspect ipa | python3 -I -c 'import json,sys; d=json.load(sys.stdin)[0]; i=d["InfraConfig"]; print(i["DNSServer"], i["DNSSearch"], i["HostAdd"], "Labels" in d, "Namespace" in d)')"
     check "a template sees Go's zero values" "map[] [] []" \
         "$(sh_ pod inspect ipa --format '{{.Labels}} {{.InfraConfig.DNSServer}} {{.InfraConfig.HostAdd}}')"
-    sh_ pod create --network none -l a=b --name ipb > /dev/null
-    check "pod ps: the labels are a map" "map[a:b]" "$(sh_ pod ps --filter name=ipb --format '{{.Labels}}')"
+    sh_ pod create --network none -l c=d -l a=b --name ipb > /dev/null
+    check "pod ps: the labels are a text, by key" 'a=b,c=d d' "$(sh_ pod ps --filter name=ipb --format '{{.Labels}} {{.Label "c"}}')"
     out=$(sh_ pod start nosuch 2>&1)
     check "a missing pod: podman's words" "Error: no pod with name or ID nosuch found: no such pod" "$out"
 }

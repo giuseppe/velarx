@@ -2211,6 +2211,11 @@ fn health_update(cur: Option<&Healthcheck>, u: &UpdateHealth) -> ApiResult<Optio
             st.successes = n;
         }
         h.startup = Some(st);
+        if !has_test(Some(&h)) {
+            return Err(ApiError::internal(
+                "cannot set a startup healthcheck when there is no regular healthcheck",
+            ));
+        }
     }
     if let Some(d) = u.log_destination.as_deref() {
         match d {
@@ -2891,6 +2896,14 @@ mod tests {
         assert!(e.message.contains("healthcheck command is not set"));
         let e = health_update(None, &health(|h| h.startup_retries = Some(5))).unwrap_err();
         assert!(e.message.contains("healthcheck command is not set"));
+        // a startup check without a regular one
+        for cur in [None, Some(&Healthcheck::default())] {
+            let e = health_update(cur, &health(|h| h.startup_cmd = Some("true".into())));
+            assert!(e
+                .unwrap_err()
+                .message
+                .contains("when there is no regular healthcheck"));
+        }
         // a new check with podman's defaults, and its startup check
         let h = health_update(
             None,

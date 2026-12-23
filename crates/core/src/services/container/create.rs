@@ -903,8 +903,9 @@ impl ContainerService {
             )));
         };
         if sdnotify == crate::monitor::notify::SdNotify::Healthy && req.healthcheck.is_none() {
-            return Err(invalid(
-                "--sdnotify=healthy needs a health check (--health-cmd)".into(),
+            return Err(ContainerError::InvalidArgument(
+                "invalid argument: sdnotify policy \"healthy\" requires a healthcheck to be set"
+                    .into(),
             ));
         }
         // The monitor of a container the server starts is not in the cgroup

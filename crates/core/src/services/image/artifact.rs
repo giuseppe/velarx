@@ -309,6 +309,10 @@ impl ImageService {
             Some(t) if t.is_empty() => None,
             Some(t) => Some(t.clone()),
         };
+        // (podman gives the subject to the list too)
+        let list_subject = subject
+            .as_ref()
+            .map(|s| json!({"mediaType": s.media_type, "digest": s.digest, "size": s.size}));
         let manifest = ArtifactManifest {
             schema_version: 2,
             media_type: OCI_MANIFEST,
@@ -338,19 +342,34 @@ impl ImageService {
                 .ok_or_else(|| ImageError::Manifest("the index has no manifests".into()))?;
             manifests.retain(|m| m["digest"] != entry["digest"]);
             manifests.push(entry.clone());
+            if let Some(subject) = &list_subject {
+                index["subject"] = subject.clone();
+            }
             Ok(())
         })
         .await?;
         Ok(digest)
     }
 
-    /// The descriptor of the subject of an artifact: what a registry has.
+    /// The descriptor of the subject of an artifact: what a registry has, or
+    /// an image of the store (`containers-storage:NAME`).
     async fn subject_descriptor(
         &self,
         reference: &str,
         tls_verify: bool,
         access: &velarx_registry::auth::RegistryAccess,
     ) -> ImageResult<Descriptor> {
+        if let Ok(ImageLocation::Storage(name)) = ImageLocation::parse(reference) {
+            let local = self.local_instance(&name).await?;
+            return Ok(Descriptor {
+                media_type: local["mediaType"].as_str().unwrap_or(OCI_MANIFEST).into(),
+                digest: self.get(&name).await?.manifest_digest,
+                size: local["size"].as_u64().unwrap_or_default(),
+                annotations: None,
+                data: None,
+                artifact_type: None,
+            });
+        }
         let reference = ImageLocation::registry(reference, "an artifact subject")
             .map_err(|e| ImageError::Invalid(e.to_string()))?;
         let (body, digest) = self

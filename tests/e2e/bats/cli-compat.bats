@@ -1229,6 +1229,15 @@ hello gz
     sh_ rmi localhost/lctx:1 > /dev/null
 }
 
+@test "--secret source=NAME, in any order" {
+    printf hidden | sh_ secret create ssrc - > /dev/null
+    check "source= after the target" hidden \
+        "$(sh_ run --rm --network none --secret target=/run/x,source=ssrc "$IMAGE" cat /run/x)"
+    check "type=env" hidden \
+        "$(sh_ run --rm --network none --secret source=ssrc,type=env,target=V "$IMAGE" printenv V)"
+    sh_ secret rm ssrc > /dev/null
+}
+
 @test "events: the labels of a pod and of a volume, OOMKilled of an exit" {
     since=$(date +%s)
     sh_ volume create --label l=vol evv > /dev/null
@@ -1272,6 +1281,44 @@ hello gz
         "$(sh_ cp "$WORKDIR/cpnew" cpi:/mnt/new 2>&1)"
     sh_ rm cpr cpi > /dev/null
     sh_ volume rm cpsub > /dev/null
+}
+
+@test "podman's words and status: health checks, manifest rm, a terminal, a published port in use" {
+    check "--sdnotify=healthy" 'Error: invalid argument: sdnotify policy "healthy" requires a healthcheck to be set' \
+        "$(sh_ create --sdnotify=healthy "$IMAGE" true 2>&1)"
+    out=$(sh_ manifest rm localhost/nomani:1 2>&1)
+    check "manifest rm: no such list" "1 Error: localhost/nomani:1: image not known" "$? $out"
+    sh_ manifest create localhost/mani:1 > /dev/null
+    sh_ manifest inspect -v localhost/mani:1 > /dev/null
+    check "manifest inspect -v" 0 $?
+    sh_ manifest annotate --index --subject "containers-storage:$IMAGE" localhost/mani:1 > /dev/null
+    check "a subject of the store" "$(sh_ image inspect --format '{{.Digest}}' "$IMAGE")" \
+        "$(sh_ manifest inspect localhost/mani:1 | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["subject"]["digest"])')"
+    echo art > "$WORKDIR/art"
+    sh_ manifest add --artifact --artifact-subject "containers-storage:$IMAGE" localhost/mani:1 "$WORKDIR/art" > /dev/null
+    check "and of an artifact" 0 $?
+    sh_ manifest create localhost/mani:2 > /dev/null
+    sh_ manifest add --artifact --artifact-subject "containers-storage:$IMAGE" localhost/mani:2 "$WORKDIR/art" > /dev/null
+    check "which is the one of its list too" "$(sh_ image inspect --format '{{.Digest}}' "$IMAGE")" \
+        "$(sh_ manifest inspect localhost/mani:2 | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["subject"]["digest"])')"
+    sh_ manifest rm localhost/mani:2 > /dev/null
+    sh_ manifest rm localhost/mani:1 > /dev/null
+    out=$(sh_ run -t -i --rm --network none "$IMAGE" true < /dev/null 2>&1)
+    check_match "-t -i without a terminal" "The input device is not a TTY" "$out"
+    check "networks in the order of their names" "neta netb netc podman" "$(
+        for n in netb neta netc; do sh_ network create "$n" > /dev/null; done
+        sh_ network ls -q | grep -v kube | xargs)"
+    sh_ network rm neta netb netc > /dev/null
+}
+
+@test "a pull in a unit of Type=notify extends the start timeout" {
+    python3 -I -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(sys.argv[1]); s.settimeout(60)
+print("ready", flush=True); print(s.recv(200).decode(), flush=True)' "$WORKDIR/ntf.sock" > "$WORKDIR/ntf.out" 3>&- &
+    e2e_wait_line "$WORKDIR/ntf.out" '^ready$' 30
+    NOTIFY_SOCKET=$WORKDIR/ntf.sock sh_ pull -q "$IMAGE" > /dev/null 2>&1
+    e2e_wait_line "$WORKDIR/ntf.out" '^EXTEND_TIMEOUT_USEC=30000000$' 30
+    check "EXTEND_TIMEOUT_USEC" 0 $?
 }
 
 @test "a build whose context has the store of its own engine leaves the store out, and keeps what it built" {
