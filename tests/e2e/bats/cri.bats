@@ -60,7 +60,7 @@ gone_with_frontend () {
 
 # the frontend, with the options the tests of the file need (its log is appended to)
 start_frontend () {
-    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
+    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
         --pinned-image "*/${IMAGE##*/}" --rdt-class gold --allowed-annotation io.kubernetes.cri-o.seccompNotifierAction --allowed-annotation seccomp-notifier-action.crio.io --absent-mount-source-to-reject "$WORKDIR/rejected" --blockio-config "$WORKDIR/blockio.json" --metrics-address "127.0.0.1:$METRICS_PORT" >> "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"
@@ -650,7 +650,7 @@ JSON
 @test "started by a socket unit: the frontend serves the socket systemd passed" {
     command -v systemd-socket-activate > /dev/null || skip "no systemd-socket-activate"
     local act=$WORKDIR/act.sock ap child i
-    systemd-socket-activate -l "$act" "$BIN/velarx-cri" --engine-socket "$ESOCK" \
+    systemd-socket-activate -l "$act" "$BIN/velarx-cri" --engine-socket "$ESOCK" --pod-network= \
         > "$WORKDIR/act.log" 2>&1 3>&- &
     ap=$!
     e2e_wait_path "$act"
@@ -1335,8 +1335,9 @@ fi
 PLUGIN
     chmod +x "$WORKDIR/cni/bin/testplugin"
     export CNISOCK=$WORKDIR/cni-cri.sock
+    # (with no --pod-network: CNI is the default)
     "$BIN/velarx-cri" --socket "$CNISOCK" --engine-socket "$ESOCK" \
-        --pod-network cni: > "$WORKDIR/cni-cri.log" 2>&1 3>&- &
+        > "$WORKDIR/cni-cri.log" 2>&1 3>&- &
     CNI_CRI_PID=$!
     export CNI_CRI_PID
     local i
@@ -1377,6 +1378,8 @@ JSON
     check_match "the plugin got the annotations of the pod" '"example.com/note":"hello"' "$(cat "$WORKDIR/cni/log")"
     info=$(cn inspectp "$pod" | python3 -I -c 'import json, sys; i = json.load(sys.stdin)["info"]; print(i["pid"], i["netnsPath"], i["network"], i["runtimeType"])')
     check_match "the verbose status of the sandbox: its process, namespace, network and runtime" "^0 /proc/[0-9]+/fd/[0-9]+ cni:( |$)" "$info"
+    check "a frontend with another --pod-network says the network of the pod" cni: \
+        "$(cc inspectp "$pod" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["info"]["network"])')"
     ctr=$(cn create "$pod" "$WORKDIR/cctr.json" "$WORKDIR/cpod.json")
     cn start "$ctr" > /dev/null
     check "start" 0 $?
@@ -2019,7 +2022,7 @@ time.sleep(600)' "$hp" "$WORKDIR/taken.bound" 3>&- &
     # a second frontend of the same engine, with the option; `on-demand`, so
     # that nothing completes the pull while the test looks at it
     local sock=$WORKDIR/lazy-cri.sock
-    "$BIN/velarx-cri" --socket "$sock" --engine-socket "$ESOCK" --no-nri --lazy=on-demand >> "$WORKDIR/lazy-cri.log" 2>&1 3>&- &
+    "$BIN/velarx-cri" --socket "$sock" --engine-socket "$ESOCK" --pod-network= --no-nri --lazy=on-demand >> "$WORKDIR/lazy-cri.log" 2>&1 3>&- &
     local frontend=$!
     e2e_wait_path_of "$sock" "$frontend" 60
     lc () { crictl --timeout 120s -r "unix://$sock" -i "unix://$sock" "$@" 2> "$WORKDIR/crictl.err"; }
@@ -2239,7 +2242,7 @@ JSON
     # (an earlier test opened the directory for another user)
     chmod 700 "$WORKDIR"
     e2e_start_daemon
-    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
+    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
         >> "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"

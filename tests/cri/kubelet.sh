@@ -123,7 +123,7 @@ TOML
     E2E_SPAWN_LOG=$W/engine.log e2e_spawn_ready ENGINEPID setsid "$W/velarx" varlink || fail "the engine did not say READY=1"
 
     CRISOCK=$W/cri.sock
-    setsid "$bin/velarx-cri" --socket "$CRISOCK" --engine-socket "$W/engine.sock" \
+    setsid "$bin/velarx-cri" --socket "$CRISOCK" --engine-socket "$W/engine.sock" --pod-network= \
         --checkpoint-dir "$W/checkpoints" > "$W/cri.log" 2>&1 &
     CRIPID=$!
     e2e_wait_path_of "$CRISOCK" "$CRIPID" 60 || fail "velarx-cri did not listen"

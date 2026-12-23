@@ -796,8 +796,8 @@ gateway = "10.90.0.1"
 
 # CNI networks (`--network cni:NAME`, or `cni:` for the first configuration):
 # the plugins of a configuration of conf_dir are run by a daemon running as
-# root, for the containers that name it.  Kubernetes pods (velarx-cri
-# --pod-network cni) use it.
+# root, for the containers that name it.  Kubernetes pods (velarx-cri) use it,
+# unless velarx-cri has --pod-network= (empty: the default network).
 [network.cni]
 # Network configurations (.conflist, .conf, .json)
 conf_dir = "/etc/cni/net.d"
