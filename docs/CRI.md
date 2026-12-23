@@ -206,6 +206,11 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
 * `/var/lib/kubelet/checkpoints` has to exist for checkpoints.
 * The pod network is the engine's default (a bridge network) unless
   `--pod-network cni:` is given (below).
+* The root file system of a container with `readonly_rootfs` (the
+  `readOnlyRootFilesystem` of a pod) is read-only everywhere, `/tmp`,
+  `/var/tmp` and `/run` too, as with CRI-O: a pod that writes there mounts an
+  `emptyDir`.  The writable tmpfs that `velarx run --read-only` puts on them,
+  as podman does, is not for the CRI.
 * Every container has a session keyring of its own unless `[containers]
   keyring = false`; a node with many pods can hit the key quota.
 * The kubelet takes the stats of pods and containers from the CRI with its

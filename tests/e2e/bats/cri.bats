@@ -949,6 +949,31 @@ JSON
     umount "$h/boundf" "$h/bound" "$h/tmpfs"
 }
 
+@test "a read-only root file system has no writable directory of its own" {
+    cc pull "$IMAGE" > /dev/null
+    echo '{"metadata": {"name": "ro", "namespace": "default", "uid": "uro", "attempt": 0}}' > "$WORKDIR/ropod.json"
+    mkdir -p "$WORKDIR/rotmp"
+    cat > "$WORKDIR/roctr.json" <<JSON
+{"metadata": {"name": "ro"}, "image": {"image": "$IMAGE"}, "command": ["sleep", "300"],
+ "mounts": [{"host_path": "$WORKDIR/rotmp", "container_path": "/var/tmp", "selinux_relabel": true}],
+ "linux": {"security_context": {"readonly_rootfs": true}}}
+JSON
+    pod=$(cc runp "$WORKDIR/ropod.json")
+    check "runp" 0 $?
+    ctr=$(cc create "$pod" "$WORKDIR/roctr.json" "$WORKDIR/ropod.json")
+    cc start "$ctr" > /dev/null
+    check "start" 0 $?
+    local d
+    for d in / /tmp /run; do
+        cc exec -s "$ctr" touch "$d/f" > /dev/null
+        check_match "$d is read-only" "Read-only file system" "$(cat "$WORKDIR/crictl.err")"
+    done
+    cc exec -s "$ctr" touch /var/tmp/f > /dev/null
+    check "a mount of the pod is writable" 0 $?
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+}
+
 @test "events: created, started, stopped and deleted, of the sandbox and of its container" {
     cc events -o json > "$WORKDIR/events.json" 2> /dev/null 3>&- &
     ev=$!
