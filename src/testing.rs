@@ -2015,4 +2015,43 @@ mod tests {
             found.join("\n")
         );
     }
+
+    /// `e2e_spawn_ready` of the bats files does not fail for a service that
+    /// is ready: bash unsets the pid of the coprocess of the helper when it
+    /// has reaped it, which may be before the helper waits for it.
+    #[test]
+    fn the_wait_for_a_service_outlives_its_coprocess() {
+        // (`rm`, the command before that wait, here returns once it is reaped)
+        const SCRIPT: &str = r#"
+            set -eu
+            . tests/e2e/bats/wait.bash
+            rm () {
+                command rm "$@"
+                wait "${E2E_READY_PID:-}" || :
+                [ -z "${E2E_READY_PID:-}" ]
+                echo reaped
+            }
+            e2e_spawn_ready pid python3 -I -c '
+import os, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.sendto(b"READY=1", os.environ["NOTIFY_SOCKET"])'
+            echo ready
+            if e2e_spawn_ready pid true 2> /dev/null; then exit 3; fi
+            echo not ready
+        "#;
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("bash")
+            .args(["-c", SCRIPT])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("E2E_TMPDIR", dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "reaped\nready\nreaped\nnot ready\n",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success());
+    }
 }
