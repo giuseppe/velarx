@@ -33,6 +33,7 @@ AREAS=(
     "contrib/velarx-kubeadm:kubeadm-script"
     "crates/kube/:kube"
     "crates/quadlet/:quadlet"
+    "crates/quadlet-core/:quadlet"
     "crates/p2p/:lazy-peers lazy-peers-nodaemon names-peers"
     "crates/netkernel/:network pasta no-pasta"
     "crates/net-addr-core/:network"
@@ -101,6 +102,7 @@ CALLERS=(
     "crates/xchg-core/:velarx-registry-lib"
     "crates/imgpath-core/:velarx-core"
     "crates/mount-core/:velarx-core"
+    "crates/quadlet-core/:velarx-quadlet"
     "crates/fetchwalk-core/:velarx-content"
     "crates/lock-core/:velarx-content velarx-core velarx-runtime velarx-nsid velarx-storage"
 )

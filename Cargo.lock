@@ -5503,6 +5503,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "velarx-quadlet-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-range-core"
 version = "0.1.0"
 

@@ -41,6 +41,12 @@ crates/runtime/src/container/runtime.rs (the default masked and read-only paths)
     crates/runtime/src/container/caps.rs is a list of capability names; both
     are given for attribution.  License: Apache-2.0.
 
+crates/quadlet-core/src
+    The keys of the Quadlet files, the options each one makes and the order
+    of the keys of the services follow the Quadlet generator of Podman
+    (https://github.com/containers/podman, pkg/systemd/quadlet and
+    cmd/quadlet, v6.2.1).  License: Apache-2.0.
+
 crates/nri-proto/proto/nri/pkg/api/v1alpha1/api.proto
     The protobuf definition of the NRI plugin API, pkg/api/api.proto of
     containerd/nri v0.12.5 (https://github.com/containerd/nri), unchanged
