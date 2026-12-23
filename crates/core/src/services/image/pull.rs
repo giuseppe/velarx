@@ -132,17 +132,6 @@ fn utf8(bytes: &[u8], what: &str) -> ImageResult<String> {
         .map_err(|_| ImageError::Manifest(format!("the {what} is not UTF-8")))
 }
 
-/// What a manifest is asked for: its digest, or the tag when the digest is
-/// not one the registry addresses manifests by (`NAME:TAG@sha512:D`), else
-/// the tag.
-pub(crate) fn manifest_reference(image_ref: &ImageReference) -> String {
-    match (&image_ref.locator_tag, &image_ref.digest, &image_ref.tag) {
-        (Some(tag), _, _) | (None, None, Some(tag)) => tag.clone(),
-        (None, Some(digest), _) => digest.to_string(),
-        (None, None, None) => "latest".into(),
-    }
-}
-
 /// The names a pull gives the image it brings.
 #[derive(Clone, Copy)]
 pub(super) struct PullNames<'a> {
@@ -239,7 +228,7 @@ pub(super) struct Incoming {
     pub pulled: Vec<(String, Vec<u8>)>,
     /// The indexes that led to the manifest, by digest, kept once the store
     /// is locked for the pull ([`ImageService::keep_indexes`]).
-    pub indexes: Vec<(Digest, Bytes)>,
+    pub indexes: Vec<velarx_types::Checked>,
     /// The credentials and certificates the layers are fetched with (a pull
     /// from a registry)
     pub access: Option<velarx_registry::auth::RegistryAccess>,
@@ -534,10 +523,10 @@ impl ImageService {
                 self.policy_for(&image_ref)?;
                 image_ref.validate()?;
                 let net = self.inspect_net(&image_ref, options.tls_verify, &options.access)?;
-                let (_, digest, _, _) = net
+                let (manifest, _) = net
                     .manifest_raw(&image_ref, platform.as_ref(), None)
                     .await?;
-                Ok::<_, ImageError>(digest)
+                Ok::<_, ImageError>(manifest.digest())
             }
             .await;
             match result {
@@ -565,13 +554,8 @@ impl ImageService {
                 self.policy_for(&image_ref)?;
                 image_ref.validate()?;
                 let net = self.inspect_net(&image_ref, options.tls_verify, &options.access)?;
-                let wanted = manifest_reference(&image_ref);
-                let (body, mut digest) = net.manifest_top(&wanted).await?;
-                if let Some(pinned) = &image_ref.digest {
-                    velarx_registry::target::verify_digest(pinned, &body)?;
-                    digest = *pinned;
-                }
-                let value: serde_json::Value = serde_json::from_slice(&body)?;
+                let top = net.manifest_of(&image_ref).await?;
+                let value: serde_json::Value = serde_json::from_slice(top.bytes())?;
                 let mut platforms = Vec::new();
                 match value.get("manifests").and_then(|m| m.as_array()) {
                     Some(list) => {
@@ -582,8 +566,8 @@ impl ImageService {
                         }
                     }
                     None => {
-                        let manifest: OciManifest = serde_json::from_slice(&body)?;
-                        let (config, _) = net.config_raw(&manifest.config).await?;
+                        let manifest: OciManifest = serde_json::from_slice(top.bytes())?;
+                        let config = net.config_raw(&manifest.config).await?;
                         platforms.push(serde_json::json!({
                             "architecture": config.architecture,
                             "os": config.os,
@@ -597,8 +581,8 @@ impl ImageService {
                     .to_string();
                 Ok::<_, ImageError>(RemoteDescriptor {
                     media_type,
-                    digest,
-                    size: body.len() as u64,
+                    digest: top.digest(),
+                    size: top.bytes().len() as u64,
                     platforms,
                 })
             }
@@ -1031,8 +1015,7 @@ impl ImageService {
     /// An image that is stored is not fetched again: the names are added.
     pub(super) async fn already_stored(
         &self,
-        manifest_digest: &Digest,
-        manifest: &OciManifest,
+        manifest: &Parsed<OciManifest>,
         names: PullNames<'_>,
         platform: Option<(&Platform, &mpsc::Sender<TransferProgress>)>,
         start: std::time::Instant,
@@ -1040,7 +1023,7 @@ impl ImageService {
         // (the removal of an image holds the lock of the store exclusive:
         // the rows read here do not go before the names are added)
         let _store = self.lock_store().await?;
-        let image = self.db.get_image_by_digest(manifest_digest).await.ok();
+        let image = self.db.get_image_by_digest(&manifest.digest()).await.ok();
         velarx_lock_core::traced!(saw_store(|s| s.image = Some(image.is_some())));
         let layers = match &image {
             Some(image) => self.layers_stored(image).await,
@@ -1097,9 +1080,11 @@ impl ImageService {
     /// the store, staged, or the store is locked for the pull, so that the
     /// collection, which forgets the indexes that list no image, never sees
     /// them first.
-    async fn keep_indexes(&self, indexes: &[(Digest, Bytes)]) -> ImageResult<()> {
-        for (digest, bytes) in indexes {
-            self.db.set_index(digest, &utf8(bytes, "index")?).await?;
+    async fn keep_indexes(&self, indexes: &[velarx_types::Checked]) -> ImageResult<()> {
+        for index in indexes {
+            self.db
+                .set_index(&index.digest(), &utf8(index.bytes(), "index")?)
+                .await?;
         }
         Ok(())
     }
@@ -1265,26 +1250,21 @@ impl ImageService {
                 Some(bytes::Bytes::from(image.manifest))
             })
         };
-        let (manifest, manifest_digest, manifest_bytes, indexes) = net
+        let (manifest, indexes) = net
             .manifest_raw(&fetched_ref, platform.as_ref(), Some(&stored))
             .await?;
+        let manifest_digest = manifest.digest();
         velarx_base::trace::point("pull manifest");
         if !velarx_types::oci::is_image_config(&manifest.config.media_type) {
             return Err(ImageError::Artifact {
                 reference: reference.to_string(),
                 digest: manifest_digest.to_string(),
-                manifest: manifest_bytes.to_vec(),
+                manifest: manifest.bytes().to_vec(),
             });
         }
         // the policy, before anything else of the image is read
         let signatures = self
-            .verify_signatures(
-                &net,
-                &image_ref,
-                &manifest_digest,
-                &manifest_bytes,
-                &requirements,
-            )
+            .verify_signatures(&net, &image_ref, &manifest, &requirements)
             .await?;
         // (recorded with the image: a pull that fails records nothing)
         let signed = vec![self.pull_record(&image_ref, &signatures)?];
@@ -1308,7 +1288,7 @@ impl ImageService {
             (None, Some(d)) => vec![(image_ref.name(), *d)],
             (Some(_), None) => indexes
                 .first()
-                .map(|(d, _)| (image_ref.name(), *d))
+                .map(|index| (image_ref.name(), index.digest()))
                 .into_iter()
                 .collect(),
             _ => Vec::new(),
@@ -1321,7 +1301,6 @@ impl ImageService {
         // The configuration of a stored image is not fetched either.
         if let Some(done) = self
             .already_stored(
-                &manifest_digest,
                 &manifest,
                 names,
                 platform.as_ref().map(|p| (p, &progress_tx)),
@@ -1369,16 +1348,18 @@ impl ImageService {
             return Ok(done);
         }
 
-        let (config, config_bytes) = net.config_raw(&manifest.config).await?;
+        let config = net.config_raw(&manifest.config).await?;
         if let Some(p) = platform {
             Self::check_platform(&config, p, &progress_tx);
         }
+        let (manifest, manifest_bytes) = manifest.into_parts();
+        let (config, config_bytes) = config.into_parts();
         let incoming = Incoming {
             manifest,
-            manifest_bytes,
+            manifest_bytes: manifest_bytes.bytes().clone(),
             manifest_digest,
             config,
-            config_bytes,
+            config_bytes: config_bytes.bytes().clone(),
             via: None,
             made: Vec::new(),
             registry_ref: Some(image_ref.full_name()),
@@ -1549,8 +1530,10 @@ impl ImageService {
         if stored.iter().any(|ok| !ok) {
             if let Some(done) = self
                 .already_stored(
-                    &manifest_digest,
-                    &manifest,
+                    &Parsed::read(velarx_types::Checked::of(
+                        &manifest_digest,
+                        manifest_bytes.clone(),
+                    )?)?,
                     PullNames {
                         tags: &tags,
                         digest_names: &digest_names,
@@ -2557,6 +2540,11 @@ mod stored_tests {
         );
     }
 
+    fn manifest_of(text: &str) -> Parsed<OciManifest> {
+        let checked = velarx_types::Checked::hashed(Algorithm::Sha256, text.to_string());
+        Parsed::read(checked).unwrap()
+    }
+
     /// The fast path of a pull reads the rows of the image and adds its names:
     /// the removal of an image holds the lock of the store exclusive, so the
     /// rows are not taken away between the reads (a pull failed with a
@@ -2569,16 +2557,14 @@ mod stored_tests {
             StorageLock::exclusive(&StorageLock::path_of_staging(&tmp.path().join("pulls")))
                 .await
                 .unwrap();
-        let manifest: OciManifest = serde_json::from_str(
+        let manifest = manifest_of(
             r#"{"schemaVersion":2,"config":{"mediaType":"x","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0},"layers":[]}"#,
-        )
-        .unwrap();
+        );
         let pull = {
             let service = service.clone();
             tokio::spawn(async move {
                 service
                     .already_stored(
-                        &digest("none"),
                         &manifest,
                         PullNames {
                             tags: &[],
@@ -2763,23 +2749,26 @@ mod stored_tests {
         use velarx_lock_core::trace::{replay, start_record, take_record, Store};
         let tmp = tempfile::tempdir().unwrap();
         let service = service_of(&tmp).await;
-        let id = "abcdef0123456789".repeat(4);
         let config = format!(
             r#"{{"architecture":"amd64","os":"linux","rootfs":{{"type":"layers","diff_ids":["{}"]}}}}"#,
             digest("diff1")
         );
-        let manifest: OciManifest = serde_json::from_str(&format!(
-            r#"{{"schemaVersion":2,"config":{{"mediaType":"x","digest":"{0}","size":0}},"layers":[{{"mediaType":"x","digest":"{1}","size":1}}]}}"#,
-            digest("c"),
+        let text = format!(
+            r#"{{"schemaVersion":2,"config":{{"mediaType":"x","digest":"{}","size":{}}},"layers":[{{"mediaType":"x","digest":"{}","size":1}}]}}"#,
+            digest(&config),
+            config.len(),
             digest("blob1")
-        ))
-        .unwrap();
+        );
+        let manifest = manifest_of(&text);
+        let absent = manifest_of(&format!("{text} "));
+        let id = manifest.digest().hex();
         service
             .db
             .insert_image(&velarx_db::ImageRecord {
                 id: id.clone(),
-                manifest_digest: digest("m"),
-                config_digest: digest("c"),
+                manifest_digest: manifest.digest(),
+                config_digest: manifest.config.digest,
+                manifest: text,
                 config,
                 created_at: "2024-01-01T00:00:00Z".into(),
                 ..Default::default()
@@ -2798,7 +2787,7 @@ mod stored_tests {
         let now = std::time::Instant::now;
         start_record();
         let found = service
-            .already_stored(&digest("m"), &manifest, names, None, now())
+            .already_stored(&manifest, names, None, now())
             .await
             .unwrap();
         let record = take_record();
@@ -2810,7 +2799,7 @@ mod stored_tests {
         );
         start_record();
         let found = service
-            .already_stored(&digest("none"), &manifest, names, None, now())
+            .already_stored(&absent, names, None, now())
             .await
             .unwrap();
         let record = take_record();

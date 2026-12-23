@@ -264,8 +264,8 @@ async fn one_layer(net: &Net) -> ImageResult<(OciDescriptor, Digest)> {
         return Err(refuse("the origin of an import has not one image"));
     };
     let image_ref = ImageReference::parse(&format!("localhost/image@{digest}"))?;
-    let (manifest, _, _, _) = net.manifest_raw(&image_ref, None, None).await?;
-    let (config, _) = net.config_raw(&manifest.config).await?;
+    let (manifest, _) = net.manifest_raw(&image_ref, None, None).await?;
+    let config = net.config_raw(&manifest.config).await?;
     match (
         manifest.layers.as_slice(),
         config.rootfs.diff_ids.as_slice(),

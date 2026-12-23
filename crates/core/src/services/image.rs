@@ -14,7 +14,8 @@ use velarx_proto::lazy::{LazyPolicy, Reason};
 use velarx_storage::{StorageLock, StoreHeld, Toc, TocEntryType};
 use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::{
-    printable, ImageError, ImageReference, ImageResult, OciConfig, OciDescriptor, OciManifest,
+    printable, Checked, ImageError, ImageReference, ImageResult, OciConfig, OciDescriptor,
+    OciManifest, Parsed,
 };
 
 /// Whether the repository of `reference` (not its registry, tag or digest)

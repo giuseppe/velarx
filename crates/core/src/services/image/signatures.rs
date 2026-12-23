@@ -208,17 +208,17 @@ impl ImageService {
         )))
     }
 
-    /// Check the manifest `manifest` (of digest `digest`) of `image_ref`
-    /// against `requirements`; the signatures the requirements accepted.  Nothing is fetched when no requirement needs
-    /// signatures.
+    /// Check the manifest `manifest` of `image_ref` against `requirements`;
+    /// the signatures the requirements accepted.  Nothing is fetched when no
+    /// requirement needs signatures.
     pub(super) async fn verify_signatures(
         &self,
         net: &Net,
         image_ref: &ImageReference,
-        digest: &Digest,
-        manifest: &[u8],
+        manifest: &Parsed<OciManifest>,
         requirements: &[PolicyRequirement],
     ) -> ImageResult<Vec<Signature>> {
+        let digest = manifest.digest();
         let text = digest.to_string();
         if !evaluate::needs_signatures(Mode::Whole, requirements) {
             return Ok(Vec::new());
@@ -243,7 +243,7 @@ impl ImageService {
             digest: Some(text.clone()),
             ..scoped.clone()
         };
-        let fetched = net.fetched_signatures(&named.string(), digest).await?;
+        let fetched = net.fetched_signatures(&named.string(), &digest).await?;
         for record in fetched.into_iter().filter(|r| r.digest == text) {
             for signature in read_record(record, &mut budget).signatures {
                 if !signatures.contains(&signature) {
@@ -270,7 +270,7 @@ impl ImageService {
             Mode::Whole,
             requirements.to_vec(),
             reference,
-            manifest.to_vec(),
+            manifest.bytes().to_vec(),
             signatures.clone(),
         )
         .await

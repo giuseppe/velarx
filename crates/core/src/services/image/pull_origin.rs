@@ -362,18 +362,18 @@ impl ImageService {
                 })?
             }
             Some(_) => {
-                let (_, digest) = net.manifest_top("").await?;
-                vec![(digest, Vec::new())]
+                vec![(net.manifest_top("").await?.digest(), Vec::new())]
             }
         };
         let mut loaded = Vec::new();
         for (digest, names) in images {
             let start = std::time::Instant::now();
             let image_ref = ImageReference::parse(&format!("localhost/image@{digest}"))?;
-            let (manifest, manifest_digest, manifest_bytes, _) = net
+            let (manifest, _) = net
                 .manifest_raw(&image_ref, platform.as_ref(), None)
                 .await?;
-            let (config, config_bytes) = net.config_raw(&manifest.config).await?;
+            let manifest_digest = manifest.digest();
+            let config = net.config_raw(&manifest.config).await?;
             if let Some(p) = &platform {
                 Self::check_platform(&config, p, &progress_tx);
             }
@@ -388,7 +388,6 @@ impl ImageService {
             let tags: Vec<ImageTag> = named.iter().map(|(_, t)| t.clone()).collect();
             let done = match self
                 .already_stored(
-                    &manifest_digest,
                     &manifest,
                     PullNames {
                         tags: &tags,
@@ -401,12 +400,14 @@ impl ImageService {
             {
                 Some(done) => done,
                 None => {
+                    let (manifest, manifest_bytes) = manifest.into_parts();
+                    let (config, config_bytes) = config.into_parts();
                     let incoming = Incoming {
                         manifest,
-                        manifest_bytes,
+                        manifest_bytes: manifest_bytes.bytes().clone(),
                         manifest_digest,
                         config,
-                        config_bytes,
+                        config_bytes: config_bytes.bytes().clone(),
                         via: Some(via.clone()),
                         made: Vec::new(),
                         registry_ref: None,

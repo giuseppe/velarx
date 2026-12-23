@@ -381,13 +381,8 @@ impl ImageService {
         self.check_policy(&image_ref)?;
         image_ref.validate()?;
         let net = self.inspect_net(&image_ref, add.tls_verify, &add.access)?;
-        let wanted = super::pull::manifest_reference(&image_ref);
-        let (body, mut digest) = net.manifest_top(&wanted).await?;
-        if let Some(pinned) = &image_ref.digest {
-            velarx_registry::target::verify_digest(pinned, &body)?;
-            digest = *pinned;
-        }
-        let value: Value = serde_json::from_slice(&body)?;
+        let top = net.manifest_of(&image_ref).await?;
+        let value: Value = serde_json::from_slice(top.bytes())?;
         let repo = image_ref.name();
         if let Some(list) = value["manifests"].as_array() {
             if add.all {
@@ -410,13 +405,13 @@ impl ImageService {
                 repo,
             ));
         }
-        let manifest: OciManifest = serde_json::from_slice(&body)?;
-        let (config, _) = net.config_raw(&manifest.config).await?;
+        let manifest: OciManifest = serde_json::from_slice(top.bytes())?;
+        let config = net.config_raw(&manifest.config).await?;
         Ok((
             vec![json!({
                 "mediaType": value["mediaType"].as_str().unwrap_or(OCI_MANIFEST),
-                "digest": digest,
-                "size": body.len(),
+                "digest": top.digest(),
+                "size": top.bytes().len(),
                 "platform": {"architecture": config.architecture, "os": config.os},
             })],
             repo,
@@ -641,32 +636,25 @@ impl ImageService {
         tls_verify: bool,
         access: &velarx_registry::auth::RegistryAccess,
     ) -> ImageResult<(Value, Digest)> {
-        let (body, digest) = self
+        let top = self
             .remote_manifest_raw(reference, tls_verify, access)
             .await?;
-        Ok((serde_json::from_slice(&body)?, digest))
+        Ok((serde_json::from_slice(top.bytes())?, top.digest()))
     }
 
-    /// The bytes of the manifest a registry has for `reference`, and its
-    /// digest.
+    /// The manifest a registry has for `reference`.
     pub(super) async fn remote_manifest_raw(
         &self,
         reference: &str,
         tls_verify: bool,
         access: &velarx_registry::auth::RegistryAccess,
-    ) -> ImageResult<(Bytes, Digest)> {
+    ) -> ImageResult<Checked> {
         let image_ref = ImageReference::parse(reference)?;
         image_ref.validate()?;
         self.check_policy(&image_ref)?;
         image_ref.validate()?;
         let net = self.inspect_net(&image_ref, tls_verify, access)?;
-        let wanted = super::pull::manifest_reference(&image_ref);
-        let (body, mut digest) = net.manifest_top(&wanted).await?;
-        if let Some(pinned) = &image_ref.digest {
-            velarx_registry::target::verify_digest(pinned, &body)?;
-            digest = *pinned;
-        }
-        Ok((body, digest))
+        net.manifest_of(&image_ref).await
     }
 
     /// The local image of the instance of a list for a platform.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The types the layers of the engine share (see Cargo.toml).
 
+pub mod checked;
 pub mod db;
 pub mod digest;
 pub mod docker;
@@ -10,6 +11,7 @@ pub mod oci;
 pub mod reference;
 pub mod transport;
 
+pub use checked::{Checked, Parsed};
 pub use db::{DbError, DbResult};
 #[cfg(feature = "sqlite")]
 pub use db::{SqlError, SqlResult};

@@ -40,6 +40,7 @@ velarx-ref-core = { path = "../ref-core" }
 velarx-digest-core = { path = "../digest-core" }
 velarx-inline-core = { path = "../inline-core" }
 velarx-toc-core = { path = "../toc-core" }
+bytes.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true

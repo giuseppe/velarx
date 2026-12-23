@@ -5852,6 +5852,7 @@ version = "0.1.0"
 name = "velarx-types"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "hex",
  "native-tls",
  "reqwest",

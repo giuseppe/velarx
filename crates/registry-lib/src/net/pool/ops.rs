@@ -584,8 +584,8 @@ impl Pool {
             )
             .await?;
         let body = x.one_blob().await?;
-        let digest = velarx_registry::target::manifest_digest(reference, &body)?;
-        Ok((Bytes::from(body), digest))
+        let manifest = velarx_registry::target::checked_manifest(reference, body)?;
+        Ok((manifest.bytes().clone(), manifest.digest()))
     }
 
     /// `manifest`, None when the registry does not have it (404).
@@ -621,8 +621,8 @@ impl Pool {
             }
         }
         let body = body.ok_or_else(|| worker_failed("it sent nothing"))?;
-        let digest = velarx_registry::target::manifest_digest(reference, &body)?;
-        Ok(Some((Bytes::from(body), digest)))
+        let manifest = velarx_registry::target::checked_manifest(reference, body)?;
+        Ok(Some((manifest.bytes().clone(), manifest.digest())))
     }
 
     /// Ranges of a blob, handed to `sink` as they arrive.

@@ -939,11 +939,10 @@ impl ImageService {
         // Both registries through the fetcher process.
         let src_net = self.inspect_net(&src_ref, tls_verify, access)?;
         let staged = self.staged_push(dest, tls_verify, access, sinks).await?;
-        let (body, _) = src_net
-            .manifest_top(&super::pull::manifest_reference(&src_ref))
-            .await?;
-        velarx_registry::target::verify_digest(digest, &body)?;
-        let value: serde_json::Value = serde_json::from_slice(&body)?;
+        // (named by `digest`)
+        let top = src_net.manifest_of(&src_ref).await?;
+        let body = top.bytes();
+        let value: serde_json::Value = serde_json::from_slice(body)?;
         if value.get("manifests").is_some() {
             return Err(ImageError::Manifest(format!(
                 "{source}@{digest} is an index, not an image"
@@ -955,7 +954,7 @@ impl ImageService {
             .to_string();
         // (a manifest is copied as it is, so a Docker one is not written)
         velarx_types::docker::refuse_written_media_type(&media_type)?;
-        let manifest: OciManifest = serde_json::from_slice(&body)?;
+        let manifest: OciManifest = serde_json::from_slice(body)?;
         let same_registry = src_ref.registry == dest.registry;
         let worker = self.push_worker(None);
         for blob in std::iter::once(&manifest.config).chain(&manifest.layers) {
@@ -993,7 +992,7 @@ impl ImageService {
             &staged,
             &digest.to_string(),
             &media_type,
-            &body,
+            body,
             digest.alg(),
         )
         .await?;

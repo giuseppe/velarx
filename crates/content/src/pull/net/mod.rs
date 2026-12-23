@@ -12,7 +12,7 @@ use velarx_proto::transfer::FailureClass;
 use velarx_registry::target::{resolve_manifest_chain, KnownManifests, Platform, MAX_CONFIG_SIZE};
 use velarx_types::digest::Digest;
 use velarx_types::{
-    ImageError, ImageReference, ImageResult, OciConfig, OciDescriptor, OciManifest,
+    Checked, ImageError, ImageReference, ImageResult, OciConfig, OciDescriptor, OciManifest, Parsed,
 };
 
 #[derive(Clone)]
@@ -45,11 +45,27 @@ impl Net {
     }
 
     /// The manifest (or index) `reference` (a tag or a digest) names as
-    /// the registry serves it, and its digest.
-    pub async fn manifest_top(&self, reference: &str) -> ImageResult<(Bytes, Digest)> {
+    /// the registry serves it.
+    pub async fn manifest_top(&self, reference: &str) -> ImageResult<Checked> {
         let top = self.origin()?.manifest(reference).await?;
-        velarx_types::docker::refuse_manifest(&top.0)?;
+        velarx_types::docker::refuse_manifest(top.bytes())?;
         Ok(top)
+    }
+
+    /// The manifest (or index) `image_ref` names: asked for by its digest, or
+    /// by the tag when the digest is not one the registry addresses manifests
+    /// by (`NAME:TAG@sha512:D`), and checked against the digest either way.
+    pub async fn manifest_of(&self, image_ref: &ImageReference) -> ImageResult<Checked> {
+        let reference = match (&image_ref.locator_tag, &image_ref.digest, &image_ref.tag) {
+            (Some(tag), _, _) | (None, None, Some(tag)) => tag.clone(),
+            (None, Some(digest), _) => digest.to_string(),
+            (None, None, None) => "latest".into(),
+        };
+        let top = self.manifest_top(&reference).await?;
+        match &image_ref.digest {
+            Some(pinned) if top.digest() != *pinned => Checked::of(pinned, top.bytes().clone()),
+            _ => Ok(top),
+        }
     }
 
     /// The index of the images of the origin of a path, as it serves it
@@ -79,7 +95,7 @@ impl Net {
     }
 
     /// The manifest `reference` names, None when the registry has none.
-    pub async fn manifest_opt(&self, reference: &str) -> ImageResult<Option<(Bytes, Digest)>> {
+    pub async fn manifest_opt(&self, reference: &str) -> ImageResult<Option<Checked>> {
         self.origin()?.manifest_opt(reference).await
     }
 
@@ -101,19 +117,19 @@ impl Net {
             .await
     }
 
-    /// The manifest `image_ref` names, resolved for `platform`, its digest
-    /// and its bytes.  The instance an index names comes from `known` when
-    /// it has it (see [`resolve_manifest_chain`]); the indexes it went through
-    /// come last.
+    /// The manifest `image_ref` names, resolved for `platform`.  The
+    /// instance an index names comes from `known` when it has it (see
+    /// [`resolve_manifest_chain`]); the indexes it went through come last.
     pub async fn manifest_raw(
         &self,
         image_ref: &ImageReference,
         platform: Option<&Platform>,
         known: Option<KnownManifests<'_>>,
-    ) -> ImageResult<(OciManifest, Digest, Bytes, Vec<(Digest, Bytes)>)> {
+    ) -> ImageResult<(Parsed<OciManifest>, Vec<Checked>)> {
         let origin = self.origin()?;
         resolve_manifest_chain(image_ref, platform, known, |reference| async move {
-            origin.manifest(&reference).await
+            let manifest = origin.manifest(&reference).await?;
+            Ok((manifest.bytes().clone(), manifest.digest()))
         })
         .await
         .map_err(|e| match (e, &image_ref.digest) {
@@ -136,9 +152,8 @@ impl Net {
         })
     }
 
-    /// The configuration of an image and its bytes, checked against the
-    /// descriptor.
-    pub async fn config_raw(&self, desc: &OciDescriptor) -> ImageResult<(OciConfig, Bytes)> {
+    /// The configuration of an image, checked against the descriptor.
+    pub async fn config_raw(&self, desc: &OciDescriptor) -> ImageResult<Parsed<OciConfig>> {
         let origin = self.origin()?;
         if !matches!(
             velarx_manifest_core::descriptor_size(desc.size, MAX_CONFIG_SIZE),
@@ -165,7 +180,7 @@ impl Net {
                 MAX_CONFIG_SIZE,
             )
             .await?;
-        Ok((serde_json::from_slice(&body)?, body))
+        Ok(Parsed::read(Checked::of(&desc.digest, body)?)?)
     }
 }
 

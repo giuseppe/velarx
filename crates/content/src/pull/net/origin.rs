@@ -17,7 +17,7 @@ use std::sync::Arc;
 use velarx_proto::transfer::FailureClass;
 use velarx_registry::target::MAX_MANIFEST_SIZE;
 use velarx_types::digest::Digest;
-use velarx_types::{ImageError, ImageResult};
+use velarx_types::{Checked, ImageError, ImageResult};
 
 /// The party of the origin of a pull: the registry fetcher.
 const REGISTRY: &str = "registry";
@@ -438,7 +438,7 @@ impl OriginNet {
     /// The manifest `reference` (a tag or a digest) names and the digest of
     /// its bytes, from the first source that has it (only the registry
     /// resolves a tag); None if the registry does not have it.
-    pub async fn manifest_opt(&self, reference: &str) -> ImageResult<Option<(Bytes, Digest)>> {
+    pub async fn manifest_opt(&self, reference: &str) -> ImageResult<Option<Checked>> {
         let digest = reference.parse::<Digest>().ok();
         let mut got = Err(Self::unlisted(reference));
         for source in &self.sources {
@@ -450,8 +450,8 @@ impl OriginNet {
                     }
                 }
                 (Source::Fetchers(fetchers), Some(digest)) => {
-                    if let Some(bytes) = fetchers.manifest(&digest).await {
-                        return Ok(Some((bytes, digest)));
+                    if let Some(manifest) = fetchers.manifest(&digest).await {
+                        return Ok(Some(manifest));
                     }
                 }
                 (Source::Fetchers(_), None) => {}
@@ -462,7 +462,7 @@ impl OriginNet {
 
     /// [`OriginNet::manifest_opt`] of the origin; no reference (`""`) is the
     /// manifest the location of the scope names.
-    async fn registry_manifest(&self, reference: &str) -> ImageResult<Option<(Bytes, Digest)>> {
+    async fn registry_manifest(&self, reference: &str) -> ImageResult<Option<Checked>> {
         let mut slot = self.conn.lock().await;
         let conn = self.scoped(&mut slot).await?;
         let named = (!reference.is_empty()).then_some(reference);
@@ -474,8 +474,9 @@ impl OriginNet {
         };
         let body = sealed_bytes(self.party(), &file, MAX_MANIFEST_SIZE, reference)?;
         // (bytes that are not those of the digest asked for: the party lied)
-        let digest =
-            velarx_registry::target::manifest_digest(reference, &body).map_err(|e| match e {
+        velarx_registry::target::checked_manifest(reference, body)
+            .map(Some)
+            .map_err(|e| match e {
                 ImageError::DigestMismatch { .. } => ImageError::transfer_of(
                     self.party(),
                     reference,
@@ -483,11 +484,10 @@ impl OriginNet {
                     e.to_string(),
                 ),
                 e => e,
-            })?;
-        Ok(Some((Bytes::from(body), digest)))
+            })
     }
 
-    pub async fn manifest(&self, reference: &str) -> ImageResult<(Bytes, Digest)> {
+    pub async fn manifest(&self, reference: &str) -> ImageResult<Checked> {
         self.manifest_opt(reference).await?.ok_or_else(|| {
             let hint = match reference.parse::<Digest>() {
                 Ok(d) if d.alg() != velarx_types::digest::Algorithm::Sha256 => format!(
@@ -687,7 +687,7 @@ impl MetadataSources {
     }
 
     /// The manifest `digest` names, from the first fetcher that has it.
-    pub async fn manifest(&self, digest: &Digest) -> Option<Bytes> {
+    pub async fn manifest(&self, digest: &Digest) -> Option<Checked> {
         let mut links = self.links.lock().await;
         for link in links.iter_mut() {
             let got = crate::idle::within(
@@ -699,10 +699,9 @@ impl MetadataSources {
                 ),
             )
             .await;
-            if let Some(bytes) =
-                checked(&link.name, digest, got.ok().map(|g| g.0), MAX_MANIFEST_SIZE)
-            {
-                return Some(bytes);
+            let manifest = checked(&link.name, digest, got.ok().map(|g| g.0), MAX_MANIFEST_SIZE);
+            if manifest.is_some() {
+                return manifest;
             }
         }
         None
@@ -764,13 +763,11 @@ impl MetadataSources {
 }
 
 /// The bytes of the sealed memory file `file` if they have the digest.
-fn checked(party: &str, digest: &Digest, file: Option<std::fs::File>, max: u64) -> Option<Bytes> {
+fn checked(party: &str, digest: &Digest, file: Option<std::fs::File>, max: u64) -> Option<Checked> {
     let bytes = velarx_base::sealed::read_sealed_whole(&file?, max).ok()?;
-    if Digest::of(digest.alg(), &bytes) != *digest {
-        tracing::debug!("The fetcher {party}: {digest} is not what it says");
-        return None;
-    }
-    Some(Bytes::from(bytes))
+    Checked::of(digest, bytes)
+        .inspect_err(|_| tracing::debug!("The fetcher {party}: {digest} is not what it says"))
+        .ok()
 }
 
 /// A repository of a registry reached through the registry fetcher for
@@ -898,7 +895,7 @@ mod tests {
         )
         .with_sources(vec![Source::Fetchers(sources)]);
         let got = net.manifest(&right.to_string()).await.unwrap();
-        assert_eq!((&got.0[..], got.1), (&body[..], right));
+        assert_eq!((&got.bytes()[..], got.digest()), (&body[..], right));
         let wrong = Digest::of(velarx_types::digest::Algorithm::Sha256, b"other");
         let e = net.manifest(&wrong.to_string()).await.unwrap_err();
         assert!(e.to_string().contains("no other has it"), "{e}");
@@ -993,7 +990,10 @@ mod tests {
         let body = br#"{"schemaVersion":2}"#;
         let right = Digest::of(velarx_types::digest::Algorithm::Sha256, body);
         let (sources, _keep) = sources_of(body).await;
-        assert_eq!(sources.manifest(&right).await.as_deref(), Some(&body[..]));
+        assert_eq!(
+            sources.manifest(&right).await.unwrap().bytes()[..],
+            body[..]
+        );
         let blob = Blob {
             digest: right.to_string(),
             size: body.len() as u64,
