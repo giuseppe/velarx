@@ -484,6 +484,8 @@ fn network_names(info: &Info) -> Result<Vec<String>, velarx_base::ids::IdsError>
     }
     Ok(match &info.cfg.network_mode {
         NetworkMode::Unset | NetworkMode::Bridge(None) => vec!["podman".to_string()],
+        // (a namespace of the host it joins is no network)
+        NetworkMode::Ns(_) => Vec::new(),
         m => vec![NetworkMode::network_name(&m.to_string()).to_string()],
     })
 }

@@ -323,6 +323,18 @@ fn mount_shape(m: &ContainerMount) -> Value {
     Value::Object(o)
 }
 
+/// The names a container has on a network (podman's dnsNamesForNetwork):
+/// its own, the aliases, its short ID and the host name it was given.
+fn dns_names(c: &ContainerRecord, i: Option<&ContainerInterface>) -> Vec<String> {
+    let id = c.id.get(..12).unwrap_or(&c.id).to_string();
+    let mut names = vec![c.name.clone()];
+    names.extend(i.into_iter().flat_map(|i| i.aliases.iter().cloned()));
+    names.extend([id, c.process.hostname.clone()]);
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| !n.is_empty() && seen.insert(n.clone()));
+    names
+}
+
 fn endpoint(c: &ContainerRecord, i: Option<&ContainerInterface>) -> Value {
     let s = |f: fn(&ContainerInterface) -> &String| i.map(f).cloned().unwrap_or_default();
     let ip6 = s(|i| &i.ip6);
@@ -342,7 +354,7 @@ fn endpoint(c: &ContainerRecord, i: Option<&ContainerInterface>) -> Value {
         "NetworkID": s(|i| &i.network_id),
         "Aliases": i.map(|i| i.aliases.clone()),
         "DriverOpts": null, "IPAMConfig": null, "Links": null,
-        "GwPriority": 0, "DNSNames": null,
+        "GwPriority": 0, "DNSNames": dns_names(c, i),
     })
 }
 
@@ -1142,7 +1154,15 @@ mod tests {
         assert_eq!(back["Gateway"], "10.89.0.1");
         assert_eq!(back["MacAddress"], "02:42:0a:59:00:02");
         assert_eq!(back["Aliases"], json!(["db"]));
-        assert_eq!(back["DNSNames"], Value::Null);
+        // (its name, the aliases, the short ID and the host name, once each)
+        c.id = "0123456789abcdef".into();
+        c.name = "web".into();
+        c.process.hostname = "web".into();
+        let s = docker_summary(&c, c.started_ns);
+        assert_eq!(
+            s["NetworkSettings"]["Networks"]["back"]["DNSNames"],
+            json!(["web", "db", "0123456789ab"])
+        );
         assert_eq!(
             s["NetworkSettings"]["Networks"]["pasta"]["NetworkID"],
             "pasta"

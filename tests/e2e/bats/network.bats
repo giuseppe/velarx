@@ -220,8 +220,9 @@ nameserver 10.213.4.1" "$out"
     check "network alias" "from-b2" "$out"
     out=$(run_ctr --network brnet "$IMG" sh -c 'echo | nc -w 2 10.213.4.1 18099')
     check "published port hairpin" "from-b2" "$out"
-    run_ctr --network brnet -p 18099:80 "$IMG" true > /dev/null 2>&1
-    check_match "a port published twice fails" "[1-9]" "$?"
+    out=$(run_ctr --network brnet -p 18099:80 "$IMG" true 2>&1)
+    check "a port published twice fails with podman's status" 126 $?
+    check_match "and says why" "host port 18099/tcp: address already in use" "$out"
     out=$(nse python3 -I -c 'import socket; s = socket.socket(); s.bind(("0.0.0.0", 18099)); print("bound")' 2>&1 | tail -1)
     check_match "a published port is held from the host" "Address already in use" "$out"
     $NSE python3 -I -c 'import socket, time; s = socket.socket(); s.bind(("0.0.0.0", 18097)); s.listen(); print("listening", flush=True); time.sleep(20)' > "$WORKDIR/hostsvc.out" 3>&- &

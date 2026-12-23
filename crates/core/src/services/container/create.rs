@@ -2027,16 +2027,7 @@ impl ContainerService {
             self.network
                 .setup(container_id, Some(pid))
                 .await
-                .map_err(|e| match e {
-                    // (typed, as the create says it)
-                    n @ (velarx_netkernel::error::NetworkError::NoPasta { .. }
-                    | velarx_netkernel::error::NetworkError::OldPasta { .. }) => {
-                        ContainerError::Network(n)
-                    }
-                    e => ContainerError::Io(std::io::Error::other(format!(
-                        "Network setup failed for '{named}': {e}"
-                    ))),
-                })?;
+                .map_err(|e| ContainerError::network_failed(e, Some(&named)))?;
             // (the monitor of the container holds the namespace now)
             self.network.release_held(container_id);
             info!("Network '{named}' configured for container {container_id}");
