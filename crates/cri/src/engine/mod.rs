@@ -179,10 +179,19 @@ pub struct ExecResult {
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
-/// An exec session whose stdio is a byte stream: the output is framed
-/// (`stdout`/`stderr` with an 8 byte header) unless a terminal is used.
+/// What a stream is of: a new size of the terminal is of that one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamOf {
+    /// The exec session of this id
+    Exec(String),
+    /// The container of this id: an attach has no session of its own
+    Container(String),
+}
+
+/// An exec session, or an attach, whose stdio is a byte stream: the output is
+/// framed (`stdout`/`stderr` with an 8 byte header) unless a terminal is used.
 pub struct ExecStream {
-    pub id: String,
+    pub of: StreamOf,
     pub framed: bool,
     pub io: Box<dyn Io>,
 }
@@ -312,6 +321,13 @@ pub trait Engine: Send + Sync + 'static {
     fn exec_resize(
         &self,
         exec_id: &str,
+        width: u16,
+        height: u16,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// Resize the terminal of the container.
+    fn container_resize(
+        &self,
+        id: &str,
         width: u16,
         height: u16,
     ) -> impl Future<Output = Result<()>> + Send;
