@@ -224,6 +224,9 @@ pub fn reopen(fd: &OwnedFd, st: &Stat, flags: OFlags) -> io::Result<OwnedFd> {
 pub struct IdMaps {
     pub uids: Vec<(u32, u32, u32)>,
     pub gids: Vec<(u32, u32, u32)>,
+    /// Translate the root id of a capability too ([`container_capability`]):
+    /// an export does, a copy has it as it is, as podman's.
+    pub capabilities: bool,
 }
 
 fn map_id(maps: &[(u32, u32, u32)], id: u32, to_host: bool) -> Option<u32> {
@@ -291,6 +294,7 @@ impl<W: Write> TreeWriter<'_, W> {
         match FileType::from_raw_mode(st.st_mode) {
             FileType::Directory => {
                 if header {
+                    append_node_xattrs(self.builder, &fd, self.ids)?;
                     let mut h = self.header(&st, tar::EntryType::Directory);
                     self.builder.append_data(&mut h, tar_path, io::empty())?;
                 }
@@ -308,6 +312,7 @@ impl<W: Write> TreeWriter<'_, W> {
                 }
                 let file = std::fs::File::from(reopen(&fd, &st, OFlags::RDONLY)?);
                 let size = st.st_size.max(0) as u64;
+                append_node_xattrs(self.builder, &fd, self.ids)?;
                 let mut h = self.header(&st, tar::EntryType::Regular);
                 // (a file with holes is a sparse entry)
                 crate::sparse::append_file(self.builder, &mut h, tar_path, &file, size)?;
@@ -442,8 +447,9 @@ fn copy_open(source: OwnedFd, to_dir: &OwnedFd, to: &OsStr, mask: u32) -> io::Re
             Some(Uid::from_raw(st.st_uid)),
             Some(Gid::from_raw(st.st_gid)),
         );
-        fchmod(&dest, Mode::from_raw_mode(st.st_mode & mask))?;
+        // (before the mode, which may not let a user write to the file)
         copy_xattrs(&source, &dest);
+        fchmod(&dest, Mode::from_raw_mode(st.st_mode & mask))?;
         futimens(
             &dest,
             &Timestamps {
@@ -465,34 +471,139 @@ fn copy_open(source: OwnedFd, to_dir: &OwnedFd, to: &OsStr, mask: u32) -> io::Re
     made
 }
 
-/// The extended attributes of the file `from` (`user.*` and
-/// `security.capability`: the others are the host's) on the file `to`, as far
-/// as the file system and the privileges of the process allow.
+/// Whether a copy keeps the extended attribute `name` of a file: `user.*`
+/// and `security.capability` (podman's keeps `security.ima` too).  The others
+/// are the host's (`trusted.*`, the SELinux label) or the overlay's own
+/// (`user.overlay.*`): no archive has them, and one that does sets none of
+/// them.
+fn copied_xattr(name: &[u8]) -> bool {
+    matches!(class(name), Class::Plain)
+        && (name.starts_with(b"user.") || name == b"security.capability")
+}
+
+/// The longest list of names and the longest value the kernel gives.
+const MAX_XATTR: usize = 64 << 10;
+
+/// The extended attributes of the node `fd` (an `O_PATH` descriptor will do)
+/// that a copy keeps ([`copied_xattr`]), sorted by name.  One that went
+/// meanwhile, or that this process may not read, is left out.
+fn node_xattrs(fd: impl AsFd) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let at = velarx_sys::fd::proc_path(&fd.as_fd());
+    // (most files have none: one call for them)
+    let mut names = [0u8; 256];
+    let mut long = Vec::new();
+    let names = match rustix::fs::listxattr(&at, &mut names) {
+        Ok(n) => &names[..n],
+        Err(rustix::io::Errno::RANGE) => {
+            long.resize(MAX_XATTR, 0);
+            let Ok(n) = rustix::fs::listxattr(&at, &mut long) else {
+                return Vec::new();
+            };
+            &long[..n]
+        }
+        Err(_) => return Vec::new(),
+    };
+    let mut out: Vec<_> = names
+        .split(|b| *b == 0)
+        .filter(|name| copied_xattr(name))
+        .filter_map(|name| {
+            let mut value = vec![0u8; MAX_XATTR];
+            let n = rustix::fs::getxattr(&at, OsStr::from_bytes(name), &mut value).ok()?;
+            Some((name.to_vec(), value[..n].to_vec()))
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// The key of the record of an archive for the extended attribute `name`;
+/// none, with a warning, for a name that no record can have: one with a `=`,
+/// where the key would end and the attribute be read as another one, or one
+/// that is not UTF-8.  The file is archived without it: podman fails there,
+/// but one file of a container must not keep the others from being copied.
+pub fn xattr_key(name: &[u8]) -> Option<String> {
+    match std::str::from_utf8(name) {
+        Ok(name) if !name.contains('=') => Some(format!("SCHILY.xattr.{name}")),
+        _ => {
+            tracing::warn!(
+                "the xattr `{}` is left out: an archive cannot have its name",
+                name.escape_ascii()
+            );
+            None
+        }
+    }
+}
+
+/// The value of a `security.capability` as the container has it.  One that
+/// was set in a user namespace has the id of the root of that namespace,
+/// which the host reads as an id of its own (version 3): `to_container`
+/// translates it, and one of the root of the container is written without
+/// it (version 2), as the kernel gives it there and podman writes it.
+pub fn container_capability(
+    mut value: Vec<u8>,
+    to_container: impl FnOnce(u32) -> io::Result<u32>,
+) -> io::Result<Vec<u8>> {
+    const REVISION: u32 = 0xff00_0000;
+    const V2: u32 = 0x0200_0000;
+    const V3: u32 = 0x0300_0000;
+    // (the revision and the flags, two pairs of masks, the id)
+    let word = |at: usize| Some(u32::from_le_bytes(value.get(at..at + 4)?.try_into().ok()?));
+    let (24, Some(magic), Some(root)) = (value.len(), word(0), word(20)) else {
+        return Ok(value);
+    };
+    if magic & REVISION != V3 {
+        return Ok(value);
+    }
+    match to_container(root)? {
+        0 => {
+            value.truncate(20);
+            value[..4].copy_from_slice(&((magic & !REVISION) | V2).to_le_bytes());
+        }
+        id => value[20..].copy_from_slice(&id.to_le_bytes()),
+    }
+    Ok(value)
+}
+
+/// The extended attributes of the node `fd` that a copy keeps
+/// (`node_xattrs`), as the records (`SCHILY.xattr.NAME`) of the next entry
+/// of `b`; `ids` as for the owner of the entry.
+pub fn append_node_xattrs<W: Write>(
+    b: &mut tar::Builder<W>,
+    fd: impl AsFd,
+    ids: Option<&IdMaps>,
+) -> io::Result<()> {
+    let mut xattrs = node_xattrs(fd);
+    if let Some(ids) = ids.filter(|ids| ids.capabilities) {
+        for (_, value) in xattrs
+            .iter_mut()
+            .filter(|(name, _)| name == b"security.capability")
+        {
+            *value = container_capability(std::mem::take(value), |id| {
+                map_id(&ids.uids, id, false).ok_or_else(|| {
+                    invalid(format!(
+                        "the root id {id} of a capability is not mapped in the container"
+                    ))
+                })
+            })?;
+        }
+    }
+    let records: Vec<(String, Vec<u8>)> = xattrs
+        .into_iter()
+        .filter_map(|(name, v)| Some((xattr_key(&name)?, v)))
+        .collect();
+    if records.is_empty() {
+        return Ok(());
+    }
+    b.append_pax_extensions(records.iter().map(|(k, v)| (k.as_str(), v.as_slice())))
+}
+
+/// The extended attributes of the file `from` that a copy keeps on the file
+/// `to`, as far as the file system and the privileges of the process allow.
 fn copy_xattrs(from: &OwnedFd, to: &OwnedFd) {
-    let (src, dst) = (
-        velarx_sys::fd::proc_path(from),
-        velarx_sys::fd::proc_path(to),
-    );
-    let Ok(len) = rustix::fs::listxattr_query(&src) else {
-        return;
-    };
-    let mut names = vec![0u8; len];
-    let Ok(len) = rustix::fs::listxattr(&src, &mut names) else {
-        return;
-    };
-    for name in names[..len].split(|b| *b == 0).filter(|n| !n.is_empty()) {
-        if !(name.starts_with(b"user.") || name == b"security.capability") {
-            continue;
-        }
-        let name = OsStr::from_bytes(name);
-        let Ok(size) = rustix::fs::getxattr_query(&src, name) else {
-            continue;
-        };
-        let mut value = vec![0u8; size];
-        if let Ok(size) = rustix::fs::getxattr(&src, name, &mut value) {
-            let _ =
-                rustix::fs::setxattr(&dst, name, &value[..size], rustix::fs::XattrFlags::empty());
-        }
+    let dst = velarx_sys::fd::proc_path(to);
+    for (name, value) in node_xattrs(from) {
+        let name = OsStr::from_bytes(&name);
+        let _ = rustix::fs::setxattr(&dst, name, &value, rustix::fs::XattrFlags::empty());
     }
 }
 
@@ -591,14 +702,16 @@ pub struct ExtractOptions {
     /// The archive is a layer (and the base an overlay upper directory):
     /// its `.wh.` entries become whiteouts, `.wh..wh..opq` makes the
     /// directory opaque, hard links are made (below the base), and the
-    /// xattrs of its entries (`SCHILY.xattr.*`) are set (`set_xattrs`).
+    /// xattrs of its entries (`SCHILY.xattr.*`) are set, whatever their
+    /// names (`layer_xattrs`; of another archive, those of [`entry_xattrs`]).
     pub layer: bool,
     /// With `layer`: what a `.wh.` entry and `.wh..wh..opq` do in the base.
     pub whiteouts: Whiteouts,
     /// A directory may be replaced by what is not one, and the other way
     /// round (podman cp --overwrite, Docker's noOverwriteDirNonDir=false).
     pub overwrite_dir_non_dir: bool,
-    /// The setuid and setgid bits of the entries are not set.
+    /// The setuid and setgid bits of the entries are not set, nor are their
+    /// capabilities.
     pub mask_setid: bool,
 }
 
@@ -653,6 +766,35 @@ fn set_opaque(fd: BorrowedFd<'_>) -> io::Result<()> {
 /// attribute the archive sets) nor the SELinux label (the container's
 /// context gives it), as the reading of a layer leaves them out.
 fn layer_xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    archive_xattrs(entry, |name| match class(name) {
+        Class::Overlay | Class::Label => Ok(false),
+        Class::Refused(_) => Err(invalid(format!(
+            "invalid xattr name `{}` in the archive",
+            String::from_utf8_lossy(name)
+        ))),
+        Class::Plain => Ok(true),
+    })
+}
+
+/// The xattrs an entry of a copy has (its `SCHILY.xattr.*` records) that
+/// the extraction sets: those of a file or of a directory that a copy keeps
+/// (`copied_xattr`).  The archive may come from anyone: what else it
+/// names is not set, as if it were not there.
+pub fn entry_xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    use tar::EntryType as T;
+    match entry.header().entry_type() {
+        T::Directory | T::Regular | T::Continuous | T::GNUSparse => {
+            archive_xattrs(entry, |name| Ok(copied_xattr(name)))
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// The xattrs of an entry (its `SCHILY.xattr.*` records) that `keep` takes.
+fn archive_xattrs<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    keep: impl Fn(&[u8]) -> io::Result<bool>,
+) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let mut out = Vec::new();
     if entry.header().entry_type().is_pax_global_extensions() {
         return Ok(out);
@@ -665,28 +807,21 @@ fn layer_xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<Vec<(Vec<u
         let Some(name) = ext.key_bytes().strip_prefix(b"SCHILY.xattr.") else {
             continue;
         };
-        match class(name) {
-            Class::Overlay | Class::Label => continue,
-            Class::Refused(_) => {
-                return Err(invalid(format!(
-                    "invalid xattr name `{}` in the archive",
-                    String::from_utf8_lossy(name)
-                )))
-            }
-            Class::Plain => {}
+        if keep(name)? {
+            out.push((name.to_vec(), ext.value_bytes().to_vec()));
         }
-        out.push((name.to_vec(), ext.value_bytes().to_vec()));
     }
     Ok(out)
 }
 
-/// Set the xattrs of a layer's entry on `path` (a link is followed when
+/// Set the xattrs of an entry on `path` (a link is followed when
 /// `follow`: the magic link of a descriptor), once its owner is set (a chown clears `security.capability`).  As
 /// containers-storage's extraction of a layer: an attribute the file system
 /// does not take, or one that a user who is not root may not set
-/// (`trusted.*`, `security.capability`), is left out with a warning; any
-/// other failure is an error.
-fn set_xattrs(
+/// (`trusted.*`, `security.capability`, or any on a directory that was there
+/// and that the user may not write to), is left out with a warning; any other
+/// failure is an error.
+pub fn set_xattrs(
     path: &Path,
     follow: bool,
     xattrs: &[(Vec<u8>, Vec<u8>)],
@@ -705,7 +840,8 @@ fn set_xattrs(
             Ok(()) => {}
             Err(e)
                 if e == rustix::io::Errno::NOTSUP
-                    || (e == rustix::io::Errno::PERM && !rustix::process::geteuid().is_root()) =>
+                    || (matches!(e, rustix::io::Errno::PERM | rustix::io::Errno::ACCESS)
+                        && !rustix::process::geteuid().is_root()) =>
             {
                 tracing::warn!("the xattr `{xname}` of `/{}` is not set: {e}", shown(rel));
             }
@@ -886,11 +1022,15 @@ pub fn extract_with<R: Read>(
         let mut entry = entry?;
         let raw = crate::sparse::path(&mut entry)?;
         let rel = entry_path(&raw, &opts.rename)?;
-        let xattrs = if opts.layer {
+        let mut xattrs = if opts.layer {
             layer_xattrs(&mut entry)?
         } else {
-            Vec::new()
+            entry_xattrs(&mut entry)?
         };
+        if opts.mask_setid {
+            // (a capability is what the masked bits are: a privilege)
+            xattrs.retain(|(name, _)| name != b"security.capability");
+        }
         if rel.as_os_str().is_empty() {
             // (the root of a layer in an upper directory is the base)
             if opts.overlay_upper && entry.header().entry_type() == tar::EntryType::Directory {
@@ -1014,10 +1154,11 @@ pub fn extract_with<R: Read>(
                 }
                 chown_fd(fd.as_fd(), owner)?;
                 // mkdir drops the setgid bit and an O_PATH descriptor cannot
-                // be chmod'ed: through its magic link
+                // be chmod'ed: through its magic link (the mode last: it may
+                // not let a user write to the directory)
                 let magic = velarx_sys::fd::proc_str(&fd);
-                chmod(magic.as_str(), mode)?;
                 set_xattrs(Path::new(&magic), true, &xattrs, &rel)?;
+                chmod(magic.as_str(), mode)?;
                 dir_times.push((rel.clone(), mtime));
             }
             tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
@@ -1042,13 +1183,14 @@ pub fn extract_with<R: Read>(
                         Some(Gid::from_raw_unchecked(gid)),
                     )?;
                 }
-                fchmod(&f, mode)?;
+                // (then the xattrs: the mode may not let a user write)
                 set_xattrs(
                     Path::new(&velarx_sys::fd::proc_str(&f)),
                     true,
                     &xattrs,
                     &rel,
                 )?;
+                fchmod(&f, mode)?;
                 futimens(&f, &stamp)?;
             }
             tar::EntryType::Symlink => {
@@ -1159,42 +1301,70 @@ pub fn extract_with<R: Read>(
             | tar::EntryType::XHeader
             | tar::EntryType::GNULongName
             | tar::EntryType::GNULongLink => {}
-            // A hard link of a copy (not of a layer, which makes them) is the
-            // file it names when that is a regular file of the tree below the
-            // base (looked up with no link in the way): the data twice, as the
-            // archive of a tree with hard links was before it had them.  What
-            // is not is skipped.
+            // A hard link of a copy (a layer's are above) is one, as
+            // podman's: to a name of the tree below the base, looked up with
+            // no link in the way.  One to an entry that was skipped is
+            // skipped with it, any other that is not made is an error.
             tar::EntryType::Link if !opts.layer => {
-                let copied = (|| -> io::Result<()> {
-                    let target = entry
-                        .link_name()?
-                        .ok_or_else(|| {
-                            invalid(format!("hard link `{}` without target", shown(&rel)))
-                        })?
-                        .into_owned();
-                    let target = entry_path(&target, &opts.rename)?;
-                    // (named first: a fifo or a device put in the place of the
-                    // file while the archive is extracted is not opened)
-                    let source = rustix::fs::openat2(
-                        base,
-                        &target,
-                        OFlags::PATH | OFlags::CLOEXEC,
-                        Mode::empty(),
-                        ResolveFlags::BENEATH
-                            | ResolveFlags::NO_SYMLINKS
-                            | ResolveFlags::NO_MAGICLINKS,
-                    )?;
-                    let (dir, name) = parent_dir(base, &rel, opts.owner, made)?;
-                    make_room(&dir, &name, &rel, "a hard link", opts.overwrite_dir_non_dir)?;
-                    copy_open(
+                let target = entry
+                    .link_name()?
+                    .ok_or_else(|| invalid(format!("hard link `{}` without target", shown(&rel))))?
+                    .into_owned();
+                let target = entry_path(&target, &opts.rename)?;
+                let failed = |e: io::Error| {
+                    let (rel, target) = (shown(&rel), shown(&target));
+                    io::Error::new(
+                        e.kind(),
+                        format!("the hard link `{rel}` to `{target}`: {e}"),
+                    )
+                };
+                // (named, not opened: a fifo or a device put in the place of
+                // the file while the archive is extracted waits for nobody)
+                let source = match rustix::fs::openat2(
+                    base,
+                    &target,
+                    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+                ) {
+                    Ok(source) => source,
+                    Err(rustix::io::Errno::NOENT)
+                        if skipped.iter().any(|(path, _)| *path == target) =>
+                    {
+                        skipped.push((rel, tar::EntryType::Link));
+                        continue;
+                    }
+                    Err(e) => return Err(failed(e.into())),
+                };
+                // (a name of the file already: removed, it could be the last)
+                let st = fstat(&source)?;
+                let there = statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW);
+                if there.is_ok_and(|t| (t.st_dev, t.st_ino) == (st.st_dev, st.st_ino)) {
+                    continue;
+                }
+                make_room(&dir, &name, &rel, "a hard link", opts.overwrite_dir_non_dir)?;
+                match rustix::fs::linkat(
+                    rustix::fs::CWD,
+                    velarx_sys::fd::proc_path(&source),
+                    &dir,
+                    &name,
+                    AtFlags::SYMLINK_FOLLOW,
+                ) {
+                    Ok(()) => {}
+                    // another file system, or one that has no hard links: the
+                    // file is copied
+                    Err(
+                        rustix::io::Errno::XDEV
+                        | rustix::io::Errno::PERM
+                        | rustix::io::Errno::NOTSUP,
+                    ) => copy_open(
                         source,
                         &dir,
                         &name,
                         if opts.mask_setid { 0o1777 } else { 0o7777 },
                     )
-                })();
-                if copied.is_err() {
-                    skipped.push((rel, tar::EntryType::Link));
+                    .map_err(failed)?,
+                    Err(e) => return Err(failed(e.into())),
                 }
             }
             other => skipped.push((rel, other)),
@@ -1585,6 +1755,7 @@ mod tests {
             archive_owners: Some(IdMaps {
                 uids: vec![(1042, uid, 1)],
                 gids: vec![(1043, gid, 1)],
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -1996,7 +2167,7 @@ mod tests {
     /// in a layer, and across two file systems (a volume under the directory
     /// the copy goes to) a copy of the file, not an error.
     #[test]
-    fn a_hard_link_is_a_copy_in_a_copy_and_a_link_or_a_copy_in_a_layer() {
+    fn a_hard_link_is_one_or_a_copy_on_another_file_system() {
         velarx_base::testing::in_child(|| {
             use rustix::mount::{mount, MountFlags};
             use std::os::unix::fs::MetadataExt;
@@ -2026,27 +2197,126 @@ mod tests {
                     layer,
                     ..Default::default()
                 };
-                let skipped = extract_with(&tar[..], fd.as_fd(), &opts, &|_, _| Ok(()));
-                if layer {
-                    // (a layer has what its hard links name: the one that names
-                    // nothing is an error there)
-                    assert!(skipped.is_err() || !base.join("lost").exists());
-                } else {
-                    let skipped = skipped.unwrap();
-                    assert_eq!(skipped.len(), 1, "{skipped:?}");
+                // (an archive has what its hard links name: the one that
+                // names nothing is an error)
+                let e = extract_with(&tar[..], fd.as_fd(), &opts, &|_, _| Ok(())).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+                if !layer {
+                    assert!(e.to_string().contains("`lost` to `nothing`"), "{e}");
                 }
+                assert!(!base.join("lost").exists());
                 assert_eq!(
                     std::fs::read(base.join("vol/b")).unwrap(),
                     b"data",
                     "{layer}"
                 );
                 assert_eq!(std::fs::read(base.join("c")).unwrap(), b"data", "{layer}");
-                // (across two file systems it is a copy; on one, a link only in a layer)
+                // (across two file systems it is a copy)
                 assert_eq!(std::fs::metadata(base.join("vol/b")).unwrap().nlink(), 1);
                 let links = std::fs::metadata(base.join("c")).unwrap().nlink();
-                assert_eq!(links, if layer { 2 } else { 1 }, "{layer}");
+                assert_eq!(links, 2, "{layer}");
             }
         });
+    }
+
+    /// The second name of a file comes back whatever the mode of the file:
+    /// one that its owner may not read too.  A link to an entry that a copy
+    /// skips is skipped with it, and one to itself leaves the file there.
+    #[test]
+    fn a_hard_link_of_a_copy_does_not_read_the_file() {
+        use std::os::unix::fs::MetadataExt;
+        let mut b = tar::Builder::new(Vec::new());
+        let link = |b: &mut tar::Builder<Vec<u8>>, name: &str, target: &str| {
+            let mut l = tar::Header::new_gnu();
+            l.set_entry_type(tar::EntryType::Link);
+            l.set_size(0);
+            b.append_link(&mut l, name, target).unwrap();
+        };
+        for (name, mode) in [("a", 0o111), ("s", 0o4111)] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(4);
+            h.set_mode(mode);
+            b.append_data(&mut h, name, &b"data"[..]).unwrap();
+            link(&mut b, &format!("{name}2"), name);
+            link(&mut b, name, name);
+        }
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Fifo);
+        h.set_size(0);
+        b.append_data(&mut h, "fifo", io::empty()).unwrap();
+        link(&mut b, "fifo2", "fifo");
+        let tar = b.into_inner().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let opts = ExtractOptions::default();
+        let skipped = extract_with(&tar[..], dir_fd(d.path()).as_fd(), &opts, &|_, _| Ok(()));
+        let skipped: Vec<_> = skipped.unwrap().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(skipped, [Path::new("fifo"), Path::new("fifo2")]);
+        for (name, mode) in [("a", 0o111), ("s", 0o4111)] {
+            let one = std::fs::metadata(d.path().join(name)).unwrap();
+            let two = std::fs::metadata(d.path().join(format!("{name}2"))).unwrap();
+            assert_eq!((one.ino(), one.nlink()), (two.ino(), 2), "{name}");
+            assert_eq!((two.mode() & 0o7777, two.len()), (mode, 4), "{name}");
+        }
+    }
+
+    /// The root id of a capability set in a user namespace is the
+    /// container's in an export: none for its root (version 2).
+    #[test]
+    fn the_root_id_of_a_capability_is_the_containers() {
+        let cap = |magic: u32, root: Option<u32>| {
+            let mut v = magic.to_le_bytes().to_vec();
+            v.extend([0u8, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            v.extend(root.iter().flat_map(|r| r.to_le_bytes()));
+            v
+        };
+        let ids = IdMaps {
+            uids: vec![(0, 100_000, 1000)],
+            capabilities: true,
+            ..Default::default()
+        };
+        let v3 = |root| cap(0x0300_0001, Some(root));
+        let to = |id| map_id(&ids.uids, id, false).ok_or_else(|| invalid("no".into()));
+        for (given, want) in [
+            (v3(100_000), cap(0x0200_0001, None)),
+            (v3(100_007), v3(7)),
+            (cap(0x0200_0001, None), cap(0x0200_0001, None)),
+            (b"other".to_vec(), b"other".to_vec()),
+        ] {
+            assert_eq!(container_capability(given, to).unwrap(), want);
+        }
+        container_capability(v3(5), to).expect_err("an id of the host");
+
+        // (only the root of the host can set one with an id it is not)
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("f"), "").unwrap();
+        if rustix::fs::setxattr(
+            d.path().join("f"),
+            "security.capability",
+            &v3(100_000),
+            rustix::fs::XattrFlags::empty(),
+        )
+        .is_err()
+        {
+            eprintln!("skipped: not the root of the host");
+            return;
+        }
+        for (capabilities, want) in [(true, cap(0x0200_0001, None)), (false, v3(100_000))] {
+            let ids = IdMaps {
+                capabilities,
+                ..ids.clone()
+            };
+            let tar = archive(&d.path().join("f"), "f", false, Some(&ids)).unwrap();
+            let mut ar = tar::Archive::new(&tar[..]);
+            let mut e = ar.entries().unwrap().next().unwrap().unwrap();
+            let x = e
+                .pax_extensions()
+                .unwrap()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(x.value_bytes(), want, "{capabilities}");
+        }
     }
 
     /// The extraction of the entry of a hard link does not wait for a writer:
@@ -2105,11 +2375,8 @@ mod tests {
                     let r = wait
                         .recv_timeout(Duration::from_secs(5))
                         .expect("the extraction waits for a writer of a fifo");
-                    // (a copy skips both entries; a layer links `c` and cannot copy
-                    // a fifo across file systems)
-                    if !layer {
-                        assert_eq!(r, Ok(2), "{device}");
-                    }
+                    // (neither can be copied across file systems)
+                    assert!(r.is_err(), "{layer} {device}");
                     assert!(!base.join("vol/b").exists(), "{layer} {device}");
                 }
             }
@@ -2255,6 +2522,89 @@ mod tests {
         }
     }
 
+    /// The attributes that a copy keeps are in the archive of a tree and on
+    /// the files made of it, those of a file no user may write to too; the
+    /// host's and the overlay's own are not in it, and neither are any on
+    /// the links.  (A capability as root only: no user can give one.)
+    #[test]
+    fn a_copy_keeps_the_xattrs_of_the_files() {
+        use rustix::fs::{setxattr, XattrFlags};
+        use std::os::unix::fs::PermissionsExt;
+        let set = |p: &Path, n: &str, v: &[u8]| setxattr(p, n, v, XattrFlags::empty());
+        let get = |p: &Path, n: &str| {
+            let mut v = vec![0u8; 4096];
+            let len = rustix::fs::lgetxattr(p, n, &mut v).ok()?;
+            v.truncate(len);
+            Some(v)
+        };
+        let from = tempfile::tempdir().unwrap();
+        let (dir, file) = (from.path().join("d"), from.path().join("d/f"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, "data").unwrap();
+        std::os::unix::fs::symlink("f", dir.join("l")).unwrap();
+        std::fs::hard_link(&file, dir.join("second")).unwrap();
+        let long = vec![b'x'; 3000];
+        if set(&dir, "user.dir", b"1").is_err() || set(&file, "user.long", &long).is_err() {
+            eprintln!("skipped: no user xattrs here");
+            return;
+        }
+        set(&file, "user.k", b"v\n\0w").unwrap();
+        set(&file, "user.overlay.metacopy", b"").unwrap();
+        // (a record ends its key at the first `=`: this one would be `user.k`)
+        set(&file, "user.k=evil", b"x").unwrap();
+        // (cap_net_raw, permitted and effective: version 2)
+        let mut cap = [0u8; 20];
+        cap[..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+        cap[4..8].copy_from_slice(&(1u32 << 13).to_le_bytes());
+        // (the root of a user namespace gives a capability, and nothing trusted)
+        let capable = set(&file, "security.capability", &cap).is_ok();
+        assert!(capable || !rustix::process::geteuid().is_root());
+        let _ = set(&file, "trusted.velarx-test", b"1");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let tar = archive(from.path(), "", true, None).unwrap();
+        let mut kept = Vec::new();
+        for e in tar::Archive::new(&tar[..]).entries().unwrap() {
+            let mut e = e.unwrap();
+            let name = e.path().unwrap().display().to_string();
+            for x in e.pax_extensions().unwrap().into_iter().flatten() {
+                kept.push(format!("{name} {}", x.unwrap().key().unwrap()));
+            }
+        }
+        let mut want = vec!["d SCHILY.xattr.user.dir"];
+        if capable {
+            want.push("d/f SCHILY.xattr.security.capability");
+        }
+        want.extend(["d/f SCHILY.xattr.user.k", "d/f SCHILY.xattr.user.long"]);
+        assert_eq!(kept, want);
+
+        let to = tempfile::tempdir().unwrap();
+        let copy = ExtractOptions::default();
+        extract(&tar[..], dir_fd(to.path()).as_fd(), &copy).unwrap();
+        assert_eq!(get(&to.path().join("d"), "user.dir").unwrap(), b"1");
+        for name in ["d/f", "d/second"] {
+            let made = to.path().join(name);
+            assert_eq!(get(&made, "user.k").unwrap(), b"v\n\0w", "{name}");
+            assert_eq!(get(&made, "user.long").unwrap(), long, "{name}");
+            assert_eq!(
+                get(&made, "security.capability").is_some(),
+                capable,
+                "{name}"
+            );
+            let mode = std::fs::metadata(&made).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, 0o444, "{name}");
+        }
+        // (where the set-user-ID bits are masked a capability is not given)
+        let to = tempfile::tempdir().unwrap();
+        let masked = ExtractOptions {
+            mask_setid: true,
+            ..Default::default()
+        };
+        extract(&tar[..], dir_fd(to.path()).as_fd(), &masked).unwrap();
+        assert_eq!(get(&to.path().join("d/f"), "user.k").unwrap(), b"v\n\0w");
+        assert_eq!(get(&to.path().join("d/f"), "security.capability"), None);
+    }
+
     /// Files that are one file (hard links) are one entry and links to it.
     #[test]
     fn hard_links_are_links_in_the_archive() {
@@ -2348,6 +2698,7 @@ mod tests {
         let ids = IdMaps {
             uids: vec![(0, me.uid(), 1)],
             gids: vec![(0, me.gid(), 1)],
+            ..Default::default()
         };
         let out = archive(&d.path().join("f"), "f", false, Some(&ids)).unwrap();
         let mut ar = tar::Archive::new(&out[..]);
@@ -2618,7 +2969,7 @@ mod tests {
     }
 
     #[test]
-    fn a_layer_gets_the_xattrs_of_its_entries_and_a_copy_does_not() {
+    fn a_layer_gets_the_xattrs_of_its_entries_and_a_copy_those_it_keeps() {
         let entry =
             |b: &mut tar::Builder<Vec<u8>>, name: &str, kind, data: &[u8], x: &[(&str, &[u8])]| {
                 if !x.is_empty() {
@@ -2686,15 +3037,17 @@ mod tests {
             get(&d.path().join("d"), "user.dir").as_deref(),
             Some(&b"1"[..])
         );
-        // a copy into a container keeps its behaviour: no xattrs
+        // a copy too, but for what only a layer has
         let c = tempfile::tempdir().unwrap();
-        extract(
-            &tar[..],
-            dir_fd(c.path()).as_fd(),
-            &ExtractOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(get(&c.path().join("d/f"), "user.a"), None);
+        let copy = ExtractOptions::default();
+        extract(&tar[..], dir_fd(c.path()).as_fd(), &copy).unwrap();
+        let f = c.path().join("d/f");
+        assert_eq!(get(&f, "user.a").as_deref(), Some(&b"va"[..]));
+        assert_eq!(get(&f, "user.overlay.redirect"), None);
+        assert_eq!(
+            get(&c.path().join("d"), "user.dir").as_deref(),
+            Some(&b"1"[..])
+        );
         // a trusted xattr: root sets it, a user may not and is warned, the
         // file is made all the same (as containers-storage's extraction)
         let mut b = tar::Builder::new(Vec::new());
@@ -2706,6 +3059,9 @@ mod tests {
             &[("SCHILY.xattr.trusted.velarx-test", b"1")],
         );
         let tar = b.into_inner().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        extract(&tar[..], dir_fd(c.path()).as_fd(), &copy).unwrap();
+        assert_eq!(get(&c.path().join("g"), "trusted.velarx-test"), None);
         let t = tempfile::tempdir().unwrap();
         let r = extract(&tar[..], dir_fd(t.path()).as_fd(), &opts);
         if rustix::process::geteuid().is_root() {

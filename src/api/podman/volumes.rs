@@ -592,6 +592,10 @@ pub(crate) fn extract_tar(dest: &Path, reader: impl Read) -> io::Result<()> {
             dir = enter_dir(&dir, p)?;
         }
         let mode = e.header().mode().unwrap_or(0o644) & 0o7777;
+        let xattrs = velarx_wire::cp::entry_xattrs(&mut e)?;
+        // (after the owner, whose change clears a capability, and before the
+        // mode, which may not let a user write)
+        let set_xattrs = |at: &Path| velarx_wire::cp::set_xattrs(at, true, &xattrs, &path);
         let owner = (
             e.header().uid().ok().and_then(|u| u32::try_from(u).ok()),
             e.header().gid().ok().and_then(|g| u32::try_from(g).ok()),
@@ -600,6 +604,7 @@ pub(crate) fn extract_tar(dest: &Path, reader: impl Read) -> io::Result<()> {
             EntryType::Directory => {
                 let sub = enter_dir(&dir, leaf)?;
                 give(&sub, owner);
+                set_xattrs(&velarx_sys::fd::proc_path(&sub))?;
                 fchmod(&sub, Mode::from_raw_mode(mode))?;
             }
             EntryType::Regular | EntryType::Continuous | EntryType::GNUSparse => {
@@ -617,6 +622,7 @@ pub(crate) fn extract_tar(dest: &Path, reader: impl Read) -> io::Result<()> {
                 let mut f = std::fs::File::from(fd);
                 velarx_wire::sparse::copy(&mut e, &mut f, velarx_wire::sparse::MAX_REAL_SIZE)?;
                 give(&f, owner);
+                set_xattrs(&velarx_sys::fd::proc_path(&f))?;
                 fchmod(&f, Mode::from_raw_mode(mode))?;
             }
             EntryType::Symlink => {
@@ -1135,5 +1141,40 @@ mod tests {
             assert!(e.contains("\"f\"") && e.contains(target), "{e}");
             assert_eq!(std::fs::read(at("f")).unwrap(), b"data", "{target}");
         }
+    }
+
+    /// The xattrs of the files of a volume are in its export and in what
+    /// is made of it; an archive sets none of the host's.
+    #[test]
+    fn the_xattrs_of_a_volume_are_exported_and_imported() {
+        use rustix::fs::{lgetxattr, setxattr, XattrFlags};
+        let from = tempfile::tempdir().unwrap();
+        std::fs::write(from.path().join("f"), "data").unwrap();
+        let f = from.path().join("f");
+        if setxattr(&f, "user.k", b"v", XattrFlags::empty()).is_err() {
+            eprintln!("skipped: no user xattrs here");
+            return;
+        }
+        let mut tar = Vec::new();
+        write_volume_tar(from.path(), &mut tar).unwrap();
+        let to = tempfile::tempdir().unwrap();
+        extract_tar(to.path(), &tar[..]).unwrap();
+        let get = |f: &str, n: &str| {
+            let mut v = [0u8; 16];
+            let n = lgetxattr(to.path().join(f), n, &mut v).ok()?;
+            Some(v[..n].to_vec())
+        };
+        assert_eq!(get("f", "user.k").as_deref(), Some(&b"v"[..]));
+        let t = tar_with(|b| {
+            let records = ["trusted.t", "user.overlay.redirect", "user.fine"]
+                .map(|n| (format!("SCHILY.xattr.{n}"), b"/x"));
+            b.append_pax_extensions(records.iter().map(|(k, v)| (k.as_str(), &v[..])))
+                .unwrap();
+            file(b, "g", b"x");
+        });
+        extract_tar(to.path(), &t[..]).unwrap();
+        assert_eq!(get("g", "trusted.t"), None);
+        assert_eq!(get("g", "user.overlay.redirect"), None);
+        assert_eq!(get("g", "user.fine").as_deref(), Some(&b"/x"[..]));
     }
 }
