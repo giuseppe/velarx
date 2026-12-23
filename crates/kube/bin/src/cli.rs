@@ -170,10 +170,12 @@ pub enum Command {
     #[command(about = "Remove the pods a Kubernetes YAML made")]
     Down {
         /// Remove the volumes of the YAML too
-        #[arg(long)]
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set, num_args = 0..=1,
+              default_missing_value = "true", require_equals = true)]
         force: bool,
-        /// The YAML file or http(s) address, or - for the standard input
-        file: String,
+        /// The YAML files or http(s) addresses, or - for the standard input
+        #[arg(required = true)]
+        files: Vec<String>,
     },
 
     #[command(

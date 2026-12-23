@@ -112,9 +112,6 @@ engine over varlink and links no engine code.
 
 %package quadlet
 Summary:        Quadlet generators for velarx
-# the generator runs podman's quadlet (/usr/libexec/podman/quadlet) on velarx's
-# directories and makes no units without it
-Requires:       podman
 Requires:       %{name}%{?_isa} = %{version}-%{release}
 
 %description quadlet

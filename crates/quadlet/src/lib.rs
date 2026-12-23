@@ -5,36 +5,26 @@
 //! The files (`.container`, `.volume`...) are in one directory of velarx's
 //! own per manager: `/etc/velarx/systemd` for the system units,
 //! `$XDG_CONFIG_HOME/velarx/systemd` (else `~/.config/velarx/systemd`) for
-//! the user units. The translation is podman's generator, which this
-//! package runs on that directory with `PODMAN=velarx`; it needs nothing
-//! else of podman. `QUADLET_UNIT_DIRS`, when set, is the directory
-//! instead (podman's variable, which the tests use). As podman's generator
-//! does, the subdirectories are read too: a file is named by its path in
-//! the directory, such as `web.container` or `apps/web.container`.
+//! the user units. `QUADLET_UNIT_DIRS`, when set, is the directory instead
+//! (podman's variable, which the tests use). The subdirectories are read
+//! too: a file is named by its path in the directory, such as
+//! `web.container` or `apps/web.container`. The files are podman's
+//! (podman-systemd.unit(5)) and `velarx-quadlet-core` translates them.
+
+mod generator;
+#[cfg(test)]
+mod generator_tests;
+
+pub use generator::generate;
 
 use anyhow::{bail, ensure, Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-
-/// podman's generator.
-const TRANSLATOR: &str = "/usr/libexec/podman/quadlet";
-
-/// The extensions of the Quadlet files.
-const TYPES: [&str; 8] = [
-    "container",
-    "volume",
-    "network",
-    "pod",
-    "kube",
-    "image",
-    "build",
-    "artifact",
-];
+use velarx_quadlet_core as core;
 
 /// The manager whose units are made: the kind of a generator is its name,
 /// never the user id.
@@ -50,21 +40,23 @@ pub struct Entry {
     pub name: String,
     pub unit: Option<String>,
     pub state: Option<String>,
+    /// The file of the same name that the generator reads instead.
+    pub hidden_by: Option<String>,
 }
 
 impl Kind {
     /// The directory of the Quadlet files.
     pub fn dir(self) -> Result<PathBuf> {
-        if let Some(dir) = std::env::var_os("QUADLET_UNIT_DIRS") {
+        if let Some(dir) = std::env::var_os("QUADLET_UNIT_DIRS").filter(|d| !d.is_empty()) {
             return Ok(dir.into());
         }
         match self {
             Kind::System => Ok("/etc/velarx/systemd".into()),
             Kind::User => {
-                let config = match std::env::var_os("XDG_CONFIG_HOME") {
+                let set = |key| std::env::var_os(key).filter(|d| !d.is_empty());
+                let config = match set("XDG_CONFIG_HOME") {
                     Some(dir) => PathBuf::from(dir),
-                    None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
-                        .join(".config"),
+                    None => PathBuf::from(set("HOME").context("HOME is not set")?).join(".config"),
                 };
                 Ok(config.join("velarx/systemd"))
             }
@@ -79,19 +71,6 @@ impl Kind {
         command
     }
 
-    /// podman's generator, reading the directory, with the `velarx` beside
-    /// this program in the units it writes.
-    fn translator(self) -> Result<Command> {
-        let mut command = Command::new(TRANSLATOR);
-        command
-            .env("QUADLET_UNIT_DIRS", self.dir()?)
-            .env("PODMAN", std::env::current_exe()?.with_file_name("velarx"));
-        if self == Kind::User {
-            command.arg("-user");
-        }
-        Ok(command)
-    }
-
     fn reload(self) -> Result<()> {
         let status = self.systemctl().arg("daemon-reload").status()?;
         ensure!(status.success(), "systemctl daemon-reload failed: {status}");
@@ -99,46 +78,38 @@ impl Kind {
     }
 
     /// The units the generator makes of the directory: the unit of each
-    /// Quadlet file (by its `SourcePath=`), and whether the generator found
-    /// no error. Its messages go to the standard error. Without podman's
-    /// generator no unit is made, as in [`generate`].
+    /// Quadlet file, and whether there was no error. Its messages go to the
+    /// standard error.
     fn translate(self) -> Result<(HashMap<PathBuf, String>, bool)> {
-        let out = tempfile::tempdir()?;
-        let status = match self
-            .translator()?
-            .arg("-no-kmsg-log")
-            .arg(out.path())
-            .status()
-        {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((HashMap::new(), true)),
-            status => status.with_context(|| format!("cannot run {TRANSLATOR}"))?,
-        };
+        let mut log = generator::Log::stderr();
         let mut units = HashMap::new();
-        for entry in fs::read_dir(out.path())? {
-            let entry = entry?;
-            let unit = entry.file_name().to_string_lossy().into_owned();
-            if unit.ends_with(".service") {
-                let text = fs::read_to_string(entry.path())?;
-                if let Some(source) = text.lines().find_map(|l| l.strip_prefix("SourcePath=")) {
-                    units.insert(source.into(), unit);
-                }
+        for made in generator::translate(self, &mut log)? {
+            let path = PathBuf::from(made.path);
+            // (an instance of a template may have the path of that)
+            let own = path.file_name().is_some_and(|n| n == made.name.as_str());
+            if let (true, Ok(service)) = (own, made.service) {
+                units.insert(path, service.name);
             }
         }
-        Ok((units, status.success()))
+        Ok((units, !log.failed))
     }
 
-    /// The states of the units, from one `systemctl show`.
+    /// The states of the units, from one `systemctl show`.  A template has
+    /// none, and systemctl takes no name of one.
     fn states<'a>(
         self,
         units: impl IntoIterator<Item = &'a String>,
     ) -> Result<HashMap<String, String>> {
-        let units: Vec<&String> = units.into_iter().collect();
+        let units: Vec<&String> = units
+            .into_iter()
+            .filter(|u| !matches!(core::template_parts(u), Some((_, ""))))
+            .collect();
         if units.is_empty() {
             return Ok(HashMap::new());
         }
         let shown = self
             .systemctl()
-            .args(["show", "--property=Id,ActiveState"])
+            .args(["show", "--property=Id,ActiveState", "--"])
             .args(units)
             .output()?;
         ensure!(
@@ -174,8 +145,18 @@ impl Kind {
 }
 
 fn is_quadlet(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| TYPES.iter().any(|t| e == *t))
+    path.file_name()
+        .is_some_and(|n| core::Kind::of(&n.to_string_lossy()).is_some())
+}
+
+/// The path of a file as the generator has it: its directory has no links
+/// in it.
+fn real(path: &Path) -> PathBuf {
+    let dir = path.parent().and_then(|dir| fs::canonicalize(dir).ok());
+    match (dir, path.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path.to_owned(),
+    }
 }
 
 /// The directory of the drop-ins of the file PATH: `PATH.d`.
@@ -185,30 +166,38 @@ fn dropins(path: &Path) -> PathBuf {
     dir.into()
 }
 
-/// Add to NAMES the Quadlet files below the directory SUB of DIR, by their
-/// paths in DIR.
-fn quadlet_files(dir: &Path, sub: &Path, names: &mut Vec<String>) -> std::io::Result<()> {
-    for entry in fs::read_dir(dir.join(sub))? {
-        let entry = entry?;
-        let name = sub.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            quadlet_files(dir, &name, names)?;
-        } else if is_quadlet(&name) {
-            names.push(name.to_string_lossy().into_owned());
-        }
+/// The Quadlet files of the directory DIR and those below it, by their paths
+/// in DIR, in the order of the generator (`generator::directories`): links
+/// are followed, a directory comes once, and those of drop-ins have none.
+fn quadlet_files(dir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    match fs::read_dir(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(names),
+        entries => drop(entries.with_context(|| dir.display().to_string())?),
     }
-    Ok(())
+    below(dir, Path::new(""), &mut HashSet::new(), &mut names);
+    Ok(names)
 }
 
-/// Run as the generator of the manager: podman's generator, with the
-/// directories systemd gives. It returns, with an error, only when it could
-/// not run it; without podman's generator no unit is made and it returns.
-pub fn generate(kind: Kind, dirs: impl Iterator<Item = OsString>) -> Result<()> {
-    let error = kind.translator()?.args(dirs).exec();
-    if error.kind() == ErrorKind::NotFound {
-        return Ok(());
+/// (A directory that cannot be read has no file for the generator either.)
+fn below(dir: &Path, sub: &Path, seen: &mut HashSet<PathBuf>, names: &mut Vec<String>) {
+    let Ok(real) = fs::canonicalize(dir.join(sub)) else {
+        return;
+    };
+    if real.as_os_str().as_encoded_bytes().ends_with(b".d") || !seen.insert(real.clone()) {
+        return;
     }
-    Err(error).context(format!("cannot run {TRANSLATOR}"))
+    let mut paths = generator::read_dir(&real).unwrap_or_default();
+    paths.retain(|path| {
+        let is_dir = path.is_dir();
+        if let (false, true, Some(name)) = (is_dir, is_quadlet(path), path.file_name()) {
+            names.push(sub.join(name).to_string_lossy().into_owned());
+        }
+        is_dir
+    });
+    for name in paths.iter().filter_map(|p| p.file_name()) {
+        below(dir, &sub.join(name), seen, names);
+    }
 }
 
 /// The Quadlet files of the directory with their units and the states of
@@ -216,21 +205,29 @@ pub fn generate(kind: Kind, dirs: impl Iterator<Item = OsString>) -> Result<()> 
 /// units of the manager).
 pub fn list(kind: Kind) -> Result<Vec<Entry>> {
     let dir = kind.dir()?;
-    let mut names = Vec::new();
-    match quadlet_files(&dir, Path::new(""), &mut names) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        result => result?,
+    let names = quadlet_files(&dir)?;
+    if names.is_empty() {
+        return Ok(Vec::new());
     }
-    names.sort();
     let (mut units, _) = kind.translate()?;
+    let mut first: HashMap<OsString, String> = HashMap::new();
     let mut entries: Vec<Entry> = names
         .into_iter()
-        .map(|name| Entry {
-            unit: units.remove(&dir.join(&name)),
-            name,
-            state: None,
+        .map(|name| {
+            let base = Path::new(&name).file_name().unwrap_or_default().to_owned();
+            let hidden_by = first.get(&base).cloned();
+            if hidden_by.is_none() {
+                first.insert(base, name.clone());
+            }
+            Entry {
+                unit: units.remove(&real(&dir.join(&name))),
+                name,
+                state: None,
+                hidden_by,
+            }
         })
         .collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
     let mut states = kind.states(entries.iter().filter_map(|e| e.unit.as_ref()))?;
     for entry in &mut entries {
         entry.state = entry.unit.as_ref().and_then(|u| states.remove(u));
@@ -238,51 +235,20 @@ pub fn list(kind: Kind) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-/// The drop-in files of the Quadlet file PATH of the directory DIR, as
-/// podman's generator merges them: the directories `TYPE.d` (all files of
-/// the type), `a-.TYPE.d`, `a-b-.TYPE.d` (the dash prefixes of the name) and
-/// `NAME.d`, each looked for in DIR and in the directory of the file. A
-/// file of a more specific directory replaces a file of the same name of a
-/// less specific one; the result is in the order of the file names.
-fn dropin_files(dir: &Path, path: &Path) -> Result<Vec<PathBuf>> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
-    let mut dirs = vec![format!("{ext}.d")];
-    for (i, _) in stem.match_indices('-') {
-        dirs.push(format!("{}-.{ext}.d", &stem[..i]));
-    }
-    dirs.push(format!("{name}.d"));
-    let mut bases = vec![dir];
-    if let Some(parent) = path.parent().filter(|p| *p != dir) {
-        bases.push(parent);
-    }
-    let mut found: std::collections::BTreeMap<OsString, PathBuf> = Default::default();
-    for d in &dirs {
-        for base in &bases {
-            let entries = match fs::read_dir(base.join(d)) {
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                entries => entries?,
-            };
-            for entry in entries {
-                let entry = entry?.path();
-                if entry.extension().is_some_and(|e| e == "conf") {
-                    found.insert(entry.file_name().unwrap().to_owned(), entry);
-                }
-            }
-        }
-    }
-    Ok(found.into_values().collect())
-}
-
-/// The file NAME, then its drop-ins (the files of `NAME.d`), each after a
-/// line `# PATH`.
+/// The file NAME, then the drop-ins the generator merges into it, each
+/// after a line `# PATH`.
 pub fn print(kind: Kind, name: &str) -> Result<String> {
     let path = kind.file(name)?;
     let mut files = vec![path.clone()];
-    files.extend(dropin_files(&kind.dir()?, &path)?);
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let mut log = generator::Log::stderr();
+        let dirs = generator::directories(kind, &mut log)?;
+        files.extend(generator::dropins(&dirs, &path, name, &mut log)?);
+    }
     let mut text = String::new();
     for file in files {
-        let content = fs::read_to_string(&file).with_context(|| file.display().to_string())?;
+        let content = fs::read(&file).with_context(|| file.display().to_string())?;
+        let content = String::from_utf8_lossy(&content);
         text += &format!("# {}\n{content}", file.display());
         if !content.ends_with('\n') {
             text.push('\n');
@@ -293,18 +259,24 @@ pub fn print(kind: Kind, name: &str) -> Result<String> {
 
 /// Remove the files NAME and their drop-ins. A file whose unit is active is
 /// refused, unless `force`, which stops the unit first. The manager is
-/// reloaded once, after all of them.
+/// reloaded once, after all of them, also when one could not be removed.
 pub fn rm(kind: Kind, names: &[String], force: bool, reload: bool) -> Result<()> {
     let (mut units, _) = kind.translate()?;
-    let mut targets = Vec::new();
+    let mut targets: Vec<(PathBuf, Option<String>)> = Vec::new();
     for name in names {
         let path = kind.file(name)?;
-        ensure!(
-            path.is_file(),
-            "{name}: no such file in {}",
-            kind.dir()?.display()
-        );
-        targets.push((path.clone(), units.remove(&path)));
+        // (a link may lead nowhere, or to /dev/null)
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => bail!("{} is a directory", path.display()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                bail!("{name}: no such file in {}", kind.dir()?.display())
+            }
+            found => found.with_context(|| path.display().to_string())?,
+        };
+        if targets.iter().all(|t| t.0 != path) {
+            let unit = units.remove(&real(&path));
+            targets.push((path, unit));
+        }
     }
     let active = kind.states(targets.iter().filter_map(|t| t.1.as_ref()))?;
     for unit in targets.iter().filter_map(|t| t.1.as_ref()) {
@@ -313,21 +285,44 @@ pub fn rm(kind: Kind, names: &[String], force: bool, reload: bool) -> Result<()>
             Some("active" | "activating")
         ) {
             ensure!(force, "{unit} is active (--force stops it)");
-            let status = kind.systemctl().arg("stop").arg(unit).status()?;
+            let status = kind.systemctl().args(["stop", "--", unit]).status()?;
             ensure!(status.success(), "cannot stop {unit}: {status}");
         }
     }
-    for (path, _) in &targets {
-        fs::remove_file(path)?;
-        match velarx_base::tree::remove_dir_all(dropins(path)) {
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
+    let (removed, result) = remove(targets.iter().map(|t| t.0.as_path()));
+    if reload && removed {
+        let reloaded = kind.reload();
+        return result.and(reloaded);
+    }
+    result
+}
+
+/// Remove the files and their drop-ins, up to the first error: whether
+/// something was removed, and that error.
+fn remove<'a>(paths: impl Iterator<Item = &'a Path>) -> (bool, Result<()>) {
+    let mut removed = false;
+    for path in paths {
+        if let Err(e) = fs::remove_file(path) {
+            return (
+                removed,
+                Err(e).with_context(|| format!("cannot remove {}", path.display())),
+            );
+        }
+        removed = true;
+        let dropins = dropins(path);
+        match velarx_base::tree::remove_dir_all(&dropins) {
+            Ok(()) => {}
+            // what is no directory has no drop-ins and is left alone
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(e) => {
+                return (
+                    removed,
+                    Err(e).with_context(|| format!("cannot remove {}", dropins.display())),
+                )
+            }
         }
     }
-    if reload {
-        kind.reload()?;
-    }
-    Ok(())
+    (removed, Ok(()))
 }
 
 /// What an `install` did to a path of the directory, to undo it.
@@ -399,31 +394,53 @@ fn put(dir: &Path, src: &Path, name: &Path, replace: bool, done: &mut Vec<Done>)
     Ok(())
 }
 
+/// An error when a Quadlet file of FILES and another one of the directory
+/// have the same name: the generator reads only the first.
+fn no_file_is_hidden(dir: &Path, files: &[(PathBuf, PathBuf)]) -> Result<()> {
+    let all = quadlet_files(dir)?;
+    for (_, new) in files.iter().filter(|(_, name)| is_quadlet(name)) {
+        let same = |f: &&String| Path::new(f) != new && Path::new(f).file_name() == new.file_name();
+        if let Some(other) = all.iter().find(same) {
+            bail!(
+                "{} and {other} have the same name: only one of them would make a unit",
+                new.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Copy the files into the directory: Quadlet files, and what they use (a
 /// YAML file, a Containerfile, an environment file, a directory of
 /// drop-ins), which is accepted only with at least one Quadlet file in the
-/// same call. The generator then runs on the result; when it finds an
-/// error, the directory is as it was and the error is its message. The
+/// same call. A file that would hide another, or be hidden, is refused.
+/// The generator then runs on the result; when it finds an error, the
+/// directory is as it was and the error is its message. The
 /// manager is reloaded once, after all of them.
 pub fn install(kind: Kind, paths: &[PathBuf], replace: bool, reload: bool) -> Result<()> {
     let dir = kind.dir()?;
     let mut files = Vec::new();
     for path in paths {
-        let name = path
-            .file_name()
-            .with_context(|| format!("{}: not a file", path.display()))?;
+        let name = path.file_name().with_context(|| {
+            format!(
+                "{}: a path without a name to install it by: give the files, or the name of \
+                     the directory",
+                path.display()
+            )
+        })?;
         sources(path, Path::new(name), &mut files)?;
     }
     ensure!(
         files.iter().any(|(_, name)| is_quadlet(name)),
         "no Quadlet file to install"
     );
-    fs::create_dir_all(&dir)?;
     let mut done = Vec::new();
     let copied = files
         .iter()
         .try_for_each(|(src, name)| put(&dir, src, name, replace, &mut done));
-    let accepted = copied.and_then(|()| kind.translate().map(|(_, ok)| ok));
+    let accepted = copied
+        .and_then(|()| no_file_is_hidden(&dir, &files))
+        .and_then(|()| kind.translate().map(|(_, ok)| ok));
     if !matches!(accepted, Ok(true)) {
         for step in done.into_iter().rev() {
             match step {

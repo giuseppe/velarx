@@ -4,8 +4,9 @@
 # generator supports (the SupportedKeys tables of podman's
 # pkg/systemd/quadlet/quadlet.go), write the type's basic unit of podman's
 # fixtures (test/e2e/quadlet/basic.TYPE) plus that key (a value taken from
-# the fixtures, else a generic one), run `quadlet -dryrun` with
-# PODMAN=VELARX, and take the options that the key adds to the Exec lines.
+# the fixtures, else a generic one), run velarx's generator (the
+# velarx-quadlet beside VELARX) with `-dryrun`, and take the options that
+# the key adds to the Exec lines.
 # Each option is then looked up in velarx:
 #   works    `velarx COMMAND --help` shows it
 #   refused  velarx knows it and refuses it with a message (a hidden
@@ -13,11 +14,13 @@
 #            listed with "refused" in tests/e2e/quadlet-flags.allow)
 #   missing  velarx does not know it ("unknown flag: --x", or clap's
 #            "unexpected argument")
+# A key the generator itself refuses ("is not supported") is refused, one it
+# does not know ("unsupported key") missing.
 # A key is the worst state of its options; a key that adds no option is
 # "generator" (systemd-side or a name), GlobalArgs/PodmanArgs are
 # "free-form", and one no value could be found for is "untested".
 #
-#   PODMAN_SRC=... [QUADLET=...] tools/parity-report/quadlet.py VELARX [--json OUT]
+#   PODMAN_SRC=... tools/parity-report/quadlet.py VELARX [--json OUT]
 import collections
 import json
 import os
@@ -28,7 +31,6 @@ import subprocess
 import sys
 import tempfile
 
-QUADLET = os.environ.get("QUADLET", "/usr/libexec/podman/quadlet")
 EXT = {"Container": "container", "Pod": "pod", "Kube": "kube", "Network": "network",
        "Volume": "volume", "Image": "image", "Build": "build", "Artifact": "artifact"}
 CMD_GROUPS = ("pod", "network", "volume", "image", "kube", "artifact", "container", "secret", "manifest")
@@ -87,17 +89,18 @@ def fixture_values(src):
     return vals
 
 
-def exec_options(unit_text, ext, work):
+def exec_options(unit_text, ext, work, velarx):
     d = tempfile.mkdtemp(dir=work)
     with open(os.path.join(d, "test." + ext), "w", encoding="utf-8") as f:
         f.write(unit_text)
-    env = dict(os.environ, PODMAN="VELARX", QUADLET_UNIT_DIRS=d)
-    r = subprocess.run([QUADLET, "-dryrun"], env=env, capture_output=True, text=True, timeout=60)
+    env = dict(os.environ, QUADLET_UNIT_DIRS=d)
+    generator = os.path.join(work, "velarx-system-generator")
+    r = subprocess.run([generator, "-dryrun"], env=env, capture_output=True, text=True, timeout=60)
     shutil.rmtree(d)
     pairs = set()
     found = False
     for line in r.stdout.splitlines():
-        m = re.match(r"^(ExecStart|ExecStartPre|ExecStop|ExecStopPost|ExecReload)=-?VELARX (.*)$", line)
+        m = re.match(r"^(ExecStart|ExecStartPre|ExecStop|ExecStopPost|ExecReload)=-?" + re.escape(velarx) + " (.*)$", line)
         if not m:
             continue
         found = True
@@ -197,10 +200,12 @@ def main():
     if len(args) != 1:
         print("usage: PODMAN_SRC=... quadlet.py VELARX [--json OUT]", file=sys.stderr)
         return 2
-    if not os.access(QUADLET, os.X_OK) or not os.path.isdir(os.path.join(src, "test/e2e/quadlet")):
-        print("skip: needs podman's quadlet and PODMAN_SRC")
+    # (the generator names the velarx beside what it is a link to)
+    velarx = os.path.realpath(args[0])
+    quadlet = os.path.join(os.path.dirname(velarx), "velarx-quadlet")
+    if not os.access(quadlet, os.X_OK) or not os.path.isdir(os.path.join(src, "test/e2e/quadlet")):
+        print("skip: needs velarx-quadlet beside velarx and PODMAN_SRC")
         return 77
-    velarx = os.path.abspath(args[0])
     here = os.path.dirname(os.path.abspath(__file__))
     repo = os.path.dirname(os.path.dirname(here))
     allow = load_allow(os.path.join(repo, "tests/e2e/quadlet-flags.allow"))
@@ -211,6 +216,7 @@ def main():
     groups = podman_keys(src)
     values = fixture_values(src)
     work = tempfile.mkdtemp(prefix="quadlet-keys-")
+    os.symlink(quadlet, os.path.join(work, "velarx-system-generator"))
     report = {}
     try:
         for group, ext in EXT.items():
@@ -218,7 +224,7 @@ def main():
             base_text = read(os.path.join(src, f"test/e2e/quadlet/basic.{ext}"))
             base = {k: v for (g, k), v in parse_unit(base_text).items() if g == group}
             base_lines = "".join(f"{k}={v}\n" for k, vs in base.items() for v in vs)
-            base_opts, err = exec_options(f"[{group}]\n{base_lines}", ext, work)
+            base_opts, err = exec_options(f"[{group}]\n{base_lines}", ext, work, velarx)
             if base_opts is None:
                 print(f"{group}: the basic unit does not generate: {err}", file=sys.stderr)
                 base_opts = set()
@@ -229,14 +235,27 @@ def main():
                     continue
                 extra, drop = COMPANIONS.get((group, key), ("", ()))
                 cands = values.get((group, key), []) + GENERIC
-                added, used = None, None
+                added, used, said = None, None, None
                 for v in cands[:12]:
                     lines = "".join(f"{k}={x}\n" for k, xs in base.items()
                                     if k != key and k not in drop for x in xs)
-                    opts, _ = exec_options(f"[{group}]\n{lines}{extra}{key}={v}\n", ext, work)
+                    opts, err = exec_options(f"[{group}]\n{lines}{extra}{key}={v}\n", ext, work, velarx)
+                    if f"unsupported key '{key}'" in err:
+                        said = "missing"
+                        break
+                    m = re.search(f"the key '{key}' .* is not supported.*\\((--[^)]*)\\)$", err, re.M)
+                    if m:
+                        said = m.group(1)
+                        break
                     if opts is not None:
                         added, used = opts - base_opts, v
                         break
+                if said:
+                    state = "missing" if said == "missing" else "refused"
+                    options = [] if said == "missing" else [
+                        {"command": ext, "option": said, "state": "refused by the generator"}]
+                    rows.append({"key": key, "value": v, "state": state, "options": options})
+                    continue
                 if added is None:
                     rows.append({"key": key, "state": "untested", "options": []})
                     continue
