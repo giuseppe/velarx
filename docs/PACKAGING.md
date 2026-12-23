@@ -56,7 +56,7 @@ of ciphers instead of following the system's crypto policy.
 | `velarx` (recommends `passt`, `catatonit` for the pause container and `--init`, `xz`, `bzip2`) | `velarx`, `velarx-monitor`, `velarx-registry`, `velarx-dir`, the units of the engine, the pulls, the store and the auto-update (system and user), the tmpfiles.d file, `config.toml.example`, the man pages, the completions |
 | `velarx-client` | the thin client |
 | `velarx-kube` | `velarx-kube` |
-| `velarx-quadlet` | `velarx-quadlet`, the system and user Quadlet generators (links to it) and its man page; requires podman, whose `/usr/libexec/podman/quadlet` makes the units |
+| `velarx-quadlet` | `velarx-quadlet`, the system and user Quadlet generators (links to it) and its man page |
 | `velarx-api` | `velarx-api` and its socket and service units |
 | `velarx-cri` | with `--with cri` (`RPM_ARGS="--with cri"`): the CRI frontend, needs `protobuf-compiler` |
 | `velarx-p2p` | with `--with p2p`: the peer-to-peer service |

@@ -38,15 +38,18 @@ for the system units and
 (else
 .IR ~/.config/velarx/systemd )
 for the user units.  There is one directory per manager; its subdirectories
-are read too, as podman's generator does, and a file is named by its path in
+are read too, and a file is named by its path in
 the directory, such as \fBweb.container\fR or \fBapps/web.container\fR.
 They make units that
 run
 .BR velarx (1).
-podman's directories are not read, and nothing of podman is used but its
-generator,
-.IR /usr/libexec/podman/quadlet ,
-which does the translation: without it no unit is made.
+Podman is not needed, and its directories are not read.
+.PP
+The files are those of podman's Quadlet,
+.BR podman\-systemd.unit (5):
+the same types, keys, drop\-ins and templates, and the same names of the units.
+What is different is under
+.BR "DIFFERENCES FROM PODMAN" .
 .PP
 The commands work on the system units as root and on the user units
 otherwise.  The environment variable
@@ -59,7 +62,17 @@ or
 .IR velarx\-user\-generator ,
 the links that
 .B make install
-puts in the generator directories of systemd.  The units are made at the next
+puts in the generator directories of systemd.  A file with an error, or
+with a drop\-in that cannot be read, makes no unit, nor do the files that name
+it; the others make theirs.  The messages of the system generator are in the
+kernel log
+.RB ( "journalctl \-t velarx\-quadlet" ),
+those of the user generator in the journal of the user manager
+.RB ( "journalctl \-\-user \-t systemd \-g velarx\-quadlet" ).
+To see the units and the messages without writing anything, run the generator
+as
+.BR "velarx\-user\-generator \-dryrun" .
+The units are made at the next
 .BR "systemctl [\-\-user] daemon\-reload" ,
 which the commands that change files run.  The user generator reads
 .B XDG_CONFIG_HOME
@@ -73,22 +86,48 @@ copy them, or both generators make a unit of the same name.
 .TP
 .B list
 The files of the directory with the unit each makes and its state; a file the
-generator rejects has no unit.  The unit is the one the generator makes of the
+generator rejects has no unit, and a file of the same name as another one,
+which the generator reads instead, is shown as hidden by it.  A template has
+no state.  The unit is the one the generator makes of the
 files as they are now, which the manager has after a reload.
 .TP
 .B print
-The file NAME (such as \fBweb.container\fR) and its drop\-ins
-(\fBNAME.d/*.conf\fR), each after a line \fB# PATH\fR.
+The file NAME (such as \fBweb.container\fR) and all the drop\-ins that are
+merged into it, each after a line \fB# PATH\fR: the
+\fB*.conf\fR files of \fBNAME.d\fR, of the template of an instance
+(\fBweb@.container.d\fR), of the prefixes of the name that end in a dash
+(\fBa\-.container.d\fR) and of the type (\fBcontainer.d\fR).  They are in the order of the names of the
+files; of two with the same name, the one of the directory that comes first
+here counts.
 .TP
 .B rm
-Remove files and their drop\-ins, then reload the manager once.  A file whose
+Remove files and their drop\-ins (\fBNAME.d\fR), then reload the manager once.  A file whose
 unit is active is refused.
 .TP
 .B install
 Copy files into the top of the directory, then run the generator on it; when
 it finds an error, in these files or in another, the directory is as it was
-and the message of the generator is printed.
+and the message of the generator is printed.  So it is when a file has the
+name of one in another directory, as only one of them would make a unit.
 The manager is reloaded once.
+.SH OPTIONS OF THE GENERATOR
+The first argument is the directory the units are written to, which systemd
+gives.
+.TP
+.B \-dryrun
+Print the units instead of writing them, with the messages of \fB\-v\fR.
+.TP
+.B \-user
+Make the units of the user manager.
+.TP
+.B \-no\-kmsg\-log
+Do not write the messages to the kernel log, only to the standard error.
+.TP
+.B \-v
+Tell which files are read and written.
+.TP
+.B \-version
+Print the version.
 .SH OPTIONS
 .TP
 .B \-\-user
@@ -108,6 +147,66 @@ Do not run \fBdaemon\-reload\fR.
 .TP
 .B \-V, \-\-version
 Print the version.
+.SH DIFFERENCES FROM PODMAN
+Errors:
+.IP \(bu 2
+\fBContainersConfModule\fR (the settings of velarx have no modules),
+\fBDecryptionKey\fR (velarx pulls no encrypted image or artifact) and
+\fBSecurityLabelNested=yes\fR;
+.IP \(bu 2
+\fBUser\fR or \fBGroup\fR of a \fB.volume\fR that is neither a number nor
+\fBroot\fR (podman takes any other name for 0);
+.IP \(bu 2
+a \fBServiceName\fR with a \fB/\fR, and \fBSetWorkingDirectory=yaml\fR with a
+\fBYaml\fR that is an address;
+.IP \(bu 2
+a file that names one with an error, and a file with a drop\-in that cannot be
+read (podman makes the unit without it);
+.IP \(bu 2
+a file that is not UTF\-8, but for its comments, or not a regular file; a link
+to \fI/dev/null\fR is an empty file;
+.IP \(bu 2
+an \fBAlias\fR that is not below the directory of the units.
+.PP
+Values:
+.IP \(bu 2
+one that cannot be split into words is ignored, as podman does, with a message;
+so is a \fBRemapUidSize\fR that is not a number;
+.IP \(bu 2
+an empty value is as no value, in \fBServiceName\fR, \fBUID\fR, \fBGID\fR,
+\fBDriver\fR, \fBLogDriver\fR, \fBSeccompProfile\fR, \fBStopTimeout\fR and
+\fBExitPolicy\fR too;
+.IP \(bu 2
+an empty word (\fB""\fR) among the others of a command is an argument, and
+the words after it are kept; it is none in a list of things (\fBSecret\fR,
+\fBMount\fR);
+.IP \(bu 2
+a \fB;\fR alone (or \fB\e;\fR) is an argument, and never starts another command;
+.IP \(bu 2
+a last line that ends in a backslash is kept;
+.IP \(bu 2
+\fBYaml\fR and \fBConfigMap\fR may be \fBhttp://\fR or \fBhttps://\fR
+addresses;
+.IP \(bu 2
+\fBSetWorkingDirectory\fR of a \fB.build\fR is an address when it starts with
+\fBhttp://\fR, \fBhttps://\fR, \fBgit://\fR or \fBgithub.com/\fR, and a path
+otherwise.
+.PP
+Names and files:
+.IP \(bu 2
+the pods, volumes and networks of the instance \fBa\fR of \fBweb@\fR are
+\fBsystemd\-web\-a\fR, whether the instance has a file or not;
+.IP \(bu 2
+a file that cannot be read stops no other of its directory, and no file of the
+same name in a later directory, nor the template, takes its place;
+.IP \(bu 2
+an \fBAlias\fR that is the name of the unit is ignored;
+.IP \(bu 2
+a \fB%\fR in the path of a file is no specifier, and the paths of
+\fBRequiresMountsFor\fR may have spaces;
+.IP \(bu 2
+the user units wait for the network with
+\fBvelarx\-user\-wait\-network\-online.service\fR.
 .SH SEE ALSO
 .BR velarx (1),
 .BR systemd.generator (7)

@@ -109,7 +109,7 @@ Velarx is split into small binaries that talk over typed Varlink interfaces
 | `velarx-api` | Docker and Podman compatible REST API frontend |
 | `velarx-cri` | Kubernetes CRI gRPC server (with NRI support) |
 | `velarx-kube` | Confined frontend for `play`, `down`, `generate`, and `apply` of Kubernetes YAML, and `peers` for giving the nodes of a cluster to the services listed in `[kube] peers` (`velarx-p2p`) as peers, and `certificate` for keeping the certificate of a node one that a signer of the cluster gave |
-| `velarx-quadlet` | Quadlet generator and unit manager (uses Podman's quadlet translator) |
+| `velarx-quadlet` | Quadlet generator and unit manager |
 | `velarx-p2p` | Optional libp2p/QUIC peer-to-peer content source and overlay network driver |
 
 The Varlink sockets Velarx binds (the engine's, each monitor's
