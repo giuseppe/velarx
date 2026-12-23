@@ -156,8 +156,7 @@ CRI ?= $(if $(wildcard $(TARGETDIR)/velarx-cri),yes,)
 # velarx-api and its units when it was built.
 API ?= $(if $(wildcard $(TARGETDIR)/velarx-api),yes,)
 BINARIES = velarx velarx-registry velarx-dir velarx-kube velarx-quadlet velarx-client velarx-monitor $(if $(P2P),velarx-p2p,) $(if $(CRI),velarx-cri,) $(if $(API),velarx-api,)
-# The Quadlet generators: links to velarx-quadlet, which runs podman's
-# generator on velarx's directories with PODMAN=velarx.
+# The Quadlet generators: links to velarx-quadlet.
 GENERATORS = system user
 SYSTEM_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service velarx-p2p-overlay.service) $(if $(API),,velarx-api.service velarx-api.socket) $(if $(CRI),,velarx-cri.service velarx-cri.socket),$(sort $(notdir $(wildcard systemd/system/*.service systemd/system/*.socket systemd/system/*.timer))))
 USER_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service) $(if $(API),,velarx-api.service velarx-api.socket) $(if $(CRI),,velarx-cri.service velarx-cri.socket),$(sort $(notdir $(wildcard systemd/user/*.service systemd/user/*.socket systemd/user/*.timer))))

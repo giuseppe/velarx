@@ -8,5 +8,7 @@ Documentation=man:velarx(1) man:velarx.conf(5)
 
 [Service]
 Type=oneshot
+# The system may never reach the target: what waits starts after this time.
+TimeoutStartSec=90s
 ExecStart=/bin/sh -c 'until systemctl is-active network-online.target; do sleep 0.5; done'
 RemainAfterExit=yes

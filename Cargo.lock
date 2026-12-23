@@ -5487,8 +5487,10 @@ name = "velarx-quadlet"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rustix",
  "tempfile",
  "velarx-base",
+ "velarx-quadlet-core",
 ]
 
 [[package]]

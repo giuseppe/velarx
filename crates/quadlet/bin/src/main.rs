@@ -112,7 +112,14 @@ fn show(entries: &[Entry], format: Format) {
         Format::Json => {
             let rows: Vec<_> = entries
                 .iter()
-                .map(|e| serde_json::json!({"name": e.name, "unit": e.unit, "state": e.state}))
+                .map(|e| {
+                    serde_json::json!({
+                        "name": e.name,
+                        "unit": e.unit,
+                        "state": e.state,
+                        "hidden_by": e.hidden_by,
+                    })
+                })
                 .collect();
             println!("{}", serde_json::Value::Array(rows));
         }
@@ -129,7 +136,10 @@ fn show(entries: &[Entry], format: Format) {
                     "{:width$}  {:unit$}  {}",
                     e.name,
                     dash(&e.unit),
-                    dash(&e.state)
+                    match &e.hidden_by {
+                        Some(other) => format!("hidden by {other}"),
+                        None => dash(&e.state),
+                    }
                 );
             }
         }

@@ -20,6 +20,5 @@
 (global) --volumepath         # refused: volumes in the root directory
 
 # image pull options refused with a message
-image pull --all-tags       # refused: pull the tags one by one
 image pull --decryption-key # refused: no encrypted images
 

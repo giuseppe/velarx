@@ -20,8 +20,12 @@ doctest = false
 
 [dependencies]
 velarx-base = { path = "../base" }
+velarx-quadlet-core = { path = "../quadlet-core" }
 anyhow.workspace = true
 tempfile.workspace = true
+
+[dev-dependencies]
+rustix = { workspace = true, features = ["fs", "stdio"] }
 
 [lints]
 workspace = true
