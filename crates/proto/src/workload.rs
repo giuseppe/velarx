@@ -477,6 +477,12 @@ pub struct HostSettings {
     pub process_apparmor: String,
     pub effective_caps: Vec<String>,
     pub bounding_caps: Vec<String>,
+    /// The paths the OCI configuration of the container masks and makes
+    /// read-only (an inspect fills them; none without a configuration yet)
+    pub masked_paths: Option<Vec<String>>,
+    pub readonly_paths: Option<Vec<String>>,
+    /// The device rules asked for (`c 1:3 rwm`)
+    pub device_cgroup_rules: Vec<String>,
 }
 
 /// A limit (a rate, a weight) of a block device of a container.

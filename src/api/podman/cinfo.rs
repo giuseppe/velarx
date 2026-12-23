@@ -751,6 +751,7 @@ fn host_of(info: &Info) -> typed::HostSettings {
         cap_add: cfg.cap_add.clone(),
         cap_drop: cfg.cap_drop.clone(),
         group_add: list(|r| &r.group_add),
+        device_cgroup_rules: list(|r| &r.device_cgroup_rules),
         no_new_privileges: cfg.security_opt.no_new_privileges,
         seccomp_profile: cfg.security_opt.seccomp.clone(),
         apparmor_profile: cfg.security_opt.apparmor.clone(),
@@ -1149,6 +1150,8 @@ fn spec_into(spec: &serde_json::Value, host: &mut typed::HostSettings) {
     host.effective_caps.sort();
     host.bounding_caps = list(&process["capabilities"]["bounding"]);
     host.bounding_caps.sort();
+    host.masked_paths = Some(list(&spec["linux"]["maskedPaths"]));
+    host.readonly_paths = Some(list(&spec["linux"]["readonlyPaths"]));
     // the limits the process has: the defaults of the runtime and what
     // `--ulimit` asked (an unlimited one, u64::MAX, is -1 as podman's
     // int64 of it)
@@ -1325,7 +1328,11 @@ mod tests {
                 "rlimits": [{"type": "RLIMIT_NOFILE", "soft": 1024, "hard": 4096},
                             {"type": "RLIMIT_CORE", "soft": u64::MAX, "hard": u64::MAX}],
             },
-            "linux": {"mountLabel": "system_u:object_r:container_file_t:s0:c1,c2"},
+            "linux": {
+                "mountLabel": "system_u:object_r:container_file_t:s0:c1,c2",
+                "maskedPaths": ["/proc/kcore"],
+                "readonlyPaths": ["/proc/sys"],
+            },
         });
         let mut host = typed::HostSettings {
             ulimits: vec![typed::Ulimit {
@@ -1344,6 +1351,8 @@ mod tests {
         assert_eq!(host.process_apparmor, "velarx-default");
         assert_eq!(host.effective_caps, ["CAP_CHOWN"]);
         assert_eq!(host.bounding_caps, ["CAP_CHOWN", "CAP_KILL"]);
+        assert_eq!(host.masked_paths, Some(vec!["/proc/kcore".to_string()]));
+        assert_eq!(host.readonly_paths, Some(vec!["/proc/sys".to_string()]));
         // (`core` was asked: first)
         assert_eq!(
             (host.ulimits[1].name.as_str(), host.ulimits[1].soft),

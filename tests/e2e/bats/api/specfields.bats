@@ -284,10 +284,60 @@ docker_create_code () { # spec, name
     check "ReadOnlyForceRecursive without ReadOnly is refused" 400 "$code"
 }
 
-@test "Docker create: masked and read-only path lists are refused with the reason" {
-    code=$(docker_create_code '{"Image":"'"$IMG"'","HostConfig":{"MaskedPaths":["/proc/x"]}}' "")
-    check "Docker MaskedPaths is refused" 501 "$code"
-    check_match "and says why" "not supported" "$(jq -r '.message // empty' "$WORKDIR/specfields.out" 2> /dev/null)"
+@test "Docker create: a list of masked or read-only paths replaces the default one" {
+    code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["sleep","100"],"HostConfig":{"MaskedPaths":["/proc/version"]}}' sfmask)
+    check "Docker create with MaskedPaths" 201 "$code"
+    "$CLI" container start sfmask > /dev/null 2>&1
+    check "the path is masked" "" "$("$CLI" container exec sfmask cat /proc/version 2>&1)"
+    out=$(api http://d/v1.41/containers/sfmask/json)
+    check "and it alone" '["/proc/version"]' "$(echo "$out" | jq -c .HostConfig.MaskedPaths)"
+    check "the read-only paths are the default ones" true "$(echo "$out" | jq -c '.HostConfig.ReadonlyPaths | index("/proc/sys") != null')"
+    "$CLI" container rm -t 0 -f sfmask > /dev/null 2>&1
+    code=$(docker_create_code '{"Image":"'"$IMG"'","HostConfig":{"MaskedPaths":["proc/x"]}}' "")
+    check "a path that is not absolute is refused" 400 "$code"
+}
+
+@test "Docker inspect: Docker's document, which a create takes again" {
+    code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["sh","-c","echo out; sleep 100"],"Labels":{"a":"b"},
+        "HostConfig":{"LogConfig":{"Type":"json-file","Config":{}},"CapAdd":["NET_ADMIN"],
+        "Tmpfs":{"/t":"size=1m"}}}' sfdoc)
+    check "Docker create" 201 "$code"
+    code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["sleep","100"],"HostConfig":{"Privileged":true}}' sfpriv)
+    check "a privileged one" 201 "$code"
+    "$CLI" container start sfdoc sfpriv > /dev/null 2>&1
+    out=$(api 'http://d/v1.44/containers/sfdoc/json')
+    # the file of the logs is not in the format of json-file
+    check "LogPath, Platform, no size" ' linux null' "$(echo "$out" | jq -r '"\(.LogPath) \(.Platform) \(.SizeRootFs)"')"
+    check "the log driver is Docker's name" json-file "$(echo "$out" | jq -r .HostConfig.LogConfig.Type)"
+    check "no key of libpod" null "$(echo "$out" | jq -c '.Pod // .OCIConfigPath // .State.ConmonPid // .HostConfig.CgroupManager')"
+    check "the masked and the read-only paths" "true true" \
+        "$(echo "$out" | jq -r '.HostConfig | "\(.MaskedPaths | index("/proc/kcore") != null) \(.ReadonlyPaths | index("/proc/sys") != null)"')"
+    check "the sizes with size=1" true \
+        "$(api 'http://d/v1.44/containers/sfdoc/json?size=1' | jq -r '.SizeRootFs > .SizeRw')"
+    check "libpod's document has its keys" true \
+        "$(api 'http://d/v5.0.0/libpod/containers/sfdoc/json' | jq 'has("OCIConfigPath") and (.HostConfig | has("CgroupManager"))')"
+    # as the tools that make a container again do
+    for c in sfdoc sfpriv; do
+        body=$(api "http://d/v1.44/containers/$c/json" | jq -c '.Config + {HostConfig: .HostConfig}')
+        code=$(docker_create_code "$body" "${c}2")
+        check "$c is made again from its inspect" 201 "$code"
+        check_match "" '^$' "$([ "$code" = 201 ] || cat "$WORKDIR/specfields.out")"
+        "$CLI" container start "${c}2" > /dev/null 2>&1
+        check "$c: the same HostConfig" "" \
+            "$(diff <(api "http://d/v1.44/containers/$c/json" | jq -S .HostConfig) <(api "http://d/v1.44/containers/${c}2/json" | jq -S .HostConfig))"
+    done
+    check "the lists of the privileged one are not given" 'null null' \
+        "$(api http://d/v1.44/containers/sfpriv2/json | jq -r '.HostConfig | "\(.MaskedPaths) \(.ReadonlyPaths)"')"
+    # made again without the privileges, it is confined as any other
+    body=$(api http://d/v1.44/containers/sfpriv/json | jq -c '.Config + {HostConfig: (.HostConfig + {Privileged: false})}')
+    code=$(docker_create_code "$body" sfunpriv)
+    check "the privileged one is made again unprivileged" 201 "$code"
+    "$CLI" container start sfunpriv > /dev/null 2>&1
+    check "with the default lists" "$(api http://d/v1.44/containers/sfdoc/json | jq -c '.HostConfig | [.MaskedPaths, .ReadonlyPaths]')" \
+        "$(api http://d/v1.44/containers/sfunpriv/json | jq -c '.HostConfig | [.MaskedPaths, .ReadonlyPaths]')"
+    check_match "and /proc/sys is read-only" '^ro,' \
+        "$("$CLI" container exec sfunpriv awk '$2 == "/proc/sys" { print $4 }' /proc/mounts 2>&1)"
+    "$CLI" container rm -t 0 -f sfdoc sfdoc2 sfpriv sfpriv2 sfunpriv > /dev/null 2>&1
 }
 
 @test "create: a memory limit alone allows as much swap (podman's handlers)" {

@@ -2088,16 +2088,31 @@ fn docker_other_fields(
         req.network_mode = NetworkMode::Off;
         req.networks.clear();
     }
-    // Docker's: a list given, even empty, replaces the default ones
-    let masked = field(host, "MaskedPaths").and_then(Value::as_array);
-    let readonly = field(host, "ReadonlyPaths").and_then(Value::as_array);
-    match (masked, readonly) {
-        (None, None) => {}
-        // `--security-opt systempaths=unconfined`
-        (Some(m), Some(r)) if m.is_empty() && r.is_empty() => {
-            req.security_opts.push("unmask=ALL".into());
-        }
-        _ => return refuse("lists of masked or read-only paths are not supported: use --security-opt mask= or unmask="),
+    // Docker's: a list given, even empty (`--security-opt
+    // systempaths=unconfined`), replaces the default one.  The default ones,
+    // which the inspect of a container shows, change nothing.  One that is
+    // not given is empty for a privileged container.
+    let privileged = b(host, "Privileged");
+    let paths = |key: &str, default: Vec<String>| -> ApiResult<(Vec<String>, bool)> {
+        let Some(given) = field(host, key).and_then(Value::as_array) else {
+            return Ok((if privileged { Vec::new() } else { default }, true));
+        };
+        let list = given
+            .iter()
+            .map(|p| p.as_str().filter(|p| p.starts_with('/')).map(String::from))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| ApiError::bad_request(format!("{key}: not a list of absolute paths")))?;
+        let same =
+            list.iter().all(|p| default.contains(p)) && default.iter().all(|p| list.contains(p));
+        Ok((list, same))
+    };
+    use velarx_runtime::container::{default_masked_paths, default_readonly_paths};
+    let (masked, default_masked) = paths("MaskedPaths", default_masked_paths())?;
+    let (readonly, default_readonly) = paths("ReadonlyPaths", default_readonly_paths())?;
+    if !(default_masked && default_readonly) {
+        req.security_opt.unmask_paths = vec!["ALL".into()];
+        req.security_opt.mask_paths = masked;
+        req.security_opt.readonly_paths = readonly;
     }
     match s(host, "Isolation") {
         "" | "default" => {}
@@ -2295,14 +2310,43 @@ mod tests {
             req.log_config.as_ref().map(|l| l.driver.as_str()),
             Some("none")
         );
-        assert_eq!(req.security_opts, ["unmask=ALL"]);
-        let mut req = CreateContainerRequest::default();
-        assert!(docker_other_fields(
-            &serde_json::json!({}),
-            &serde_json::json!({"MaskedPaths": ["/proc/x"]}),
-            &mut req
-        )
-        .is_err());
+        let so = &req.security_opt;
+        assert_eq!(so.unmask_paths, ["ALL"]);
+        assert!(so.mask_paths.is_empty() && so.readonly_paths.is_empty());
+    }
+
+    #[test]
+    fn the_masked_paths_of_docker_replace_the_defaults() {
+        use velarx_runtime::container::{default_masked_paths, default_readonly_paths};
+        let security = |host: serde_json::Value| {
+            let mut req = CreateContainerRequest::default();
+            docker_other_fields(&serde_json::json!({}), &host, &mut req)
+                .map(|()| req.security_opt)
+                .map_err(|e| e.status)
+        };
+        // the lists an inspect shows: nothing asked
+        let mut masked = default_masked_paths();
+        masked.reverse();
+        let so = security(serde_json::json!({
+            "MaskedPaths": masked, "ReadonlyPaths": default_readonly_paths(),
+        }))
+        .unwrap();
+        assert!(so.unmask_paths.is_empty() && so.mask_paths.is_empty());
+        // one list: the other stays the default one
+        let so = security(serde_json::json!({"MaskedPaths": ["/proc/x"]})).unwrap();
+        assert_eq!(so.unmask_paths, ["ALL"]);
+        assert_eq!(so.mask_paths, ["/proc/x"]);
+        assert_eq!(so.readonly_paths, default_readonly_paths());
+        let so = security(serde_json::json!({"ReadonlyPaths": []})).unwrap();
+        assert_eq!(so.mask_paths, default_masked_paths());
+        assert!(so.readonly_paths.is_empty());
+        // a privileged one has no default list
+        let so = security(serde_json::json!({"Privileged": true, "MaskedPaths": ["/x"]})).unwrap();
+        assert_eq!(so.mask_paths, ["/x"]);
+        assert!(so.readonly_paths.is_empty());
+        for bad in [serde_json::json!(["proc/x"]), serde_json::json!([1])] {
+            assert!(security(serde_json::json!({"MaskedPaths": bad})).is_err());
+        }
     }
 
     #[test]
