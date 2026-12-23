@@ -152,10 +152,12 @@ pub enum ImageCommands {
         /// Do not use cache when building the image
         #[arg(long)]
         no_cache: bool,
-        /// Keep the intermediate images and use them as the build cache
+        /// Keep the intermediate images and use them as the build cache (the
+        /// default, unless `BUILDAH_LAYERS` is `false` or `0`)
         #[arg(
             long,
-            default_value_t = true,
+            default_value_t = layers_default(),
+            hide_default_value = true,
             action = clap::ArgAction::Set,
             num_args = 0..=1,
             require_equals = true,
@@ -254,9 +256,9 @@ pub enum ImageCommands {
         /// Suppress the build output
         #[arg(long, short)]
         quiet: bool,
-        /// Build context directory (default: current directory)
-        #[arg(default_value = ".")]
-        context: PathBuf,
+        /// Build context directory (default: the directory of the first
+        /// Containerfile of `-f`, else the current directory)
+        context: Option<PathBuf>,
     },
 
     #[command(about = "List images", alias = "ls")]
@@ -1136,4 +1138,10 @@ pub struct BuildExtra {
     /// A directory of OCI hooks for the RUN steps (as the global --hooks-dir)
     #[arg(long, value_name = "DIR")]
     pub hooks_dir: Vec<PathBuf>,
+}
+
+/// podman's default of `--layers`: true, unless `BUILDAH_LAYERS` is `false`
+/// or `0`.
+fn layers_default() -> bool {
+    !std::env::var("BUILDAH_LAYERS").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
 }

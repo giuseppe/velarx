@@ -112,6 +112,25 @@ pub fn plain_bool_flag(args: &mut Vec<std::ffi::OsString>, invalid: &str) -> boo
     true
 }
 
+/// The value of the flag `invalid` (`--layers[=<LAYERS>]`) that clap did not
+/// take, as clap has it when it is another way Go's `ParseBool` writes true
+/// or false: whether the command line changed and is to be parsed again.
+pub fn go_bool_value(args: &mut [std::ffi::OsString], invalid: &str) -> bool {
+    let name = invalid.split(['[', '=', ' ']).next().unwrap_or(invalid);
+    let glued = format!("{name}=");
+    let options = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    for a in args[..options].iter_mut() {
+        let word = match a.to_str().and_then(|a| a.strip_prefix(&glued)) {
+            Some("1" | "t" | "T" | "TRUE" | "True") => "true",
+            Some("0" | "f" | "F" | "FALSE" | "False") => "false",
+            _ => continue,
+        };
+        *a = format!("{glued}{word}").into();
+        return true;
+    }
+    false
+}
+
 /// podman's (cobra's) words for a command line that clap does not take: a
 /// flag given no value, or one the command does not have, with the help to
 /// see.  None for the other errors, which keep clap's words.  `typed` is the
@@ -1210,6 +1229,11 @@ mod platform_tests {
             assert!(!plain_bool_flag(&mut a, "--all"));
             assert_eq!(a, args(&other));
         }
+        let mut a = args(&["velarx", "build", "--layers=1", "--rm=F"]);
+        assert!(go_bool_value(&mut a, "--layers[=<LAYERS>]"));
+        assert!(go_bool_value(&mut a, "--rm[=<RM>]"));
+        assert_eq!(a, args(&["velarx", "build", "--layers=true", "--rm=false"]));
+        assert!(!go_bool_value(&mut a, "--layers[=<LAYERS>]"));
     }
 
     #[test]

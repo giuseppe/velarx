@@ -526,6 +526,14 @@ pub fn parse() -> Cli {
                         continue;
                     }
                 }
+                // (`--layers=1`: clap reads true and false only)
+                if let (clap::error::ErrorKind::InvalidValue, Some(invalid)) =
+                    (e.kind(), e.get(clap::error::ContextKind::InvalidArg))
+                {
+                    if layout::go_bool_value(&mut args, &invalid.to_string()) {
+                        continue;
+                    }
+                }
                 if let (clap::error::ErrorKind::UnknownArgument, Some(invalid)) =
                     (e.kind(), e.get(clap::error::ContextKind::InvalidArg))
                 {

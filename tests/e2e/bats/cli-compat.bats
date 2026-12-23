@@ -1191,3 +1191,61 @@ hello gz
     out=$(sh_ generate systemd hk 2>&1)
     check "generate systemd stays refused" 125 $?
 }
+
+@test "build -f without a context takes the directory of the file, not the current one" {
+    mkdir -p "$WORKDIR/fctx/sub" "$WORKDIR/fhere"
+    printf 'FROM %s\nCOPY . /ctx\n' "$IMAGE" > "$WORKDIR/fctx/Cf"
+    echo secret > "$WORKDIR/fhere/not-this"
+    (cd "$WORKDIR/fhere" && sh_ build -q -t localhost/fctx:1 -f ../fctx/Cf) > /dev/null 2>&1
+    check "build -f FILE" 0 $?
+    check "the context is the directory of the file" "Cf sub" \
+        "$(sh_ run --rm --network none localhost/fctx:1 ls /ctx | xargs)"
+    printf 'FROM %s\nCOPY . /ctx\n' "$IMAGE" |
+        (cd "$WORKDIR/fhere" && sh_ build -q -t localhost/fctx:2 -f -) > /dev/null 2>&1
+    check "build -f -" 0 $?
+    check "nothing of the current directory is in it" "" \
+        "$(sh_ run --rm --network none localhost/fctx:2 ls /ctx | grep not-this)"
+    printf 'RUN echo joined > /j\n' | (cd "$WORKDIR/fhere" &&
+        sh_ build -q -t localhost/fctx:3 -f ../fctx/Cf -f -) > /dev/null 2>&1
+    check "-f FILE -f -: both, in the directory of FILE" "joined Cf sub" \
+        "$(sh_ run --rm --network none localhost/fctx:3 sh -c 'cat /j; ls /ctx' | xargs)"
+    (cd "$WORKDIR/fhere" && sh_ build -q -t localhost/fctx:4 -f /dev/stdin < ../fctx/Cf) > /dev/null 2>&1
+    check "-f /dev/stdin: an empty context" 0 \
+        "$(sh_ run --rm --network none localhost/fctx:4 ls /ctx | grep -c -e not-this -e Cf)"
+    out=$(sh_ build -f "$WORKDIR/fctx" 2>&1)
+    check "-f DIR" "125 Error: containerfile: \"$WORKDIR/fctx\" cannot be path to a directory" "$? $out"
+    sh_ rmi localhost/fctx:1 localhost/fctx:2 localhost/fctx:3 localhost/fctx:4 > /dev/null
+}
+
+@test "BUILDAH_LAYERS is the default of build --layers" {
+    mkdir -p "$WORKDIR/lctx"
+    printf 'FROM %s\nRUN echo layers > /l\n' "$IMAGE" > "$WORKDIR/lctx/Containerfile"
+    sh_ build -t localhost/lctx:1 "$WORKDIR/lctx" > /dev/null 2>&1
+    check_match "the cache is used" "Using cache" "$(sh_ build -t localhost/lctx:1 "$WORKDIR/lctx" 2>&1)"
+    check "BUILDAH_LAYERS=false: it is not" 0 \
+        "$(BUILDAH_LAYERS=false sh_ build -t localhost/lctx:1 "$WORKDIR/lctx" 2>&1 | grep -c 'Using cache')"
+    check_match "--layers wins" "Using cache" \
+        "$(BUILDAH_LAYERS=false sh_ build --layers=1 -t localhost/lctx:1 "$WORKDIR/lctx" 2>&1)"
+    sh_ rmi localhost/lctx:1 > /dev/null
+}
+
+@test "a build whose context has the store of its own engine leaves the store out, and keeps what it built" {
+    local d=$WORKDIR/own
+    mkdir -p "$d/run" "$d/ctx" "$d/home"
+    chmod 700 "$d/run"
+    printf 'storage.root = "%s"\n[server]\nstate_dir = "%s"\nroot_dir = "%s"\n' \
+        "$d/ctx/store" "$d/run/velarx" "$d/ctx/store" > "$d/config.toml"
+    # (no engine service: the engine is in the process of the command)
+    own () { env -u VELARX_SOCKET HOME="$d/home" XDG_RUNTIME_DIR="$d/run" "$SH" --config "$d/config.toml" "$@"; }
+    own pull -q "$IMAGE" > /dev/null
+    printf 'FROM %s\nCOPY . /c\n' "$IMAGE" > "$d/ctx/Containerfile"
+    own build -t localhost/own:1 "$d/ctx" > "$d/out" 2>&1
+    check "build" 0 $?
+    check "the image is in the store" 0 "$(own image exists localhost/own:1; echo $?)"
+    check_match "the build says so" "store of velarx, store, is left out" "$(cat "$d/out")"
+    own build -t localhost/own:2 -f "$d/ctx/Containerfile" "$d/ctx/store" > "$d/out" 2>&1
+    check "the store is no context" 125 $?
+    check_match "and the build says why" "is in the store of velarx" "$(cat "$d/out")"
+    check "the store is not in the image" "Containerfile" "$(own run --rm --network none localhost/own:1 ls /c | xargs)"
+    own rmi -a -f > /dev/null
+}
