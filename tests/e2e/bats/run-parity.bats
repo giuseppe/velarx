@@ -1439,3 +1439,26 @@ for m in tarfile.open(sys.argv[1]):
     check "with its mode" 111 "$(stat -c %a "$WORKDIR/links.out/b")"
     sh_ container rm -f pinl-c > /dev/null 2>&1
 }
+
+@test "an entry of an archive for the directory itself is for the one it is copied into, as podman's" {
+    command -v busybox > /dev/null || skip "no busybox"
+    r=$WORKDIR/bbroot-dot
+    rm -rf "$r" "$WORKDIR/dot"
+    mkdir -p "$r/bin" "$r/tmp" "$WORKDIR/dot"
+    cp "$(command -v busybox)" "$r/bin/busybox"
+    ln -s busybox "$r/bin/sleep"
+    echo data > "$WORKDIR/dot/f"
+    chmod 0750 "$WORKDIR/dot"
+    tar -C "$WORKDIR/dot" -cf "$WORKDIR/dot.tar" .
+    e2e_label_for_containers "$r"
+    for how in stopped running; do
+        chmod 1777 "$r/tmp"
+        sh_ container run -d --name pindot-c --rootfs "$r" /bin/sleep 100 > /dev/null
+        [ "$how" = running ] || sh_ container stop -t 0 pindot-c > /dev/null 2>&1
+        sh_ container cp - pindot-c:/tmp < "$WORKDIR/dot.tar"
+        check "cp into a $how container" 0 $?
+        check "the file is there ($how)" data "$(cat "$r/tmp/f")"
+        check "the directory has the mode of the archive ($how)" 750 "$(stat -c %a "$r/tmp")"
+        sh_ container rm -f -t 0 pindot-c > /dev/null 2>&1
+    done
+}
