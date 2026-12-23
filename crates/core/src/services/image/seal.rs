@@ -369,7 +369,7 @@ pub(super) fn hashed(
 /// sends it elsewhere (a commit, a push), under digests that would vouch for
 /// whatever the store has.  `name`: the image as the caller was given it, for
 /// the errors.
-pub(super) fn opened(
+pub(crate) fn opened(
     name: &str,
     image: &velarx_db::ImageRecord,
     layers: &[LayerRecord],

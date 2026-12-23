@@ -716,17 +716,23 @@ impl ContainerService {
         Ok(())
     }
 
-    /// `restore IMAGE`: a new container from the archive in the checkpoint
-    /// image `image` (made by `checkpoint --create-image`), restored.
-    pub async fn restore_image(
-        self: &Arc<Self>,
+    /// The layers of the checkpoint image `image` (made by `checkpoint
+    /// --create-image`), if this engine may restore it: the signature policy
+    /// judges the image as that of a create (`[containers] image_signature`).
+    pub async fn checkpoint_image(
+        &self,
         image: &str,
-        opts: &RestoreOptions,
-        pods: &super::pod::PodService,
-    ) -> ContainerResult<CheckpointRecord> {
-        need_root()?;
-        let record = self.image_service.get(image).await?;
-        let manifest: velarx_types::oci::OciManifest = serde_json::from_str(&record.manifest)?;
+    ) -> ContainerResult<Vec<velarx_db::LayerRecord>> {
+        let (record, tags) = self.image_service.get_with_tags(image).await?;
+        let layers = self.db.get_image_layers(&record.id).await?;
+        let judging = self.signature_judging(&Default::default(), &[])?;
+        self.image_service
+            .verify_stored(image, &record, &tags, judging)
+            .await?;
+        // (the signature is over the manifest: the layers that are read are
+        // the ones it names)
+        let opened = super::image::seal::opened(image, &record, &layers)?;
+        let manifest = opened.manifest();
         if !manifest.annotations.contains_key(ANNOTATION_NAME) {
             return Err(invalid(format!("image is not a checkpoint: {}", record.id)));
         }
@@ -740,7 +746,19 @@ impl ContainerService {
                 record.id
             )));
         }
-        let layers = self.db.get_image_layers(&record.id).await?;
+        Ok(layers)
+    }
+
+    /// `restore IMAGE`: a new container from the archive in the checkpoint
+    /// image `image`, restored.
+    pub async fn restore_image(
+        self: &Arc<Self>,
+        image: &str,
+        opts: &RestoreOptions,
+        pods: &super::pod::PodService,
+    ) -> ContainerResult<CheckpointRecord> {
+        need_root()?;
+        let layers = self.checkpoint_image(image).await?;
         let staging_root = self.root_dir.join("checkpoint-import");
         std::fs::create_dir_all(&staging_root)?;
         let staging = tempfile::Builder::new()
