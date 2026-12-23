@@ -1246,6 +1246,34 @@ hello gz
     sh_ rm evo > /dev/null
 }
 
+@test "cp into a read-only mount of a container that does not run is refused, a subpath is the directory mounted" {
+    mkdir -p "$WORKDIR/cpro"
+    echo there > "$WORKDIR/cpro/f"
+    echo new > "$WORKDIR/cpnew"
+    sh_ volume create cpsub > /dev/null
+    sh_ run --rm --network none -v cpsub:/d "$IMAGE" sh -c 'mkdir /d/sub; echo root > /d/p; echo sub > /d/sub/p' > /dev/null
+    sh_ create --name cpr --network none -v "$WORKDIR/cpro:/ro:ro" \
+        --mount type=volume,source=cpsub,target=/data,subpath=sub "$IMAGE" true > /dev/null
+    sh_ cp cpr:/ro/f "$WORKDIR/cpgot"
+    check "out of it" there "$(cat "$WORKDIR/cpgot")"
+    out=$(sh_ cp "$WORKDIR/cpnew" cpr:/ro/new 2>&1)
+    check "into it" 125 $?
+    check_match "in podman's words" "cannot copy into a read-only mount" "$out"
+    tar cf "$WORKDIR/cpnew.tar" -C "$WORKDIR" cpnew
+    check "a tar into it too" "Error: cannot copy into a read-only mount" \
+        "$(sh_ cp - cpr:/ro < "$WORKDIR/cpnew.tar" 2>&1)"
+    check "nothing was written" f "$(ls "$WORKDIR/cpro")"
+    sh_ cp cpr:/data/p "$WORKDIR/cpgot"
+    check "out of the subpath" sub "$(cat "$WORKDIR/cpgot")"
+    sh_ cp "$WORKDIR/cpnew" cpr:/data/new
+    check "into the subpath" new "$(sh_ run --rm --network none -v cpsub:/d "$IMAGE" cat /d/sub/new)"
+    sh_ create --name cpi --network none --mount "type=image,source=$IMAGE,target=/mnt" "$IMAGE" true > /dev/null
+    check "into an image mount" "Error: cannot copy into an image mount without its writable overlay" \
+        "$(sh_ cp "$WORKDIR/cpnew" cpi:/mnt/new 2>&1)"
+    sh_ rm cpr cpi > /dev/null
+    sh_ volume rm cpsub > /dev/null
+}
+
 @test "a build whose context has the store of its own engine leaves the store out, and keeps what it built" {
     local d=$WORKDIR/own
     mkdir -p "$d/run" "$d/ctx" "$d/home"

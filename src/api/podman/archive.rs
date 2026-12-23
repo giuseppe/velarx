@@ -85,6 +85,8 @@ struct Target {
     image: Option<ImageParts>,
     /// The volumes and bind mounts of a container that does not run.
     mounts: Vec<HostMount>,
+    /// Where images are mounted in a container that does not run.
+    image_mounts: Vec<String>,
 }
 
 /// A volume or a bind mount of a container: the directory of the host that
@@ -93,7 +95,14 @@ struct HostMount {
     destination: String,
     source: PathBuf,
     subpath: Option<String>,
+    /// Why nothing is copied into it, if so
+    refused: Option<&'static str>,
 }
+
+/// podman's refusals of a copy into a read-only mount, and into an image
+/// mounted in a container that does not run.
+const READ_ONLY_MOUNT: &str = "cannot copy into a read-only mount";
+const IMAGE_MOUNT: &str = "cannot copy into an image mount without its writable overlay";
 
 /// The mount of `mounts` that has `path` (the deepest), and the path in it,
 /// with the final `/` or `/.` of `path`.
@@ -184,8 +193,17 @@ impl Target {
                 })
                 .map(|m| HostMount {
                     destination: cp::clean_path(&m.target),
-                    source: PathBuf::from(&m.source),
-                    subpath: m.subpath.clone(),
+                    // (with a subpath the source is where the start mounts it)
+                    source: PathBuf::from(m.subpath_root.as_ref().unwrap_or(&m.source)),
+                    subpath: match m.subpath_root {
+                        Some(_) => m.subpath_in_root(),
+                        None => m.subpath.clone(),
+                    },
+                    refused: m
+                        .options
+                        .iter()
+                        .any(|o| o == "ro" || o == "readonly")
+                        .then_some(READ_ONLY_MOUNT),
                 })
                 .collect(),
         };
@@ -216,6 +234,15 @@ impl Target {
             user: cfg.user,
             image,
             mounts,
+            image_mounts: match pid {
+                Some(_) => Vec::new(),
+                None => cfg
+                    .mounts
+                    .iter()
+                    .filter(|m| m.image.is_some())
+                    .map(|m| cp::clean_path(&m.target))
+                    .collect(),
+            },
         })
     }
 
@@ -671,6 +698,20 @@ pub(crate) async fn archive_put_of(
     let job = tokio::task::spawn_blocking(move || -> io::Result<()> {
         // (the owner is the user of the container, the files go to the
         // mount that has the path)
+        let mount = host_mount_of(&target.mounts, &p2).map(|(m, _)| m);
+        let image = target.image_mounts.iter().any(|at| {
+            cp::clean_path(&p2)
+                .strip_prefix(at.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                && mount.is_none_or(|m| m.destination.len() < at.len())
+        });
+        let refused = match image {
+            true => Some(IMAGE_MOUNT),
+            false => mount.and_then(|m| m.refused),
+        };
+        if let Some(why) = refused {
+            return Err(io::Error::other(why));
+        }
         let owner = owner_in(&target.open()?, &target)?;
         let (root, inside, _) = target.open_at(&p2)?;
         let mut rename = opts.rename;
@@ -720,7 +761,7 @@ pub(crate) async fn archive_put_of(
     let mut guard = velarx_content::archive::guard::Guard::new(
         velarx_content::archive::guard::Accept::Compressed,
     );
-    let mut refused = None;
+    let (mut refused, mut whole) = (None, true);
     while let Some(item) = input.next().await {
         if let Ok(bytes) = &item {
             if let Err(e) = guard.feed(bytes) {
@@ -729,10 +770,12 @@ pub(crate) async fn archive_put_of(
             }
         }
         if tx.send(item).await.is_err() {
+            // (the copy ended first: how, it says)
+            whole = false;
             break;
         }
     }
-    if refused.is_none() {
+    if refused.is_none() && whole {
         refused = guard.end().err();
     }
     drop(tx);
@@ -1113,6 +1156,7 @@ mod tests {
             destination: d.to_string(),
             source: PathBuf::from("/host"),
             subpath: None,
+            refused: None,
         };
         let mounts = [m("/tmp/volume"), m("/tmp/volume/sub"), m("/data")];
         let at =
