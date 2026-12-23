@@ -60,7 +60,7 @@ gone_with_frontend () {
 
 # the frontend, with the options the tests of the file need (its log is appended to)
 start_frontend () {
-    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
+    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
         --pinned-image "*/${IMAGE##*/}" --rdt-class gold --allowed-annotation io.kubernetes.cri-o.seccompNotifierAction --allowed-annotation seccomp-notifier-action.crio.io --absent-mount-source-to-reject "$WORKDIR/rejected" --blockio-config "$WORKDIR/blockio.json" --metrics-address "127.0.0.1:$METRICS_PORT" >> "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"
@@ -662,7 +662,7 @@ JSON
 @test "started by a socket unit: the frontend serves the socket systemd passed" {
     command -v systemd-socket-activate > /dev/null || skip "no systemd-socket-activate"
     local act=$WORKDIR/act.sock ap child i
-    systemd-socket-activate -l "$act" "$BIN/velarx-cri" --engine-socket "$ESOCK" \
+    systemd-socket-activate -l "$act" "$BIN/velarx-cri" --engine-socket "$ESOCK" --pod-network= \
         > "$WORKDIR/act.log" 2>&1 3>&- &
     ap=$!
     e2e_wait_path "$act"
@@ -949,6 +949,31 @@ JSON
     umount "$h/boundf" "$h/bound" "$h/tmpfs"
 }
 
+@test "a read-only root file system has no writable directory of its own" {
+    cc pull "$IMAGE" > /dev/null
+    echo '{"metadata": {"name": "ro", "namespace": "default", "uid": "uro", "attempt": 0}}' > "$WORKDIR/ropod.json"
+    mkdir -p "$WORKDIR/rotmp"
+    cat > "$WORKDIR/roctr.json" <<JSON
+{"metadata": {"name": "ro"}, "image": {"image": "$IMAGE"}, "command": ["sleep", "300"],
+ "mounts": [{"host_path": "$WORKDIR/rotmp", "container_path": "/var/tmp", "selinux_relabel": true}],
+ "linux": {"security_context": {"readonly_rootfs": true}}}
+JSON
+    pod=$(cc runp "$WORKDIR/ropod.json")
+    check "runp" 0 $?
+    ctr=$(cc create "$pod" "$WORKDIR/roctr.json" "$WORKDIR/ropod.json")
+    cc start "$ctr" > /dev/null
+    check "start" 0 $?
+    local d
+    for d in / /tmp /run; do
+        cc exec -s "$ctr" touch "$d/f" > /dev/null
+        check_match "$d is read-only" "Read-only file system" "$(cat "$WORKDIR/crictl.err")"
+    done
+    cc exec -s "$ctr" touch /var/tmp/f > /dev/null
+    check "a mount of the pod is writable" 0 $?
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+}
+
 @test "events: created, started, stopped and deleted, of the sandbox and of its container" {
     cc events -o json > "$WORKDIR/events.json" 2> /dev/null 3>&- &
     ev=$!
@@ -1038,6 +1063,32 @@ JSON
     cc rmp "$pod" > /dev/null
 }
 
+@test "the capabilities of a container start from CRI-O's nine" {
+    cc pull "$IMAGE" > /dev/null
+    echo '{"metadata": {"name": "caps", "namespace": "default", "uid": "ucaps", "attempt": 0}}' > "$WORKDIR/capod.json"
+    pod=$(cc runp "$WORKDIR/capod.json")
+    check "runp" 0 $?
+    local name want sc ctr zero=0000000000000000
+    # (the bounding, effective, inheritable and ambient sets of the process)
+    while read -r name want sc; do
+        cat > "$WORKDIR/cactr.json" <<JSON
+{"metadata": {"name": "$name"}, "image": {"image": "$IMAGE"}, "command": ["sleep", "300"], "linux": $sc}
+JSON
+        ctr=$(cc create "$pod" "$WORKDIR/cactr.json" "$WORKDIR/capod.json" < /dev/null)
+        cc start "$ctr" > /dev/null < /dev/null
+        check "start $name" 0 $?
+        check "the capabilities: $name" "$want" \
+            "$(cc exec -s "$ctr" cat /proc/1/status < /dev/null | awk '/^Cap/ { c[$1] = $2 } END { print c["CapBnd:"] "," c["CapEff:"] "," c["CapInh:"] "," c["CapAmb:"] }')"
+    done <<EOF
+none 00000000000005fb,00000000000005fb,$zero,$zero {}
+user 00000000000005fb,$zero,$zero,$zero {"security_context": {"run_as_user": {"value": 1000}}}
+named 00000000000025db,00000000000025db,$zero,$zero {"security_context": {"capabilities": {"add_capabilities": ["NET_RAW"], "drop_capabilities": ["KILL"]}}}
+dropped 0000000000002000,0000000000002000,$zero,$zero {"security_context": {"capabilities": {"add_capabilities": ["NET_RAW"], "drop_capabilities": ["ALL"]}}}
+EOF
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+}
+
 @test "masked and read-only paths: exactly the lists of the security context, empty ones mean none" {
     cc pull "$IMAGE" > /dev/null
     cat > "$WORKDIR/mpod.json" <<JSON
@@ -1070,6 +1121,55 @@ JSON
     cc rm "$kept" "$open" > /dev/null
     cc stopp "$pod" > /dev/null
     cc rmp "$pod" > /dev/null
+}
+
+@test "the volumes of an image are directories of the root file system" {
+    cc pull "$IMAGE" > /dev/null
+    mkdir -p "$WORKDIR/volimg" "$WORKDIR/vmount"
+    cat > "$WORKDIR/volimg/Containerfile" <<EOF
+FROM $IMAGE
+RUN mkdir /vold && echo in-image > /vold/file && chown 5:6 /vold && chmod 750 /vold && ln -s /srv/../vto /vlink
+EOF
+    $SH --socket "$ESOCK" image build -t localhost/volbase:1 "$WORKDIR/volimg" > "$WORKDIR/volimg.log" 2>&1
+    check "build" 0 $?
+    # (a build makes the directories of its VOLUMEs, a commit only names them)
+    $SH --socket "$ESOCK" container create --name volbase localhost/volbase:1 true > /dev/null
+    $SH --socket "$ESOCK" container commit --change 'VOLUME /vold /vnew/sub /vlink/x /vmount /run/x' volbase localhost/volimg:1 > /dev/null 2>&1
+    check "commit" 0 $?
+    $SH --socket "$ESOCK" container rm volbase > /dev/null
+    local before; before=$($SH --socket "$ESOCK" volume ls -q | sort)
+    echo of-the-request > "$WORKDIR/vmount/f"
+    cat > "$WORKDIR/volpod.json" <<JSON
+{"metadata": {"name": "vol", "namespace": "default", "uid": "uvol", "attempt": 0}, "log_directory": "$WORKDIR/logs"}
+JSON
+    pod=$(cc runp "$WORKDIR/volpod.json")
+    check "runp" 0 $?
+    local ro ctr
+    for ro in false true; do
+        cat > "$WORKDIR/volctr.json" <<JSON
+{"metadata": {"name": "vol-$ro"}, "image": {"image": "localhost/volimg:1"}, "log_path": "vol-$ro.log",
+ "command": ["sleep", "300"], "mounts": [{"host_path": "$WORKDIR/vmount", "container_path": "/vmount", "selinux_relabel": true}],
+ "linux": {"security_context": {"run_as_user": {"value": 1000}, "run_as_group": {"value": 1001}, "readonly_rootfs": $ro}}}
+JSON
+        ctr=$(cc create "$pod" "$WORKDIR/volctr.json" "$WORKDIR/volpod.json")
+        check "create (read-only $ro)" 0 $?
+        cc start "$ctr" > /dev/null
+        check "start (read-only $ro)" 0 $?
+        check "a directory of the image is as the image has it (read-only $ro)" "5:6 750" "$(cc exec -s "$ctr" stat -c '%u:%g %a' /vold)"
+        check "one it lacks is made, of the user (read-only $ro)" "1000:1001 755" "$(cc exec -s "$ctr" stat -c '%u:%g %a' /vnew/sub)"
+        check "a link leads inside the root (read-only $ro)" "1000:1001 755" "$(cc exec -s "$ctr" stat -c '%u:%g %a' /vto/x)"
+        check "one below /run is not hidden (read-only $ro)" "1000:1001 755" "$(cc exec -s "$ctr" stat -c '%u:%g %a' /run/x)"
+        check "a mount of the request wins (read-only $ro)" of-the-request "$(cc exec -s "$ctr" cat /vmount/f)"
+        check "nothing is mounted on the others (read-only $ro)" 1 "$(cc exec -s "$ctr" grep -cE '^[^ ]* /v(old|new|to|link|mount)' /proc/self/mounts)"
+        cc exec -s "$ctr" touch /vnew/sub/f > /dev/null
+        check "they are read-only as the root is (read-only $ro)" "$ro" "$([ $? = 0 ] && echo false || echo true)"
+    done
+    check "no volume of the engine was made" "$before" "$($SH --socket "$ESOCK" volume ls -q | sort)"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    # (their layers are those of the image that later tests pull again)
+    cc rmi localhost/volimg:1 localhost/volbase:1 > /dev/null
+    check "rmi" 0 $?
 }
 
 @test "stdin_once: the input of the container is closed when the attach ends" {
@@ -1304,8 +1404,9 @@ fi
 PLUGIN
     chmod +x "$WORKDIR/cni/bin/testplugin"
     export CNISOCK=$WORKDIR/cni-cri.sock
+    # (with no --pod-network: CNI is the default)
     "$BIN/velarx-cri" --socket "$CNISOCK" --engine-socket "$ESOCK" \
-        --pod-network cni: > "$WORKDIR/cni-cri.log" 2>&1 3>&- &
+        > "$WORKDIR/cni-cri.log" 2>&1 3>&- &
     CNI_CRI_PID=$!
     export CNI_CRI_PID
     local i
@@ -1346,6 +1447,8 @@ JSON
     check_match "the plugin got the annotations of the pod" '"example.com/note":"hello"' "$(cat "$WORKDIR/cni/log")"
     info=$(cn inspectp "$pod" | python3 -I -c 'import json, sys; i = json.load(sys.stdin)["info"]; print(i["pid"], i["netnsPath"], i["network"], i["runtimeType"])')
     check_match "the verbose status of the sandbox: its process, namespace, network and runtime" "^0 /proc/[0-9]+/fd/[0-9]+ cni:( |$)" "$info"
+    check "a frontend with another --pod-network says the network of the pod" cni: \
+        "$(cc inspectp "$pod" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["info"]["network"])')"
     ctr=$(cn create "$pod" "$WORKDIR/cctr.json" "$WORKDIR/cpod.json")
     cn start "$ctr" > /dev/null
     check "start" 0 $?
@@ -2025,7 +2128,7 @@ time.sleep(600)' "$hp" "$WORKDIR/taken.bound" 3>&- &
     # a second frontend of the same engine, with the option; `on-demand`, so
     # that nothing completes the pull while the test looks at it
     local sock=$WORKDIR/lazy-cri.sock
-    "$BIN/velarx-cri" --socket "$sock" --engine-socket "$ESOCK" --no-nri --lazy=on-demand >> "$WORKDIR/lazy-cri.log" 2>&1 3>&- &
+    "$BIN/velarx-cri" --socket "$sock" --engine-socket "$ESOCK" --pod-network= --no-nri --lazy=on-demand >> "$WORKDIR/lazy-cri.log" 2>&1 3>&- &
     local frontend=$!
     e2e_wait_path_of "$sock" "$frontend" 60
     lc () { crictl --timeout 120s -r "unix://$sock" -i "unix://$sock" "$@" 2> "$WORKDIR/crictl.err"; }
@@ -2245,7 +2348,7 @@ JSON
     # (an earlier test opened the directory for another user)
     chmod 700 "$WORKDIR"
     e2e_start_daemon
-    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
+    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
         >> "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"

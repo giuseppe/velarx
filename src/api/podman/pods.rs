@@ -1072,7 +1072,8 @@ pub(super) async fn remove_pod_by_id(state: &Arc<AppState>, id: &str) -> ApiResu
         .map(|(_, warnings)| warnings)
 }
 
-/// Remove a pod and its containers; with force the running ones stop,
+/// Remove a pod and its containers, with their anonymous volumes that no
+/// other container uses, as podman does; with force the running ones stop,
 /// with `timeout` seconds to obey their stop signal (none: their own).  The
 /// ids of the containers removed, and podman's warnings of the stops that
 /// needed the kill.
@@ -1179,9 +1180,8 @@ async fn remove_pod_of(
                 break;
             }
             for rec in members.iter().rev() {
-                warnings.extend(
-                    lifecycle::remove_with_timeout(state, rec, true, false, timeout).await?,
-                );
+                warnings
+                    .extend(lifecycle::remove_with_timeout(state, rec, true, true, timeout).await?);
                 removed.push(rec.id.clone());
             }
             pod = get(state, &p.id).await?;
@@ -1205,7 +1205,7 @@ async fn remove_pod_of(
         }
         for rec in records(state, &pod).await {
             warnings
-                .extend(lifecycle::remove_with_timeout(state, &rec, true, false, timeout).await?);
+                .extend(lifecycle::remove_with_timeout(state, &rec, true, true, timeout).await?);
             removed.push(rec.id.clone());
         }
         state

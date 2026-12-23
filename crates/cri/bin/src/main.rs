@@ -31,10 +31,10 @@ struct Args {
     #[arg(long, default_value_t = checkpoint::DEFAULT_TIMEOUT.as_secs())]
     checkpoint_timeout: u64,
     /// The network of the pods, as the engine names it: `cni:` (the first
-    /// configuration of the CNI directory) or `cni:NAME`; empty: the
-    /// default network of the engine. The engine, which runs the plugins,
-    /// has `[network.cni]` in its configuration.
-    #[arg(long, default_value = "")]
+    /// configuration of the CNI directory) or `cni:NAME`; empty
+    /// (`--pod-network=`): the default network of the engine. The engine,
+    /// which runs the plugins, has `[network.cni]` in its configuration.
+    #[arg(long, default_value = "cni:")]
     pod_network: String,
     /// The image of the infra container of every sandbox (containerd's
     /// `sandbox_image`, what `crictl info` shows as `sandboxImage` and a

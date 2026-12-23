@@ -689,6 +689,100 @@ impl<'a> StoppedView<'a> {
         Ok(cur)
     }
 
+    /// The directory `path` of the container, with the directories on the way
+    /// to it: those that are missing are made in the upper directory, `0755`
+    /// and of the owner `uid:gid` of this host, those that are there stay as
+    /// they are.  Links are followed in the container root, a target that is
+    /// missing is made; anything else than a directory on the way is an error.
+    pub fn make_dirs(&self, path: &str, uid: u32, gid: u32) -> io::Result<()> {
+        use velarx_sys::fs::{open_beneath, Beneath};
+        let mut todo: Vec<String> = path.split('/').rev().map(str::to_string).collect();
+        // the way to `dir`: each name, whether the upper directory has it and
+        // its node of the image (one descriptor is open, whatever the depth)
+        let mut way: Vec<(String, bool, Option<usize>)> = Vec::new();
+        let names = |way: &[(String, bool, Option<usize>)]| {
+            let names: Vec<&str> = way.iter().map(|(n, ..)| n.as_str()).collect();
+            names.join("/")
+        };
+        let mut dir = self.root()?;
+        let mut links = 0;
+        while let Some(c) = todo.pop() {
+            if matches!(c.as_str(), "" | ".") {
+                continue;
+            }
+            if c == ".." {
+                way.pop();
+                dir = match way.last() {
+                    None => self.root()?,
+                    Some((_, in_upper, lower)) => {
+                        let upper = match in_upper {
+                            true => {
+                                let fd = open_beneath(
+                                    self.upper.as_fd(),
+                                    Path::new(&names(&way)),
+                                    Beneath::DirectoryPath,
+                                )?;
+                                let st = fstat(&fd)?;
+                                Some((fd, st))
+                            }
+                            false => None,
+                        };
+                        Entry {
+                            upper,
+                            lower: *lower,
+                            meta: false,
+                        }
+                    }
+                };
+                continue;
+            }
+            let e = match self.child(&dir, OsStr::new(&c))? {
+                Some(e) => e,
+                None => {
+                    if dir.upper.is_none() {
+                        let fd = self.upper_dir_for(&names(&way))?;
+                        let st = fstat(&fd)?;
+                        dir.upper = Some((fd, st));
+                        way.iter_mut().for_each(|w| w.1 = true);
+                    }
+                    let (parent, _) = dir.upper.as_ref().ok_or_else(enoent)?;
+                    mkdirat(parent, c.as_str(), Mode::from_raw_mode(0o700))?;
+                    let fd = open_beneath(parent.as_fd(), Path::new(&c), Beneath::DirectoryPath)?;
+                    set_attrs(fd.as_fd(), Some((uid, gid)), 0o755)?;
+                    let st = fstat(&fd)?;
+                    Entry {
+                        upper: Some((fd, st)),
+                        lower: None,
+                        meta: false,
+                    }
+                }
+            };
+            match self.kind(&e) {
+                Some(FileType::Directory) => {
+                    way.push((c, e.upper.is_some(), e.lower));
+                    if names(&way).len() >= libc::PATH_MAX as usize {
+                        return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+                    }
+                    dir = e;
+                }
+                Some(FileType::Symlink) => {
+                    links += 1;
+                    if links > cp::MAX_LINKS {
+                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    }
+                    let target = self.readlink(&e)?;
+                    if target.starts_with('/') {
+                        way.clear();
+                        dir = self.root()?;
+                    }
+                    todo.extend(target.split('/').rev().map(str::to_string));
+                }
+                _ => return Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
+            }
+        }
+        Ok(())
+    }
+
     /// What makes a directory that a copy to `path` (a directory, as for
     /// `upper_dir_for`) creates below it like the image's, if the view has
     /// the image's there (not below an opaque directory): for
@@ -720,19 +814,25 @@ impl<'a> StoppedView<'a> {
             self.image.translate.uid_of(n.entry.uid),
             self.image.translate.gid_of(n.entry.gid),
         );
-        if uid != IdTranslate::NOBODY && gid != IdTranslate::NOBODY {
-            rustix::fs::chownat(
-                fd,
-                "",
-                Some(rustix::fs::Uid::from_raw_unchecked(uid)),
-                Some(rustix::fs::Gid::from_raw_unchecked(gid)),
-                rustix::fs::AtFlags::EMPTY_PATH,
-            )?;
-        }
-        let p = velarx_sys::fd::proc_str(&fd);
-        rustix::fs::chmod(p.as_str(), Mode::from_raw_mode(n.entry.mode & 0o7777))?;
-        Ok(())
+        let mapped = uid != IdTranslate::NOBODY && gid != IdTranslate::NOBODY;
+        set_attrs(fd, mapped.then_some((uid, gid)), n.entry.mode)
     }
+}
+
+/// Give the directory `fd` the owner, if there is one, and the mode.
+fn set_attrs(fd: BorrowedFd<'_>, owner: Option<(u32, u32)>, mode: u32) -> io::Result<()> {
+    if let Some((uid, gid)) = owner {
+        rustix::fs::chownat(
+            fd,
+            "",
+            Some(rustix::fs::Uid::from_raw_unchecked(uid)),
+            Some(rustix::fs::Gid::from_raw_unchecked(gid)),
+            rustix::fs::AtFlags::EMPTY_PATH,
+        )?;
+    }
+    let p = velarx_sys::fd::proc_str(&fd);
+    rustix::fs::chmod(p.as_str(), Mode::from_raw_mode(mode & 0o7777))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -806,6 +906,8 @@ mod tests {
                 entry("o", TocEntryType::Dir),
                 file("o/hidden", &fd, 10),
                 entry("o/sub", TocEntryType::Dir),
+                entry("etc/i", TocEntryType::Dir),
+                entry("etc/i/j", TocEntryType::Dir),
                 entry("dev2", TocEntryType::Dir),
                 device("dev2/c", TocEntryType::Char, 5, 1),
                 device("dev2/b", TocEntryType::Block, 7, 0),
@@ -1348,6 +1450,70 @@ mod tests {
         cp::extract(&t[..], dir.as_fd(), &Default::default()).unwrap();
         assert!(f.upper.join("etc/new").exists());
         assert!(v.upper_dir_for("/etc/passwd").is_err());
+    }
+
+    /// The directories of the `VOLUME`s of an image: what is there stays,
+    /// what is missing is made in the root, wherever its links lead.
+    #[test]
+    fn missing_directories_are_made_in_the_root_and_the_others_stay() {
+        use std::os::unix::fs::MetadataExt;
+        let f = fx();
+        let v = view(&f);
+        let (uid, gid) = match rustix::process::geteuid().is_root() {
+            true => (4321, 4322),
+            false => (
+                rustix::process::getuid().as_raw(),
+                rustix::process::getgid().as_raw(),
+            ),
+        };
+        let make = |path: &str| v.make_dirs(path, uid, gid);
+        let made = |path: &str| {
+            let st = std::fs::symlink_metadata(f.upper.join(path)).unwrap();
+            assert!(st.is_dir(), "{path}");
+            assert_eq!((st.mode() & 0o7777, st.uid(), st.gid()), (0o755, uid, gid));
+        };
+        // there, in the image or in the upper directory: nothing is written
+        make("/etc").unwrap();
+        make("/esc").unwrap();
+        make("/d").unwrap();
+        assert!(!f.upper.join("etc").exists());
+        // missing: made, its parent of the image copied up
+        make("/etc/a/b").unwrap();
+        made("etc/a");
+        made("etc/a/b");
+        assert_eq!(
+            std::fs::metadata(f.upper.join("etc")).unwrap().mode() & 0o7777,
+            0o750
+        );
+        make("/etc/a/b").unwrap();
+        // links are of the container, also those to what is missing
+        make("/esc/c").unwrap();
+        made("etc/c");
+        let outside = f._d.path().join("outside");
+        symlink(&outside, f.upper.join("abs")).unwrap();
+        symlink("../../../new/../sub", f.upper.join("up")).unwrap();
+        make("/abs/x").unwrap();
+        assert!(!outside.exists());
+        let inside = outside.strip_prefix("/").unwrap().join("x");
+        made(inside.to_str().unwrap());
+        make("/up").unwrap();
+        made("sub");
+        // (back through directories that were copied up meanwhile)
+        symlink("etc/i/j/n/../../j/n/m", f.upper.join("back")).unwrap();
+        make("/back").unwrap();
+        made("etc/i/j/n/m");
+        // what is no directory, and links that lead nowhere
+        symlink("loop", f.upper.join("loop")).unwrap();
+        for (path, errno) in [
+            ("/etc/passwd", libc::ENOTDIR),
+            ("/etc/passwd/x", libc::ENOTDIR),
+            ("/etc/pw", libc::ENOTDIR),
+            ("/loop", libc::ELOOP),
+            (&"/d".repeat(libc::PATH_MAX as usize), libc::ENAMETOOLONG),
+        ] {
+            let e = make(path).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(errno), "{e}");
+        }
     }
 
     /// A directory that is only in the image and that a copy makes on the

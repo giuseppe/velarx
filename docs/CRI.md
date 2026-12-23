@@ -203,9 +203,39 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   file and no dependency; a collector by name or over TLS is not supported (the
   address is an IP, the filter of the process lets it connect to that port
   only).
+* A container starts from the capabilities of CRI-O's `default_capabilities`:
+  `CHOWN`, `DAC_OVERRIDE`, `FSETID`, `FOWNER`, `SETGID`, `SETUID`, `SETPCAP`,
+  `NET_BIND_SERVICE` and `KILL`.  The `add_capabilities` and
+  `drop_capabilities` of its security context are added to them and dropped
+  from them (`ALL` is every capability, or none to start from; dropped, it
+  wins over `ALL` added), and a privileged container has them all.  Without
+  `SYS_CHROOT` and `SETFCAP`, which `velarx run` gives as podman does, a
+  container that calls `chroot` or sets file capabilities has to ask for them.
+  There is no option for the list.  On an engine whose own bounding set lacks
+  one of the nine, the create of every container fails, naming the one that is
+  missing, unless the container is privileged or adds or drops `ALL`.  The
+  infra container of a sandbox keeps the defaults of the engine, these nine
+  and the two above, where CRI-O gives it the nine: it runs no code of the
+  user.
+* The `VOLUME`s of an image are directories of the container's root file
+  system, as with CRI-O's default (`image_volumes = "mkdir"`): what is written
+  there is the container's ephemeral storage and goes with it.  A directory the
+  image has keeps its content, owner and mode; one it lacks is made, `0755` and
+  of the user of the container.  A mount of the container at that path wins,
+  and with a read-only root file system the directories are read-only too.
+  `velarx-cri` asks the engine for it (the mode `mkdir` of `--image-volume` of
+  `velarx run`); the default of the engine, an anonymous volume each, stays
+  that of the command line.
 * `/var/lib/kubelet/checkpoints` has to exist for checkpoints.
-* The pod network is the engine's default (a bridge network) unless
-  `--pod-network cni:` is given (below).
+* The pods are on the CNI network of the node, as with CRI-O
+  (`--pod-network cni:`, the default; "CNI" below).  `--pod-network=`, empty,
+  puts them on the engine's default network (a bridge network), which needs no
+  CNI configuration.
+* The root file system of a container with `readonly_rootfs` (the
+  `readOnlyRootFilesystem` of a pod) is read-only everywhere, `/tmp`,
+  `/var/tmp` and `/run` too, as with CRI-O: a pod that writes there mounts an
+  `emptyDir`.  The writable tmpfs that `velarx run --read-only` puts on them,
+  as podman does, is not for the CRI.
 * Every container has a session keyring of its own unless `[containers]
   keyring = false`; a node with many pods can hit the key quota.
 * The kubelet takes the stats of pods and containers from the CRI with its
@@ -368,19 +398,22 @@ in use is refused, as containerd does.
 
 ## CNI
 
-`velarx-cri --pod-network cni:` (or `cni:NAME`) puts the pods on the CNI
-configuration of the engine's `[network.cni] conf_dir` (the first one by
-file name, or NAME).  The host name of a pod with no infra container is
-on its first IPv4 address in its `/etc/hosts` (on the loopback for a pod
-with IPv6 addresses only, or with an infra container).
+The pods are on the CNI configuration of the engine's `[network.cni]
+conf_dir`: the first one by file name (`--pod-network cni:`, the default of
+`velarx-cri`), or NAME (`--pod-network cni:NAME`).  The host name of a pod
+with no infra container is on its first IPv4 address in its `/etc/hosts` (on
+the loopback for a pod with IPv6 addresses only, or with an infra container).
 The engine runs the plugins as the CNI specification
 says (ADD in order with `prevResult`, DEL in reverse with the cached result
 of `[network.cni] cache_dir`); `CNI_ARGS` carries the identity of the pod.
-Under systemd: `systemctl edit velarx-cri.service`, `ExecStart=` emptied and
-set again with the option.
+An empty `--pod-network=` leaves CNI out: the pods are on the engine's default
+network.  Under systemd: `systemctl edit velarx-cri.service`, `ExecStart=`
+emptied and set again with the option.
 
-The runtime says `NetworkReady` false until the plugins' `STATUS` says they
-are ready (CNI 1.1; an older configuration is ready when it exists).  By
+The runtime says `NetworkReady` false (`NetworkPluginNotReady`) while there is
+no CNI configuration, and until the plugins' `STATUS` says they are ready (CNI
+1.1; an older configuration is ready when it exists): the kubelet keeps the
+node NotReady and starts only the pods on the host's network.  By
 the plugins' capabilities, the plugins get `portMappings`, `dns`, the
 sandbox annotations, the bandwidth annotations
 (`kubernetes.io/ingress-bandwidth`, `egress-bandwidth`) and the pod CIDR of
@@ -920,8 +953,10 @@ does for the OCI `resources.unified` (the libpod REST update takes them too;
 else is refused with the name of the key, so `cgroup.*` files are never
 written.  The huge pages are not changed in a running container, in
 `hugepage_limits` or as `hugetlb.*` files, whoever asks (the kubelet, a
-plugin).  The settings are kept for the next start, and a limit of a later
-update (the memory limit, the CPU quota, ...) replaces the file of it that an
+plugin); the `hugepage_limits` the container was created with, which the
+kubelet sends with every update, are accepted.
+The settings are kept for the next start, and a limit of a later update
+(the memory limit, the CPU quota, ...) replaces the file of it that an
 earlier update set (a line of a device of `io.weight` or `io.max` stays,
 unless the update sets the same limit of that device).  The limits of the
 devices an update gives replace those of the same devices in what is kept, and
@@ -968,8 +1003,8 @@ Nothing that cannot be given is ignored (but the OOM score of an update, see
   port that is only declared is accepted, as the kubelet sends every one);
 * `PullImage` for a `runtime_handler` (there is one image store);
 * a hugepage limit that is not 0 where the engine's cgroups have no
-  `hugetlb`, and in a sandbox or an update of a running container, and a
-  `hugetlb.*` file of the `unified` map of an update;
+  `hugetlb`, and in a sandbox, one that an update of a running container
+  changes, and a `hugetlb.*` file of the `unified` map of an update;
 * a `unified` file of a sandbox other than `memory.high`, `memory.min`,
   `memory.low` (and `memory.oom.group`, not written), and any of its overhead
   but `memory.oom.group`;

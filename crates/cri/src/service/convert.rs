@@ -706,12 +706,18 @@ pub fn container_create_of(
         // (a working directory the image lacks is made, as runc and crun make
         // it under containerd and CRI-O: Kubernetes asks for no existing one)
         image_working_dir: true,
+        // (the volumes of the image are directories of the root file system,
+        // CRI-O's default: what is written there is ephemeral storage)
+        image_volume: "mkdir".into(),
         env: env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
         labels: meta::encode("container", &cm, &user_labels)?,
         annotations: cm.annotations.clone().into_iter().collect(),
         tty: cfg.tty,
         stdin_open: cfg.stdin,
         stop_signal: signal_name(cfg.stop_signal).to_string(),
+        // (a read-only root file system is read-only everywhere, as with
+        // CRI-O: a pod that writes mounts an emptyDir)
+        no_read_only_tmpfs: true,
         // (the kubelet manages the cgroups of a pod: `[containers] cgroups`
         // of the configuration is not the CRI's)
         cgroups: CgroupsMode::Enabled,
@@ -729,6 +735,8 @@ pub fn container_create_of(
             .collect(),
         ..Default::default()
     };
+    (c.cap_add, c.cap_drop) =
+        capabilities_of(cfg.linux.as_ref().and_then(|l| l.security_context.as_ref()));
     if !log_path.is_empty() {
         c.log_config = Some(LogConfig {
             driver: "k8s-file".into(),
@@ -826,13 +834,6 @@ pub fn container_create_of(
             readonly = sc.readonly_paths.clone();
             if let Some(cap) = &sc.capabilities {
                 c.cap_ambient = cap.add_ambient_capabilities.clone();
-                c.cap_add = cap.add_capabilities.clone();
-                c.cap_drop = cap.drop_capabilities.clone();
-                // dropping ALL wins over adding ALL, as in CRI-O (the engine
-                // refuses both); what is added by name stays
-                if c.cap_drop.iter().any(|n| n.eq_ignore_ascii_case("all")) {
-                    c.cap_add.retain(|n| !n.eq_ignore_ascii_case("all"));
-                }
             }
             c.user = user_of(cfg)?;
             // (the engine gives them to the nodes when it is configured to:
@@ -909,6 +910,39 @@ pub fn container_create_of(
         c.security_opt.readonly_paths = readonly;
     }
     Ok((c, cm))
+}
+
+/// The capabilities of a container that asks for none: CRI-O's
+/// `default_capabilities`.
+const DEFAULT_CAPABILITIES: [&str; 9] = [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FSETID",
+    "FOWNER",
+    "SETGID",
+    "SETUID",
+    "SETPCAP",
+    "NET_BIND_SERVICE",
+    "KILL",
+];
+
+/// What the engine is asked to add and to drop for a security context.  What
+/// it names is added to [`DEFAULT_CAPABILITIES`] and dropped from them, not
+/// the engine's own defaults, which are all dropped.  A privileged container
+/// has every capability, and `ALL` leaves the defaults out, as in CRI-O.
+fn capabilities_of(sc: Option<&cri::LinuxContainerSecurityContext>) -> (Vec<String>, Vec<String>) {
+    let cap = sc.and_then(|s| s.capabilities.clone()).unwrap_or_default();
+    let (mut add, mut drop) = (cap.add_capabilities, cap.drop_capabilities);
+    let all = |n: &String| n.eq_ignore_ascii_case("all");
+    if drop.iter().any(all) {
+        // dropping ALL wins over adding ALL, as in CRI-O (the engine refuses
+        // both); what is added by name stays
+        add.retain(|n| !all(n));
+    } else if !sc.is_some_and(|s| s.privileged) && !add.iter().any(all) {
+        add.extend(DEFAULT_CAPABILITIES.map(String::from));
+        drop.push("ALL".into());
+    }
+    (add, drop)
 }
 
 /// The limits of the engine's request of the CRI's resources: those set.
@@ -2177,6 +2211,7 @@ mod tests {
             ("/w", vec!["A=b".to_string()])
         );
         assert!(c.image_working_dir, "a missing working directory is made");
+        assert_eq!(c.image_volume, "mkdir");
         assert!(
             c.caps_any_user,
             "the capability sets do not depend on the user"
@@ -2274,6 +2309,7 @@ mod tests {
         );
         assert!(c.groups_image_first);
         assert!(c.read_only_rootfs && c.security_opt.no_new_privileges && !c.privileged);
+        assert!(c.no_read_only_tmpfs, "nothing writable is added to it");
         assert_eq!(
             (c.cap_add.clone(), c.cap_drop.clone(), c.cap_ambient.clone()),
             (
@@ -2320,6 +2356,64 @@ mod tests {
         assert_eq!(caps(&["ALL", "NET_RAW"], &["all"]).0, ["NET_RAW"]);
         assert_eq!(caps(&["ALL"], &["CHOWN"]).0, ["ALL"]);
         assert_eq!(caps(&["ALL"], &[]).0, ["ALL"]);
+        assert!(caps(&["ALL"], &["CHOWN"]).1 == ["CHOWN"] && caps(&["ALL"], &[]).1.is_empty());
+    }
+
+    /// The capabilities start from CRI-O's nine, which are said to the
+    /// engine, whose own defaults are dropped.
+    #[test]
+    fn the_capabilities_start_from_the_nine_of_cri_o() {
+        let nine = [
+            "CHOWN",
+            "DAC_OVERRIDE",
+            "FSETID",
+            "FOWNER",
+            "SETGID",
+            "SETUID",
+            "SETPCAP",
+            "NET_BIND_SERVICE",
+            "KILL",
+        ];
+        let caps = |sc: Option<cri::LinuxContainerSecurityContext>| {
+            let c = container(|c| {
+                c.linux = Some(cri::LinuxContainerConfig {
+                    security_context: sc,
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+            assert!(c.cap_ambient.is_empty() && c.caps_any_user);
+            (c.cap_add, c.cap_drop)
+        };
+        let asks = |add: &[&str], drop: &[&str], privileged| {
+            caps(Some(cri::LinuxContainerSecurityContext {
+                privileged,
+                capabilities: Some(cri::Capability {
+                    add_capabilities: add.iter().map(|s| s.to_string()).collect(),
+                    drop_capabilities: drop.iter().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        };
+        let of = |add: &[&str], drop: &[&str]| {
+            let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            (list(&[add, &nine].concat()), list(drop))
+        };
+        // no security context, one that names none
+        let none = container(|c| c.linux = None).unwrap();
+        assert_eq!((none.cap_add, none.cap_drop), of(&[], &["ALL"]));
+        assert_eq!(caps(None), of(&[], &["ALL"]));
+        assert_eq!(caps(Some(Default::default())), of(&[], &["ALL"]));
+        // what is dropped by name is dropped from the nine, and what is added
+        assert_eq!(
+            asks(&["NET_RAW"], &["KILL"], false),
+            of(&["NET_RAW"], &["KILL", "ALL"])
+        );
+        // every capability: none to start from
+        assert_eq!(asks(&[], &[], true), (vec![], vec![]));
+        assert_eq!(asks(&["all"], &[], false), (vec!["all".into()], vec![]));
+        assert_eq!(asks(&[], &["ALL"], false), (vec![], vec!["ALL".into()]));
     }
 
     #[test]

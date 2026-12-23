@@ -7,7 +7,8 @@
 #                            [--cgroup-manager MANAGER] [--bindir DIR]
 #
 # --rm-pods          remove every pod of the CRI (crictl rmp -fa) before stopping
-# --pod-network NET  passed to velarx-cri (default cni:)
+# --pod-network NET  passed to velarx-cri (default cni:; empty: the default
+#                    network of the engine)
 # --sandbox-image IMAGE  the pause image of the pods (default
 #                    registry.k8s.io/pause:3.10; empty: the engine's infra_image)
 # --cgroup-manager MANAGER  systemd (default) or cgroupfs: the kubelet's
@@ -21,7 +22,7 @@ CRI_UNIT=velarx-cri-local
 ENGINE_SOCK=/run/velarx/engine/engine.sock
 CRI_SOCK=/run/velarx/cri.sock
 
-usage () { sed -n '3,16s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
+usage () { sed -n '3,17s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
 
 RM_PODS=0
 POD_NETWORK=cni:
@@ -31,7 +32,7 @@ BINDIR=${BINDIR:-}
 while [ $# -gt 0 ]; do
     case $1 in
         --rm-pods) RM_PODS=1 ;;
-        --pod-network) POD_NETWORK=${2:?--pod-network needs a value}; shift ;;
+        --pod-network) POD_NETWORK=${2?--pod-network needs a value}; shift ;;
         --sandbox-image) SANDBOX_IMAGE=${2?--sandbox-image needs a value}; shift ;;
         --cgroup-manager) CGROUP_MANAGER=${2:?--cgroup-manager needs a value}; shift ;;
         --bindir) BINDIR=${2:?--bindir needs a value}; shift ;;
