@@ -205,10 +205,12 @@ impl Target {
                 Some(d) => IdMaps {
                     uids: compose(&maps(&d.uid_mappings), &maps(&cfg.uid_mappings)),
                     gids: compose(&maps(&d.gid_mappings), &maps(&cfg.gid_mappings)),
+                    capabilities: false,
                 },
                 None => IdMaps {
                     uids: maps(&cfg.uid_mappings),
                     gids: maps(&cfg.gid_mappings),
+                    capabilities: false,
                 },
             },
             user: cfg.user,
@@ -811,7 +813,11 @@ pub(crate) async fn export_of(state: &Arc<AppState>, name: &str) -> ApiResult<By
             });
             b.mode(tar::HeaderMode::Complete);
             let top = Resolved::of(&root, "/")?;
-            write_archive(&mut b, top, Path::new(""), true, &target.ids, &[])?;
+            let ids = IdMaps {
+                capabilities: true,
+                ..target.ids.clone()
+            };
+            write_archive(&mut b, top, Path::new(""), true, &ids, &[])?;
             b.into_inner()?.flush()
         })();
         if let Err(e) = result {

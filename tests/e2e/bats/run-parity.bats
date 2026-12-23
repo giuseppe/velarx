@@ -1380,3 +1380,62 @@ deep_kept () {
     check "in: no line of its own that looks like an answer" 0 "$(printf '%s\n' "$out" | grep -c '^Error: forged')"
     sh_ container rm -f pincp-c > /dev/null 2>&1
 }
+
+# xattr_of FILE: the value of its extended attribute user.k
+xattr_of () {
+    python3 -I -c 'import os, sys; print(os.getxattr(sys.argv[1], "user.k").decode())' "$1" 2>&1
+}
+
+# xattrs_in TAR: the entries that carry the attribute user.k, with its value
+xattrs_in () {
+    python3 -I -c '
+import sys, tarfile
+for m in tarfile.open(sys.argv[1]):
+    if "SCHILY.xattr.user.k" in m.pax_headers:
+        print(m.name, m.pax_headers["SCHILY.xattr.user.k"])' "$1" 2>&1
+}
+
+@test "cp, export and a volume's export and import keep the extended attributes, as podman's" {
+    command -v busybox > /dev/null || skip "no busybox"
+    r=$WORKDIR/bbroot-xattr
+    rm -rf "$r"
+    mkdir -p "$r/bin"
+    cp "$(command -v busybox)" "$r/bin/busybox"
+    ln -s busybox "$r/bin/sleep"
+    echo data > "$WORKDIR/xa"
+    python3 -I -c 'import os, sys; os.setxattr(sys.argv[1], "user.k", b"v")' "$WORKDIR/xa" 2> /dev/null ||
+        skip "no user xattrs in $WORKDIR"
+    e2e_label_for_containers "$r"
+    sh_ container run -d --name pinxa-c --rootfs "$r" /bin/sleep 100 > /dev/null
+    sh_ container cp "$WORKDIR/xa" pinxa-c:/in
+    check "cp into the container" "v" "$(xattr_of "$r/in")"
+    sh_ container cp pinxa-c:/in "$WORKDIR/xa.out"
+    check "cp out of it" "v" "$(xattr_of "$WORKDIR/xa.out")"
+    sh_ container export -o "$WORKDIR/xa.tar" pinxa-c
+    check "export" "in v" "$(xattrs_in "$WORKDIR/xa.tar")"
+    sh_ container rm -f -t 0 pinxa-c > /dev/null 2>&1
+    tar -C "$WORKDIR" --xattrs -cf "$WORKDIR/xa.in.tar" xa
+    sh_ volume create pinxa-v > /dev/null
+    sh_ volume import pinxa-v "$WORKDIR/xa.in.tar"
+    sh_ volume export -o "$WORKDIR/xa.v.tar" pinxa-v
+    check "the import and the export of a volume" "xa v" "$(xattrs_in "$WORKDIR/xa.v.tar")"
+    sh_ volume rm pinxa-v > /dev/null 2>&1
+}
+
+@test "cp out of a container keeps the hard links, of a file its owner may not read too, as podman's" {
+    command -v busybox > /dev/null || skip "no busybox"
+    r=$WORKDIR/bbroot-links
+    rm -rf "$r" "$WORKDIR/links.out"
+    mkdir -p "$r/bin" "$r/d"
+    cp "$(command -v busybox)" "$r/bin/busybox"
+    echo data > "$r/d/a"
+    ln "$r/d/a" "$r/d/b"
+    e2e_label_for_containers "$r"
+    sh_ container create --name pinl-c --rootfs "$r" /bin/busybox true > /dev/null
+    chmod 0111 "$r/d/a"
+    sh_ container cp pinl-c:/d "$WORKDIR/links.out"
+    check "cp" 0 $?
+    check "both names are the one file" "$(stat -c %i "$WORKDIR/links.out/a")" "$(stat -c %i "$WORKDIR/links.out/b")"
+    check "with its mode" 111 "$(stat -c %a "$WORKDIR/links.out/b")"
+    sh_ container rm -f pinl-c > /dev/null 2>&1
+}

@@ -878,6 +878,7 @@ impl DiffOptions {
         velarx_wire::cp::IdMaps {
             uids: ranges(&self.uid_map),
             gids: ranges(&self.gid_map),
+            capabilities: false,
         }
     }
 
