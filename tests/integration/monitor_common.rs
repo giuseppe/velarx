@@ -127,6 +127,11 @@ STATUS=from the container"
         ;;
     pause|resume)
         echo "$cmd $1" >> "$root/calls"
+        # (the thaw fails once)
+        if [ "$cmd" = resume ] && rm "$root/nothaw" 2>/dev/null; then
+            echo "writing file cgroup.freeze: Input/output error" >&2
+            exit 1
+        fi
         ;;
     update)
         # (a limit the kernel does not take is told as the runtime tells it)

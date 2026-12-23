@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use crate::services::Changes;
-use velarx_db::RecordState;
 
 /// How a container is committed.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -160,7 +159,7 @@ impl ContainerService {
     /// of the container (command, environment, working directory...) on
     /// top of the configuration of its image.
     pub async fn commit(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         req: &CommitRequest,
         progress: Option<tokio::sync::mpsc::Sender<crate::services::TransferProgress>>,
@@ -268,10 +267,17 @@ impl ContainerService {
             ..CommitOptions::default()
         };
 
-        let paused = req.pause && container.state == RecordState::Running;
-        if paused {
-            self.pause(&container.id).await?;
-        }
+        // (the lock of the pauses until the end: another commit, a pause, an
+        // unpause, and what does not work on a paused container wait for this
+        // one.  It goes after the pause, whatever ends this)
+        let _pauses = match req.pause && container.state.is_alive() {
+            true => Some(self.pause_lock(&container.id).await?),
+            false => None,
+        };
+        let held = match _pauses {
+            Some(_) => self.pause_for_commit(&container.id, &config).await?,
+            None => None,
+        };
         let result = self
             .image_service
             .commit_changes(
@@ -280,17 +286,43 @@ impl ContainerService {
                 &opts,
             )
             .await;
-        if paused {
-            if let Err(e) = self.unpause(&container.id).await {
-                if result.is_ok() {
-                    return Err(e);
-                }
-                warn!("Cannot unpause {} after the commit: {e}", container.id);
+        if let Some(held) = held {
+            self.end_held_pause(&container.id, held).await;
+            // (a look at the container while it was frozen recorded it so)
+            if let Err(e) = self.inspect(&container.id).await {
+                debug!("the container {} after its commit: {e}", container.id);
             }
         }
         let image = result?;
         info!("Committed container {} as image {}", container.id, image);
         Ok(image)
+    }
+
+    /// Freeze the running container `id` for as long as what is returned
+    /// lives: its monitor thaws it when the commit fails, its future is
+    /// dropped or its process is killed.  None: it ended, or somebody
+    /// paused it, already.  Call it with the lock of the pauses.
+    async fn pause_for_commit(
+        &self,
+        id: &str,
+        config: &ContainerConfig,
+    ) -> ContainerResult<Option<velarx_wire::monitor::client::HeldPause>> {
+        let failed = |why: String| {
+            format!(
+                "pausing container {id:?} to commit: {why} (--pause=false commits it as it runs)"
+            )
+        };
+        if let Some(why) = no_freezer(id, config) {
+            return Err(ContainerError::Unsupported(failed(why)));
+        }
+        match self.freeze_held(id).await {
+            Ok(held) => Ok(Some(held)),
+            Err(ContainerError::NotRunning(_) | ContainerError::MonitorLost(_)) => Ok(None),
+            Err(ContainerError::Io(e)) => Err(ContainerError::Io(std::io::Error::other(failed(
+                e.to_string(),
+            )))),
+            Err(e) => Err(e),
+        }
     }
 
     /// What a container added, changed and deleted in its image, sorted by

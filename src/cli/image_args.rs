@@ -98,8 +98,18 @@ pub enum ImageCommands {
         /// Merge the configuration in this JSON file into that of the image
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
-        /// Pause the container during the commit
-        #[arg(long, short)]
+        /// Pause the container during the commit, if it runs (the default);
+        /// `--pause=false` commits it as it runs
+        #[arg(
+            long,
+            short,
+            default_value_t = true,
+            hide_default_value = true,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
         pause: bool,
         /// Image format: oci (Docker formats are not supported)
         #[arg(long, short, default_value = "oci")]

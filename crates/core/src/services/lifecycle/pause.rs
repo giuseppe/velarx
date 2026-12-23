@@ -20,6 +20,36 @@ impl ContainerService {
         Ok(PauseLock { _file })
     }
 
+    /// Wait for the commit that holds the container `id` paused, if one
+    /// does: it has the lock of the pauses until it ends, in whatever
+    /// process it runs (the lock goes with a process that is killed).  A
+    /// container that somebody paused stays paused, and is no wait.  The
+    /// caller reads the state again before it drops what it gets (none: the
+    /// container was not paused): the next commit waits for that.
+    ///
+    /// Nothing else is held for the wait but, by a stop, the lock of the
+    /// restarts, which no commit takes; the lock of a start is never held
+    /// here.
+    pub async fn wait_commit_pause(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> ContainerResult<Option<PauseLock>> {
+        let paused = self
+            .monitor_status(id)
+            .await
+            .is_some_and(|s| s.state == RunState::Paused);
+        if !paused {
+            return Ok(None);
+        }
+        let lock = self.pause_lock(id).await?;
+        // (a look at the container while it was frozen recorded it so)
+        match self.inspect(id).await {
+            Ok(_) | Err(ContainerError::Database(velarx_types::DbError::NotFound(_))) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(Some(lock))
+    }
+
     /// The file of the lock of the pauses of a container.
     pub(in crate::services) fn pause_lock_file(&self, id: &str) -> PathBuf {
         self.mon_lock_file(id, "pause")

@@ -186,13 +186,38 @@ impl Monitor {
             c.gone = true;
             return;
         }
+        // (a stop would thaw the container under the client that holds it
+        // frozen)
+        let waits = matches!(call.request, Ok(Request::Stop(_) | Request::Remove(_)));
+        if waits && self.pause_holder.is_some() && self.running() {
+            self.deferred.push((id, call));
+            return;
+        }
+        self.answer(id, call);
+    }
+
+    /// Do a call and send its reply.
+    fn answer(&mut self, id: u64, call: Call) {
         let oneway = call.oneway;
         if let Some(reply) = self.call(id, call) {
             if !oneway {
+                let t = now();
                 if let Some(c) = self.client(id) {
                     c.reply(reply, t);
                 }
             }
+        }
+    }
+
+    /// The calls that waited for the end of a held pause, once it ended (or
+    /// the container did).
+    pub(super) fn do_deferred(&mut self) {
+        if self.deferred.is_empty() || (self.pause_holder.is_some() && self.running()) {
+            return;
+        }
+        for (id, call) in std::mem::take(&mut self.deferred) {
+            // (a client that went away asked all the same)
+            self.answer(id, call);
         }
     }
 
@@ -392,9 +417,15 @@ impl Monitor {
                     Err((name, why)) => error_reply(name, why),
                 })
             }
-            Request::Pause | Request::Resume => {
-                let pause = matches!(request, Request::Pause);
-                if !velarx_monitor_core::pause_admits(pause, self.paused, self.running()) {
+            Request::Pause(_) | Request::Resume => {
+                let pause = matches!(request, Request::Pause(_));
+                let held = matches!(&request, Request::Pause(p) if p.held);
+                // (the pause of a former holder is over: this is another's)
+                let not_its = !pause
+                    && self.pause_holder != Some(id)
+                    && self.client(id).is_some_and(|c| c.held_pause);
+                if not_its || !velarx_monitor_core::pause_admits(pause, self.paused, self.running())
+                {
                     return Some(error_reply(
                         error::INVALID_STATE,
                         if pause {
@@ -413,6 +444,12 @@ impl Monitor {
                             "the runtime could not thaw the container"
                         },
                     ));
+                }
+                if held {
+                    self.pause_holder = Some(id);
+                    if let Some(c) = self.client(id) {
+                        c.held_pause = true;
+                    }
                 }
                 Some(status(self))
             }
@@ -613,15 +650,34 @@ impl Monitor {
         }
     }
 
-    /// `Update`: the restart policy and the health check from now on.
+    /// The pause of a client that went without a `Resume` ends with it.  A
+    /// runtime that fails to thaw the container is asked again.
+    pub(super) fn end_abandoned_pause(&mut self) {
+        let Some(holder) = self.pause_holder else {
+            return;
+        };
+        if self.client(holder).is_some() || self.thaw_again.is_some_and(|at| now() < at) {
+            return;
+        }
+        if !self.paused || !self.running() {
+            self.pause_holder = None;
+            self.thaw_again = None;
+        } else if self.freeze(false) {
+            diag("the client that paused the container is gone: resumed");
+        } else {
+            self.thaw_again = Some(after(THAW_RETRY));
+        }
+    }
+
     /// Freeze (or thaw) the container with the runtime; whether it did.
     pub(super) fn freeze(&mut self, pause: bool) -> bool {
         let id = self.cfg.id.clone();
         match run_runtime(&self.cfg, &[if pause { "pause" } else { "resume" }, &id]) {
             Ok((true, _)) => {
                 self.paused = pause;
-                if !pause && self.tracker.is_some() {
-                    // the checks that were due while it was frozen
+                self.pause_holder = None;
+                self.thaw_again = None;
+                if !pause && std::mem::take(&mut self.health_due) {
                     self.health_next = Some(now());
                 }
                 true
@@ -640,8 +696,9 @@ impl Monitor {
         }
     }
 
-    /// Change what the monitor was given.  The resources come first: what
-    /// the runtime refuses changes nothing.  The error: its name and why.
+    /// `Update`: change what the monitor was given.  The resources come
+    /// first: what the runtime refuses changes nothing.  The error: its name
+    /// and why.
     fn update(
         &mut self,
         u: velarx_wire::monitor::proto::MonitorUpdate,

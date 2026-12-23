@@ -128,15 +128,15 @@ hi" "$out"
 @test "commit of a running container" {
     commit_vars
     # The files the engine writes are not changes, and a running
-    # container is committed with --pause.
+    # container is paused for the commit.
     id=$(pm run -d --name commit2 "$IMG" sh -c 'echo run > /running; echo ready; sleep 60')
     e2e_wait_line "$XDG_DATA_HOME/velarx/logs/$id/container.log" ' stdout F ready$' 30 || fail "commit2 did not write its file within 30 s"
-    # --pause needs a cgroup to freeze, which a rootless container may not
-    # have.
-    pause=
+    # The pause, the default, needs a cgroup to freeze, which a rootless
+    # container may not have.
+    pause=--pause=false
     if pm pause commit2 > /dev/null 2>&1; then
         pm unpause commit2 > /dev/null 2>&1
-        pause=--pause
+        pause=
     fi
     out=$("$CLI" image commit -q $pause commit2 committed:running)
     check_match "commit of a running container" "^[0-9a-f]{64}$" "$out"

@@ -1022,7 +1022,7 @@ async fn run_of(
             let st = &state;
             // what is not paused is left alone: a second unpause is fine
             let errs = each(recs.iter(), |rec| async move {
-                if lifecycle::status(st, rec).await.state == RunState::Paused {
+                if lifecycle::status_after_commit(st, rec).await.state == RunState::Paused {
                     lifecycle::unpause(st, rec).await
                 } else {
                     Ok(())

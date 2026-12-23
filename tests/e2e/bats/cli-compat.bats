@@ -1370,3 +1370,76 @@ print("ready", flush=True); print(s.recv(200).decode(), flush=True)' "$WORKDIR/n
     check "the store is not in the image" "Containerfile" "$(own run --rm --network none localhost/own:1 ls /c | xargs)"
     own rmi -a -f > /dev/null
 }
+
+@test "commit pauses a running container by default, which runs again after it" {
+    sh_ run -d --name cpause --network none "$IMAGE" sleep 300 > /dev/null
+    sh_ commit -q cpause localhost/cpause:1 > /dev/null
+    check "commit" 0 $?
+    check "it runs" running "$(sh_ inspect --format '{{.State.Status}}' cpause)"
+    sh_ commit -q --change 'BOGUS x' cpause localhost/cpause:2 > /dev/null 2>&1
+    check "a commit that fails" 125 $?
+    check "it runs after it too" running "$(sh_ inspect --format '{{.State.Status}}' cpause)"
+    sh_ stop -t 0 cpause > /dev/null
+    sh_ commit -q cpause localhost/cpause:1 > /dev/null
+    check "one that does not run is committed as it is" 0 $?
+    # (nothing to freeze: podman's refusal, unless the pause is not asked for)
+    sh_ run -d --name cnofreeze --cgroups=disabled --network none "$IMAGE" sleep 300 > /dev/null
+    out=$(sh_ commit -q cnofreeze localhost/cpause:3 2>&1)
+    check "without a cgroup" 125 $?
+    check_match "the error names the option" "to commit: .*--pause=false" "$out"
+    sh_ commit -q --pause=false cnofreeze localhost/cpause:3 > /dev/null
+    check "--pause=false" 0 $?
+    sh_ rm -f -t 0 cpause cnofreeze > /dev/null
+    sh_ rmi localhost/cpause:1 localhost/cpause:3 > /dev/null
+}
+
+@test "what does not work on a paused container waits for the commit that paused it" {
+    local store=$XDG_DATA_HOME/velarx
+    # held FUNCTION: run it while a commit of chold holds it paused (the
+    # commit waits for the lock of the store, which is let go after)
+    held () {
+        exec 8> "$store/storage.lock"
+        flock 8
+        (sh_ commit -q chold localhost/chold:1 > /dev/null 2>&1; echo "commit $?" >> "$WORKDIR/held") 8>&- &
+        sh_ wait --condition=paused chold > /dev/null 8>&-
+        "$1"
+        # (it waits; by now what was started before it does too)
+        timeout 2 "$SH" exec chold true > /dev/null 2>&1 3>&- 8>&-
+        check "exec waits" 124 $?
+        check "$1: the container stays paused" paused "$(sh_ inspect --format '{{.State.Status}}' chold 8>&-)"
+        exec 8>&-
+        wait
+    }
+    bg () { (out=$(sh_ "$@" 2>&1); echo "$1 $? $out" >> "$WORKDIR/held") 8>&- & }
+    others () {
+        bg exec chold echo hi
+        bg commit -q chold localhost/chold:2
+        bg unpause chold
+    }
+    pauses () { bg pause chold; }
+    stops () { bg stop -t 1 chold; }
+    : > "$WORKDIR/held"
+    id=$(sh_ run -d --name chold --network none "$IMAGE" sleep 300)
+    held others
+    check_match "the commit" "^commit 0$" "$(cat "$WORKDIR/held")"
+    check_match "an exec runs after it" "^exec 0 hi$" "$(cat "$WORKDIR/held")"
+    check_match "a second commit too" "^commit 0 [0-9a-f]{64}$" "$(cat "$WORKDIR/held")"
+    check_match "an unpause finds nothing to do" "^unpause 125 .*is not paused" "$(cat "$WORKDIR/held")"
+    check "it runs" running "$(sh_ inspect --format '{{.State.Status}}' chold)"
+    : > "$WORKDIR/held"
+    held pauses
+    check_match "a pause is not lost" "^pause 0" "$(cat "$WORKDIR/held")"
+    check "it is paused" paused "$(sh_ inspect --format '{{.State.Status}}' chold)"
+    out=$(sh_ stop chold 2>&1)
+    check "a stop of a container the user paused is refused, as before" 125 $?
+    sh_ commit -q chold localhost/chold:1 > /dev/null
+    check "a commit leaves the user's pause" "0 paused" "$? $(sh_ inspect --format '{{.State.Status}}' chold)"
+    sh_ unpause chold > /dev/null
+    : > "$WORKDIR/held"
+    held stops
+    check_match "the commit" "^commit 0$" "$(cat "$WORKDIR/held")"
+    check_match "the stop, with the time to obey" "^stop 0 .*in 1 seconds, resorting to SIGKILL" "$(cat "$WORKDIR/held")"
+    check "it is stopped" exited "$(sh_ inspect --format '{{.State.Status}}' chold)"
+    sh_ rm chold > /dev/null
+    sh_ rmi localhost/chold:1 localhost/chold:2 > /dev/null
+}

@@ -656,7 +656,6 @@ bare!(GetInfo, "GetInfo", Info, core);
 bare!(GetCoreStatus, "GetCoreStatus", CoreStatusReply, core);
 bare!(GetStatus, "GetStatus", StatusReply);
 bare!(Wait, "Wait", CoreStatusReply, core, waits);
-bare!(Pause, "Pause", StatusReply);
 bare!(Resume, "Resume", StatusReply);
 bare!(Quit, "Quit", Empty);
 bare!(RunHealthCheck, "RunHealthCheck", HealthReply);
@@ -666,6 +665,7 @@ bare!(OpenInit, "OpenInit", InitReply);
 bare!(Detach, "Detach", Empty);
 bare!(Subscribe, "Subscribe", Subscribed, more);
 call!(CreateParams, "Create", StatusReply);
+call!(PauseParams, "Pause", StatusReply);
 call!(StartParams, "Start", StartReply);
 call!(StopParams, "Stop", StopReply, core, waits);
 call!(RemoveParams, "Remove", StatusReply, waits);
@@ -677,6 +677,19 @@ call!(ExecRequest, "Exec", ExecReply, more);
 call!(ResizeParams, "Resize", Empty);
 call!(SignalParams, "Signal", Empty);
 call!(HeldFdParams, "HeldFd", HeldFdReply);
+
+/// The parameters of `Pause`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(
+    test,
+    derive(zlink_core::introspect::CustomType),
+    zlink(crate = "zlink_core")
+)]
+#[serde(default)]
+pub struct PauseParams {
+    /// Until this connection ends: the container is thawed when it closes
+    pub held: bool,
+}
 
 /// A call to the monitor, its parameters parsed.
 #[derive(Debug)]
@@ -691,7 +704,7 @@ pub enum Request {
     Kill(KillParams),
     Wait,
     CoreStatus,
-    Pause,
+    Pause(PauseParams),
     Resume,
     Quit,
     Checkpoint(CheckpointRequest),
@@ -777,7 +790,7 @@ fn request_of(name: &str, bytes: &[u8]) -> Result<Request, Refusal> {
         (_, Some(KillParams::NAME)) => Request::Kill(params(bytes)?),
         (_, Some(Wait::NAME)) => Request::Wait,
         (_, Some(GetCoreStatus::NAME)) => Request::CoreStatus,
-        (_, Some(Pause::NAME)) => Request::Pause,
+        (_, Some(PauseParams::NAME)) => Request::Pause(params(bytes)?),
         (_, Some(Resume::NAME)) => Request::Resume,
         (_, Some(Quit::NAME)) => Request::Quit,
         (_, Some(CheckpointRequest::NAME)) => Request::Checkpoint(params(bytes)?),
@@ -1016,14 +1029,17 @@ mod tests {
                  `linux.resources` JSON, which the monitor gives the runtime's update; the\n\
                  runtime's refusal is `InvalidArgument`), the exit plan.",
             ),
-            method::<Empty, StatusReply>(
+            method::<PauseParams, StatusReply>(
                 "Pause",
                 "Freeze the container with the runtime (`InvalidState` when it does not\n\
-                 run); the health checks wait while it is paused.",
+                 run); the health checks wait while it is paused.  With `held` it is\n\
+                 thawed when this connection closes, whatever became of the client;\n\
+                 a `Resume` of anybody ends that.",
             ),
             method::<Empty, StatusReply>(
                 "Resume",
-                "Thaw a paused container (`InvalidState` else).",
+                "Thaw a paused container (`InvalidState` else, and for a client whose\n\
+                 held pause somebody ended).",
             ),
             method::<Empty, HealthReply>(
                 "RunHealthCheck",
@@ -1244,7 +1260,7 @@ mod tests {
             of(&Subscribe {}),
             of(&GetStatus {}),
             of(&StartParams::default()),
-            of(&Pause {}),
+            of(&PauseParams { held: true }),
             of(&Resume {}),
             of(&RemoveParams {
                 force: true,

@@ -700,7 +700,10 @@ pub(crate) async fn stop_of(
     };
     // a service manager's stop resumes a paused container, a user's is
     // refused
-    if !service && lifecycle::status_from(state, &rec, asked).await.state == RunState::Paused {
+    if !service
+        && lifecycle::status_from(state, &rec, asked).await.state == RunState::Paused
+        && lifecycle::status_after_commit(state, &rec).await.state == RunState::Paused
+    {
         return Err(ApiError::invalid_state(format!(
             "container {} is running or paused, refusing to clean up: container state improper",
             rec.id
@@ -774,7 +777,7 @@ pub(crate) async fn restart_of(
     check: &StartCheck,
 ) -> ApiResult<()> {
     let rec = lifecycle::resolve(state, name).await?;
-    if lifecycle::status(state, &rec).await.state == RunState::Paused {
+    if lifecycle::status_after_commit(state, &rec).await.state == RunState::Paused {
         return Err(ApiError::invalid_state(
             "unable to restart a container in a paused or unknown state: container state improper",
         )
@@ -1601,7 +1604,7 @@ pub(crate) async fn processes_of(
     ps_args: &[String],
 ) -> ApiResult<(velarx_db::ContainerRecord, velarx_wire::wire::TopResult)> {
     let rec = lifecycle::resolve(state, name).await?;
-    let st = lifecycle::status(state, &rec).await;
+    let st = lifecycle::status_after_commit(state, &rec).await;
     if !st.alive() || st.state == RunState::Paused {
         return Err(ApiError::invalid_state(
             "top can only be used on running containers",
@@ -1627,6 +1630,7 @@ pub(crate) async fn healthcheck_of(
     velarx_proto::health::HealthStatus,
 )> {
     let rec = lifecycle::resolve(state, name).await?;
+    lifecycle::status_after_commit(state, &rec).await;
     let info = cinfo::load(state, rec).await?;
     if !info.req().is_some_and(|r| r.healthcheck.is_some()) {
         return Err(ApiError::invalid_state(format!(

@@ -170,6 +170,9 @@ impl ContainerService {
             need_mem_track().await?;
         }
         let container = self.db.get_container(id).await?;
+        // (no commit freezes the container meanwhile, and none is cut short)
+        let _pauses = self.pause_lock(&container.id).await?;
+        let container = self.inspect(&container.id).await?;
         if !container.state.is_alive() {
             return Err(ContainerError::NotRunning(container.id));
         }

@@ -287,7 +287,32 @@ pub fn update(
 
 /// Freeze the container with the runtime.
 pub fn pause(dir: &Path) -> io::Result<Status> {
-    Ok(call(dir, &iface::Pause {})?.status)
+    Ok(call(dir, &iface::PauseParams { held: false })?.status)
+}
+
+/// A container frozen for as long as this value lives: its monitor thaws it
+/// when the connection closes, also that of a process that was killed.
+pub struct HeldPause(Conn);
+
+/// Freeze the container until the value is released or dropped.
+pub fn pause_held(dir: &Path) -> io::Result<HeldPause> {
+    let mut conn = connect(dir)?;
+    conn.set_deadline(Instant::now() + CALL_TIMEOUT);
+    conn.call_method(&iface::PauseParams { held: true }, &[])
+        .map_err(io_error)?;
+    Ok(HeldPause(conn))
+}
+
+impl HeldPause {
+    /// Thaw the container: it runs when this returns.  No error when
+    /// somebody thawed it, or it ended, before.
+    pub fn release(mut self) -> io::Result<()> {
+        self.0.set_deadline(Instant::now() + CALL_TIMEOUT);
+        match self.0.call_method(&iface::Resume {}, &[]).map_err(io_error) {
+            Err(e) if !is_error(&e, iface::error::INVALID_STATE) => Err(e),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Thaw a paused container.

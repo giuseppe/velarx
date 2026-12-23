@@ -214,6 +214,8 @@ impl ContainerService {
             return Ok(Stop::NotRunning); // it had ended, and was removed
         }
         let container = self.db.get_container(id).await?;
+        // (a commit that starts after it is the monitor's to wait for)
+        drop(self.wait_commit_pause(&container.id).await?);
         // A start under way finishes first (podman holds the container's
         // lock across its start): the stop then sees what it made.  The
         // lock is not held further: the exit is recorded under it.
@@ -230,8 +232,11 @@ impl ContainerService {
         // (a paused container is resumed to take the signal: the record has
         // it paused, which the pause and every look at the runtime write; a
         // container gone from the runtime ended, and a frozen one still dies
-        // of the kill that ends the stop)
-        if container.state == RecordState::Paused {
+        // of the kill that ends the stop.  The monitor does it, but for one
+        // of another build: it knows who paused the container)
+        if container.state == RecordState::Paused
+            && self.monitor_status(&container.id).await.is_none()
+        {
             if let Err(e) = self.runtime_for(&config).resume(&container.id).await {
                 warn!("Cannot resume container {} to stop it: {e}", container.id);
             }
