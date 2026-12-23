@@ -1085,6 +1085,55 @@ JSON
     cc rmp "$pod" > /dev/null
 }
 
+@test "the volumes of an image are directories of the root file system" {
+    cc pull "$IMAGE" > /dev/null
+    mkdir -p "$WORKDIR/volimg" "$WORKDIR/vmount"
+    cat > "$WORKDIR/volimg/Containerfile" <<EOF
+FROM $IMAGE
+RUN mkdir /vold && echo in-image > /vold/file && chown 5:6 /vold && chmod 750 /vold && ln -s /srv/../vto /vlink
+EOF
+    $SH --socket "$ESOCK" image build -t localhost/volbase:1 "$WORKDIR/volimg" > "$WORKDIR/volimg.log" 2>&1
+    check "build" 0 $?
+    # (a build makes the directories of its VOLUMEs, a commit only names them)
+    $SH --socket "$ESOCK" container create --name volbase localhost/volbase:1 true > /dev/null
+    $SH --socket "$ESOCK" container commit --change 'VOLUME /vold /vnew/sub /vlink/x /vmount /run/x' volbase localhost/volimg:1 > /dev/null 2>&1
+    check "commit" 0 $?
+    $SH --socket "$ESOCK" container rm volbase > /dev/null
+    local before; before=$($SH --socket "$ESOCK" volume ls -q | sort)
+    echo of-the-request > "$WORKDIR/vmount/f"
+    cat > "$WORKDIR/volpod.json" <<JSON
+{"metadata": {"name": "vol", "namespace": "default", "uid": "uvol", "attempt": 0}, "log_directory": "$WORKDIR/logs"}
+JSON
+    pod=$(cc runp "$WORKDIR/volpod.json")
+    check "runp" 0 $?
+    local ro ctr
+    for ro in false true; do
+        cat > "$WORKDIR/volctr.json" <<JSON
+{"metadata": {"name": "vol-$ro"}, "image": {"image": "localhost/volimg:1"}, "log_path": "vol-$ro.log",
+ "command": ["sleep", "300"], "mounts": [{"host_path": "$WORKDIR/vmount", "container_path": "/vmount", "selinux_relabel": true}],
+ "linux": {"security_context": {"run_as_user": {"value": 1000}, "run_as_group": {"value": 1001}, "readonly_rootfs": $ro}}}
+JSON
+        ctr=$(cc create "$pod" "$WORKDIR/volctr.json" "$WORKDIR/volpod.json")
+        check "create (read-only $ro)" 0 $?
+        cc start "$ctr" > /dev/null
+        check "start (read-only $ro)" 0 $?
+        check "a directory of the image is as the image has it (read-only $ro)" "5:6 750" "$(cc exec -s "$ctr" stat -c '%u:%g %a' /vold)"
+        check "one it lacks is made, of the user (read-only $ro)" "1000:1001 755" "$(cc exec -s "$ctr" stat -c '%u:%g %a' /vnew/sub)"
+        check "a link leads inside the root (read-only $ro)" "1000:1001 755" "$(cc exec -s "$ctr" stat -c '%u:%g %a' /vto/x)"
+        check "one below /run is not hidden (read-only $ro)" "1000:1001 755" "$(cc exec -s "$ctr" stat -c '%u:%g %a' /run/x)"
+        check "a mount of the request wins (read-only $ro)" of-the-request "$(cc exec -s "$ctr" cat /vmount/f)"
+        check "nothing is mounted on the others (read-only $ro)" 1 "$(cc exec -s "$ctr" grep -cE '^[^ ]* /v(old|new|to|link|mount)' /proc/self/mounts)"
+        cc exec -s "$ctr" touch /vnew/sub/f > /dev/null
+        check "they are read-only as the root is (read-only $ro)" "$ro" "$([ $? = 0 ] && echo false || echo true)"
+    done
+    check "no volume of the engine was made" "$before" "$($SH --socket "$ESOCK" volume ls -q | sort)"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    # (their layers are those of the image that later tests pull again)
+    cc rmi localhost/volimg:1 localhost/volbase:1 > /dev/null
+    check "rmi" 0 $?
+}
+
 @test "stdin_once: the input of the container is closed when the attach ends" {
     cc pull "$IMAGE" > /dev/null
     cat > "$WORKDIR/opod.json" <<JSON

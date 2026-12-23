@@ -203,6 +203,15 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   file and no dependency; a collector by name or over TLS is not supported (the
   address is an IP, the filter of the process lets it connect to that port
   only).
+* The `VOLUME`s of an image are directories of the container's root file
+  system, as with CRI-O's default (`image_volumes = "mkdir"`): what is written
+  there is the container's ephemeral storage and goes with it.  A directory the
+  image has keeps its content, owner and mode; one it lacks is made, `0755` and
+  of the user of the container.  A mount of the container at that path wins,
+  and with a read-only root file system the directories are read-only too.
+  `velarx-cri` asks the engine for it (the mode `mkdir` of `--image-volume` of
+  `velarx run`); the default of the engine, an anonymous volume each, stays
+  that of the command line.
 * `/var/lib/kubelet/checkpoints` has to exist for checkpoints.
 * The pod network is the engine's default (a bridge network) unless
   `--pod-network cni:` is given (below).

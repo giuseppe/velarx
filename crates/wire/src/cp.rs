@@ -33,7 +33,7 @@ use velarx_sys::fs::{open_beneath, openat2_retry, Beneath};
 pub const MAX_DEPTH: usize = 4096;
 
 /// Symbolic links followed to resolve one path.
-const MAX_LINKS: usize = 40;
+pub const MAX_LINKS: usize = 40;
 
 /// Size of the `/etc/passwd` or `/etc/group` of a container that is read.
 pub const MAX_ID_FILE: u64 = 4 << 20;

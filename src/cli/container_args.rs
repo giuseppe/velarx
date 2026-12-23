@@ -25,7 +25,8 @@ pub struct MountArgs {
     pub mount: Vec<String>,
 
     /// What to do with the volumes of the image: bind (an anonymous
-    /// volume each, the default), tmpfs or ignore
+    /// volume each, the default), tmpfs, ignore or mkdir (a directory of
+    /// the root file system)
     #[arg(long)]
     pub image_volume: Option<String>,
 

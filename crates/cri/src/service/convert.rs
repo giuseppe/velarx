@@ -706,6 +706,9 @@ pub fn container_create_of(
         // (a working directory the image lacks is made, as runc and crun make
         // it under containerd and CRI-O: Kubernetes asks for no existing one)
         image_working_dir: true,
+        // (the volumes of the image are directories of the root file system,
+        // CRI-O's default: what is written there is ephemeral storage)
+        image_volume: "mkdir".into(),
         env: env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
         labels: meta::encode("container", &cm, &user_labels)?,
         annotations: cm.annotations.clone().into_iter().collect(),
@@ -2180,6 +2183,7 @@ mod tests {
             ("/w", vec!["A=b".to_string()])
         );
         assert!(c.image_working_dir, "a missing working directory is made");
+        assert_eq!(c.image_volume, "mkdir");
         assert!(
             c.caps_any_user,
             "the capability sets do not depend on the user"

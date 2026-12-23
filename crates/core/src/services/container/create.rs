@@ -1372,6 +1372,9 @@ impl ContainerService {
                 root.as_ref(),
             )?;
         }
+        if req.image_volume == "mkdir" && rootfs_dir.is_none() {
+            self.make_image_volumes(&config, &layers, &image_config.config.volumes)?;
+        }
         // the image id as podman shows it: the digest of the config (a
         // container of a directory has the id of its pseudo-image)
         let image_id = if image.id == velarx_db::ROOTFS_IMAGE_ID {

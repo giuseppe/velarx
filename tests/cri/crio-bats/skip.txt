@@ -188,7 +188,6 @@ image.bats	short name mode disabled should succeed to pull ambiguous image	confi
 image.bats	image pull should not fall back to OCI artifact on network error	checks the log of crio
 image_volume.bats	image volume ignore	configures CRI-O (its configuration files or CONTAINER_* settings)
 image_volume.bats	image volume bind	configures CRI-O (its configuration files or CONTAINER_* settings)
-image_volume.bats	image volume user mkdir	configures CRI-O (its configuration files or CONTAINER_* settings)
 imagefsinfo.bats	image fs info with imagestore set should return different filesystems	configures CRI-O (its configuration files or CONTAINER_* settings)
 infra_ctr_cpuset.bats	test infra ctr cpuset	CRI-O's monitor (conmon, conmon-rs)
 logs.bats	ReopenContainerLog should not be blocked during deletion	a VM runtime (Kata)
