@@ -11,7 +11,7 @@ use velarx_nri_proto::{Container, Event, PodSandbox};
 
 use super::adaptation::{Adaptation, Eviction, Failure, Notice, Plugin, Reply};
 use super::host::apply_updates;
-use super::state::Nri;
+use super::state::{End, Nri, Told};
 use super::view;
 use crate::engine::{found, Engine};
 
@@ -217,10 +217,10 @@ impl Nri {
     pub async fn container_stopped<E: Engine>(&self, engine: &E, id: &str) {
         let told = self.told(id);
         let mut told = told.lock().await;
-        if *told {
+        if *told != End::Untold {
             return;
         }
-        *told = true;
+        *told = End::Stopped;
         if let Some((pod, c)) = self.view_container(engine, id).await {
             self.stopped_view(engine, &pod, &c).await;
         }
@@ -236,23 +236,28 @@ impl Nri {
 
     /// The container is removed, as read before the engine removed it: the
     /// plugins are told it stopped, if they were not, and then that it is
-    /// gone.
+    /// gone, once.  `known` is what was [known](Nri::known) of it before the
+    /// engine was asked to remove it: another call may have told them since.
     pub async fn container_removed<E: Engine>(
         &self,
         engine: &E,
         id: &str,
+        known: Option<Told>,
         view: Option<(PodSandbox, Container)>,
     ) {
-        let told = self.told(id);
+        let told = known.unwrap_or_else(|| self.told(id));
         {
             let mut told = told.lock().await;
+            if *told == End::Removed {
+                return;
+            }
             if let Some((pod, c)) = &view {
-                if !*told {
+                if *told == End::Untold {
                     self.stopped_view(engine, pod, c).await;
                 }
                 self.tell_container(Event::RemoveContainer, pod, c).await;
             }
-            *told = true;
+            *told = End::Removed;
         }
         self.forget_container(id);
     }
