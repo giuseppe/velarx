@@ -133,6 +133,11 @@ pub(crate) async fn create(state: &AppState, mut req: CreateContainerRequest) ->
         .prepare_member(&mut req)
         .await
         .map_err(|e| Error::new(super::pod::pod_status(&e), e.to_string()))?;
+    // (what the inspect of the container shows has the defaults it is made with)
+    state
+        .container_service
+        .apply_defaults(&mut req)
+        .map_err(failure)?;
     let kept = req.with_secrets_by_name(secrets_dir.as_deref());
     match state.container_service.create(req).await {
         Ok(id) => {

@@ -294,6 +294,17 @@ of the containers, the keys that detach, and the pids limit of a container
 that gives none
 .RB ( pids_limit ,
 2048; 0 or less: none).
+The defaults of a new container, for what its command, its API request or
+the CRI does not say:
+the limits
+.RB ( default_ulimits ,
+one given replaces that of its name; one above the hard limit of a rootless
+engine fails every container),
+the sysctls
+.RB ( default_sysctls ,
+left out for a namespace the container shares) and the size of
+.I /dev/shm
+.RB ( shm_size ).
 .TP
 .B userns
 The automatic user namespaces of the root: the ranges of the ids, the user

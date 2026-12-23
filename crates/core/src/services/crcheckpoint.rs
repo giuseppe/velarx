@@ -1412,6 +1412,7 @@ pub(crate) fn import_request(
         // engine: one made with cgroups is restored with them, limits and
         // all, one made without without)
         cgroups: a.cgroups.or_enabled(),
+        restored: true,
         cgroup_mode: a.cgroup_mode,
         // (podman's keeps the log driver; the file is the new container's)
         log_config: a.log_config.map(|mut l| {

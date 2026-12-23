@@ -238,44 +238,17 @@ pub fn hugepage_limit(size: &str, limit: u64) -> Result<(String, u64), String> {
     Ok((name, limit))
 }
 
-const RLIMITS: [&str; 16] = [
-    "as",
-    "core",
-    "cpu",
-    "data",
-    "fsize",
-    "locks",
-    "memlock",
-    "msgqueue",
-    "nice",
-    "nofile",
-    "nproc",
-    "rss",
-    "rtprio",
-    "rttime",
-    "sigpending",
-    "stack",
-];
-
 pub use velarx_proto::request::{limit_value, parse_device_rule, DeviceRule};
 
 /// `--ulimit NAME=SOFT:HARD` (`u64::MAX` is no limit).
 pub fn rlimit(name: &str, soft: u64, hard: u64) -> Result<Rlimit, String> {
-    let lower = name.to_ascii_lowercase();
-    let short = lower.strip_prefix("rlimit_").unwrap_or(&lower);
-    if !RLIMITS.contains(&short) {
-        return Err(format!("invalid ulimit type `{name}`"));
-    }
+    let typ = velarx_proto::request::rlimit_type(name)?;
     if soft > hard {
         return Err(format!(
             "the soft ulimit of `{name}` is above its hard limit"
         ));
     }
-    Ok(Rlimit {
-        typ: format!("RLIMIT_{}", short.to_ascii_uppercase()),
-        soft,
-        hard,
-    })
+    Ok(Rlimit { typ, soft, hard })
 }
 
 /// The limits of every container: podman's, the hard limits of the daemon

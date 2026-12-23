@@ -15,8 +15,23 @@ import sys
 import tomllib
 
 
+# The defaults of the containers, which have podman's names and values.
+DEFAULTS = (
+    "default_ulimits",
+    "default_sysctls",
+    "shm_size",
+)
+
+
 def quote(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def plain(value):
+    """A text or a list of texts: not the `{append = true}` of a list."""
+    return isinstance(value, str) or (
+        isinstance(value, list) and all(isinstance(v, str) for v in value)
+    )
 
 
 def main(base, paths):
@@ -35,6 +50,12 @@ def main(base, paths):
                 containers.append(f"{key} = " + str(bool(value)).lower())
             elif table == "containers" and key in ("netns", "base_hosts_file"):
                 containers.append(f"{key} = {quote(value)}")
+            elif table == "containers" and key in DEFAULTS and plain(value):
+                if isinstance(value, list):
+                    value = "[" + ", ".join(quote(v) for v in value) + "]"
+                else:
+                    value = quote(value)
+                containers.append(f"{key} = {value}")
             elif (table, key) == ("network", "default_subnet_pools"):
                 for pool in value:
                     pools.append(

@@ -183,6 +183,7 @@ impl ContainerService {
         if req.cgroups.is_unset() && req.build_owner.is_none() {
             req.cgroups = self.default_cgroups;
         }
+        self.apply_defaults(req)?;
         self.resolve_cgroups(
             &mut req.cgroups,
             &mut req.cgroup_mode,

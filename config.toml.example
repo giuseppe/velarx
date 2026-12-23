@@ -756,6 +756,28 @@ log_follow_window_ms = 100
 # The pids limit of a container that gives none (--pids-limit): a fork bomb in a container stops there.  0 or less: no limit.
 # A container with no cgroup of its own (--cgroups=disabled) has none.
 # pids_limit = 2048
+# The keys from here to the end of the section are the defaults of every new
+# container (run, create, the REST API, kube play, the CRI), for what its
+# request does not say: an option of the command, a field of the API or of the
+# CRI wins.  A container keeps what it was made with; its clone is a new
+# container, which takes the defaults of today where the first was given
+# nothing.  One restored from
+# the archive of a checkpoint takes none.  A value that cannot be read is an
+# error when the configuration is loaded.
+# The limits (--ulimit): NAME=SOFT[:HARD].  A limit given for a container
+# replaces the one of its name only (--ulimit host gives none, so these stay).
+# A limit above the hard limit of a rootless engine fails every container that
+# it is given to.  The RUN steps of a build have them too
+# default_ulimits = ["nofile=1024:2048"]
+# The sysctls (--sysctl): NAME=VALUE.  One is left out, without an error, for a
+# container that shares the network or the IPC namespace it is of with the
+# host or another container: the sandbox of a pod sets it for its members.
+# The RUN steps of a build have them too
+# default_sysctls = ["net.ipv4.ping_group_range=0 1000"]
+# The size of /dev/shm (--shm-size), in powers of 1024.  Not for a container
+# with the IPC namespace of the host or of another container, or with none.
+# The RUN steps of a build have it too.  Empty: 64m
+# shm_size = "64m"
 
 [userns]
 # Ranges (START-END) that --userns=auto and private take their ids from when

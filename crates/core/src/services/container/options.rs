@@ -51,47 +51,45 @@ pub(super) fn workdir_not_a_directory(path: &str, id: &str) -> String {
     format!("workdir {path:?} exists on container {id}, but is not a directory")
 }
 
+/// Whether the container of `req` has a namespace of its own for the sysctls
+/// of `ns`: only then can it set them.
+pub(super) fn owns_sysctls_of(req: &CreateContainerRequest, ns: SysctlNamespace) -> bool {
+    match ns {
+        SysctlNamespace::Net => {
+            !(req.has_network_mode(&NetworkMode::Host)
+                || req.network_mode.is_joined()
+                || req
+                    .networks
+                    .iter()
+                    .any(|n| NetworkMode::parse(n).is_joined()))
+        }
+        SysctlNamespace::Ipc => !req.ipc_mode.is_joined(),
+    }
+}
+
 /// The sysctls of a container, keys with dots: only those of the namespaces
 /// the container owns (podman's list).
 pub(super) fn validate_sysctls(
     sysctls: &std::collections::BTreeMap<String, String>,
     req: &CreateContainerRequest,
 ) -> ContainerResult<HashMap<String, String>> {
-    const IPC: [&str; 8] = [
-        "kernel.msgmax",
-        "kernel.msgmnb",
-        "kernel.msgmni",
-        "kernel.sem",
-        "kernel.shmall",
-        "kernel.shmmax",
-        "kernel.shmmni",
-        "kernel.shm_rmid_forced",
-    ];
-    let host_net = req.has_network_mode(&NetworkMode::Host)
-        || req.network_mode.is_joined()
-        || req
-            .networks
-            .iter()
-            .any(|n| NetworkMode::parse(n).is_joined());
-    let host_ipc = req.ipc_mode.is_joined();
     let mut out = HashMap::new();
     for (k, v) in sysctls {
         let key = k.replace('/', ".");
         let err = |why: &str| ContainerError::InvalidArgument(format!("the sysctl `{key}` {why}"));
-        if key.starts_with("net.") {
-            if host_net {
+        match sysctl_namespace(&key) {
+            None => return Err(err("is not namespaced")),
+            Some(ns) if owns_sysctls_of(req, ns) => {}
+            Some(SysctlNamespace::Net) => {
                 return Err(err(
                     "cannot be set in a network namespace the container does not own",
-                ));
+                ))
             }
-        } else if key.starts_with("fs.mqueue.") || IPC.contains(&key.as_str()) {
-            if host_ipc {
+            Some(SysctlNamespace::Ipc) => {
                 return Err(err(
                     "cannot be set in an IPC namespace the container does not own",
-                ));
+                ))
             }
-        } else {
-            return Err(err("is not namespaced"));
         }
         out.insert(key, v.clone());
     }

@@ -2,7 +2,9 @@
 //! The `[containers]` section: defaults for the life of the containers.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
+use velarx_proto::request::Ulimit;
 
 /// A size of the log: `--log-opt max-size` and `global-size-max`, the
 /// `[containers]` defaults of both and `[server] events_logfile_max_size`.
@@ -106,6 +108,15 @@ pub struct ContainersConfig {
     /// `pids_limit`, 2048); 0 or less: no limit.  Not applied to a
     /// container that has no cgroup of its own (`--cgroups=disabled`)
     pub pids_limit: i64,
+    /// The limits of a container for the names it gives none of
+    /// (`NAME=SOFT[:HARD]`, as `--ulimit` has them)
+    pub default_ulimits: Vec<String>,
+    /// The sysctls (`NAME=VALUE`) of a container that does not set them, when
+    /// it has the namespace of them for itself
+    pub default_sysctls: Vec<String>,
+    /// The size of /dev/shm of a container that gives none, as `--shm-size`
+    /// has it (empty: 64m)
+    pub shm_size: String,
 }
 
 /// The values of `[containers] cgroups` (podman's `--cgroups`, and `scope`:
@@ -147,6 +158,58 @@ impl ContainersConfig {
             d => d,
         }
     }
+
+    /// `default_ulimits`, read.
+    pub fn ulimits(&self) -> Result<Vec<Ulimit>, String> {
+        self.default_ulimits
+            .iter()
+            .map(|u| {
+                let limit = Ulimit::parse(u)?;
+                velarx_proto::request::rlimit_type(&limit.name)?;
+                Ok(limit)
+            })
+            .collect::<Result<_, String>>()
+            .map_err(|e| format!("[containers] default_ulimits: {e}"))
+    }
+
+    /// `default_sysctls`, read: the names have dots.
+    pub fn sysctls(&self) -> Result<BTreeMap<String, String>, String> {
+        let bad = |s: &str, why: &str| format!("[containers] default_sysctls: `{s}` {why}");
+        self.default_sysctls
+            .iter()
+            .map(|s| {
+                let (key, value) = s
+                    .split_once('=')
+                    .ok_or_else(|| bad(s, "is not NAME=VALUE"))?;
+                let key = key.trim().replace('/', ".");
+                if velarx_proto::request::sysctl_namespace(&key).is_none() {
+                    return Err(bad(&key, "is not namespaced"));
+                }
+                Ok((key, value.trim().to_string()))
+            })
+            .collect()
+    }
+
+    /// `shm_size`, read; none when it is not set.
+    pub fn shm_bytes(&self) -> Result<Option<u64>, String> {
+        let size = self.shm_size.trim();
+        if size.is_empty() {
+            return Ok(None);
+        }
+        let bad = |why: &str| format!("[containers] shm_size = {size:?}: {why}");
+        match velarx_proto::size::ram_in_bytes(size).map_err(|e| bad(&e))? {
+            n if n > 0 => Ok(Some(n as u64)),
+            _ => Err(bad("the size of /dev/shm must be positive")),
+        }
+    }
+
+    /// Refuse the defaults of the containers that cannot be read.
+    pub(crate) fn validate_defaults(&self) -> Result<(), String> {
+        self.ulimits()?;
+        self.sysctls()?;
+        self.shm_bytes()?;
+        Ok(())
+    }
 }
 
 impl Default for ContainersConfig {
@@ -174,6 +237,9 @@ impl Default for ContainersConfig {
             device_ownership_from_security_context: false,
             keyring: true,
             pids_limit: 2048,
+            default_ulimits: Vec::new(),
+            default_sysctls: Vec::new(),
+            shm_size: String::new(),
         }
     }
 }
@@ -242,5 +308,66 @@ mod tests {
         assert_eq!(ContainersConfig::default().pids_limit, 2048);
         let c: ContainersConfig = toml::from_str("pids_limit = 0").unwrap();
         assert_eq!(c.pids_limit, 0);
+    }
+
+    fn conf(text: &str) -> ContainersConfig {
+        toml::from_str(text).unwrap()
+    }
+
+    /// The error of the defaults of `text`, which names its key.
+    fn refused(text: &str) -> String {
+        let e = conf(text).validate_defaults().unwrap_err();
+        let key = text.split(' ').next().unwrap();
+        assert!(e.starts_with(&format!("[containers] {key}")), "{text}: {e}");
+        e
+    }
+
+    #[test]
+    fn no_default_is_set_unless_the_file_has_it() {
+        let c = ContainersConfig::default();
+        c.validate_defaults().unwrap();
+        assert!(c.ulimits().unwrap().is_empty());
+        assert!(c.sysctls().unwrap().is_empty());
+        assert_eq!(c.shm_bytes().unwrap(), None);
+    }
+
+    #[test]
+    fn the_default_limits_and_sysctls_are_read_as_the_flags() {
+        let c = conf(
+            "default_ulimits = [\"nofile=1024:2048\", \"core=-1\"]\n\
+             default_sysctls = [\"net.ipv4.ping_group_range=0 1000\", \"kernel/msgmax=9000\"]\n\
+             shm_size = \"1m\"",
+        );
+        c.validate_defaults().unwrap();
+        let limits: Vec<_> = (c.ulimits().unwrap().into_iter())
+            .map(|u| (u.name, u.soft, u.hard))
+            .collect();
+        assert_eq!(
+            limits,
+            [
+                ("nofile".into(), 1024, 2048),
+                ("core".into(), u64::MAX, u64::MAX)
+            ]
+        );
+        let sysctls: Vec<_> = c.sysctls().unwrap().into_iter().collect();
+        assert_eq!(
+            sysctls,
+            [
+                ("kernel.msgmax".into(), "9000".into()),
+                ("net.ipv4.ping_group_range".into(), "0 1000".into())
+            ]
+        );
+        assert_eq!(c.shm_bytes().unwrap(), Some(1 << 20));
+        for bad in [
+            "default_ulimits = [\"nofile\"]",
+            "default_ulimits = [\"nofile=2:1\"]",
+            "default_ulimits = [\"files=1\"]",
+            "default_sysctls = [\"net.x\"]",
+            "default_sysctls = [\"kernel.hostname=x\"]",
+            "shm_size = \"big\"",
+            "shm_size = \"0\"",
+        ] {
+            refused(bad);
+        }
     }
 }

@@ -2976,6 +2976,9 @@ type CreateContainerRequest (
 	# keep their labels), taken only when no container's level overlaps
 	# it, else one is allocated
 	preferred_selinux_level: ?string,
+	# Set by the engine, never by a client: the container is made from the
+	# archive of a checkpoint and takes no default of this configuration
+	restored: bool,
 	# What the NRI plugins of the CRI frontend asked for, to apply to the
 	# spec the engine makes (it refuses what its policy does not allow, and
 	# a draft that is not the one the plugins saw)

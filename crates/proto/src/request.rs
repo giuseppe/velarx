@@ -496,6 +496,10 @@ pub struct CreateContainerRequest {
     /// it, else one is allocated
     #[serde(skip)]
     pub preferred_selinux_level: Option<String>,
+    /// Set by the engine, never by a client: the container is made from the
+    /// archive of a checkpoint and takes no default of this configuration
+    #[serde(skip)]
+    pub restored: bool,
     /// What the NRI plugins of the CRI frontend asked for, to apply to the
     /// spec the engine makes (it refuses what its policy does not allow, and
     /// a draft that is not the one the plugins saw)
@@ -1145,6 +1149,65 @@ impl Ulimit {
             soft,
             hard,
         })
+    }
+}
+
+const RLIMITS: [&str; 16] = [
+    "as",
+    "core",
+    "cpu",
+    "data",
+    "fsize",
+    "locks",
+    "memlock",
+    "msgqueue",
+    "nice",
+    "nofile",
+    "nproc",
+    "rss",
+    "rtprio",
+    "rttime",
+    "sigpending",
+    "stack",
+];
+
+/// The type of the limit NAME of `--ulimit`, as the OCI spec has it
+/// (`RLIMIT_NOFILE` of `nofile`).
+pub fn rlimit_type(name: &str) -> Result<String, String> {
+    let lower = name.to_ascii_lowercase();
+    let short = lower.strip_prefix("rlimit_").unwrap_or(&lower);
+    if !RLIMITS.contains(&short) {
+        return Err(format!("invalid ulimit type `{name}`"));
+    }
+    Ok(format!("RLIMIT_{}", short.to_ascii_uppercase()))
+}
+
+/// The namespace that has a sysctl of a container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysctlNamespace {
+    Net,
+    Ipc,
+}
+
+/// The namespace of the sysctl `key`, with dots; none for one that is not
+/// namespaced, which no container can set (podman's list).
+pub fn sysctl_namespace(key: &str) -> Option<SysctlNamespace> {
+    const IPC: [&str; 8] = [
+        "kernel.msgmax",
+        "kernel.msgmnb",
+        "kernel.msgmni",
+        "kernel.sem",
+        "kernel.shmall",
+        "kernel.shmmax",
+        "kernel.shmmni",
+        "kernel.shm_rmid_forced",
+    ];
+    if key.starts_with("net.") {
+        Some(SysctlNamespace::Net)
+    } else if key.starts_with("fs.mqueue.") || IPC.contains(&key) {
+        Some(SysctlNamespace::Ipc)
+    } else {
+        None
     }
 }
 

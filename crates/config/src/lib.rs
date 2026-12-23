@@ -1782,6 +1782,9 @@ impl Config {
                 CGROUPS_MODES.join(", ")
             )));
         }
+        self.containers
+            .validate_defaults()
+            .map_err(ConfigError::Invalid)?;
         let s = &self.containers.image_signature;
         if !matches!(s.as_str(), "policy" | "require") {
             return Err(ConfigError::Invalid(format!(

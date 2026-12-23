@@ -27,6 +27,7 @@ pub use velarx_wire::wire::{ContainerStats, TopResult};
 pub(crate) mod bundle;
 mod commit;
 mod create;
+mod defaults;
 mod mounts;
 mod nri;
 mod options;
