@@ -295,11 +295,16 @@ impl ContainerService {
 
     /// What a container added, changed and deleted in its image, sorted by
     /// path.  The files the engine writes (`/etc/hosts`...) are not changes.
+    /// A container made from a directory (`--rootfs`, an overlay of it too)
+    /// has no image to compare with: no changes, as podman's.
     pub async fn changes(
         &self,
         id: &str,
     ) -> ContainerResult<Vec<(String, velarx_content::layer::dirtar::Change)>> {
         let container = self.db.get_container(id).await?;
+        if container.image_id == velarx_db::ROOTFS_IMAGE_ID {
+            return Ok(Vec::new());
+        }
         self.image_service.get(&container.image_id).await?;
         let (diff, walk) = self.writable_diff(&container.id).await?;
         let list = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
