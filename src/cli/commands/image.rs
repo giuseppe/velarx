@@ -2464,18 +2464,12 @@ pub(super) fn context_tar(
                 continue;
             }
             if let Some(v) = xattr::get(path, &n)? {
-                let mut key = b"SCHILY.xattr.".to_vec();
-                key.extend_from_slice(b);
-                records.push((key, v));
+                records.extend(velarx_wire::cp::xattr_key(b).map(|key| (key, v)));
             }
         }
         if !records.is_empty() {
             records.sort();
-            let records: Vec<(String, &[u8])> = records
-                .iter()
-                .map(|(k, v)| (String::from_utf8_lossy(k).into_owned(), v.as_slice()))
-                .collect();
-            tar.append_pax_extensions(records.iter().map(|(k, v)| (k.as_str(), *v)))?;
+            tar.append_pax_extensions(records.iter().map(|(k, v)| (k.as_str(), v.as_slice())))?;
         }
         Ok(())
     }

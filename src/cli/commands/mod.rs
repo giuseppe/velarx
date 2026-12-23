@@ -1040,6 +1040,31 @@ mod tests {
         );
     }
 
+    /// An xattr whose name has a `=` is not sent: the build would read it as
+    /// another one.
+    #[test]
+    fn test_context_tar_leaves_out_an_xattr_no_record_can_name() {
+        use rustix::fs::{setxattr, XattrFlags};
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("f");
+        std::fs::write(&f, "data").unwrap();
+        if setxattr(&f, "user.k", b"real", XattrFlags::empty()).is_err() {
+            eprintln!("skipped: no user xattrs here");
+            return;
+        }
+        setxattr(&f, "user.k=evil", b"x", XattrFlags::empty()).unwrap();
+        let mut out = Vec::new();
+        context_tar(d.path(), None, Vec::new(), &[], &[], &mut out).unwrap();
+        let mut found = Vec::new();
+        for e in tar::Archive::new(&out[..]).entries().unwrap() {
+            for x in e.unwrap().pax_extensions().unwrap().into_iter().flatten() {
+                let x = x.unwrap();
+                found.push((x.key().unwrap().to_string(), x.value_bytes().to_vec()));
+            }
+        }
+        assert_eq!(found, [("SCHILY.xattr.user.k".into(), b"real".to_vec())]);
+    }
+
     #[test]
     fn test_context_tar_refuses_a_file_that_shrank() {
         let (r, _) = context_tar_of_changing_file(|f| {
