@@ -1173,6 +1173,25 @@ deep_kept () {
     sh_ container rm -f pinc-c > /dev/null 2>&1
 }
 
+@test "container diff of a container made with --rootfs lists nothing, as podman's" {
+    command -v busybox > /dev/null || skip "no busybox"
+    r=$WORKDIR/bbroot-diff
+    rm -rf "$r"
+    mkdir -p "$r/bin"
+    cp "$(command -v busybox)" "$r/bin/busybox"
+    for a in sh sleep touch; do ln -s busybox "$r/bin/$a"; done
+    e2e_label_for_containers "$r"
+    for m in "" ":O"; do
+        sh_ container run -d --name pind-c --rootfs "$r$m" /bin/sleep 100 > /dev/null
+        sh_ container exec pind-c /bin/touch /added
+        check "a file is made in the container (rootfs$m)" 0 $?
+        out=$(sh_ container diff pind-c 2>&1)
+        check "diff (rootfs$m)" 0 $?
+        check "it lists nothing (rootfs$m)" "" "$out"
+        sh_ container rm -f -t 0 pind-c > /dev/null 2>&1
+    done
+}
+
 @test "the export of an overlay --rootfs says what it cannot do before it starts, and one whose directory is gone says so" {
     command -v busybox > /dev/null || skip "no busybox"
     r=$WORKDIR/bbroot4
