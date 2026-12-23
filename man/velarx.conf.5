@@ -311,7 +311,10 @@ under those of the image; a commit puts them into the image it makes;
 the RUN steps of a build have the proxy variables only), the time zone
 .RB ( tz ),
 the umask
-.RB ( umask )
+.RB ( umask ),
+the DNS settings
+.RB ( dns_servers ", " dns_searches ", " dns_options ;
+a network with a name server of its own keeps it, but not its search domain)
 and the capabilities
 .RB ( default_capabilities ,
 what

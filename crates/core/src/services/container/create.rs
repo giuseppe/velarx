@@ -346,6 +346,9 @@ impl ContainerService {
             }
         }
 
+        // (before the network of the host is taken for that of a container
+        // that has it)
+        let joins = req.joins_network_of_container();
         self.resolve_joined_network(&mut req).await?;
         let network_mode = req.network_mode.clone();
 
@@ -868,6 +871,9 @@ impl ContainerService {
             .network
             .plan(&net_request(&req, &container_id)?)
             .await?;
+        if !joins {
+            self.apply_default_dns(&net_plan.etc, &mut req);
+        }
         // A shareable namespace is made by the network setup before the
         // runtime creates the container, which joins it (the monitor writes
         // the path the runtime finds it at).
@@ -2216,6 +2222,7 @@ fn check_request(req: &CreateContainerRequest) -> ContainerResult<()> {
             "the annotation {k} is the engine's"
         )));
     }
+    check_dns(req)?;
     if let Some(mode) = dns_conflict(req) {
         return Err(ContainerError::InvalidArgument(format!(
             "conflicting options: dns and the network mode: {mode}"

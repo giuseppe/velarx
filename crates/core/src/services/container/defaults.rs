@@ -15,6 +15,16 @@ impl ContainerService {
         apply(&self.containers_config, req).map_err(ContainerError::InvalidArgument)
     }
 
+    /// The DNS settings of the configuration, for a container whose network is
+    /// planned (`etc`) and that has a resolv.conf of its own.
+    pub(super) fn apply_default_dns(
+        &self,
+        etc: &crate::network::engine::EtcInfo,
+        req: &mut CreateContainerRequest,
+    ) {
+        apply_dns(&self.containers_config, etc, req);
+    }
+
     /// The variables of the configuration for the container of `req`: under
     /// those of its image, so not a part of the request.  The RUN steps of a
     /// build have the proxy variables alone, which the build gives them.
@@ -83,6 +93,29 @@ fn apply(conf: &ContainersConfig, req: &mut CreateContainerRequest) -> Result<()
         req.umask = req.umask.take().or_else(|| set(&conf.umask));
     }
     Ok(())
+}
+
+fn apply_dns(
+    conf: &ContainersConfig,
+    etc: &crate::network::engine::EtcInfo,
+    req: &mut CreateContainerRequest,
+) {
+    // (none has the resolv.conf of its image, one that joins the network of
+    // another that one's)
+    if req.restored || req.has_network_mode(&NetworkMode::Off) || req.joins_network_of_container() {
+        return;
+    }
+    // (the name server of the network knows the names of its containers)
+    let networks_own = !etc.nameservers.is_empty() && !etc.keep_host_servers;
+    if req.dns.is_empty() && !networks_own {
+        req.dns = conf.dns_servers.clone();
+    }
+    if req.dns_search.is_empty() {
+        req.dns_search = conf.dns_searches.clone();
+    }
+    if req.dns_options.is_empty() {
+        req.dns_options = conf.dns_options.clone();
+    }
 }
 
 #[cfg(test)]
@@ -164,6 +197,50 @@ mod tests {
         let step = made(|r| r.build_owner = Some(1));
         assert_eq!(of(&step), (None, None));
         assert_eq!(step.shm_size, Some(1 << 20));
+    }
+
+    #[test]
+    fn the_dns_settings_are_for_a_resolv_conf_of_the_containers_own() {
+        use crate::network::engine::EtcInfo;
+        let conf = ContainersConfig {
+            dns_servers: vec!["192.0.2.1".into()],
+            dns_searches: vec!["conf.test".into()],
+            dns_options: vec!["ndots:3".into()],
+            ..Default::default()
+        };
+        let made = |etc: &EtcInfo, f: &dyn Fn(&mut CreateContainerRequest)| {
+            let mut req = CreateContainerRequest::default();
+            f(&mut req);
+            apply_dns(&conf, etc, &mut req);
+            [req.dns, req.dns_search, req.dns_options].map(|l| l.join(" "))
+        };
+        let mode = |m: &str| {
+            let m = NetworkMode::parse(m);
+            made(&EtcInfo::default(), &|r| r.network_mode = m.clone())
+        };
+        let all = ["192.0.2.1", "conf.test", "ndots:3"];
+        for m in ["", "host", "pasta", "bridge", "ns:/proc/1/ns/net"] {
+            assert_eq!(mode(m), all, "{m}");
+        }
+        for m in ["none", "container:x"] {
+            assert_eq!(mode(m), ["", "", ""], "{m}");
+        }
+        // each list of the request replaces its own
+        let r = made(&EtcInfo::default(), &|r| r.dns = vec!["192.0.2.9".into()]);
+        assert_eq!(r, ["192.0.2.9", "conf.test", "ndots:3"]);
+        let r = made(&EtcInfo::default(), &|r| {
+            r.dns_search = vec![".".into()];
+            r.dns_options = vec!["rotate".into()];
+        });
+        assert_eq!(r, ["192.0.2.1", ".", "rotate"]);
+        // a network with a name server, and one with a forwarder to the host's
+        let mut etc = EtcInfo {
+            nameservers: vec!["10.89.0.1".into()],
+            ..Default::default()
+        };
+        assert_eq!(made(&etc, &|_| {}), ["", "conf.test", "ndots:3"]);
+        etc.keep_host_servers = true;
+        assert_eq!(made(&etc, &|_| {}), all);
     }
 
     #[test]

@@ -114,6 +114,28 @@ pub(super) fn read_bpf_filter(path: &str) -> ContainerResult<String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(data))
 }
 
+/// The error of a DNS setting of `req` that would be another line of the
+/// resolv.conf, or no name server in it.
+pub(super) fn check_dns(req: &CreateContainerRequest) -> ContainerResult<()> {
+    let bad = |what: &str, s: &str| {
+        Err(ContainerError::InvalidArgument(format!(
+            "invalid DNS {what} {s:?}"
+        )))
+    };
+    if let Some(s) = req.dns.iter().find(|s| !is_dns_server(s)) {
+        return bad("server, not an IP address:", s);
+    }
+    for (what, list) in [
+        ("search domain", &req.dns_search),
+        ("option", &req.dns_options),
+    ] {
+        if let Some(s) = list.iter().find(|s| s.contains(char::is_control)) {
+            return bad(what, s);
+        }
+    }
+    Ok(())
+}
+
 /// The network mode that cannot take DNS settings of its own, when the
 /// request has some: `none` has no resolver, and a container that shares the
 /// network namespace of another (`container:ID`, the members of a pod) resolves

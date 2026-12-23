@@ -797,6 +797,18 @@ log_follow_window_ms = 100
 # tz = "local"
 # The umask (--umask), octal.  Empty: 0022.  Not for the RUN steps of a build
 # umask = "0022"
+# The name servers, the search domains and the options of /etc/resolv.conf
+# (--dns, --dns-search, --dns-option).  Each list is for itself: --dns replaces
+# dns_servers alone.  A container on a network that has a name server of its own
+# (the networks of `network create`) keeps that server, which knows the names of
+# the containers and forwards the rest to the --dns of the network, else to the
+# host's; dns_searches takes the place of the search domain of such a network,
+# as --dns-search does.  Not for a container with no network, or with that of
+# another container; the members of a pod have those of the pod.  The RUN steps
+# of a build have them too
+# dns_servers = ["192.0.2.53"]
+# dns_searches = ["example.com"]
+# dns_options = ["ndots:2"]
 
 [userns]
 # Ranges (START-END) that --userns=auto and private take their ids from when

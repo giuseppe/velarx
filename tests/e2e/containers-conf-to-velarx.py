@@ -24,6 +24,9 @@ DEFAULTS = (
     "env",
     "tz",
     "umask",
+    "dns_servers",
+    "dns_searches",
+    "dns_options",
 )
 
 

@@ -208,6 +208,12 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   `--pod-network cni:` is given (below).
 * Every container has a session keyring of its own unless `[containers]
   keyring = false`; a node with many pods can hit the key quota.
+* The defaults of `[containers]` (`default_ulimits`, `default_sysctls`,
+  `shm_size`, `env`, `tz`, `umask`, the DNS settings) reach the pods and the
+  containers of the CRI too, for what the kubelet does not say: a sysctl or a
+  DNS list of the pod, a variable of the container or of its image wins.  The
+  CRI has no field for a ulimit, a time zone, a umask or the size of
+  `/dev/shm`.
 * The kubelet takes the stats of pods and containers from the CRI with its
   feature gate `PodAndContainerStatsFromCRI=true` (`featureGates` of its
   configuration): cAdvisor finds the containers of containerd and CRI-O

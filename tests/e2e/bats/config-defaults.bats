@@ -144,3 +144,50 @@ env = ["NEW=today", "BOTH=today"]'
     sh_ container rm -f -t 0 ck cki > /dev/null
     events_daemon ""
 }
+
+@test "the DNS settings" {
+    events_daemon '[containers]
+dns_servers = ["192.0.2.53"]
+dns_searches = ["conf.test"]
+dns_options = ["ndots:3"]'
+    check "in the network of the host" "search conf.test
+nameserver 192.0.2.53
+options ndots:3" "$(sh_ container run --rm --network host "$IMAGE" cat /etc/resolv.conf 2>&1)"
+    check "each option replaces its list" "search conf.test
+nameserver 192.0.2.1
+options ndots:3" "$(sh_ container run --rm --network host --dns 192.0.2.1 "$IMAGE" cat /etc/resolv.conf 2>&1)"
+    check "a container with no network runs, with the file of its image" 0 \
+        "$(run_ "$IMAGE" sh -c 'grep -c 192.0.2.53 /etc/resolv.conf 2> /dev/null || :' | grep -v '^0$' | wc -l)"
+    sh_ pod create --name dnspod --network host --dns 192.0.2.7 > /dev/null
+    check "a pod on that network, and what it leaves out" "search conf.test
+nameserver 192.0.2.7
+options ndots:3" "$(sh_ container run --rm --pod dnspod "$IMAGE" cat /etc/resolv.conf 2>&1)"
+    sh_ pod rm -f -t 0 dnspod > /dev/null
+    check_match "--dns is an address, and one line" "invalid DNS server" \
+        "$(sh_ container run --rm --network host --dns $'fe80::1%x\nnameserver 192.0.2.9' "$IMAGE" true 2>&1)"
+    check_match "that of a pod too" "invalid DNS server" \
+        "$(sh_ pod create --name dnsbad --dns 192.0.2.300 2>&1)"
+    sh_ container run -d --name donor --network host "$IMAGE" sleep 1000 > /dev/null
+    check "one that joins another's network" yes \
+        "$(sh_ container run --rm --network container:donor "$IMAGE" echo yes 2>&1)"
+    sh_ container rm -f -t 0 donor > /dev/null
+    events_daemon ""
+}
+
+@test "a container with default DNS settings goes from its checkpoint into a pod" {
+    skip_unless_root
+    command -v criu > /dev/null || skip "no criu"
+    events_daemon '[containers]
+dns_servers = ["192.0.2.53"]
+dns_searches = ["conf.test"]'
+    sh_ pod create --name ckpod --share ipc,uts > /dev/null
+    sh_ container run -d --name dk --pod ckpod "$IMAGE" sh -c 'while :; do sleep 1; done' > /dev/null
+    sh_ container checkpoint --export "$WORKDIR/dk.tar" dk > /dev/null
+    check "checkpoint --export" exited "$(state_of dk)"
+    sh_ pod create --name netpod > /dev/null
+    sh_ pod start netpod > /dev/null
+    sh_ container restore --import "$WORKDIR/dk.tar" --pod netpod --name dki > /dev/null
+    check "restore --import --pod" running "$(state_of dki)"
+    sh_ pod rm -f -t 0 ckpod netpod > /dev/null
+    events_daemon ""
+}

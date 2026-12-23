@@ -1418,6 +1418,38 @@ mod tests {
     }
 
     #[test]
+    fn a_dns_setting_is_never_another_line_of_the_resolv_conf() {
+        let with = |servers: &[&str], search: &[&str], options: &[&str]| {
+            let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+            options::check_dns(&CreateContainerRequest {
+                dns: list(servers),
+                dns_search: list(search),
+                dns_options: list(options),
+                ..Default::default()
+            })
+        };
+        with(&[], &[], &[]).unwrap();
+        with(
+            &["192.0.2.1", "2001:db8::1", "fe80::1%eth0"],
+            &["a.test", "."],
+            &["ndots:3 timeout:1"],
+        )
+        .unwrap();
+        for server in [
+            "",
+            "none",
+            "dns.test",
+            "fe80::1%",
+            "fe80::1%a b",
+            "fe80::1%x\nnameserver 192.0.2.9",
+        ] {
+            assert!(with(&[server], &[], &[]).is_err(), "{server:?}");
+        }
+        assert!(with(&[], &["a.test\nnameserver 192.0.2.9"], &[]).is_err());
+        assert!(with(&[], &[], &["ndots:3\nnameserver 192.0.2.9"]).is_err());
+    }
+
+    #[test]
     fn zone_files() {
         for bad in [
             "",

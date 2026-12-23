@@ -1183,6 +1183,18 @@ pub fn rlimit_type(name: &str) -> Result<String, String> {
     Ok(format!("RLIMIT_{}", short.to_ascii_uppercase()))
 }
 
+/// Whether `s` is a name server of `--dns`: an IP address, a link-local one
+/// with its interface (`fe80::1%eth0`).  It is written in a resolv.conf.
+pub fn is_dns_server(s: &str) -> bool {
+    let (address, zone) = match s.split_once('%') {
+        Some((address, zone)) => (address, Some(zone)),
+        None => (s, None),
+    };
+    let word =
+        |z: &str| !z.is_empty() && !z.contains(|c: char| c.is_whitespace() || c.is_control());
+    address.parse::<std::net::IpAddr>().is_ok() && zone.is_none_or(word)
+}
+
 /// The proxy variables, which `--http-proxy` passes to a container and to the
 /// RUN steps of a build.
 pub const PROXY_ENV: [&str; 8] = [

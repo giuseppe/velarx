@@ -199,8 +199,9 @@ impl ContainerService {
     async fn sandbox_make_files(
         &self,
         pod: &str,
-        req: CreateContainerRequest,
+        mut req: CreateContainerRequest,
     ) -> ContainerResult<ContainerConfig> {
+        options::check_dns(&req)?;
         if let Some(mode) = options::dns_conflict(&req) {
             return Err(ContainerError::InvalidArgument(format!(
                 "conflicting options: dns and the network mode: {mode}"
@@ -305,6 +306,7 @@ impl ContainerService {
         };
 
         let net = self.network.plan(&create::net_request(&req, pod)?).await?;
+        self.apply_default_dns(&net.etc, &mut req);
         let dir = self.make_bundle_dir(pod)?;
         self.db.net_add_sandbox(pod).await?;
         // (the drivers that are processes of their own make the interfaces,

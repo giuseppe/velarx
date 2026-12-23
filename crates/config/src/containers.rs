@@ -117,6 +117,13 @@ pub struct ContainersConfig {
     /// The size of /dev/shm of a container that gives none, as `--shm-size`
     /// has it (empty: 64m)
     pub shm_size: String,
+    /// The name servers, the search domains and the options of the
+    /// /etc/resolv.conf of a container that gives none, each list for
+    /// itself.  A container on a network with a name server of its own keeps
+    /// that server
+    pub dns_servers: Vec<String>,
+    pub dns_searches: Vec<String>,
+    pub dns_options: Vec<String>,
     /// Variables of a container (`NAME=VALUE`, or `NAME` for the value the
     /// engine has, or `PREFIX*`), under those of its image and of its request
     pub env: Vec<String>,
@@ -264,6 +271,24 @@ impl ContainersConfig {
         if !tz.is_empty() && !velarx_proto::request::is_zone_name(tz) {
             return Err(format!("[containers] tz = {tz:?}: not a zone name"));
         }
+        for server in &self.dns_servers {
+            if !velarx_proto::request::is_dns_server(server) {
+                return Err(format!(
+                    "[containers] dns_servers: `{server}` is not an IP address"
+                ));
+            }
+        }
+        for (key, list) in [
+            ("dns_searches", &self.dns_searches),
+            ("dns_options", &self.dns_options),
+        ] {
+            if let Some(word) = list
+                .iter()
+                .find(|w| w.is_empty() || w.contains(|c: char| c.is_whitespace() || c.is_control()))
+            {
+                return Err(format!("[containers] {key}: `{word}` is not one word"));
+            }
+        }
         let umask = &self.umask;
         if !umask.is_empty() && velarx_proto::request::parse_umask(umask).is_none() {
             return Err(format!(
@@ -302,6 +327,9 @@ impl Default for ContainersConfig {
             default_ulimits: Vec::new(),
             default_sysctls: Vec::new(),
             shm_size: String::new(),
+            dns_servers: Vec::new(),
+            dns_searches: Vec::new(),
+            dns_options: Vec::new(),
             env: Vec::new(),
             tz: String::new(),
             umask: String::new(),
@@ -437,6 +465,16 @@ mod tests {
     }
 
     #[test]
+    fn the_default_dns_settings_are_read() {
+        conf(
+            "dns_servers = [\"192.0.2.1\", \"2001:db8::1\", \"fe80::1%eth0\"]\n\
+             dns_searches = [\"a.test\", \".\"]\ndns_options = [\"ndots:3\"]",
+        )
+        .validate_defaults()
+        .unwrap();
+    }
+
+    #[test]
     fn the_default_limits_and_sysctls_are_read_as_the_flags() {
         let c = conf(
             "default_ulimits = [\"nofile=1024:2048\", \"core=-1\"]\n\
@@ -477,6 +515,13 @@ mod tests {
             "tz = \"/etc/localtime\"",
             "umask = \"999\"",
             "umask = \"01777\"",
+            "dns_servers = [\"dns.test\"]",
+            "dns_servers = [\"none\"]",
+            "dns_servers = [\"fe80::1%\"]",
+            "dns_servers = [\"fe80::1%eth 0\"]",
+            "dns_servers = [\"fe80::1%eth0\\nnameserver 192.0.2.1\"]",
+            "dns_searches = [\"a.test\\nnameserver 192.0.2.1\"]",
+            "dns_options = [\"\"]",
             "shm_size = \"big\"",
             "shm_size = \"0\"",
         ] {
