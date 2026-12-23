@@ -63,6 +63,8 @@ pub enum ContainerNotice {
         code: i32,
         /// It was killed at the end of its time limit (`--timeout`).
         timed_out: bool,
+        /// The kernel killed a process of it for lack of memory.
+        oom: bool,
         /// Its name, image (as it was asked) and labels: it may be gone by
         /// the time the notice is read.
         name: String,

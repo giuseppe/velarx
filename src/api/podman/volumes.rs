@@ -78,7 +78,7 @@ pub(crate) async fn create_of(
     state
         .podman
         .events
-        .emit(Event::new(EventKind::Volume, "create", "", &v.name));
+        .emit(Event::new(EventKind::Volume, "create", "", &v.name).labels(&v.labels));
     Ok(record(&v))
 }
 
@@ -207,6 +207,12 @@ pub(super) async fn select(
 
 /// Give the volume another name.
 pub(crate) async fn rename_of(state: &Arc<AppState>, name: &str, new_name: &str) -> ApiResult<()> {
+    let labels = state
+        .volume_service
+        .get(name)
+        .await
+        .map(|v| v.labels)
+        .unwrap_or_default();
     state
         .volume_service
         .rename(name, new_name)
@@ -218,10 +224,11 @@ pub(crate) async fn rename_of(state: &Arc<AppState>, name: &str, new_name: &str)
             velarx_core::services::VolumeError::InUse(_) => ApiError::invalid_state(e.to_string()),
             e => e.into(),
         })?;
-    state
-        .podman
-        .events
-        .emit(Event::new(EventKind::Volume, "rename", "", new_name).attr("oldName", name));
+    state.podman.events.emit(
+        Event::new(EventKind::Volume, "rename", "", new_name)
+            .labels(&labels)
+            .attr("oldName", name),
+    );
     Ok(())
 }
 
@@ -256,6 +263,8 @@ pub(crate) async fn remove_of(
 ) -> ApiResult<Vec<String>> {
     let svc = &state.volume_service;
     let mut warnings = Vec::new();
+    // (what the event says; a volume that is not whole can be removed too)
+    let labels = svc.get(name).await.map(|v| v.labels).unwrap_or_default();
     if force {
         for id in svc.users(name).await? {
             let rec = super::lifecycle::resolve(state, &id).await?;
@@ -280,7 +289,7 @@ pub(crate) async fn remove_of(
     state
         .podman
         .events
-        .emit(Event::new(EventKind::Volume, "remove", "", name));
+        .emit(Event::new(EventKind::Volume, "remove", "", name).labels(&labels));
     Ok(warnings)
 }
 
@@ -363,7 +372,7 @@ pub(crate) async fn prune_volumes(
             state
                 .podman
                 .events
-                .emit(Event::new(EventKind::Volume, "remove", "", &v.name));
+                .emit(Event::new(EventKind::Volume, "remove", "", &v.name).labels(&v.labels));
             deleted.push((v.name, size));
         }
     }

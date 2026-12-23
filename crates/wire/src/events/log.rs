@@ -248,10 +248,13 @@ fn journal_entry(root: &str, ev: &Stored) -> Vec<u8> {
     if !ev.image.is_empty() {
         field(&mut out, "PODMAN_IMAGE", &ev.image);
     }
-    if let Some(code) = ev.attributes.get("containerExitCode") {
+    // (a label may have the name of either)
+    let ends = ev.kind == "container" && matches!(ev.action.as_str(), "died" | "remove");
+    if let (true, Some(code)) = (ends, ev.attributes.get("containerExitCode")) {
         field(&mut out, "PODMAN_EXIT_CODE", code);
     }
-    if let Some(status) = ev.attributes.get("health_status") {
+    let health = ev.action == "health_status";
+    if let (true, Some(status)) = (health, ev.attributes.get("health_status")) {
         field(&mut out, "PODMAN_HEALTH_STATUS", status);
     }
     if !ev.attributes.is_empty() {

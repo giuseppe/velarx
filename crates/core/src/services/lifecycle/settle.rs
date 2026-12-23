@@ -197,6 +197,7 @@ impl ContainerService {
             id: container.id.clone(),
             code: info.code,
             timed_out: info.timed_out,
+            oom: info.oom,
             name,
             image,
             labels,

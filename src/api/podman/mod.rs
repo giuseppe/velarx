@@ -151,6 +151,7 @@ async fn notice_to_events(
             id,
             code,
             timed_out,
+            oom,
             name,
             image,
             labels,
@@ -164,7 +165,7 @@ async fn notice_to_events(
                 .podman
                 .events
                 .emit_live(velarx_wire::events::died_event(
-                    &id, &name, &image, labels, code, timed_out,
+                    &id, &name, &image, labels, code, timed_out, oom,
                 ));
         }
         ContainerNotice::Health { id, status } => {

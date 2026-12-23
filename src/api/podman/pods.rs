@@ -377,12 +377,12 @@ pub(crate) async fn create_spec(state: &AppState, mut spec: PodSpec) -> ApiResul
     if spec.name.is_empty() {
         spec.name = velarx_core::services::generated_pod_name();
     }
-    let name = spec.name.clone();
+    let (name, labels) = (spec.name.clone(), spec.labels.clone());
     let id = state.pod_service.create(spec).await.map_err(pod_error)?;
     state
         .podman
         .events
-        .emit(Event::new(EventKind::Pod, "create", &id, &name));
+        .emit(Event::new(EventKind::Pod, "create", &id, &name).labels(&labels));
     Ok(id)
 }
 
@@ -1046,7 +1046,7 @@ async fn run_of(
         state
             .podman
             .events
-            .emit(Event::new(EventKind::Pod, action, id, name));
+            .emit(Event::new(EventKind::Pod, action, id, name).labels(&p.spec.labels));
     }
     Ok(Some((id.to_string(), errs)))
 }
@@ -1227,7 +1227,7 @@ async fn remove_pod_of(
     state
         .podman
         .events
-        .emit(Event::new(EventKind::Pod, "remove", &p.id, &p.name));
+        .emit(Event::new(EventKind::Pod, "remove", &p.id, &p.name).labels(&p.spec.labels));
     Ok(removed)
 }
 

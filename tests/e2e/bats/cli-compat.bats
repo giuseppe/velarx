@@ -1229,6 +1229,23 @@ hello gz
     sh_ rmi localhost/lctx:1 > /dev/null
 }
 
+@test "events: the labels of a pod and of a volume, OOMKilled of an exit" {
+    since=$(date +%s)
+    sh_ volume create --label l=vol evv > /dev/null
+    sh_ volume rm evv > /dev/null
+    sh_ pod create --network none --label l=pod evp > /dev/null
+    sh_ pod rm -f -t 0 evp > /dev/null
+    sh_ run --name evo --network none --memory 20m "$IMAGE" sh -c 'x=a; while :; do x=$x$x$x$x; done' > /dev/null 2>&1
+    ev () { sh_ events --stream=false --since "$since" "$@" | xargs; }
+    check "volume" "vol vol" "$(ev --filter volume=evv --format '{{.Attributes.l}}')"
+    check "pod" "create pod remove pod" \
+        "$(ev --filter type=pod --filter pod=evp --format '{{.Status}} {{.Attributes.l}}')"
+    if [ "$(sh_ inspect --format '{{.State.OOMKilled}}' evo)" = true ]; then
+        check "died" true "$(ev --filter container=evo --filter event=died --format '{{.OOMKilled}}')"
+    fi
+    sh_ rm evo > /dev/null
+}
+
 @test "a build whose context has the store of its own engine leaves the store out, and keeps what it built" {
     local d=$WORKDIR/own
     mkdir -p "$d/run" "$d/ctx" "$d/home"

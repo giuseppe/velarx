@@ -41,6 +41,17 @@ impl Event {
         self
     }
 
+    /// The labels of what the event is of, as attributes.
+    pub fn labels<'a>(
+        mut self,
+        labels: impl IntoIterator<Item = (&'a String, &'a String)>,
+    ) -> Self {
+        for (k, v) in labels {
+            self.attributes.insert(k.clone(), v.clone());
+        }
+        self
+    }
+
     pub fn attr(mut self, k: &str, v: impl Into<String>) -> Self {
         self.attributes.insert(k.to_string(), v.into());
         self
@@ -72,7 +83,7 @@ pub fn container_event(id: &str, name: &str, action: &str) -> Event {
     Event::new(EventKind::Container, action, id, name)
 }
 
-/// The event of an exit.
+/// The event of an exit; `oom`: the kernel killed it for lack of memory.
 pub fn died_event(
     id: &str,
     name: &str,
@@ -80,6 +91,7 @@ pub fn died_event(
     labels: Vec<(String, String)>,
     code: i32,
     timed_out: bool,
+    oom: bool,
 ) -> Event {
     let mut event = container_event(id, name, "died").image(image);
     for (k, v) in labels {
@@ -88,6 +100,11 @@ pub fn died_event(
     let mut event = event.attr("containerExitCode", code.to_string());
     if timed_out {
         event = event.attr("timedOut", "true");
+    }
+    // (a label of that name does not say it)
+    event.attributes.remove("oomKilled");
+    if oom {
+        event = event.attr("oomKilled", "true");
     }
     event
 }
