@@ -699,6 +699,10 @@ pub struct ExtractOptions {
     /// The base is (in) the upper directory of an overlay: a whiteout is
     /// replaced by what the archive has, a directory made opaque.
     pub overlay_upper: bool,
+    /// An entry for the directory itself (`./`) is for the base, which gets
+    /// its mode, owner, time and xattrs; not said, it is left out, but for a
+    /// layer in an upper directory (`overlay_upper`), whose root it is.
+    pub base_entry: bool,
     /// The archive is a layer (and the base an overlay upper directory):
     /// its `.wh.` entries become whiteouts, `.wh..wh..opq` makes the
     /// directory opaque, hard links are made (below the base), and the
@@ -1032,8 +1036,8 @@ pub fn extract_with<R: Read>(
             xattrs.retain(|(name, _)| name != b"security.capability");
         }
         if rel.as_os_str().is_empty() {
-            // (the root of a layer in an upper directory is the base)
-            if opts.overlay_upper && entry.header().entry_type() == tar::EntryType::Directory {
+            let is_dir = entry.header().entry_type() == tar::EntryType::Directory;
+            if (opts.overlay_upper || opts.base_entry) && is_dir {
                 chown_fd(base, owner_of(entry.header(), opts))?;
                 let magic = velarx_sys::fd::proc_str(&base);
                 chmod(
@@ -1379,7 +1383,13 @@ pub fn extract_with<R: Read>(
             last_access: at,
             last_modification: at,
         };
-        futimens(base, &stamp)?;
+        // (the base may be an `O_PATH` descriptor)
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            velarx_sys::fd::proc_str(&base).as_str(),
+            &stamp,
+            AtFlags::empty(),
+        )?;
     }
     // (a directory a later entry replaced is not one any more)
     for (rel, mtime) in dir_times.iter().rev() {
@@ -1647,6 +1657,45 @@ mod tests {
         assert_eq!(make(true), (0o1750, 1_000_000));
         // (any other base is not the root of a layer: it keeps its own)
         assert_ne!(make(false).0, 0o1750);
+    }
+
+    /// The entry of a copy for the directory itself is for the one it is
+    /// copied into, which is named only (`O_PATH`), as podman's; without
+    /// `base_entry` that directory keeps its own.
+    #[test]
+    fn the_root_entry_of_a_copy_is_the_directory_it_goes_to() {
+        for (base_entry, overlay_upper) in [(true, false), (true, true), (false, false)] {
+            let d = tempfile::tempdir().unwrap();
+            let before = std::fs::metadata(d.path()).unwrap().mode() & 0o7777;
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Directory);
+            h.set_mode(0o1750);
+            h.set_size(0);
+            h.set_mtime(1_000_000);
+            b.append_data(&mut h, "./", &[][..]).unwrap();
+            let mut h = tar::Header::new_gnu();
+            h.set_size(4);
+            h.set_mode(0o644);
+            b.append_data(&mut h, "f", &b"data"[..]).unwrap();
+            let t = b.into_inner().unwrap();
+            let opts = ExtractOptions {
+                base_entry,
+                overlay_upper,
+                ..Default::default()
+            };
+            let base = path_fd(d.path());
+            extract(&t[..], base.as_fd(), &opts).unwrap();
+            assert_eq!(std::fs::read(d.path().join("f")).unwrap(), b"data");
+            let m = std::fs::metadata(d.path()).unwrap();
+            let got = (m.mode() & 0o7777, m.mtime() == 1_000_000);
+            let want = if base_entry {
+                (0o1750, true)
+            } else {
+                (before, false)
+            };
+            assert_eq!(got, want, "{base_entry} {overlay_upper}");
+        }
     }
 
     #[test]

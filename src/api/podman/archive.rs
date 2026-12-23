@@ -689,6 +689,7 @@ pub(crate) async fn archive_put_of(
             owner: Some(owner),
             archive_owners: (!opts.chown).then(|| target.ids.clone()),
             overlay_upper,
+            base_entry: true,
             layer: false,
             whiteouts: Default::default(),
             overwrite_dir_non_dir: opts.overwrite_dir_non_dir,
