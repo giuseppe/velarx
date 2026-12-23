@@ -37,6 +37,10 @@ pub enum Accept {
     Tar,
     /// A tar archive, or one compressed with gzip or zstd.
     Compressed,
+    /// What `Compressed` accepts, and an archive compressed with xz or
+    /// bzip2 (`load` and `import`), which is let by after its first bytes:
+    /// the programs that extract it tell when it is not valid.
+    Image,
 }
 
 /// What a [`Guard`] refuses: the bytes are not a tar archive (or not a
@@ -318,8 +322,10 @@ impl Guard {
 
     fn decide(&mut self) -> io::Result<()> {
         let head = std::mem::take(&mut self.head);
-        let compressed = self.accept == Accept::Compressed;
-        self.kind = if compressed && head.starts_with(&[0x1f, 0x8b]) {
+        let compressed = self.accept != Accept::Tar;
+        self.kind = if self.accept == Accept::Image && crate::external::format_of(&head).is_some() {
+            Kind::Checked
+        } else if compressed && head.starts_with(&[0x1f, 0x8b]) {
             Kind::Gzip(Box::new(flate2::write::MultiGzDecoder::new(Walk::new(
                 Some(COMPRESSED_CHECKED),
             ))))
@@ -376,7 +382,9 @@ impl Guard {
         if let Kind::Undecided = self.kind {
             // the first bytes say compressed or not
             self.head.extend_from_slice(data);
-            if self.head.len() < 4 {
+            // (the magic of xz has six bytes)
+            let needed = if self.accept == Accept::Image { 6 } else { 4 };
+            if self.head.len() < needed {
                 return Ok(());
             }
             return self.decide();
@@ -429,6 +437,38 @@ mod tests {
         let same_words = io::Error::new(io::ErrorKind::InvalidData, "not a tar archive: x");
         assert!(!is_not_an_archive(&same_words));
         assert!(check(Accept::Compressed, &tar(&[("a", b"1")]), 512).is_ok());
+    }
+
+    /// An xz or bzip2 archive is no concern of the guard that `load` and
+    /// `import` use (the programs say if it is bad), and it is one for
+    /// every other: it passes whole, however it comes, only as an image.
+    #[test]
+    fn xz_and_bzip2_pass_only_as_an_image() {
+        let xz = [&[0xfd, b'7', b'z', b'X', b'Z', 0][..], &[b'x'; 4096][..]].concat();
+        let bz = [&b"BZh9"[..], &[b'x'; 4096][..]].concat();
+        for data in [&xz, &bz] {
+            for piece in [1, 5, 6, 512, 100_000] {
+                check(Accept::Image, data, piece).unwrap();
+                let e = check(Accept::Compressed, data, piece).unwrap_err();
+                assert!(is_not_an_archive(&e), "{e}");
+                assert!(check(Accept::Tar, data, piece).is_err());
+            }
+        }
+        // a tar and the others still pass as an image, junk does not
+        let t = tar(&[("a", b"hello")]);
+        check(Accept::Image, &t, 7).unwrap();
+        let zst = zstd::encode_all(&t[..], 1).unwrap();
+        check(Accept::Image, &zst, 3).unwrap();
+        let e = check(Accept::Image, &[b'x'; 4096], 512).unwrap_err();
+        assert!(is_not_an_archive(&e), "{e}");
+        // BZh and a letter is not bzip2
+        let e = check(
+            Accept::Image,
+            &[&b"BZhx"[..], &[b'x'; 4096][..]].concat(),
+            512,
+        )
+        .unwrap_err();
+        assert!(is_not_an_archive(&e), "{e}");
     }
 
     fn tar(entries: &[(&str, &[u8])]) -> Vec<u8> {

@@ -47,7 +47,7 @@ pub(crate) fn pretend_public(name: &str) -> bool {
     PUBLIC.lock().unwrap().iter().any(|n| n == name)
 }
 
-fn asked_for(name: &str) -> usize {
+pub(super) fn asked_for(name: &str) -> usize {
     DNS.lock()
         .unwrap()
         .iter()
@@ -184,9 +184,11 @@ fn spec(host: &str, hint: Option<Hint>) -> EndpointSpec {
         hint,
         hints: true,
         min_speed: Default::default(),
+        down: false,
         scheme: None,
         by_digest: None,
         tag: None,
+        ns: None,
     }
 }
 
@@ -745,7 +747,7 @@ async fn the_token_does_not_wait_for_the_connection_to_the_registry() {
     // (a guard, not a wait: the token is there at once)
     let header = tokio::time::timeout(
         Duration::from_secs(2),
-        client.authorization(&t, "pull", false),
+        client.authorization(&t, "pull", false, true),
     )
     .await
     .expect("the token waited for the connection to the registry")
@@ -885,6 +887,46 @@ async fn a_redirect_to_a_private_address_is_refused_for_a_public_registry() {
     let e = blob_error(&client, &t).await;
     assert!(e.contains("refusing"), "{e}");
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// The refusal of a private address is no refusal of a port: whatever a
+/// public registry sends the client to, a worker never reports it as a port
+/// it asks for, so the daemon starts no worker for it.
+#[tokio::test]
+async fn a_private_address_is_never_a_port_to_ask_for() {
+    crate::client::set_ports(Vec::new(), Vec::new());
+    let failed = |client: RegistryClient, t: Target| async move {
+        client.get_blob(&t, &digest(), None).await.err().unwrap()
+    };
+    // a token service at a literal private address
+    let (auth, auth_counts) = auth_host("good", AxStatus::OK).await;
+    let (host, _c) = registry(format!("http://{auth}/token"), "good", false).await;
+    let (c, t) = client(spec(&public_name(&host, "guard-realm.registry.test"), None));
+    let e = failed(c, t).await;
+    assert!(e.to_string().contains("refusing"), "{e}");
+    assert_eq!(crate::client::port_asked(&e), None);
+    // a name that resolves to a private address
+    name_resolves_to("guard-rebind.auth.test", vec![auth.parse().unwrap()]);
+    let realm = format!("http://guard-rebind.auth.test:{}/token", port_of(&auth));
+    let (host, _c) = registry(realm, "good", false).await;
+    let (c, t) = client(spec(
+        &public_name(&host, "guard-rebind.registry.test"),
+        None,
+    ));
+    let e = failed(c, t).await;
+    assert_eq!(crate::client::port_asked(&e), None, "{e}");
+    // a blob store at a private address
+    let (cdn, hits) = start_cdn(AxStatus::OK).await;
+    let host = redirecting_registry(&cdn).await;
+    let (c, t) = client(spec(
+        &public_name(&host, "guard-redirect.registry.test"),
+        None,
+    ));
+    let e = failed(c, t).await;
+    assert!(e.to_string().contains("refusing"), "{e}");
+    assert_eq!(crate::client::port_asked(&e), None);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(auth_counts.token.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1060,6 +1102,7 @@ async fn a_token_service_a_worker_names_is_taken_only_without_credentials() {
             realm: realm.to_string(),
             service: None,
         }),
+        wait: true,
     };
     let told = Challenge::Bearer {
         realm: realm.clone(),
@@ -1139,6 +1182,7 @@ async fn a_token_made_since_the_refused_one_is_the_answer_and_costs_nothing() {
             realm: format!("http://{host}/token"),
             service: None,
         }),
+        wait: true,
     };
     let value = |ask: crate::client::AuthAsk| {
         let (client, target) = (client.clone(), target.clone());

@@ -150,6 +150,7 @@ impl ImageService {
         platform: Option<&velarx_registry::target::Platform>,
         digest: Option<&str>,
     ) -> ImageResult<String> {
+        self.check_origin_policy("tarball", OriginScope::None)?;
         let alg = self.creation_algorithm(digest)?;
         self.check_digest_algorithm(alg)?;
         let tag = match name.filter(|n| !n.is_empty()) {

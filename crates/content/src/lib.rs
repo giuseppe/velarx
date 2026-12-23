@@ -16,6 +16,7 @@ pub mod dir_fetch;
 pub mod dir_origin;
 pub mod dir_push;
 pub mod docker_daemon;
+pub mod external;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fakes;
 pub mod fetcher;

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-broadcast-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The arithmetic of the broadcasts a node takes: when a message is timely, how long it is remembered, the rate of an origin"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on whole numbers (times, rates): no dependency, no
+# I/O.  The shell that checks the signatures, keeps the messages remembered
+# and reads the clocks is the peer-to-peer provider (broadcast.rs).
+
+[lib]
+name = "velarx_broadcast_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

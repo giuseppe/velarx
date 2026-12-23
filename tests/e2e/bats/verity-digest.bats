@@ -578,6 +578,26 @@ enforce_later () { # store, container id
     check_match "not enforced" '^[0-9]+\.[0-9]+' "$out"
 }
 
+@test "the digest of an index of a gzip instance and its zstd copy is a root, the zstd one runs" {
+    need_verity
+    store=$VS/indexzstd
+    list=localhost/verity-digest-list-$$:1
+    shs "$WORKDIR/seal" manifest create "$list" > /dev/null || exit 1
+    shs "$WORKDIR/seal" manifest add --tls-verify=false "$list" "$REPO:gz" > /dev/null || exit 1
+    shs "$WORKDIR/seal" manifest push -q --all --tls-verify=false --add-compression zstd:chunked \
+        "$list" "$REPO:both" > /dev/null || exit 1
+    root=$(reg digest "$REG" "$NAME" both) || exit 1
+    zstd=$(curl -s -H 'Accept: application/vnd.oci.image.index.v1+json' "http://$REG/v2/$NAME/manifests/$root" \
+        | python3 -I -c 'import json, sys; g, z = json.load(sys.stdin)["manifests"]; assert not g.get("annotations"); print(z["digest"])') || exit 1
+    shs "$store" image pull --tls-verify=false "$REPO@$root" > /dev/null || exit 1
+    check "the zstd instance is pulled" "$zstd" "$(one "$store" "SELECT manifest_digest FROM images")"
+    check_match "enforced" '^[0-9]+\.[0-9]+' "$(run_in "$store" "$REPO@$root" --security-opt verity=enforce)"
+    check_match "held by default" '^[0-9]+\.[0-9]+' "$(run_in "$store" "$REPO@$root")"
+    id=$(shs "$store" create --network none "$REPO@$root" cat /etc/alpine-release) || exit 1
+    check_match "start" '^[0-9]+\.[0-9]+' "$(go "$store" "$root" "$id")"
+    shs "$store" rm -t 0 -f "$id" > /dev/null 2>&1
+}
+
 @test "an index whose platform manifest lacks the annotation is refused" {
     need_verity
     store=$VS/indexplain

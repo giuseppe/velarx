@@ -34,13 +34,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// What a signature covers before the fields: a signature of this node's key
-/// for something else is never one of a broadcast.
-const DOMAIN: &[u8] = b"velarx-p2p broadcast 1\0";
-
 /// The messages remembered at most, whatever their age: what a flood of
-/// distinct messages within `max_age` costs is bounded by it (one forgotten
-/// too early may be taken twice).
+/// distinct messages within `max_age` costs is bounded by it.  Past it the
+/// oldest is forgotten, and a message forgotten while it can still be taken
+/// (it is timely for `max_age`) may be taken twice.  A message is
+/// remembered for twice `max_age`, 600 s at the default of 300 s; one origin
+/// at the default rate of 20 a second fills 12,020 places in that time (a
+/// burst of 20 and 20 a second), so six origins overflow it.  A message
+/// dated now is lost while it is still timely (300 s) once eleven origins
+/// have sent 65,536 messages after it.  With a swarm key and no authority,
+/// anybody makes new keys, so the rate of an origin bounds nothing there.
 const MAX_SEEN: usize = 1 << 16;
 
 /// The origins whose rate is followed at most: past it the idle ones are
@@ -146,16 +149,10 @@ pub enum Dropped {
     TooManyTopics(usize),
 }
 
-fn signed(topic: &str, sent: u64, nonce: u64, payload: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(DOMAIN.len() + 32 + topic.len() + payload.len());
-    bytes.extend_from_slice(DOMAIN);
-    bytes.extend_from_slice(&(topic.len() as u64).to_be_bytes());
-    bytes.extend_from_slice(topic.as_bytes());
-    bytes.extend_from_slice(&sent.to_be_bytes());
-    bytes.extend_from_slice(&nonce.to_be_bytes());
-    bytes.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-    bytes.extend_from_slice(payload.as_bytes());
-    bytes
+/// What the key of the origin signs: a signature of this node's key for
+/// something else is never one of a broadcast (`velarx_signed_core`).
+pub(crate) fn signed(topic: &str, sent: u64, nonce: u64, payload: &str) -> Vec<u8> {
+    velarx_signed_core::broadcast(topic.as_bytes(), sent, nonce, payload.as_bytes())
 }
 
 fn b64() -> base64::engine::GeneralPurpose {
@@ -243,27 +240,52 @@ impl Envelope {
 /// key.
 type Vouch<'a> = &'a dyn Fn(&Envelope, &PeerId) -> Result<(), Dropped>;
 
-/// The messages of an origin it may still send now.
+/// The messages of an origin it may still send now (`bucket`, the cap
+/// being the rate, as of the time `at` of the last message that passed).
 struct Bucket {
-    tokens: f64,
+    bucket: velarx_broadcast_core::Bucket,
     at: Instant,
+}
+
+/// The nanoseconds from `from` to `now` (none if `now` is earlier, and as many as a
+/// `u64` holds: more than a second is the same to a bucket).
+fn nanos(from: Instant, now: Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(from).as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The milliseconds of a duration, as many as a `u64` holds.
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// What a node remembers to judge the messages: those it took, and the rate
 /// of each origin.
-#[derive(Default)]
 struct State {
+    /// How many messages are remembered at most ([`MAX_SEEN`], less in tests)
+    cap: usize,
     seen: HashSet<[u8; 32]>,
     order: VecDeque<(Instant, [u8; 32])>,
     buckets: HashMap<PeerId, Bucket>,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        State {
+            cap: MAX_SEEN,
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+            buckets: HashMap::new(),
+        }
+    }
+}
+
 impl State {
     /// Forget the messages taken longer ago than one can still arrive (it
-    /// would be stale by then), and the oldest past [`MAX_SEEN`].
-    fn forget(&mut self, now: Instant, keep: Duration) {
+    /// would be timely no more, `kept`), and the oldest past `cap`.
+    fn forget(&mut self, now: Instant, max_age: Duration, cap: usize) {
         while let Some((at, id)) = self.order.front() {
-            if now.saturating_duration_since(*at) <= keep && self.order.len() <= MAX_SEEN {
+            let elapsed = millis(now.saturating_duration_since(*at));
+            if velarx_broadcast_core::kept(elapsed, millis(max_age), self.order.len(), cap) {
                 break;
             }
             self.seen.remove(id);
@@ -272,30 +294,29 @@ impl State {
     }
 
     /// Whether `origin` may send one more message now, at `rate` a second;
-    /// counted when it may.
+    /// counted when it may.  A message that is refused changes nothing.
     fn spend(&mut self, origin: PeerId, rate: u32, now: Instant) -> Result<(), Dropped> {
-        let limit = rate;
-        let rate = f64::from(rate);
         if self.buckets.len() >= MAX_ORIGINS && !self.buckets.contains_key(&origin) {
-            self.buckets.retain(|_, b| {
-                b.tokens + now.saturating_duration_since(b.at).as_secs_f64() * rate < rate
-            });
+            self.buckets
+                .retain(|_, b| !velarx_broadcast_core::full(b.bucket, rate, nanos(b.at, now)));
             if self.buckets.len() >= MAX_ORIGINS {
                 return Err(Dropped::Crowded(MAX_ORIGINS));
             }
         }
         let bucket = self.buckets.entry(origin).or_insert(Bucket {
-            tokens: rate,
+            bucket: velarx_broadcast_core::Bucket::new(rate),
             at: now,
         });
-        let elapsed = now.saturating_duration_since(bucket.at).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * rate).min(rate);
-        bucket.at = now;
-        if bucket.tokens < 1.0 {
-            return Err(Dropped::Limited(limit));
+        match velarx_broadcast_core::spend(bucket.bucket, rate, nanos(bucket.at, now)) {
+            Some(left) => {
+                *bucket = Bucket {
+                    bucket: left,
+                    at: now,
+                };
+                Ok(())
+            }
+            None => Err(Dropped::Limited(rate)),
         }
-        bucket.tokens -= 1.0;
-        Ok(())
     }
 
     /// Take `envelope` if `limits` and `vouch` let it in at `now` (`unix_ms`
@@ -318,7 +339,7 @@ impl State {
         if envelope.payload.len() > limits.max_size {
             return Err(Dropped::TooLarge(limits.max_size));
         }
-        self.forget(now, limits.max_age * 2);
+        self.forget(now, limits.max_age, self.cap);
         if envelope.origin.len() > MAX_ORIGIN || envelope.signature.len() > MAX_SIGNATURE {
             return Err(Dropped::Invalid("a key or a signature too long"));
         }
@@ -327,9 +348,10 @@ impl State {
             return Err(Dropped::Duplicate);
         }
         let message = envelope.open()?;
-        let ahead = i128::from(envelope.sent) - i128::from(unix_ms);
-        if ahead.unsigned_abs() > limits.max_age.as_millis() {
-            return Err(Dropped::Stale(ahead));
+        if !velarx_broadcast_core::timely(envelope.sent, unix_ms, millis(limits.max_age)) {
+            return Err(Dropped::Stale(
+                i128::from(envelope.sent) - i128::from(unix_ms),
+            ));
         }
         vouch(envelope, &message.origin)?;
         self.spend(message.origin, limits.rate, now)?;
@@ -607,10 +629,162 @@ mod tests {
         state
             .admit(&limits(), &anyone, &envelope(&key, 1, "x"), now, NOW_MS)
             .unwrap();
-        state.forget(now + Duration::from_secs(120), Duration::from_secs(120));
+        let max_age = Duration::from_secs(60);
+        state.forget(now + Duration::from_secs(121), max_age, MAX_SEEN);
         assert_eq!(state.seen.len(), 1);
-        state.forget(now + Duration::from_secs(121), Duration::from_secs(120));
+        state.forget(now + Duration::from_secs(122), max_age, MAX_SEEN);
         assert!(state.seen.is_empty() && state.order.is_empty());
+    }
+
+    #[test]
+    fn a_rate_is_kept_to_the_nanosecond() {
+        let origin = Keypair::generate_ed25519().public().to_peer_id();
+        let mut state = State::default();
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            state.spend(origin, 3, t0).unwrap();
+        }
+        assert_eq!(state.spend(origin, 3, t0), Err(Dropped::Limited(3)));
+        // a third of a second, less a nanosecond, is not a message at 3 a second
+        let almost = t0 + Duration::from_nanos(333_333_333);
+        assert_eq!(state.spend(origin, 3, almost), Err(Dropped::Limited(3)));
+        // (the refusal changed nothing: the nanosecond after still counts
+        // from the last message that passed)
+        state
+            .spend(origin, 3, t0 + Duration::from_nanos(333_333_334))
+            .unwrap();
+        assert_eq!(
+            state.spend(origin, 3, t0 + Duration::from_nanos(333_333_334)),
+            Err(Dropped::Limited(3))
+        );
+    }
+
+    /// What is remembered, the real `State` run through every order of a few
+    /// events and compared with a plain list: of three messages, taken and
+    /// taken again, and the wait that lets what was taken go.  The memory
+    /// holds two (the cap is small here), the oldest forgotten first.
+    #[test]
+    fn what_is_remembered_is_the_last_few_taken_every_order() {
+        let key = Keypair::generate_ed25519();
+        let letters: Vec<Envelope> = (0..3)
+            .map(|n| envelope(&key, n, &format!("m{n}")))
+            .collect();
+        let limits = Limits {
+            rate: 1000,
+            ..limits()
+        };
+        let wait = limits.max_age * 2 + Duration::from_secs(2);
+        let events = 4usize;
+        for sequence in 0..events.pow(4) {
+            let mut state = State {
+                cap: 2,
+                ..State::default()
+            };
+            let mut now = Instant::now();
+            let mut reference: Vec<usize> = Vec::new();
+            let mut at: Vec<Instant> = Vec::new();
+            let mut s = sequence;
+            for _ in 0..4 {
+                let event = s % events;
+                s /= events;
+                if event == 3 {
+                    now += wait;
+                    continue;
+                }
+                // what the memory holds when a message comes: nothing taken
+                // longer ago than twice max_age and a second, and no more
+                // than the cap
+                while let Some(first) = at.first() {
+                    if now.duration_since(*first) > wait - Duration::from_secs(1) {
+                        at.remove(0);
+                        reference.remove(0);
+                    } else {
+                        break;
+                    }
+                }
+                while reference.len() > 2 {
+                    reference.remove(0);
+                    at.remove(0);
+                }
+                let got = state.admit(&limits, &anyone, &letters[event], now, NOW_MS);
+                if reference.contains(&event) {
+                    assert_eq!(got, Err(Dropped::Duplicate), "{sequence}");
+                } else {
+                    assert!(got.is_ok(), "{sequence}: {got:?}");
+                    reference.push(event);
+                    at.push(now);
+                }
+                assert!(state.order.len() <= 3 && state.seen.len() == state.order.len());
+            }
+        }
+    }
+
+    /// The simulator carries no broadcast, so the flood is run on the state:
+    /// many origins, each within its rate, send more messages than the
+    /// memory holds.  The memory stays within its size (and one more, the
+    /// message just taken), every origin is held to its rate, and the
+    /// oldest are the ones forgotten.
+    #[test]
+    fn a_flood_from_many_origins_fills_the_memory_and_no_more() {
+        let limits = Limits {
+            rate: 2,
+            ..limits()
+        };
+        let mut state = State {
+            cap: 40,
+            ..State::default()
+        };
+        let now = Instant::now();
+        let keys: Vec<Keypair> = (0..30).map(|_| Keypair::generate_ed25519()).collect();
+        let mut first = None;
+        for (i, key) in keys.iter().enumerate() {
+            // each origin sends its two, and a third that its rate refuses
+            for nonce in 0..3 {
+                let e = envelope(key, nonce, "x");
+                let got = state.admit(&limits, &anyone, &e, now, NOW_MS);
+                if nonce < 2 {
+                    assert!(got.is_ok(), "{i} {nonce}: {got:?}");
+                    first.get_or_insert(e);
+                } else {
+                    assert_eq!(got, Err(Dropped::Limited(2)));
+                }
+                assert!(state.order.len() <= 41 && state.seen.len() == state.order.len());
+            }
+        }
+        // sixty messages were taken: the oldest are gone (and taken again, if
+        // they were sent again while still timely), the last are not
+        let first = first.unwrap();
+        assert_eq!(
+            state.admit(&limits, &anyone, &first, now, NOW_MS).err(),
+            Some(Dropped::Limited(2)),
+            "forgotten: only its rate holds it"
+        );
+        let last = envelope(&keys[29], 1, "x");
+        assert_eq!(
+            state.admit(&limits, &anyone, &last, now, NOW_MS),
+            Err(Dropped::Duplicate)
+        );
+    }
+
+    #[test]
+    fn a_message_exactly_as_old_as_it_may_be_is_still_remembered() {
+        // Dated as far ahead as it may be, taken at 0.0 ms, and sent again
+        // when the clock of the node reads 2 x max_age later (the fraction
+        // of a millisecond that `unix_ms` drops is nearly one): by the
+        // clock of the node it is exactly max_age old, so it is still
+        // accepted, and must still be remembered.
+        let key = Keypair::generate_ed25519();
+        let mut state = State::default();
+        let now = Instant::now();
+        let ahead = Envelope::seal(&key, None, "t".into(), NOW_MS + 60_000, 1, "x".into());
+        state
+            .admit(&limits(), &anyone, &ahead, now, NOW_MS)
+            .unwrap();
+        let later = now + Duration::from_secs(120) + Duration::from_micros(900);
+        assert_eq!(
+            state.admit(&limits(), &anyone, &ahead, later, NOW_MS + 120_000),
+            Err(Dropped::Duplicate)
+        );
     }
 
     #[tokio::test]

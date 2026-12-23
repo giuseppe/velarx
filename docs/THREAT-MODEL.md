@@ -91,6 +91,9 @@ lengths before allocating and verifies every digest.
   contents (zstd:chunked) is held to that table, which the manifest vouches
   for, and never to the diff id: the diff id the image gives is recorded as
   its claim and is checked only if the stream of the layer is made again.
+  The entries of an index are separate manifests that may differ (the zstd:chunked
+  instance a pull chooses and the gzip one hold what their manifests say, not
+  necessarily the same files); this was so before the choice preferred zstd.
   A layer without a table of contents may come from the sources as an index
   (the table and tar-split a node recorded) and the files the store lacks: the
   index is a claim, each file is checked against the fs-verity digest it is
@@ -303,8 +306,9 @@ member:
     their whole lists: a newer list signed by one of the node's authorities is
     adopted, in memory only, so every node's file must still get every list
     (the file is what survives a restart).  A revoked peer is refused at once
-    and its connections are closed at the next sweep (`ca_sweep_secs`, 10 s),
-    which also cuts off expired certificates.  A revoked key does not come
+    and its connections are closed at once when the list came from a peer,
+    and at the next sweep (`ca_sweep_secs`, 10 s) when it was read from the
+    file; the sweep also cuts off expired certificates.  A revoked key does not come
     back unless the authority signs a newer list without it (a node that
     adopts such a list warns): a new key needs a new certificate.  The
     number is what orders the lists, so an authority whose state was rolled
@@ -363,10 +367,14 @@ member:
   strict reverse-path filter (`rp_filter`) so that a container cannot send
   with another one's address; it holds when `net.ipv4.conf.all.rp_filter` is
   0 or 1 (the larger of the two settings applies, and 2 is loose).  A
-  container name resolves to the container of the first peer that claimed it,
-  as the node heard them, for as long as that peer claims it (a node that
-  starts when both claim it takes the smaller container id), the log tells of
-  the collision, and `name.<peer id>` reaches the container of one peer.
+  container name resolves to the container of the first peer that claimed it
+  and has a route (as the node heard them), for as long as that peer claims
+  it; while the owner of a name has no route (its subnet is claimed by
+  another peer too, so it is routed to neither) the name is not answered,
+  even if another node announces it, so a collision of subnets silences the
+  names of the victim.  A node that
+  starts when both claim a name takes the smaller container id, the log tells
+  of the collision, and `name.<peer id>` reaches the container of one peer.
 * **Broadcasts** (`org.velarx.Broadcast`): a message is signed by the key of
   its origin, so a member that passes it on can drop it but neither change
   it nor send it as another; who may send is who may join the swarm.  With
@@ -463,6 +471,7 @@ is an error, not a file reported as linked.
 | `[build] insecure_entitlements` (`network.host`, `security.insecure`) | a build step may use the host network (or a network namespace by its path, `--network=ns:PATH`) or run privileged when the request allows it too (`velarx build --allow`); the REST build routes cannot say `allow`, so there the list alone decides. The entitlements cover what a Containerfile can ask for and the network of the build; the run options of the request (`-v`, `--device`, `--cap-add`, `--security-opt`, `--pid`, `--ipc`, `--uts`, `--cgroupns`, `--userns`, on REST `volume`, `devices`, `addcaps`, `nsoptions`) are the client's choice as for `run`, need no entitlement and apply to every RUN step: with `--pid host` on an engine run as root the RUN steps, whose commands come from the untrusted Containerfile, see the processes of the host and can signal them |
 | `insecure = true` of a registry in `registries.conf`, `--tls-verify=false` | the certificates of the registry, of the token endpoint it names and of the CDN it sends a blob to are not checked (the flag covers every host the registry names, not the registry alone), and each is offered the client certificate of the registry; the registry and its token endpoint are sent the credentials of the call, or else those the registry fetcher has stored for the registry, as for a verified request; plain http is allowed to the registry and its token endpoint |
 | `allow-private-addresses` of a registry in `registries.conf` | the registry can make the engine send requests to local addresses (token realm, redirects, CDN). The addresses that are refused unless the registry is itself on one (every address it was reached at is) or this is set: IPv4 `0/8`, `10/8`, `100.64/10`, `127/8`, `168.63.129.16` (the host service of Azure), `169.254/16` (the metadata services), `172.16/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.168/16`, `198.18/15`, `198.51.100/24`, `203.0.113/24`, `224/4`, `240/4`; IPv6 `::`, `::1`, `100::/64`, `2001::/32`, `2001:2::/48`, `2001:db8::/32`, `fc00::/7`, `fe80::/10`, `fec0::/10`, `ff00::/8`, `64:ff9b:1::/48`, and the addresses that embed an IPv4 one that is refused (`::a.b.c.d`, `::ffff:a.b.c.d`, `::ffff:0:a.b.c.d`, `64:ff9b::/96`, `2002::/16`). The table is `crates/addr-core/src/lib.rs`. A network that runs DNS64 on the local-use prefix `64:ff9b:1::/48` must set this for its registries; NAT64 under a prefix of the operator's own cannot be recognised; and with `HTTP_PROXY` or `HTTPS_PROXY` set the proxy resolves the names, so this check does not apply to them |
+| a registry that sends the client to a token service or a blob store on another port | the confined worker connects only to the ports it was started with, and when the kernel refuses it a port the daemon starts a new worker that has it, on the word of the registry: only from 1024 on (80 and 443 for a `login`), two for each registry or mirror of the pool (the ports of the hints count), for the workers of that pool, which lives as long as the fetcher keeps it. A port that is not opened is not an error of the pull: the request goes on with a worker that asks for no port, so the next mirror or the registry answers, and the user is told the rule only if that fails too. The address checks are the same and run first, so a private address stays refused. A registry gains an HTTPS request from the user's address to a public host on such a port, which it could make on 443 already; it learns nothing of the answer. A worker that was taken over may connect to those ports on any address, as with a false hint, which is held to the same rule |
 | a `[[registry.mirror]]` of `registries.conf` | the mirror is asked before the registry and sees which image is pulled; what it serves is held to the digest like the registry's (for a mirror for digests only, which is asked by the digest and never by a tag, a mismatch skips that mirror only). It is insecure by its own entry only, and may reach private addresses if the block of its own location or the block that lists it says so (`allow-private-addresses`; the block of a registry that does not list it gives it nothing). The credentials of `--creds` go to the endpoints on the host that was named and to its token endpoint, never to a mirror on another host nor to a realm such a mirror names, nor to a registry a `location` moved to another host; those have what is stored for their own host. A prefix ends at a component, so `example.com` governs no registry on a port |
 | `additional` of `[[store]]` | other stores are trusted for the files they hold and for their database; nothing is written to them and no lock is taken on them, whatever their permissions (the database is opened `immutable=1`, the files are read by the storage driver, which copies what it needs into its own store), and a store whose database has a write-ahead log or a journal with content (a velarx runs on it, or one ended and left its log) is skipped with a warning |
 

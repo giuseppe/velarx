@@ -244,6 +244,25 @@ pub fn bind_private_long(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// The lock file beside the socket `path` (`PATH.lock`, mode 0600, no link
+/// followed, close on exec), opened and not locked.  The lock belongs to the
+/// open file: it is free when every process that has the file is gone.
+pub fn lock_beside(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut lock_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+        .to_os_string();
+    lock_name.push(".lock");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path.with_file_name(lock_name))
+}
+
 /// Listen on `path` for a service that must run once: under a lock of its
 /// own (`PATH.lock`), a socket that something still listens on is an error
 /// (`AddrInUse`), a stale one is replaced, anything else there is an
@@ -257,19 +276,7 @@ pub fn bind_private_long(path: &Path) -> io::Result<UnixListener> {
 /// while another holds the old one.
 pub fn bind_unique(path: &Path, private: bool) -> io::Result<UnixListener> {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut lock_name = path
-        .file_name()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
-        .to_os_string();
-    lock_name.push(".lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(path.with_file_name(lock_name))?;
+    let lock = lock_beside(path)?;
     // (held for the check and the bind: they are short; released when
     // `lock` is closed, after the listen)
     velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)?;
@@ -389,6 +396,37 @@ mod tests {
             bind_unique(&other, true).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
+    }
+
+    /// The lock beside a socket is held by every process that has the file
+    /// (a child that inherited it as its standard output): it is free when
+    /// the last one is gone, and a start that waits for it is woken then.
+    #[test]
+    fn the_lock_beside_a_socket_is_held_by_a_child_that_has_the_file() {
+        use rustix::fs::{flock, FlockOperation};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("svc.sock");
+        let lock = lock_beside(&path).unwrap();
+        flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .stdout(std::process::Stdio::from(lock.try_clone().unwrap()))
+            .spawn()
+            .unwrap();
+        // (the service itself is gone: the child holds it)
+        drop(lock);
+        let again = lock_beside(&path).unwrap();
+        let e = flock(&again, FlockOperation::NonBlockingLockExclusive).unwrap_err();
+        assert_eq!(e, rustix::io::Errno::WOULDBLOCK);
+        // a start that waits is told when it waits, and woken when the child ends
+        let reached = velarx_sys::flock::on_wait(&path.with_file_name("svc.sock.lock"));
+        let waiter = std::thread::spawn(move || {
+            velarx_sys::flock::flock_retrying(&again, FlockOperation::LockExclusive)
+        });
+        reached.recv().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        waiter.join().unwrap().unwrap();
     }
 
     /// Starts at once: one listener, the others told it is taken (without

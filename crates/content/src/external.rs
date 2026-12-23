@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The xz and bzip2 archives of ADD: they are extracted by the system
+//! The xz and bzip2 archives (of ADD, `load` and `import`): they are extracted by the system
 //! programs (`xz -dc`, `bzip2 -dc`), not by a library the engine carries for
 //! a corner case.  gzip, zstd and plain tar are read in the process.
 //!
@@ -55,7 +55,7 @@ pub enum ExternalError {
     #[error(
         "cannot extract the {format} archive: `{program}` is not installed in /usr/bin, /bin or \
          /run/current-system/sw/bin \
-         (ADD extracts {format} archives with the system program; install the {package} package)"
+         (these archives are extracted by the system program: install the {package} package)"
     )]
     Missing {
         format: &'static str,
@@ -385,6 +385,62 @@ impl Decompressors {
             waiter: Some(waiter),
             done: false,
         }))
+    }
+}
+
+/// `xz` or `bzip2` when `head`, the first bytes of a file, are those of one.
+pub fn format_of(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
+        Some("xz")
+    } else if head.starts_with(b"BZh") && head.get(3).is_some_and(|d| (b'1'..=b'9').contains(d)) {
+        Some("bzip2")
+    } else {
+        None
+    }
+}
+
+/// `file` itself when it is neither an xz nor a bzip2 file, else its content
+/// as a file without a name in `staging`.  More than `limit` bytes is an
+/// error, and the stream is read to its end, where the status of the
+/// program tells a cut or a corrupt archive.
+pub fn unpacked(
+    file: std::fs::File,
+    staging: &std::fs::File,
+    limit: u64,
+) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::FileExt;
+    let mut head = [0u8; 6];
+    let n = file.read_at(&mut head, 0)?;
+    let Some(format) = format_of(&head[..n]) else {
+        return Ok(file);
+    };
+    GLOBAL
+        .get()
+        .ok_or_else(|| io::Error::other("the decompressor spawner is not started"))?
+        .unpack(format, file, staging, limit)
+}
+
+impl Decompressors {
+    fn unpack(
+        &self,
+        format: &str,
+        mut file: std::fs::File,
+        staging: &std::fs::File,
+        limit: u64,
+    ) -> io::Result<std::fs::File> {
+        use std::io::Seek;
+        file.seek(io::SeekFrom::Start(0))?;
+        let out = crate::pull::unnamed::unnamed_file_at(staging)?;
+        let mut stream = self.run(format, io::BufReader::new(file))?;
+        // (the zeros of the tar are holes of the file)
+        let copied = velarx_storage::copy_sparse((&mut stream).take(limit + 1), &out, |_| {})?;
+        if copied > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the archive is larger than {limit} bytes once decompressed"),
+            ));
+        }
+        Ok(out)
     }
 }
 
@@ -745,6 +801,64 @@ mod tests {
         stream.read_exact(&mut b).unwrap();
         // (the program writes forever: the drop closes the pipe, it ends)
         drop(stream);
+    }
+
+    #[test]
+    fn the_first_bytes_tell_xz_and_bzip2() {
+        assert_eq!(format_of(&XZ_OK), Some("xz"));
+        assert_eq!(format_of(&XZ_OK[..6]), Some("xz"));
+        assert_eq!(format_of(&XZ_OK[..5]), None);
+        assert_eq!(format_of(b"BZh9\x31\x41"), Some("bzip2"));
+        assert_eq!(format_of(b"BZh1"), Some("bzip2"));
+        for no in [
+            &b"BZh0"[..],
+            b"BZhx",
+            b"BZh",
+            b"BZ",
+            b"",
+            b"\x1f\x8b\x08",
+            b"ustar",
+            &[0xfd, b'7', b'z', b'X', b'Z', 1][..],
+        ] {
+            assert_eq!(format_of(no), None, "{no:?}");
+        }
+    }
+
+    /// The file itself when it is neither (nothing is started); else its
+    /// content in a file of the staging; more than the limit, and an
+    /// archive the program refuses at its end, are errors.
+    #[test]
+    fn an_unpacked_file_is_the_content_cut_at_the_limit() {
+        use std::io::{Read, Write};
+        let d = tempfile::tempdir().unwrap();
+        let staging = std::fs::File::open(d.path()).unwrap();
+        let file = |bytes: &[u8]| {
+            let mut f = tempfile::tempfile().unwrap();
+            f.write_all(bytes).unwrap();
+            f
+        };
+        let kept = unpacked(file(b"just a tar"), &staging, 1).unwrap();
+        assert_eq!(kept.metadata().unwrap().len(), 10);
+        let s = fake(script(d.path(), "xz", "cat > /dev/null; printf 0123456789"));
+        let mut out = String::new();
+        s.unpack("xz", file(&XZ_OK), &staging, 10)
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, "0123456789");
+        let e = s.unpack("xz", file(&XZ_OK), &staging, 9).unwrap_err();
+        assert!(e.to_string().contains("larger than 9 bytes"), "{e}");
+        // a cut archive: the program writes and then fails
+        let s = fake(script(
+            d.path(),
+            "xz",
+            "cat > /dev/null; printf 0123; exit 1",
+        ));
+        let e = s.unpack("xz", file(&XZ_OK), &staging, 100).unwrap_err();
+        assert!(
+            matches!(typed(&e), ExternalError::Failed { code: 1, .. }),
+            "{e}"
+        );
     }
 
     fn landlock_here() -> bool {

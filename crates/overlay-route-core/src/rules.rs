@@ -42,47 +42,56 @@ pub fn model_of(claims: &[Claim]) -> Model {
     model
 }
 
-fn sorted(mut peers: Vec<u64>) -> Vec<u64> {
-    peers.sort();
-    peers
-}
-
 /// One change, applied to the table and to the model, and the rules checked.
 pub fn step(claims: &mut Vec<Claim>, model: &mut Model, change: Option<(u64, u32)>, peer: u64) {
-    let before = routed_peers(model);
-    let routed = match change {
+    match change {
         Some((peer, subnet)) => {
             if peer != LOCAL {
                 model.insert(peer, subnet);
             }
-            claim(claims, LOCAL, peer, subnet)
+            claim(claims, LOCAL, peer, subnet);
         }
         None => {
             if peer != LOCAL {
                 model.remove(&peer);
             }
-            remove(claims, LOCAL, peer)
+            remove(claims, LOCAL, peer);
         }
-    };
+    }
     assert_eq!(model_of(claims), *model);
-    let after = routed_peers(model);
-    let lost: Vec<u64> = before
-        .iter()
-        .filter(|p| !after.contains(p))
-        .copied()
-        .collect();
-    let got: Vec<u64> = after
-        .iter()
-        .filter(|p| !before.contains(p))
-        .copied()
-        .collect();
-    assert_eq!(sorted(routed.withdrawn), lost);
-    assert_eq!(sorted(routed.restored), got);
-    for p in 0..4 {
-        assert_eq!(has_route(claims, LOCAL, p), after.contains(&p));
+    // the claims that have a route are those of the peers the model routes
+    let routed = routes(claims, LOCAL);
+    let mut peers: Vec<u64> = routed.iter().map(|c| c.peer).collect();
+    peers.sort();
+    assert_eq!(peers, routed_peers(model), "one claim for each routed peer");
+    for c in &routed {
+        assert_eq!(model.get(&c.peer), Some(&c.subnet));
     }
     for subnet in SUBNETS {
         assert_eq!(holder(claims, LOCAL, subnet), holder_of(model, subnet));
+    }
+}
+
+/// Every list of up to five records of a name, against the definition.
+pub fn check_settle() {
+    for len in 0..=5usize {
+        for bits in 0..(4u32.pow(len as u32)) {
+            let claims: Vec<NameClaim> = (0..len)
+                .map(|k| NameClaim {
+                    owners: (bits >> (2 * k)) & 1 == 1,
+                    answers: (bits >> (2 * k)) & 2 == 2,
+                })
+                .collect();
+            let owned = claims.iter().any(|c| c.owners);
+            let want = claims
+                .iter()
+                .position(|c| c.answers && (c.owners || !owned));
+            assert_eq!(settle(&claims), want);
+            if let Some(i) = settle(&claims) {
+                assert!(claims[i].answers, "only a record that answers");
+                assert!(!owned || claims[i].owners, "the owner's, when it has one");
+            }
+        }
     }
 }
 

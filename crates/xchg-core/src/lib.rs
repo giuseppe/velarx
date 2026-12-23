@@ -9,7 +9,8 @@
 //! must look like ([`stream_next`], [`range_place`], [`chunk_frame`],
 //! [`one_frame`], [`push_piece`]), when a worker may serve the next request
 //! (the `clean` flag of `State`) and what it may ask the daemon for ([`is_pull`],
-//! [`auth_verdict`]).
+//! [`auth_verdict`]) and which port it may be given on its word
+//! ([`port_verdict`], not proved: five comparisons, tested for every case).
 //!
 //! Written to be translated (tools/verify): no iterator, no hash table.
 //! What the functions answer, for every input, is proved in Lean
@@ -337,6 +338,47 @@ pub fn auth_verdict(pull: bool, brokered: bool) -> Auth {
     }
 }
 
+/// The lowest port a registry may send a worker to, besides those the
+/// worker was started for.
+pub const FIRST_PORT_ON_REQUEST: u16 = 1024;
+
+/// Whether a registry may send a worker to `port`.
+pub fn port_on_request(port: u16) -> bool {
+    port >= FIRST_PORT_ON_REQUEST
+}
+
+/// What is done with a port a worker was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Port {
+    /// A new worker is started that may connect to it.
+    Open,
+    /// The pool has it by now (another worker asked first): the request is
+    /// sent to a new worker, nothing is opened.
+    Again,
+    /// The refusal stands.
+    Refused,
+}
+
+/// The answer to a worker that was refused `port` (its own confinement).
+/// `had`: the worker was started with it, so something else refused;
+/// `open`: the pool has it by now; `opened`: how many ports the pool opened
+/// on request; `endpoints`: how many endpoints the pool has.  Two ports for
+/// each endpoint (a token service and a blob store): that ends a registry
+/// that sends the client to a new port each time.
+pub fn port_verdict(port: u16, had: bool, open: bool, opened: usize, endpoints: usize) -> Port {
+    // (`opened >= 2 * endpoints`, without a product that could overflow)
+    let endpoints = if endpoints == 0 { 1 } else { endpoints };
+    if had {
+        Port::Refused
+    } else if open {
+        Port::Again
+    } else if !port_on_request(port) || opened / 2 >= endpoints {
+        Port::Refused
+    } else {
+        Port::Open
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +491,38 @@ mod tests {
         assert!(auth_verdict(false, true) == Auth::OnlyPulls);
         assert!(auth_verdict(false, false) == Auth::OnlyPulls);
         assert!(auth_verdict(true, false) == Auth::NotBrokered);
+    }
+
+    #[test]
+    fn a_port_is_opened_on_request_from_1024_on_two_for_each_endpoint() {
+        for port in [0u16, 22, 80, 443, 1023] {
+            assert!(!port_on_request(port));
+        }
+        for port in [1024u16, 5001, 9000, 65535] {
+            assert!(port_on_request(port));
+        }
+        for port in [0u16, 22, 80, 443, 1023, 1024, 9000, 65535] {
+            for (had, open) in [(false, false), (true, false), (false, true), (true, true)] {
+                for (opened, endpoints) in [(0, 0), (1, 0), (2, 0), (1, 1), (2, 1), (3, 2), (4, 2)]
+                {
+                    let want = if had {
+                        Port::Refused
+                    } else if open {
+                        Port::Again
+                    } else if port < 1024 || opened >= 2 * endpoints.max(1) {
+                        Port::Refused
+                    } else {
+                        Port::Open
+                    };
+                    assert_eq!(port_verdict(port, had, open, opened, endpoints), want);
+                }
+            }
+        }
+        // (a count that cannot overflow)
+        let big = usize::MAX;
+        assert_eq!(port_verdict(9000, false, false, big - 1, big), Port::Open);
+        assert_eq!(port_verdict(9000, false, false, big, big), Port::Open);
+        assert_eq!(port_verdict(9000, false, false, big, 1), Port::Refused);
     }
 
     #[test]

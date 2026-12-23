@@ -9,6 +9,7 @@
 //! whom to ask for a layer; the peers that have none are asked one digest at
 //! a time.
 
+use super::checked::{Checked, Refused};
 use super::entropy::Entropy;
 use super::explain::{note, note_asked, Decisions, Event, Kind, Outcome, Why};
 use super::knowledge::{Filtered, Knowledge};
@@ -386,21 +387,17 @@ const CHECK_INLINE_BYTES: usize = 64 << 10;
 /// The chunks of one request hashed at the same time, as they arrive.
 const CHECKS_AT_ONCE: usize = 4;
 
-/// The chunk, and whether its bytes have the digest it was asked by (hashed
-/// once: this is the check of the bytes of the peers).  A check that did not
-/// end (the runtime shuts down) failed.
-async fn checked(wanted: String, data: Vec<u8>) -> (String, Vec<u8>, bool) {
+/// The chunk, checked against the digest it was asked by (hashed once: this
+/// is the check of the bytes of the peers).  A check that did not end (the
+/// runtime shuts down) failed.
+async fn checked(wanted: String, data: Vec<u8>) -> Result<Checked, Refused> {
     if data.len() <= CHECK_INLINE_BYTES {
-        let matches = crate::limits::names(&wanted, &data);
-        return (wanted, data, matches);
+        return Checked::of(wanted, data);
     }
     let digest = wanted.clone();
-    tokio::task::spawn_blocking(move || {
-        let matches = crate::limits::names(&wanted, &data);
-        (wanted, data, matches)
-    })
-    .await
-    .unwrap_or((digest, Vec::new(), false))
+    tokio::task::spawn_blocking(move || Checked::of(wanted, data))
+        .await
+        .unwrap_or(Err(Refused { digest }))
 }
 
 /// Whether the bytes a peer sent for an index are one worth handing on.
@@ -416,7 +413,12 @@ pub struct Item {
 /// Where the verified chunks go: the answer to the pull engine.
 #[async_trait]
 pub trait Sink: Send {
-    async fn put(&mut self, digest: &str, data: &[u8]) -> Result<(), String>;
+    async fn put(&mut self, chunk: &Checked) -> Result<(), String>;
+
+    /// A document a peer sent that is not named by the hash of its bytes (the
+    /// index of a layer, a startup profile): the caller checked its form.  A
+    /// sink of chunks takes none.
+    async fn put_document(&mut self, digest: &str, data: &[u8]) -> Result<(), String>;
 
     /// What was put since the last flush is passed on.
     async fn flush(&mut self) -> Result<(), String> {
@@ -764,16 +766,14 @@ struct Attempt {
     result: Result<(), PeerError>,
 }
 
-/// A chunk a peer sent, the request it came with, and whether its bytes
-/// have the digest it was asked by.
+/// A chunk a peer sent, the request it came with, and the chunk checked
+/// against the digest it was asked by (or the refusal).
 struct Received {
     request: u64,
     peer: PeerId,
     /// When the peer began to answer the request
     started: tokio::time::Instant,
-    digest: String,
-    data: Vec<u8>,
-    matches: bool,
+    chunk: Result<Checked, Refused>,
 }
 
 /// What the requests of a group send back to it as they go: the chunks as
@@ -813,6 +813,16 @@ enum Taken {
     Failed,
     /// The peer had no room: it is asked again when something completed
     Busy,
+}
+
+/// The items passed on never go down and are never more than the items of
+/// the group (what the core assumes of `passed`).
+fn group_progress(seen: &mut usize, passed: usize, items: usize) {
+    debug_assert!(
+        *seen <= passed && passed <= items,
+        "passed {passed} after {seen}"
+    );
+    *seen = passed;
 }
 
 /// How many of the items of a group were passed on.
@@ -1178,17 +1188,13 @@ impl PeerSource {
                 );
                 let (result, ()) =
                     futures::join!(peers.request(peer, &items, urgency, out), async {
-                        while let Some((digest, data, matches)) =
-                            futures::StreamExt::next(&mut checks).await
-                        {
+                        while let Some(chunk) = futures::StreamExt::next(&mut checks).await {
                             let sent = group
                                 .send(Received {
                                     request,
                                     peer,
                                     started,
-                                    digest,
-                                    data,
-                                    matches,
+                                    chunk,
                                 })
                                 .await;
                             // (the group is done: nobody takes what is left)
@@ -1312,7 +1318,7 @@ impl PeerSource {
                     self.knowledge
                         .count(provider, took, Some((1, index.len() as u64)));
                     self.knowledge.served(Some(&layer), provider, took);
-                    out.put(&item.digest, &index).await?;
+                    out.put_document(&item.digest, &index).await?;
                     return Ok(Some(provider));
                 }
                 Ok(None) => {
@@ -1438,7 +1444,7 @@ impl PeerSource {
                         peer,
                         profile.len()
                     );
-                    out.put(&item.digest, &profile).await?;
+                    out.put_document(&item.digest, &profile).await?;
                     return Ok(());
                 }
                 Ok(_) => note_asked(peer, || started.elapsed(), || Outcome::Lacks),
@@ -1584,6 +1590,10 @@ impl PeerSource {
         // (the hedge delay runs from the last event, not from a tick)
         let mut since = started;
         let mut ticked = false;
+        // (what the core assumes of the calls: `Enabled` in the Lean of
+        // tools/verify/group-core, checked in debug builds and so in the
+        // tests and the simulator)
+        let mut seen = passed_on(sent);
 
         loop {
             match todo {
@@ -1636,14 +1646,20 @@ impl PeerSource {
                 // (the chunks of an answer are taken before it is done with)
                 Some(received) = answers.rx.recv() => {
                     self.accept(items, sent, &mut answers, received, out).await?;
-                    group.chunk(passed_on(sent))
+                    debug_assert!(!group.under_way().is_empty(), "a chunk with no request");
+                    let passed = passed_on(sent);
+                    group_progress(&mut seen, passed, items.len());
+                    group.chunk(passed)
                 }
                 Some(attempt) = futures::StreamExt::next(&mut running), if !running.is_empty() => {
                     let peer = peers.iter().position(|p| *p == attempt.peer).expect("a peer of the group");
                     let taken = self
                         .settle(items, sent, layer, &mut answers, attempt, out)
                         .await?;
-                    group.ended(peer, matches!(taken, Taken::Busy), passed_on(sent))
+                    debug_assert!(group.under_way().contains(&peer), "a request not under way");
+                    let passed = passed_on(sent);
+                    group_progress(&mut seen, passed, items.len());
+                    group.ended(peer, matches!(taken, Taken::Busy), passed)
                 }
                 _ = tick.tick() => {
                     if self.slow(&began) {
@@ -1660,11 +1676,15 @@ impl PeerSource {
                     searching = None;
                     asked = Some(got);
                     let n = found.len();
+                    debug_assert!(peers.len() + n <= MAX_ASKED, "more peers than the room");
                     peers.extend(found.into_iter().map(|(p, _)| p));
                     group.found(n)
                 }
                 _ = tokio::time::sleep_until(since + hedge.unwrap_or_default()),
-                    if hedge.is_some() => group.hedge_due(),
+                    if hedge.is_some() => {
+                    debug_assert!(group.hedge().is_some(), "the hedge timer is not armed");
+                    group.hedge_due()
+                }
             };
         }
     }
@@ -1962,22 +1982,25 @@ impl PeerSource {
             request,
             peer,
             started,
-            digest: wanted,
-            data,
-            matches,
+            chunk,
         } = received;
-        if !matches {
-            debug!(%peer, "the bytes sent for {} are not it", short(&wanted));
-            *answers.wrong.entry(request).or_default() += 1;
-            answers.sending.entry(request).or_insert((peer, started));
-            return Ok(());
-        }
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(Refused { digest }) => {
+                debug!(%peer, "the bytes sent for {} are not it", short(&digest));
+                *answers.wrong.entry(request).or_default() += 1;
+                answers.sending.entry(request).or_insert((peer, started));
+                return Ok(());
+            }
+        };
         let mut asked = false;
         for (i, item) in items.iter().enumerate() {
-            if item.digest == wanted && item.size.is_none_or(|s| s == data.len() as u64) {
+            if item.digest == chunk.digest()
+                && item.size.is_none_or(|s| s == chunk.data().len() as u64)
+            {
                 asked = true;
                 if !sent[i] {
-                    out.put(&wanted, &data).await?;
+                    out.put(&chunk).await?;
                     sent[i] = true;
                 }
             }
@@ -1985,7 +2008,7 @@ impl PeerSource {
         if asked {
             let (n, bytes) = answers.valid.entry(request).or_default();
             *n += 1;
-            *bytes += data.len() as u64;
+            *bytes += chunk.data().len() as u64;
             answers.sending.entry(request).or_insert((peer, started));
         }
         // (what is in the pipe is passed on together)
@@ -2329,7 +2352,13 @@ mod tests {
 
     #[async_trait]
     impl Sink for Collect {
-        async fn put(&mut self, digest: &str, data: &[u8]) -> Result<(), String> {
+        async fn put(&mut self, chunk: &Checked) -> Result<(), String> {
+            self.0
+                .push((chunk.digest().to_string(), chunk.data().to_vec()));
+            Ok(())
+        }
+
+        async fn put_document(&mut self, digest: &str, data: &[u8]) -> Result<(), String> {
             self.0.push((digest.to_string(), data.to_vec()));
             Ok(())
         }
@@ -2857,8 +2886,12 @@ mod tests {
 
     #[async_trait]
     impl Sink for Passing {
-        async fn put(&mut self, digest: &str, data: &[u8]) -> Result<(), String> {
-            self.0.put(digest, data).await?;
+        async fn put_document(&mut self, _digest: &str, _data: &[u8]) -> Result<(), String> {
+            Err("a sink of chunks takes no document".into())
+        }
+
+        async fn put(&mut self, chunk: &Checked) -> Result<(), String> {
+            self.0.put(chunk).await?;
             self.1.notify_one();
             Ok(())
         }
@@ -3420,7 +3453,11 @@ mod tests {
 
         #[async_trait]
         impl Sink for Refusing {
-            async fn put(&mut self, _: &str, _: &[u8]) -> Result<(), String> {
+            async fn put_document(&mut self, _digest: &str, _data: &[u8]) -> Result<(), String> {
+                Err("a sink of chunks takes no document".into())
+            }
+
+            async fn put(&mut self, _: &Checked) -> Result<(), String> {
                 Err("disk full".into())
             }
         }

@@ -743,6 +743,81 @@ fn the_pieces_of_a_table_without_a_blob_are_given_to_the_fetchers() {
     assert!(file_chunks(&toc, Algorithm::Sha256, 0, Some(1 << 30), 16 << 20).is_err());
 }
 
+/// A chunk entry of a table is only the place of a piece of the file before
+/// it: its offsets, its size and digest.  Its name, size, mode, owner, link
+/// and extended attributes are read by nothing (the file's are), so whatever
+/// the table writes there changes no piece a pull fetches nor a place it
+/// records: a chunk named `../../x` with the attributes of the overlay file
+/// system is the chunk of the file all the same.
+#[test]
+fn a_chunk_entry_is_only_a_place_whatever_its_other_fields_say() {
+    let alg = Algorithm::Sha256;
+    let mut file = TocEntry {
+        size: 10 << 20,
+        digest: Some(crate::sha256_text(b"file")),
+        chunk_digest: Some(crate::sha256_text(b"one")),
+        chunk_size: 4 << 20,
+        ..TocEntry::new("d/f", TocEntryType::Reg)
+    };
+    file.fsverity = velarx_storage::to_toc(&verity(b"file"));
+    let chunk = |name: &str, offset: u64, size: u64, text: &[u8]| TocEntry {
+        chunk_digest: Some(crate::sha256_text(text)),
+        chunk_size: size,
+        chunk_offset: offset,
+        ..TocEntry::new(name, TocEntryType::Chunk)
+    };
+    let table = |hostile: bool| {
+        let mut chunks = [
+            chunk("d/f", 4 << 20, 4 << 20, b"two"),
+            chunk("d/f", 8 << 20, 2 << 20, b"three"),
+        ];
+        if hostile {
+            for c in &mut chunks {
+                c.name = "../../etc/x\0/".into();
+                c.size = u64::MAX;
+                c.mode = u32::MAX;
+                c.uid = 0;
+                c.link_name = Some("/etc/shadow".into());
+                c.xattrs
+                    .insert("trusted.overlay.redirect".into(), "!".into());
+                c.xattrs
+                    .insert("security.capability".into(), "not base64".into());
+                c.fsverity = file.fsverity;
+                c.digest = Some(crate::sha256_text(b"other"));
+                c.dev_major = Some(1);
+            }
+        }
+        let mut entries = vec![file.clone()];
+        entries.extend(chunks);
+        Toc {
+            version: TOC_VERSION,
+            entries,
+            tar_split_digest: Some(crate::sha256_text(b"ts")),
+        }
+    };
+    let layer = crate::sha256_text(b"layer").parse().unwrap();
+    let seen = |hostile: bool| {
+        let toc = crate::pull::lazy::toc_view(table(hostile), alg, &layer).unwrap();
+        let got = file_chunks(&toc, alg, 0, None, 16 << 20).unwrap();
+        let places: Vec<(u64, u64)> = got.chunks.iter().map(|c| (c.offset, c.size)).collect();
+        let recorded: Vec<(String, u64, u64)> = located_chunks(&toc)
+            .iter()
+            .map(|c| (c.chunk_digest.to_string(), c.offset, c.size))
+            .collect();
+        (places, got.holes, recorded)
+    };
+    // (the binary table, which keeps no name for a chunk, is the same)
+    let encoded = |hostile: bool| {
+        let toc = crate::pull::lazy::toc_view(table(hostile), alg, &layer).unwrap();
+        velarx_storage::table::encode(&toc, alg).unwrap()
+    };
+    assert!(encoded(false) == encoded(true));
+    let clean = seen(false);
+    assert_eq!(clean.0.len(), 3);
+    assert_eq!(clean.2.len(), 3);
+    assert_eq!(seen(true), clean);
+}
+
 /// A layer with a table of contents is pulled by it from whatever origin
 /// the fetchers reach, when they carry the table and the files: its source
 /// is not a registry.

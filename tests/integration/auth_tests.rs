@@ -193,7 +193,8 @@ async fn an_auth_file_is_read_with_its_scopes() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("auth.json");
     velarx_registry::auth::store_credentials(
-        Some(&path),
+        &velarx_registry::auth::AuthTarget::File(path.clone()),
+        &[],
         &format!("{host}/org"),
         "alice",
         "secret",

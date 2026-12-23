@@ -675,7 +675,7 @@ fn confine(
     // programs, which this process cannot execute once confined: its
     // spawner (a process of its own, confined) does, before the root changes.
     if decompressors {
-        super::external::Decompressors::start_for_worker()?;
+        velarx_content::external::Decompressors::start_for_worker()?;
     }
     let (Some(given_dest), Some(given_source)) = (startup.adopt(DEST_FD), startup.adopt(SOURCE_FD))
     else {
@@ -789,13 +789,14 @@ fn probes(dest: BorrowedFd<'_>) -> Vec<(&'static str, bool)> {
         velarx_sys::process::try_exec(c"/bin/true") == libc::EPERM,
     ));
     // the xz archive of an ADD goes through the spawner, if xz is installed
-    if super::external::Programs::system().any() {
+    if velarx_content::external::Programs::system().any() {
         out.push((
             "an xz archive extracted by the spawner",
-            super::external::decompress("xz", &super::external::XZ_OK[..]).is_ok_and(|mut r| {
-                let mut got = Vec::new();
-                r.read_to_end(&mut got).is_ok() && got == b"ok"
-            }),
+            velarx_content::external::decompress("xz", &velarx_content::external::XZ_OK[..])
+                .is_ok_and(|mut r| {
+                    let mut got = Vec::new();
+                    r.read_to_end(&mut got).is_ok() && got == b"ok"
+                }),
         ));
     }
     out.push(("fork", velarx_sys::process::fork_status(|| 0).is_err()));

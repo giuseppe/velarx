@@ -12,14 +12,25 @@
 //! the longest key that is the registry or a namespace or repository of it
 //! (`quay.io/org` applies to `quay.io/org/img`), then `credsStore`.  A file
 //! that cannot be read or parsed is an error, never skipped.
+//!
+//! `credential-helpers` of registries.conf is a list in which the auth files
+//! are `containers-auth.json` and any other name is the credential helper
+//! `docker-credential-NAME`: a lookup walks it in order (the first that has
+//! credentials wins, an error is remembered and the next asked, and no
+//! answer with an error is an error), `login` keeps the credentials in the
+//! first that takes them, `logout` erases from all.  A file that was asked
+//! for (`--authfile`) is used alone.  An entry of
+//! `auths` that cannot be used is an error for the lookups it answers and
+//! for no other.
 
+use super::config::AUTH_FILE_HELPER;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use tracing::debug;
+use tracing::{debug, warn};
 use velarx_base::sync::Locked;
 
 /// Largest auth file read.
@@ -180,8 +191,24 @@ struct Entry {
     registrytoken: Option<String>,
 }
 
+/// Why the `auth` field of an entry gives nothing.
+enum AuthFault {
+    /// It decodes and has no `:`: no credentials, not an error.
+    NoColon,
+    /// It is not base64 or not UTF-8.
+    Undecodable,
+}
+
 impl Entry {
+    /// The credentials of an entry from a header or a file, strictly.
     fn credentials(&self) -> Result<Option<Credentials>, String> {
+        self.parsed().map_err(|f| match f {
+            AuthFault::NoColon => "invalid `auth` field: missing `:`".to_string(),
+            AuthFault::Undecodable => "invalid `auth` field".to_string(),
+        })
+    }
+
+    fn parsed(&self) -> Result<Option<Credentials>, AuthFault> {
         let mut c = Credentials::default();
         match self.auth.as_deref().filter(|a| !a.is_empty()) {
             Some(auth) => {
@@ -189,10 +216,8 @@ impl Entry {
                     .decode(auth.trim())
                     .ok()
                     .and_then(|d| String::from_utf8(d).ok())
-                    .ok_or("invalid `auth` field")?;
-                let (user, pass) = decoded
-                    .split_once(':')
-                    .ok_or("invalid `auth` field: missing `:`")?;
+                    .ok_or(AuthFault::Undecodable)?;
+                let (user, pass) = decoded.split_once(':').ok_or(AuthFault::NoColon)?;
                 c.username = user.to_string();
                 c.password = pass.to_string();
             }
@@ -225,11 +250,26 @@ struct FileContent {
 }
 
 /// A credential under its key: normalized, and as it was written.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Keyed {
     key: String,
     written: String,
-    credentials: Credentials,
+    /// What the lookups of this key get: an entry that cannot be used is an
+    /// error for them only.
+    credentials: Result<Credentials, String>,
+}
+
+impl std::fmt::Debug for Keyed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Keyed")
+            .field("key", &self.key)
+            .field("written", &self.written)
+            .field(
+                "credentials",
+                &self.credentials.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// A parsed auth file: keys normalized.
@@ -271,6 +311,11 @@ pub struct AuthConfig {
     runner: Option<std::sync::Arc<super::helper::HelperRunner>>,
     /// The answers of the helpers, shared by the clones.
     answers: std::sync::Arc<HelperAnswers>,
+    /// `credential-helpers` of registries.conf, in order, `containers-auth.json`
+    /// for the auth files; empty: the files only
+    listed: Vec<String>,
+    /// One file was asked for (`--authfile`): the list is not used
+    files_only: bool,
 }
 
 /// "index.docker.io", "registry-1.docker.io" -> "docker.io".
@@ -376,18 +421,36 @@ impl AuthFile {
             ..Default::default()
         };
         for (key, value) in raw.auths {
-            let entry: Entry =
-                serde_json::from_value(value).map_err(|e| bad(format!("entry `{key}`: {e}")))?;
-            if let Some(c) = entry
-                .credentials()
-                .map_err(|e| bad(format!("entry `{key}`: {e}")))?
-            {
-                file.auths.push(Keyed {
-                    key: normalize_auth_key(&key),
-                    written: key,
-                    credentials: c,
-                });
-            }
+            let credentials = match value {
+                serde_json::Value::Null => continue,
+                value => match serde_json::from_value::<Entry>(value) {
+                    Ok(entry) => match entry.parsed() {
+                        Ok(Some(c)) => Ok(c),
+                        Ok(None) => continue,
+                        Err(AuthFault::NoColon) => {
+                            if velarx_base::conf::first_time(&format!(
+                                "auth entry without a colon: {} {key}",
+                                path.display()
+                            )) {
+                                warn!(
+                                    "The `auth` of `{key}` in `{}` has no `:`: no credentials from it",
+                                    path.display()
+                                );
+                            }
+                            continue;
+                        }
+                        Err(AuthFault::Undecodable) => {
+                            Err(format!("entry `{key}`: invalid `auth` field"))
+                        }
+                    },
+                    Err(_) => Err(format!("entry `{key}`: a field has the wrong type")),
+                },
+            };
+            file.auths.push(Keyed {
+                key: normalize_auth_key(&key),
+                written: key,
+                credentials,
+            });
         }
         for (key, helper) in raw.cred_helpers {
             file.helpers.push((normalize_auth_key(&key), key, helper));
@@ -444,7 +507,7 @@ impl AuthFile {
             }
         }
         if let Some(c) = best_match(&self.auths, registry, repository) {
-            return Ok(Some(Some(c.clone())));
+            return c.clone().map(|c| Some(Some(c)));
         }
         if self.store.is_some() {
             if let Some(h) = self.helper_for(registry) {
@@ -478,13 +541,23 @@ pub(crate) fn helper_credentials(
     run_credential_helper_in(&name, &server, None, limits)
 }
 
+/// The credentials the helper `name` gives for `registry`, a name that the
+/// runner found in `credential-helpers`.
+pub(crate) fn helper_listed_credentials(
+    name: &str,
+    registry: &str,
+    limits: HelperLimits,
+) -> Result<HelperAnswer, String> {
+    run_credential_helper_in(name, normalize_registry(registry), None, limits)
+}
+
 /// The credentials of the longest key that is `registry` or a namespace or
 /// repository of `registry/repository`.
 fn best_match<'a>(
     entries: &'a [Keyed],
     registry: &str,
     repository: &str,
-) -> Option<&'a Credentials> {
+) -> Option<&'a Result<Credentials, String>> {
     let keys: Vec<velarx_auth_core::Key> = entries
         .iter()
         .map(|e| velarx_auth_core::Key {
@@ -539,12 +612,29 @@ impl AuthConfig {
             return Err(e);
         }
         config.runner = self.runner.clone();
+        config.listed = self.listed.clone();
+        config.files_only = self.files_only;
         Ok(config)
     }
 
     /// Only the file `path` (`--authfile`), which must exist.
     pub fn load_file(path: &Path) -> Self {
-        Self::load_paths(&[path.to_path_buf()], true)
+        Self {
+            files_only: true,
+            ..Self::load_paths(&[path.to_path_buf()], true)
+        }
+    }
+
+    /// Look credentials up as `credential-helpers` of registries.conf says
+    /// (`list`, see [`AUTH_FILE_HELPER`]):
+    /// in its order, the first that has them wins.  Nothing changes for the
+    /// default list, nor for one file that was asked for.
+    pub fn with_credential_helpers(mut self, list: &[String]) -> Self {
+        if self.files_only || list.iter().all(|n| n == AUTH_FILE_HELPER) {
+            return self;
+        }
+        self.listed = list.to_vec();
+        self
     }
 
     fn load_paths(paths: &[PathBuf], must_exist: bool) -> Self {
@@ -587,7 +677,7 @@ impl AuthConfig {
         self.explicit.push(Keyed {
             written: key.clone(),
             key,
-            credentials: c,
+            credentials: Ok(c),
         });
         self
     }
@@ -626,8 +716,46 @@ impl AuthConfig {
     ) -> Result<Option<Credentials>, String> {
         let registry = normalize_registry(registry);
         if let Some(c) = best_match(&self.explicit, registry, repository) {
-            return Ok(Some(c.clone()));
+            return c.clone().map(Some);
         }
+        // (the key of a push transport is no server of a helper)
+        if self.listed.is_empty() || registry.contains("://") {
+            return self.lookup_files(registry, repository);
+        }
+        // (an error is remembered and the next one asked: nothing found and
+        // an error is an error, never an anonymous pull)
+        let mut failure: Option<String> = None;
+        for name in &self.listed {
+            let found = if name == AUTH_FILE_HELPER {
+                self.lookup_files(registry, repository)
+            } else {
+                self.answers
+                    .get(name, registry, || match &self.runner {
+                        Some(r) => r.get_listed(name, registry),
+                        None => run_credential_helper(name, registry),
+                    })
+                    .map_err(|e| format!("credential helper `{name}`: {e}"))
+            };
+            match found {
+                Ok(Some(c)) => return Ok(Some(c)),
+                Ok(None) => {}
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(None),
+        }
+    }
+
+    /// The answer of the auth files for `registry` (normalized).
+    fn lookup_files(
+        &self,
+        registry: &str,
+        repository: &str,
+    ) -> Result<Option<Credentials>, String> {
         self.check()?;
         for file in &self.files {
             if let Some(answer) = file
@@ -643,9 +771,11 @@ impl AuthConfig {
     /// Whether a lookup may run a credential helper.
     #[cfg(feature = "net")]
     pub(crate) fn runs_helpers(&self) -> bool {
-        self.files
-            .iter()
-            .any(|f| f.store.is_some() || !f.helpers.is_empty())
+        self.listed.iter().any(|n| n != AUTH_FILE_HELPER)
+            || self
+                .files
+                .iter()
+                .any(|f| f.store.is_some() || !f.helpers.is_empty())
     }
 
     /// Run the credential helpers in `runner` instead of this process.
@@ -681,7 +811,24 @@ impl AuthConfig {
             let mut entries: Vec<&Keyed> = f.auths.iter().collect();
             entries.sort_by_key(|e| e.key == e.written);
             for e in entries {
-                out.insert(e.key.clone(), e.credentials.clone());
+                match &e.credentials {
+                    Ok(c) => {
+                        out.insert(e.key.clone(), c.clone());
+                    }
+                    Err(why) => {
+                        if velarx_base::conf::first_time(&format!(
+                            "auth entry left out: {} {}",
+                            f.path.display(),
+                            e.written
+                        )) {
+                            warn!(
+                                "Leaving `{}` of `{}` out of the credentials sent: {why}",
+                                e.written,
+                                f.path.display()
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(out)
@@ -877,27 +1024,217 @@ fn remove_keys(root: &mut serde_json::Value, key: &str) -> usize {
     gone.len()
 }
 
+/// Which auth file `login` and `logout` change.
+#[derive(Debug, Clone, Default)]
+pub enum AuthTarget {
+    /// [`default_auth_file`].
+    #[default]
+    Default,
+    /// The file of `--authfile`.
+    File(PathBuf),
+    /// The Docker configuration of `--compat-auth-file`: Docker's key for
+    /// the Hub, no namespaced key.
+    Docker(PathBuf),
+}
+
+impl AuthTarget {
+    /// The file.
+    pub fn path(&self) -> Result<PathBuf, String> {
+        match self {
+            Self::Default => default_auth_file(),
+            Self::File(p) | Self::Docker(p) => Ok(p.clone()),
+        }
+    }
+
+    /// The file when it was named.
+    pub fn named(&self) -> Option<&Path> {
+        match self {
+            Self::Default => None,
+            Self::File(p) | Self::Docker(p) => Some(p),
+        }
+    }
+
+    /// A Docker configuration holds registries, not their namespaces.
+    fn check_key(&self, key: &str) -> Result<(), String> {
+        if matches!(self, Self::Docker(_)) && key.contains('/') {
+            return Err(format!(
+                "credentials cannot be recorded in the Docker-compatible format with the namespaced key `{key}`"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Where credentials were put.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredIn {
+    File(PathBuf),
+    /// The credential helper of that name.
+    Helper(String),
+}
+
+/// The helper the file names for `key` in its `credHelpers`, and the key as
+/// it is written there (the server the helper knows it by).
+fn file_helper(root: &serde_json::Value, key: &str) -> Option<(String, String)> {
+    root.get("credHelpers")?
+        .as_object()?
+        .iter()
+        .find(|(k, _)| normalize_auth_key(k) == key)
+        .and_then(|(k, v)| Some((v.as_str()?.to_string(), k.clone())))
+}
+
+/// The default auth file once more, with `key` out of its `auths`, after a
+/// helper kept or forgot the credentials: a running fetcher sees a login
+/// by the change of that file, and no old clear text stays.  A failure is
+/// only told at the debug level.
+fn rewrite_without(path: &Path, key: &str) {
+    let done = read_root(path).and_then(|mut root| {
+        remove_keys(&mut root, key);
+        write_auth_file(path, &root)
+    });
+    if let Err(e) = done {
+        debug!("The auth file `{}` was not rewritten: {e}", path.display());
+    }
+}
+
+/// The list of helpers that apply to `target`: the one of registries.conf
+/// for the default file, none for a file that was asked for.
+fn listed_for<'a>(target: &AuthTarget, helpers: &'a [String]) -> &'a [String] {
+    match target {
+        AuthTarget::Default => helpers,
+        _ => &[],
+    }
+}
+
+/// Fails if a helper that a lookup asks before the place of the new login
+/// (`earlier`: they failed to keep it, or a namespaced key skipped them)
+/// has credentials for `host`: its answer would hide the new login.  A
+/// helper that has none, or fails, is no obstacle.  What it answers is
+/// neither shown nor logged.
+fn not_hidden_by(earlier: &[&str], host: &str) -> Result<(), String> {
+    for name in earlier {
+        if matches!(
+            run_credential_helper(name, host),
+            Ok(HelperAnswer {
+                credentials: Some(_),
+                ..
+            })
+        ) {
+            return Err(format!(
+                "the credential helper {name} already has credentials for {host} and is asked first: log out of {host}, or change the order"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Store the credentials for `registry` (or a `registry/namespace`) in the
-/// auth file `path` (by default [`default_auth_file`]); returns the file.
+/// first entry of `helpers` (`credential-helpers`; for the default file
+/// only) that takes them, as a lookup walks the list.  A name is the helper
+/// of that name, and a namespaced key goes to the next entry.  At
+/// `containers-auth.json` (also what a list that is empty or of a file that
+/// was asked for comes to) the helper that the file names for it in
+/// `credHelpers` gets them, else they are written in the auth file of
+/// `target`.  A helper that fails is warned about and the next one is asked;
+/// when none is left the error is the first one's.  A login that a lookup
+/// would not find is refused: before it is stored at a later place, each
+/// earlier helper that failed or was skipped is asked for the registry
+/// (the key up to its first `/`), and one that has credentials stops the
+/// login; so does a `credHelpers` entry of the file for the registry when
+/// the key has a namespace, as that helper answers for all of it.  In a
+/// Docker configuration the Hub is `https://index.docker.io/v1/`, as Docker
+/// writes it.  A failure never has the password.
 pub fn store_credentials(
-    path: Option<&Path>,
+    target: &AuthTarget,
+    helpers: &[String],
     registry: &str,
     username: &str,
     password: &str,
-) -> Result<PathBuf, String> {
+) -> Result<StoredIn, String> {
     if registry.is_empty() {
         return Err("invalid empty registry".into());
     }
     if username.contains(':') {
         return Err("the user name cannot contain `:`".into());
     }
-    let path = match path {
-        Some(p) => p.to_path_buf(),
-        None => default_auth_file()?,
-    };
-    let mut root = read_root(&path)?;
     let key = normalize_auth_key(registry);
-    remove_keys(&mut root, &key);
+    target.check_key(&key)?;
+    let path = target.path()?;
+    // (a file that cannot be read stops the login before a helper is asked)
+    read_root(&path)?;
+    // (the key of a push transport is kept in the file: no helper knows it)
+    let list = if key.contains("://") {
+        &[]
+    } else {
+        listed_for(target, helpers)
+    };
+    let host = key.split('/').next().unwrap_or(&key);
+    let mut failure = None;
+    let mut earlier: Vec<&str> = Vec::new();
+    for name in list {
+        if name == AUTH_FILE_HELPER {
+            break;
+        }
+        if key.contains('/') {
+            earlier.push(name);
+            continue;
+        }
+        not_hidden_by(&earlier, host)?;
+        match helper_store(name, &key, username, password) {
+            Ok(()) => {
+                rewrite_without(&path, &key);
+                return Ok(StoredIn::Helper(name.clone()));
+            }
+            Err(e) => {
+                warn!("The credential helper `{name}` did not keep the credentials: {e}");
+                failure.get_or_insert(e);
+                earlier.push(name);
+            }
+        }
+    }
+    if !list.is_empty() && !list.iter().any(|n| n == AUTH_FILE_HELPER) {
+        return Err(failure.unwrap_or_else(|| {
+            format!(
+                "no credential helper of credential-helpers can keep the credentials of `{key}`"
+            )
+        }));
+    }
+    // the place of `containers-auth.json`: the file's own helper, else the file
+    if !key.contains("://") {
+        not_hidden_by(&earlier, host)?;
+        let root = read_root(&path)?;
+        if key.contains('/') {
+            // (a lookup asks the helper of the host, and its answer is final)
+            if let Some((name, _)) = file_helper(&root, host) {
+                return Err(format!(
+                    "the auth file gives {host} to the credential helper {name}, which answers for every namespace of it: log in to {host}, or take it out of credHelpers"
+                ));
+            }
+        }
+        if let Some((name, server)) = file_helper(&root, &key) {
+            helper_store(&name, &server, username, password)?;
+            rewrite_without(&path, &key);
+            return Ok(StoredIn::Helper(name));
+        }
+    }
+    // (read again: a helper may have taken long, and the file changed)
+    store_in_file(target, read_root(&path)?, &path, &key, username, password)?;
+    Ok(StoredIn::File(path))
+}
+
+fn store_in_file(
+    target: &AuthTarget,
+    mut root: serde_json::Value,
+    path: &Path,
+    key: &str,
+    username: &str,
+    password: &str,
+) -> Result<(), String> {
+    remove_keys(&mut root, key);
+    let key = match target {
+        AuthTarget::Docker(_) if key == "docker.io" => "https://index.docker.io/v1/".to_string(),
+        _ => key.to_string(),
+    };
     let auths = root
         .as_object_mut()
         .ok_or("invalid auth file")?
@@ -909,34 +1246,103 @@ pub fn store_credentials(
             serde_json::json!({ "auth": BASE64.encode(format!("{username}:{password}")) }),
         );
     }
-    write_auth_file(&path, &root)?;
-    Ok(path)
+    write_auth_file(path, &root)
 }
 
-/// Remove the credentials for `registry` from the auth file `path`.
-pub fn remove_credentials(path: Option<&Path>, registry: &str) -> Result<(), String> {
-    let path = match path {
-        Some(p) => p.to_path_buf(),
-        None => default_auth_file()?,
+/// The errors of a logout that went on after them, as one.
+fn together(errors: Vec<String>) -> Result<(), String> {
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Remove the credentials for `registry` from every one of `helpers`
+/// (default file only), from the helper the auth file names for it and from
+/// the auth file; "not logged into" when none had them.  A helper that fails
+/// does not stop the others, nor the removal from the file: the errors come
+/// at the end.
+pub fn remove_credentials(
+    target: &AuthTarget,
+    helpers: &[String],
+    registry: &str,
+) -> Result<(), String> {
+    let key = normalize_auth_key(registry);
+    target.check_key(&key)?;
+    let path = target.path()?;
+    let root = read_root(&path)?;
+    let mut errors = Vec::new();
+    let mut had = false;
+    let mut erase = |name: &str, server: &str| match helper_erase(name, server) {
+        Ok(erased) => had |= erased,
+        Err(e) => errors.push(e),
     };
+    if !key.contains("://") {
+        if !key.contains('/') {
+            for name in listed_for(target, helpers) {
+                if name != AUTH_FILE_HELPER {
+                    erase(name, &key);
+                }
+            }
+        }
+        if let Some((name, server)) = file_helper(&root, &key) {
+            erase(&name, &server);
+        }
+    }
+    // (read again: a helper may have taken long, and the file changed)
     let mut root = read_root(&path)?;
-    if remove_keys(&mut root, &normalize_auth_key(registry)) == 0 {
+    let in_file = remove_keys(&mut root, &key) > 0;
+    if in_file || had {
+        write_auth_file(&path, &root)?;
+    }
+    if !(in_file || had) && errors.is_empty() {
         return Err(format!("not logged into {registry}"));
     }
-    write_auth_file(&path, &root)
+    together(errors)
 }
 
-/// Remove every credential of the auth file `path`.
-pub fn remove_all_credentials(path: Option<&Path>) -> Result<(), String> {
-    let path = match path {
-        Some(p) => p.to_path_buf(),
-        None => default_auth_file()?,
-    };
+/// Remove every credential of the auth file of `target`, of the helpers
+/// the file names in `credHelpers` and, for the default file, of every one
+/// of `helpers` (`list` and `erase` for each; one that is not installed is
+/// skipped).  A helper that fails does not stop the others, nor the removal
+/// from the file: the errors come at the end.
+pub fn remove_all_credentials(target: &AuthTarget, helpers: &[String]) -> Result<(), String> {
+    let path = target.path()?;
+    let root = read_root(&path)?;
+    let mut errors = Vec::new();
+    let mut servers: Vec<(String, String)> = Vec::new();
+    if let Some(named) = root.get("credHelpers").and_then(|h| h.as_object()) {
+        for (server, name) in named {
+            if let Some(name) = name.as_str() {
+                servers.push((name.to_string(), server.clone()));
+            }
+        }
+    }
+    for name in listed_for(target, helpers) {
+        if name == AUTH_FILE_HELPER {
+            continue;
+        }
+        match helper_list(name) {
+            Ok(listed) => servers.extend(listed.into_iter().map(|s| (name.clone(), s))),
+            Err(e) if e.contains("not found in the search path") => {}
+            Err(e) => errors.push(e),
+        }
+    }
+    for (name, server) in servers {
+        match helper_erase(&name, &server) {
+            Ok(_) => {}
+            Err(e) if e.contains("not found in the search path") => {}
+            Err(e) => errors.push(e),
+        }
+    }
+    // (read again: a helper may have taken long, and the file changed)
     let mut root = read_root(&path)?;
     if let Some(o) = root.as_object_mut() {
         o.insert("auths".into(), serde_json::json!({}));
     }
-    write_auth_file(&path, &root)
+    write_auth_file(&path, &root)?;
+    together(errors)
 }
 
 /// A helper is named `docker-credential-NAME` and found in `$PATH`: the
@@ -1022,19 +1428,63 @@ fn read_until_end(
     Ok(true)
 }
 
-/// [`run_credential_helper`], the helper looked for in `dir` instead of
-/// `$PATH` when given, and `limits` instead of the usual ones (a test does not change the environment of the
-/// process, which its other tests share).
-fn run_credential_helper_in(
+/// What a helper is asked to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verb {
+    Get,
+    Store,
+    Erase,
+    List,
+}
+
+impl Verb {
+    fn arg(self) -> &'static str {
+        match self {
+            Self::Get => "get",
+            Self::Store => "store",
+            Self::Erase => "erase",
+            Self::List => "list",
+        }
+    }
+}
+
+/// What a helper that ran to its end said: how it ended and its
+/// output (it may hold a secret: kept in a buffer that is cleared).
+pub(crate) struct HelperOut {
+    pub status: std::process::ExitStatus,
+    pub out: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl HelperOut {
+    /// The first 300 printable characters of the output, for an error
+    /// text: never what was sent to the helper.
+    fn snippet(&self) -> String {
+        String::from_utf8_lossy(&self.out)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(300)
+            .collect()
+    }
+
+    fn says_not_found(&self) -> bool {
+        String::from_utf8_lossy(&self.out).contains("credentials not found")
+    }
+}
+
+/// Run `docker-credential-NAME VERB` with `input` on its standard input,
+/// the helper looked for in `dir` instead of `$PATH` when given, and
+/// `limits` instead of the usual ones (a test does not change the
+/// environment of the process, which its other tests share).  The input of
+/// `store` goes in a sealed memory file (it holds a secret and may be longer
+/// than a pipe takes at once), the others in a pipe.  It runs at most the
+/// time of the limits, its answer is capped and its error output discarded.
+fn call_helper(
     name: &str,
-    server: &str,
+    verb: Verb,
+    input: &[u8],
     dir: Option<&std::path::Path>,
     limits: HelperLimits,
-) -> Result<HelperAnswer, String> {
-    let none = HelperAnswer {
-        credentials: None,
-        valid_secs: None,
-    };
+) -> Result<HelperOut, String> {
     if !valid_helper_name(name) {
         return Err(format!("invalid credential helper name `{name}`"));
     }
@@ -1051,16 +1501,26 @@ fn run_credential_helper_in(
                 .ok_or_else(|| format!("cannot run `{program}`: not found in the search path"))?
         }
     };
-    // (written whole before the answer is read: no longer than what a pipe
-    // takes at once, so a helper that does not read it cannot block this)
-    if server.len() > libc::PIPE_BUF {
-        return Err(format!(
-            "cannot run `{program}`: the server name is too long"
-        ));
-    }
+    let stdin = if verb == Verb::Store {
+        let fd = velarx_base::sealed::sealed_memory(input)
+            .map_err(|e| format!("cannot run `{program}`: {e}"))?;
+        rustix::fs::seek(&fd, rustix::fs::SeekFrom::Start(0))
+            .map_err(|e| format!("cannot run `{program}`: {e}"))?;
+        Stdio::from(fd)
+    } else {
+        // (written whole before the answer is read: no longer than what a
+        // pipe takes at once, so a helper that does not read it cannot block
+        // this)
+        if input.len() > libc::PIPE_BUF {
+            return Err(format!(
+                "cannot run `{program}`: the server name is too long"
+            ));
+        }
+        Stdio::piped()
+    };
     let mut child = Command::new(&path)
-        .arg("get")
-        .stdin(Stdio::piped())
+        .arg(verb.arg())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -1072,13 +1532,13 @@ fn run_credential_helper_in(
     .map_err(|e| format!("cannot watch `{program}`: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         // a helper that does not read its input fails below
-        let _ = stdin.write_all(server.as_bytes());
+        let _ = stdin.write_all(input);
     }
     // (no thread reads for the caller: a caller that forks next has to be
     // single-threaded, and a thread that was joined is still counted by the
     // kernel for a moment)
     let deadline = Instant::now() + limits.timeout;
-    let mut out = Vec::new();
+    let mut out = zeroize::Zeroizing::new(Vec::new());
     let read = match child.stdout.take() {
         Some(mut stdout) => read_until_end(&mut stdout, &mut out, limits.max_output + 1, deadline),
         None => Ok(true),
@@ -1098,6 +1558,22 @@ fn run_credential_helper_in(
     if out.len() as u64 > limits.max_output {
         return Err(format!("the answer of `{program}` is too big"));
     }
+    Ok(HelperOut { status, out })
+}
+
+/// [`run_credential_helper`] with the helper looked for in `dir` when given.
+fn run_credential_helper_in(
+    name: &str,
+    server: &str,
+    dir: Option<&std::path::Path>,
+    limits: HelperLimits,
+) -> Result<HelperAnswer, String> {
+    let none = HelperAnswer {
+        credentials: None,
+        valid_secs: None,
+    };
+    let program = format!("docker-credential-{name}");
+    let HelperOut { status, out } = call_helper(name, Verb::Get, server.as_bytes(), dir, limits)?;
     let not_found = String::from_utf8_lossy(&out).contains("credentials not found");
     if !status.success() {
         if not_found {
@@ -1144,6 +1620,127 @@ fn run_credential_helper_in(
     })
 }
 
+/// The text of a failure of `erase` or `list` (nothing secret is sent to
+/// them): what the helper printed, the first 300 printable characters.
+fn failure_of(program: &str, what: &str, done: &HelperOut) -> String {
+    let said = done.snippet();
+    if said.is_empty() {
+        format!("`{program}` failed to {what}: {}", done.status)
+    } else {
+        format!("`{program}` failed to {what}: {said}")
+    }
+}
+
+/// The text of a failure of `store`: the name of the helper and its exit
+/// status, never its text.  A helper may print its input back in another
+/// form (base64, `\u003c` escapes), which no check of the text can tell
+/// from any other.
+fn store_failure(program: &str, done: &HelperOut) -> String {
+    format!(
+        "`{program}` failed to store the credentials: {}",
+        done.status
+    )
+}
+
+/// Give the credentials of `server` to `docker-credential-NAME store`.
+pub fn helper_store(name: &str, server: &str, username: &str, secret: &str) -> Result<(), String> {
+    helper_store_in(
+        name,
+        server,
+        username,
+        secret,
+        None,
+        HelperLimits::default(),
+    )
+}
+
+fn helper_store_in(
+    name: &str,
+    server: &str,
+    username: &str,
+    secret: &str,
+    dir: Option<&std::path::Path>,
+    limits: HelperLimits,
+) -> Result<(), String> {
+    // (the secret is written once, into a buffer that never grows and is
+    // wiped: JSON escapes a byte in six at most)
+    #[derive(Serialize)]
+    struct StoreInput<'a> {
+        #[serde(rename = "ServerURL")]
+        server: &'a str,
+        #[serde(rename = "Username")]
+        username: &'a str,
+        #[serde(rename = "Secret")]
+        secret: &'a str,
+    }
+    let mut input = zeroize::Zeroizing::new(Vec::with_capacity(
+        (server.len() + username.len() + secret.len()) * 6 + 64,
+    ));
+    serde_json::to_writer(
+        &mut *input,
+        &StoreInput {
+            server,
+            username,
+            secret,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let done = call_helper(name, Verb::Store, &input, dir, limits)?;
+    if done.status.success() {
+        return Ok(());
+    }
+    Err(store_failure(&format!("docker-credential-{name}"), &done))
+}
+
+/// Have `docker-credential-NAME erase` forget `server`: whether it had it.
+pub fn helper_erase(name: &str, server: &str) -> Result<bool, String> {
+    helper_erase_in(name, server, None, HelperLimits::default())
+}
+
+fn helper_erase_in(
+    name: &str,
+    server: &str,
+    dir: Option<&std::path::Path>,
+    limits: HelperLimits,
+) -> Result<bool, String> {
+    let done = call_helper(name, Verb::Erase, server.as_bytes(), dir, limits)?;
+    if done.status.success() {
+        return Ok(true);
+    }
+    if done.says_not_found() {
+        return Ok(false);
+    }
+    Err(failure_of(
+        &format!("docker-credential-{name}"),
+        "erase the credentials",
+        &done,
+    ))
+}
+
+/// The servers `docker-credential-NAME list` knows.
+pub fn helper_list(name: &str) -> Result<Vec<String>, String> {
+    helper_list_in(name, None, HelperLimits::default())
+}
+
+fn helper_list_in(
+    name: &str,
+    dir: Option<&std::path::Path>,
+    limits: HelperLimits,
+) -> Result<Vec<String>, String> {
+    let done = call_helper(name, Verb::List, b"", dir, limits)?;
+    if !done.status.success() {
+        return Err(failure_of(
+            &format!("docker-credential-{name}"),
+            "list the credentials",
+            &done,
+        ));
+    }
+    let listed: std::collections::BTreeMap<String, serde_json::Value> =
+        serde_json::from_slice(&done.out)
+            .map_err(|_| format!("invalid answer from `docker-credential-{name}`"))?;
+    Ok(listed.into_keys().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1174,6 +1771,53 @@ mod tests {
         assert!(asked);
     }
 
+    /// The text of a failed `store` is the helper and its exit status: a
+    /// helper may print its input as it was, in base64, or with the escapes
+    /// of Go's JSON (`\u003c`), and no text of it is shown.  The text of an
+    /// `erase` that fails is shown.
+    #[test]
+    fn a_failed_store_shows_no_text_of_the_helper() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |name: &str, body: &str| {
+            velarx_base::testing::write_script(
+                &d.path().join(format!("docker-credential-{name}")),
+                body,
+            )
+        };
+        w("echo", "cat; exit 1");
+        w("half", "head -c 330 | tail -c 100; exit 1");
+        w("b64", "base64 -w0; exit 1");
+        w("goescape", "sed 's/</\\\\u003c/g'; exit 1");
+        w("quiet", "echo 'the vault is locked'; exit 1");
+        w("eraser", "echo 'the vault is locked'; exit 1");
+        let limits = HelperLimits::default();
+        let long = "k".repeat(400) + "ZZZZ-rest-of-it";
+        for (helper, secret) in [
+            ("echo", "TOPSECRET"),
+            ("echo", long.as_str()),
+            ("echo", "pa\"ss\\word-with-a-quote"),
+            ("half", long.as_str()),
+            ("b64", "TOPSECRET-in-base64"),
+            ("goescape", "pass<word>with<angle"),
+            ("quiet", "TOPSECRET"),
+        ] {
+            let e =
+                helper_store_in(helper, "r.io", "u", secret, Some(d.path()), limits).unwrap_err();
+            assert!(
+                e.starts_with(&format!(
+                    "`docker-credential-{helper}` failed to store the credentials: "
+                )) && e.contains("exit"),
+                "{e}"
+            );
+            assert!(
+                e.len() < 120 && !e.contains("kkkk") && !e.contains("vault"),
+                "{helper}: {e}"
+            );
+        }
+        let e = helper_erase_in("eraser", "r.io", Some(d.path()), limits).unwrap_err();
+        assert!(e.contains("the vault is locked"), "{e}");
+    }
+
     fn file(json: &str) -> AuthConfig {
         AuthConfig {
             files: vec![AuthFile::parse(Path::new("t.json"), json).unwrap()],
@@ -1197,15 +1841,11 @@ mod tests {
             "myuser:my:complex:password"
         );
         assert_eq!(user(c.lookup("s.io", "x").unwrap()), "u:p");
-        assert!(AuthFile::parse(Path::new("t"), r#"{"auths": {"r.io": {"auth": "%%"}}}"#).is_err());
-        assert!(AuthFile::parse(
-            Path::new("t"),
-            &format!(
-                r#"{{"auths": {{"r.io": {{"auth": "{}"}}}}}}"#,
-                BASE64.encode("nocolon")
-            )
-        )
-        .is_err());
+        // an entry that cannot be decoded is an error of its own lookups
+        let bad = file(r#"{"auths": {"r.io": {"auth": "%%"}}}"#);
+        assert!(bad.lookup("r.io", "x").is_err());
+        assert!(bad.lookup("s.io", "x").unwrap().is_none());
+        // the file itself is still an error when it is not an object
         assert!(AuthFile::parse(Path::new("t"), "[]").is_err());
     }
 
@@ -1278,7 +1918,8 @@ mod tests {
     }
 
     /// The `auth` value is split at its first colon; a password may have
-    /// more, a user none; what is not the base64 of UTF-8 refuses the file.
+    /// more, a user none; what is not the base64 of UTF-8 is an error of
+    /// the lookups of that entry, a value without a colon is no entry.
     #[test]
     fn the_auth_value_is_split_at_the_first_colon() {
         let one = |decoded: &[u8]| {
@@ -1289,29 +1930,24 @@ mod tests {
                     BASE64.encode(decoded)
                 ),
             )
+            .unwrap()
         };
         let c = |f: AuthFile| AuthConfig {
             files: vec![f],
             ..Default::default()
         };
         assert_eq!(
-            user(c(one(b"u:p:q:").unwrap()).lookup("r.io", "x").unwrap()),
+            user(c(one(b"u:p:q:")).lookup("r.io", "x").unwrap()),
             "u:p:q:"
         );
-        assert_eq!(
-            user(c(one(b"u:").unwrap()).lookup("r.io", "x").unwrap()),
-            "u:"
-        );
+        assert_eq!(user(c(one(b"u:")).lookup("r.io", "x").unwrap()), "u:");
         // no user and no token: no credentials, not an empty user
-        assert!(c(one(b":pw").unwrap())
-            .lookup("r.io", "x")
-            .unwrap()
-            .is_none());
-        assert!(one(b"u\xff:p").is_err());
-        assert!(one(b"nocolon").is_err());
+        assert!(c(one(b":pw")).lookup("r.io", "x").unwrap().is_none());
+        assert!(c(one(b"u\xff:p")).lookup("r.io", "x").is_err());
+        assert!(c(one(b"nocolon")).lookup("r.io", "x").unwrap().is_none());
         // a NUL or a line end in the password is bytes of the base64 of the
         // `Basic` value, never a line of the request
-        let got = c(one(b"u:p\r\nX: y\0").unwrap())
+        let got = c(one(b"u:p\r\nX: y\0"))
             .lookup("r.io", "x")
             .unwrap()
             .unwrap();
@@ -1384,6 +2020,84 @@ mod tests {
         assert!(c.export_exact("fake://bucket").unwrap().is_empty());
         assert_eq!(normalize_auth_key("s3://bucket/"), "s3://bucket");
         assert_eq!(normalize_auth_key("S3://Bucket:9000/"), "s3://bucket:9000");
+    }
+
+    #[test]
+    fn a_bad_entry_is_an_error_for_its_own_registry_only() {
+        let c = file(&format!(
+            r#"{{"auths": {{"a.io": {{"auth": "%%"}}, "b.io": {{"auth": "{}"}}, "c.io": {{}}, "d.io": {{"auth": 5}}}}}}"#,
+            BASE64.encode("u:p")
+        ));
+        let err = c.lookup("a.io", "x").unwrap_err();
+        assert!(err.contains("a.io"), "{err}");
+        assert_eq!(user(c.lookup("b.io", "x").unwrap()), "u:p");
+        assert!(c.lookup("c.io", "x").unwrap().is_none());
+        let err = c.lookup("d.io", "x").unwrap_err();
+        assert!(!err.contains('5'), "{err}");
+        // what is sent for an unknown registry leaves the bad entries out
+        let sent = c.export().unwrap();
+        assert_eq!(sent.keys().collect::<Vec<_>>(), ["b.io"]);
+        assert!(c.export_for(&["a.io/x".to_string()]).is_err());
+        assert!(c.export_for(&["b.io/x".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn a_docker_file_keeps_dockers_key_for_the_hub() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.json");
+        std::fs::write(
+            &p,
+            r#"{"auths":{"https://index.docker.io/v1/":{"auth":"b2xkOm9sZA=="},"index.docker.io":{"auth":"b2xkOm9sZA=="},"quay.io":{"auth":"b2xkOm9sZA=="}},"credsStore":"x"}"#,
+        )
+        .unwrap();
+        let target = AuthTarget::Docker(p.clone());
+        store_credentials(&target, &[], "docker.io", "u", "p").unwrap();
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let mut keys: Vec<_> = root["auths"].as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["https://index.docker.io/v1/", "quay.io"]);
+        assert_eq!(root["credsStore"], "x");
+        let c = AuthConfig::load_file(&p);
+        assert_eq!(user(c.lookup("docker.io", "library/a").unwrap()), "u:p");
+        // another file keeps the short key
+        let q = d.path().join("auth.json");
+        store_credentials(&AuthTarget::File(q.clone()), &[], "docker.io", "u", "p").unwrap();
+        assert!(std::fs::read_to_string(&q)
+            .unwrap()
+            .contains("\"docker.io\""));
+        remove_credentials(&target, &[], "docker.io").unwrap();
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(root["auths"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_docker_file_takes_no_namespace() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.json");
+        let target = AuthTarget::Docker(p.clone());
+        let e = store_credentials(&target, &[], "quay.io/org", "u", "p").unwrap_err();
+        assert!(e.contains("namespaced key"), "{e}");
+        assert!(remove_credentials(&target, &[], "quay.io/org").is_err());
+        assert!(!p.exists());
+        store_credentials(&AuthTarget::File(p.clone()), &[], "quay.io/org", "u", "p").unwrap();
+    }
+
+    #[test]
+    fn a_null_entry_is_no_entry() {
+        let c = file(r#"{"auths": {"a.io": null}}"#);
+        assert!(c.lookup("a.io", "x").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_longer_bad_key_does_not_hide_a_good_one_without_a_colon() {
+        let c = file(&format!(
+            r#"{{"auths": {{"quay.io": {{"auth": "{}"}}, "quay.io/org": {{"auth": "{}"}}}}}}"#,
+            BASE64.encode("u:p"),
+            BASE64.encode("nocolon")
+        ));
+        assert_eq!(user(c.lookup("quay.io", "org/img").unwrap()), "u:p");
     }
 
     #[test]
@@ -1579,7 +2293,7 @@ mod tests {
             r#"{"auths": {"https://quay.io/": {"auth": "eDp5"}}, "other": 1}"#,
         )
         .unwrap();
-        store_credentials(Some(&p), "quay.io", "u", "p").unwrap();
+        store_credentials(&AuthTarget::File(p.clone()), &[], "quay.io", "u", "p").unwrap();
         let c = AuthConfig::load_file(&p);
         assert_eq!(user(c.lookup("quay.io", "x").unwrap()), "u:p");
         let root: serde_json::Value =
@@ -1591,22 +2305,24 @@ mod tests {
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(store_credentials(Some(&p), "quay.io", "a:b", "p").is_err());
-        remove_credentials(Some(&p), "https://quay.io").unwrap();
+        assert!(
+            store_credentials(&AuthTarget::File(p.clone()), &[], "quay.io", "a:b", "p").is_err()
+        );
+        remove_credentials(&AuthTarget::File(p.clone()), &[], "https://quay.io").unwrap();
         assert!(AuthConfig::load_file(&p)
             .lookup("quay.io", "x")
             .unwrap()
             .is_none());
-        assert!(remove_credentials(Some(&p), "quay.io").is_err());
-        store_credentials(Some(&p), "a.io", "u", "p").unwrap();
-        remove_all_credentials(Some(&p)).unwrap();
+        assert!(remove_credentials(&AuthTarget::File(p.clone()), &[], "quay.io").is_err());
+        store_credentials(&AuthTarget::File(p.clone()), &[], "a.io", "u", "p").unwrap();
+        remove_all_credentials(&AuthTarget::File(p.clone()), &[]).unwrap();
         assert!(AuthConfig::load_file(&p)
             .lookup("a.io", "x")
             .unwrap()
             .is_none());
         // a new file in a new directory
         let q = d.path().join("new/dir/auth.json");
-        store_credentials(Some(&q), "a.io", "u", "p").unwrap();
+        store_credentials(&AuthTarget::File(q.clone()), &[], "a.io", "u", "p").unwrap();
         assert_eq!(
             std::fs::metadata(q.parent().unwrap())
                 .unwrap()
@@ -1627,7 +2343,14 @@ mod tests {
         assert_eq!(before, vec![None]);
         let empty = AuthConfig::load_paths(&files, false);
         assert!(empty.lookup("quay.io", "x").unwrap().is_none());
-        store_credentials(Some(&files[0]), "quay.io", "u", "p").unwrap();
+        store_credentials(
+            &AuthTarget::File(files[0].clone()),
+            &[],
+            "quay.io",
+            "u",
+            "p",
+        )
+        .unwrap();
         assert_ne!(auth_files_stamp(&files), before);
         let reloaded = empty.reloaded(&files).unwrap();
         assert_eq!(user(reloaded.lookup("quay.io", "x").unwrap()), "u:p");
@@ -1706,6 +2429,553 @@ mod tests {
         assert!(fail.is_err());
         assert!(big.is_err());
         assert!(missing.is_err());
+    }
+
+    /// `store` gets the whole JSON on its input, a secret of 100 KB too; a
+    /// failure says what the helper printed and never what was sent;
+    /// `erase` tells a server it did not have; `list` is the keys.
+    #[test]
+    fn a_helper_stores_erases_and_lists() {
+        let d = tempfile::tempdir().unwrap();
+        let helper = |name: &str, body: &str| {
+            let p = d.path().join(format!("docker-credential-{name}"));
+            velarx_base::testing::write_script(&p, body);
+        };
+        let got = d.path().join("got");
+        let cat = velarx_base::testing::on_path("cat").expect("cat");
+        helper(
+            "keep",
+            &format!(
+                "case \"$1\" in store) {} > {} ;; erase) read s; [ \"$s\" = r.io ] || {{ echo 'credentials not found in native keychain'; exit 1; }} ;; list) echo '{{\"a.io\":\"u\",\"b.io\":\"v\"}}' ;; esac",
+                velarx_base::testing::sh_quote(&cat.to_string_lossy()),
+                velarx_base::testing::sh_quote(&got.to_string_lossy())
+            ),
+        );
+        helper(
+            "echoing",
+            "cat >&2; read x; echo \"cannot keep $x\"; exit 1",
+        );
+        helper("saying", "echo 'the vault is locked'; exit 1");
+        let limits = HelperLimits::default();
+        let big = "s".repeat(100 << 10);
+        helper_store_in("keep", "r.io", "u", &big, Some(d.path()), limits).unwrap();
+        let sent: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&got).unwrap()).unwrap();
+        assert_eq!(sent["ServerURL"], "r.io");
+        assert_eq!(sent["Username"], "u");
+        assert_eq!(sent["Secret"].as_str(), Some(big.as_str()));
+        assert!(helper_erase_in("keep", "r.io", Some(d.path()), limits).unwrap());
+        assert!(!helper_erase_in("keep", "other.io", Some(d.path()), limits).unwrap());
+        assert_eq!(
+            helper_list_in("keep", Some(d.path()), limits).unwrap(),
+            ["a.io", "b.io"]
+        );
+        let e = helper_store_in("saying", "r.io", "u", "TOPSECRET", Some(d.path()), limits)
+            .unwrap_err();
+        // (a failed store tells the helper and its status, not its text)
+        assert!(!e.contains("the vault is locked"), "{e}");
+        assert!(
+            e.contains("docker-credential-saying") && e.contains("exit"),
+            "{e}"
+        );
+        assert!(!e.contains("TOPSECRET"), "{e}");
+        let e = helper_store_in("echoing", "r.io", "u", "TOPSECRET", Some(d.path()), limits)
+            .unwrap_err();
+        assert!(!e.contains("TOPSECRET"), "{e}");
+        assert!(helper_erase_in("saying", "r.io", Some(d.path()), limits).is_err());
+        assert!(helper_store_in("missing", "r.io", "u", "p", Some(d.path()), limits).is_err());
+    }
+
+    /// `credential-helpers` is walked in its order: the first that has
+    /// credentials wins, a helper is asked for the registry (`docker.io` for
+    /// the Hub) and never a repository, an error is remembered and the
+    /// next one asked, and nothing found with an error is an error.
+    #[test]
+    fn credentials_are_looked_up_in_the_order_of_the_list() {
+        velarx_base::testing::in_child(|| {
+            let d = tempfile::tempdir().unwrap();
+            let bin = d.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let script = |name: &str, body: &str| {
+                velarx_base::testing::write_script(
+                    &bin.join(format!("docker-credential-{name}")),
+                    body,
+                );
+            };
+            script(
+                "one",
+                r#"read s; echo "{\"Username\":\"one\",\"Secret\":\"$s\"}""#,
+            );
+            script(
+                "none",
+                "echo 'credentials not found in native keychain'; exit 1",
+            );
+            script("broken", "echo boom; exit 3");
+            // child-only
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+            let in_file = file(&format!(
+                r#"{{"auths": {{"r.io": {{"auth": "{}"}}}}}}"#,
+                BASE64.encode("file:x")
+            ));
+            let with = |list: &[&str]| {
+                let list: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+                in_file.clone().with_credential_helpers(&list)
+            };
+            let who = |c: &AuthConfig, r: &str| -> Result<String, String> {
+                c.lookup(r, "org/img").map(user)
+            };
+            // both orders
+            let files = "containers-auth.json";
+            assert_eq!(who(&with(&[files, "one"]), "r.io").unwrap(), "file:x");
+            assert_eq!(who(&with(&["one", files]), "r.io").unwrap(), "one:r.io");
+            // the Hub is asked as docker.io, never with a repository
+            assert_eq!(
+                who(&with(&["one"]), "registry-1.docker.io").unwrap(),
+                "one:docker.io"
+            );
+            // what a helper does not have falls to the next
+            assert_eq!(who(&with(&["none", files]), "r.io").unwrap(), "file:x");
+            assert_eq!(who(&with(&["none", "one"]), "s.io").unwrap(), "one:s.io");
+            assert_eq!(who(&with(&["none"]), "s.io").unwrap(), "");
+            // an error with a later answer is no error, without one it is
+            assert_eq!(who(&with(&["broken", "one"]), "s.io").unwrap(), "one:s.io");
+            let e = who(&with(&["broken", "none"]), "s.io").unwrap_err();
+            assert!(e.contains("broken"), "{e}");
+            // the key of a push transport is no server of a helper
+            assert_eq!(who(&with(&["broken"]), "s3://bucket").unwrap(), "");
+            // the default list and a file that was asked for change nothing
+            assert!(with(&[files]).listed.is_empty());
+            let explicit = AuthConfig::load_file(&d.path().join("none.json"))
+                .with_credential_helpers(&["one".to_string()]);
+            assert!(explicit.listed.is_empty());
+        });
+    }
+
+    /// `login` and `logout` with `credential-helpers`: the first helper
+    /// that takes the credentials gets them (whole, a secret of 100 KB too)
+    /// and the file keeps none of them; a `credHelpers` entry of the file
+    /// wins for its registry; a namespaced key goes to the file; an
+    /// explicit file does not run the list; a failing helper falls to the
+    /// next and, alone, is an error that has no secret.
+    #[test]
+    fn login_and_logout_follow_credential_helpers() {
+        velarx_base::testing::in_child(|| {
+            let d = tempfile::tempdir().unwrap();
+            let bin = d.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let cat = velarx_base::testing::sh_quote(
+                &velarx_base::testing::on_path("cat")
+                    .expect("cat")
+                    .to_string_lossy(),
+            );
+            let note = |n: &str| d.path().join(n).display().to_string();
+            let script = |name: &str, body: &str| {
+                velarx_base::testing::write_script(
+                    &bin.join(format!("docker-credential-{name}")),
+                    body,
+                );
+            };
+            for (name, tag) in [("vault", "vault"), ("other", "other")] {
+                script(
+                    name,
+                    &format!(
+                        "case \"$1\" in store) {cat} > {} ;; erase) read s; echo \"$s\" >> {} ;; list) echo '{{\"r.io\":\"u\",\"a.io\":\"v\"}}' ;; esac",
+                        note(&format!("{tag}.stored")),
+                        note(&format!("{tag}.erased")),
+                    ),
+                );
+            }
+            script("bad", "echo 'the vault is locked'; exit 1");
+            script(
+                "gone",
+                "case \"$1\" in erase) echo 'credentials not found in native keychain'; exit 1 ;; list) echo '{}' ;; esac",
+            );
+            // child-only
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+            let file = d.path().join("auth.json");
+            // child-only
+            std::env::set_var("REGISTRY_AUTH_FILE", &file);
+            let key_of = |c: &AuthConfig| c.export().unwrap().into_keys().collect::<Vec<_>>();
+            let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+            let files = "containers-auth.json";
+            let target = AuthTarget::Default;
+            let secret = "S".repeat(100 << 10);
+            // an old clear text entry goes when the helper took the new
+            store_credentials(&target, &[], "r.io", "old", "oldpw").unwrap();
+            let put =
+                store_credentials(&target, &list(&["vault", files]), "r.io", "u", &secret).unwrap();
+            assert_eq!(put, StoredIn::Helper("vault".into()));
+            let sent: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(d.path().join("vault.stored")).unwrap())
+                    .unwrap();
+            assert_eq!(sent["ServerURL"], "r.io");
+            assert_eq!(sent["Username"], "u");
+            assert_eq!(sent["Secret"].as_str(), Some(secret.as_str()));
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(!text.contains("r.io") && !text.contains(&BASE64.encode("old:oldpw")));
+            // the helper of `credHelpers` of the file is used at the place of
+            // the auth files in the list, as a lookup does
+            std::fs::write(&file, r#"{"credHelpers": {"c.io": "other"}}"#).unwrap();
+            let put = store_credentials(&target, &list(&["bad", files, "vault"]), "c.io", "u", "p")
+                .unwrap();
+            assert_eq!(put, StoredIn::Helper("other".into()));
+            assert!(d.path().join("other.stored").exists());
+            // a namespaced key goes to the file
+            let put = store_credentials(&target, &list(&["vault", files]), "quay.io/org", "u", "p")
+                .unwrap();
+            assert_eq!(put, StoredIn::File(file.clone()));
+            assert_eq!(key_of(&AuthConfig::load_file(&file)), ["quay.io/org"]);
+            // an explicit file runs no helper of the list
+            std::fs::remove_file(d.path().join("vault.stored")).unwrap();
+            let put = store_credentials(
+                &AuthTarget::File(file.clone()),
+                &list(&["vault"]),
+                "x.io",
+                "u",
+                "p",
+            )
+            .unwrap();
+            assert_eq!(put, StoredIn::File(file.clone()));
+            assert!(!d.path().join("vault.stored").exists());
+            // a failing helper falls to the next; alone it is an error
+            let put =
+                store_credentials(&target, &list(&["bad", files]), "y.io", "u", &secret).unwrap();
+            assert_eq!(put, StoredIn::File(file.clone()));
+            let e = store_credentials(&target, &list(&["bad"]), "z.io", "u", &secret).unwrap_err();
+            assert!(
+                e.contains("docker-credential-bad") && !e.contains(&secret[..64]),
+                "{e}"
+            );
+            let e =
+                store_credentials(&target, &list(&["vault"]), "q.io/org", "u", "p").unwrap_err();
+            assert!(e.contains("no credential helper"), "{e}");
+            // logout asks every helper and the file
+            std::fs::remove_file(d.path().join("vault.erased")).ok();
+            remove_credentials(&target, &list(&["vault", files]), "y.io").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(d.path().join("vault.erased")).unwrap(),
+                "y.io\n"
+            );
+            assert!(!key_of(&AuthConfig::load_file(&file)).contains(&"y.io".to_string()));
+            let e = remove_credentials(&target, &list(&["gone", files]), "nowhere.io").unwrap_err();
+            assert_eq!(e, "not logged into nowhere.io");
+            // logout --all: list and erase for each server of each helper
+            std::fs::remove_file(d.path().join("vault.erased")).ok();
+            remove_all_credentials(&target, &list(&["vault", "missing", files])).unwrap();
+            let mut erased: Vec<String> = std::fs::read_to_string(d.path().join("vault.erased"))
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            erased.sort();
+            assert_eq!(erased, ["a.io", "r.io"]);
+            assert!(key_of(&AuthConfig::load_file(&file)).is_empty());
+        });
+    }
+
+    /// A helper that keeps what `store` gets in a file of its own and gives
+    /// it back for `get`.
+    fn kv_helper(bin: &Path, name: &str, kept: &Path) {
+        let cat = velarx_base::testing::on_path("cat").expect("cat");
+        velarx_base::testing::write_script(
+            &bin.join(format!("docker-credential-{name}")),
+            &format!(
+                "case \"$1\" in store) {cat} > {k} ;; erase) rm -f {k} ;; get) if [ -s {k} ]; then echo '{{\"Username\":\"u\",\"Secret\":\"p\"}}'; else echo 'credentials not found'; exit 1; fi ;; esac",
+                cat = velarx_base::testing::sh_quote(&cat.to_string_lossy()),
+                k = velarx_base::testing::sh_quote(&kept.to_string_lossy()),
+            ),
+        );
+    }
+
+    /// What `login` stored is found by a lookup, whatever the order of the
+    /// list, also for a registry that the file gives a helper of its own.
+    #[test]
+    fn what_login_stored_is_found_by_a_lookup() {
+        velarx_base::testing::in_child(|| {
+            let d = tempfile::tempdir().unwrap();
+            let bin = d.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            // child-only
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+            let file = d.path().join("auth.json");
+            // child-only
+            std::env::set_var("REGISTRY_AUTH_FILE", &file);
+            let files = "containers-auth.json";
+            for (n, names) in [
+                vec![],
+                vec![files],
+                vec![files, "kv"],
+                vec!["kv", files],
+                vec!["kv"],
+                vec!["bad", files, "kv"],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let list: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+                for registry in ["r.io", "c.io", "quay.io/org"] {
+                    kv_helper(&bin, "kv", &d.path().join("kv.kept"));
+                    kv_helper(&bin, "kv2", &d.path().join("kv2.kept"));
+                    velarx_base::testing::write_script(
+                        &bin.join("docker-credential-bad"),
+                        "echo no; exit 1",
+                    );
+                    for kept in ["kv.kept", "kv2.kept"] {
+                        std::fs::remove_file(d.path().join(kept)).ok();
+                    }
+                    std::fs::write(&file, r#"{"credHelpers": {"c.io": "kv2"}}"#).unwrap();
+                    let stored = store_credentials(&AuthTarget::Default, &list, registry, "u", "p");
+                    if registry.contains('/') && !names.contains(&files) && !names.is_empty() {
+                        // (a namespaced key needs the file)
+                        assert!(stored.is_err(), "{names:?} {registry}");
+                        continue;
+                    }
+                    stored.unwrap();
+                    let c = AuthConfig::load()
+                        .unwrap()
+                        .with_credential_helpers(&list)
+                        .lookup(
+                            registry.split('/').next().unwrap(),
+                            registry.split_once('/').map_or("", |x| x.1),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        c.map(|c| (c.username, c.password)),
+                        Some(("u".to_string(), "p".to_string())),
+                        "{n}: {names:?} {registry}"
+                    );
+                }
+            }
+            // a login that an older one found first would hide is refused
+            let has = |name: &str, body: &str| {
+                velarx_base::testing::write_script(
+                    &bin.join(format!("docker-credential-{name}")),
+                    body,
+                );
+            };
+            // holds an old login, and keeps no new one
+            has(
+                "stuck",
+                "case \"$1\" in get) echo '{\"Username\":\"u\",\"Secret\":\"old\"}' ;; store) exit 1 ;; esac",
+            );
+            has("missing-ok", "exit 1");
+            kv_helper(&bin, "kv", &d.path().join("kv.kept"));
+            kv_helper(&bin, "kv2", &d.path().join("kv2.kept"));
+            let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+            let login = |target: &AuthTarget, names: &[&str], registry: &str| {
+                store_credentials(target, &list(names), registry, "u", "new")
+            };
+            let hidden = |r: Result<StoredIn, String>, by: &str, what: &str| {
+                let e = r.unwrap_err();
+                assert!(
+                    e.contains(&format!("credential helper {by} already has"))
+                        || e.contains(&format!("credential helper {by}, which")),
+                    "{what}: {e}"
+                );
+                assert!(!e.contains("old") && !e.contains("new"), "{what}: {e}");
+            };
+            let fresh = |auth: &str| {
+                for kept in ["kv.kept", "kv2.kept"] {
+                    std::fs::remove_file(d.path().join(kept)).ok();
+                }
+                std::fs::write(&file, auth).unwrap();
+            };
+            // a helper before the file or another helper has an old login
+            // and keeps no new one
+            fresh("{}");
+            hidden(
+                login(&AuthTarget::Default, &["stuck", files], "r.io"),
+                "stuck",
+                "stuck, file",
+            );
+            hidden(
+                login(&AuthTarget::Default, &["stuck", "kv"], "r.io"),
+                "stuck",
+                "stuck, kv",
+            );
+            assert!(!d.path().join("kv.kept").exists());
+            assert!(AuthConfig::load_file(&file).export().unwrap().is_empty());
+            // one that has none (it fails, or is not installed) is no obstacle
+            fresh("{}");
+            login(&AuthTarget::Default, &["missing-ok", files], "r.io").unwrap();
+            login(&AuthTarget::Default, &["nothere", "kv"], "s.io").unwrap();
+            // a namespaced key skips the helpers: the one of the registry hides it
+            fresh("{}");
+            login(&AuthTarget::Default, &["kv"], "quay.io").unwrap();
+            hidden(
+                login(&AuthTarget::Default, &["kv", files], "quay.io/org"),
+                "kv",
+                "namespace after kv",
+            );
+            // the credHelpers entry of the file for the registry answers for
+            // all of it, even for an empty answer; with --authfile too
+            fresh(r#"{"credHelpers": {"quay.io": "kv2"}}"#);
+            hidden(
+                login(&AuthTarget::Default, &[], "quay.io/org"),
+                "kv2",
+                "credHelpers, default",
+            );
+            hidden(
+                login(&AuthTarget::Default, &[files], "quay.io/org"),
+                "kv2",
+                "credHelpers, list",
+            );
+            hidden(
+                login(&AuthTarget::File(file.clone()), &[], "quay.io/org"),
+                "kv2",
+                "credHelpers, authfile",
+            );
+            // and the registry itself goes to that helper, as before
+            assert_eq!(
+                login(&AuthTarget::Default, &[files], "quay.io").unwrap(),
+                StoredIn::Helper("kv2".into())
+            );
+        });
+    }
+
+    /// A helper that fails does not keep the others, nor the file, from a
+    /// logout: the errors come after.
+    #[test]
+    fn logout_goes_on_after_a_failing_helper() {
+        velarx_base::testing::in_child(|| {
+            let d = tempfile::tempdir().unwrap();
+            let bin = d.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let erased = d.path().join("erased");
+            let cat = velarx_base::testing::on_path("cat").expect("cat");
+            let _ = cat;
+            velarx_base::testing::write_script(
+                &bin.join("docker-credential-broken"),
+                "case \"$1\" in erase) echo 'the vault is locked'; exit 1 ;; list) echo '{\"x.io\":\"u\"}' ;; esac",
+            );
+            velarx_base::testing::write_script(
+                &bin.join("docker-credential-fine"),
+                &format!(
+                    "case \"$1\" in erase) read s; echo \"$s\" >> {} ;; list) echo '{{\"x.io\":\"u\"}}' ;; esac",
+                    velarx_base::testing::sh_quote(&erased.to_string_lossy())
+                ),
+            );
+            // child-only
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+            let file = d.path().join("auth.json");
+            // child-only
+            std::env::set_var("REGISTRY_AUTH_FILE", &file);
+            let entry = |u: &str| format!(r#"{{"auth": "{}"}}"#, BASE64.encode(format!("{u}:x")));
+            let files = "containers-auth.json";
+            let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+            // a helper that is not installed
+            std::fs::write(&file, format!(r#"{{"auths": {{"y.io": {}}}}}"#, entry("y"))).unwrap();
+            let e = remove_credentials(&AuthTarget::Default, &list(&["missing", files]), "y.io")
+                .unwrap_err();
+            assert!(e.contains("not found in the search path"), "{e}");
+            assert!(AuthConfig::load_file(&file).export().unwrap().is_empty());
+            // a helper that fails, before one that works
+            std::fs::write(&file, format!(r#"{{"auths": {{"y.io": {}}}}}"#, entry("y"))).unwrap();
+            let e = remove_credentials(
+                &AuthTarget::Default,
+                &list(&["broken", "fine", files]),
+                "y.io",
+            )
+            .unwrap_err();
+            assert!(e.contains("the vault is locked"), "{e}");
+            assert_eq!(std::fs::read_to_string(&erased).unwrap(), "y.io\n");
+            assert!(AuthConfig::load_file(&file).export().unwrap().is_empty());
+            // --all: a credHelpers helper whose erase fails
+            std::fs::write(
+                &file,
+                format!(
+                    r#"{{"credHelpers": {{"b.io": "broken"}}, "auths": {{"y.io": {}}}}}"#,
+                    entry("y")
+                ),
+            )
+            .unwrap();
+            let e =
+                remove_all_credentials(&AuthTarget::Default, &list(&["fine", files])).unwrap_err();
+            assert!(e.contains("the vault is locked"), "{e}");
+            assert!(AuthConfig::load_file(&file).export().unwrap().is_empty());
+            assert!(std::fs::read_to_string(&erased).unwrap().contains("x.io"));
+        });
+    }
+
+    /// What another process wrote to the file while a helper ran is kept:
+    /// the file is read again after the last helper.
+    #[test]
+    fn a_change_of_the_file_during_a_helper_is_not_lost() {
+        velarx_base::testing::in_child(|| {
+            let d = tempfile::tempdir().unwrap();
+            let bin = d.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let file = d.path().join("auth.json");
+            let other = format!(
+                r#"{{"auths": {{"other.io": {{"auth": "{}"}}}}}}"#,
+                BASE64.encode("o:x")
+            );
+            let writes = velarx_base::testing::sh_quote(&file.to_string_lossy());
+            let json = velarx_base::testing::sh_quote(&other);
+            velarx_base::testing::write_script(
+                &bin.join("docker-credential-slow"),
+                &format!("printf '%s' {json} > {writes}; echo 'no'; exit 1"),
+            );
+            // child-only
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+            // child-only
+            std::env::set_var("REGISTRY_AUTH_FILE", &file);
+            let files = "containers-auth.json";
+            let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+            std::fs::write(&file, "{}").unwrap();
+            store_credentials(
+                &AuthTarget::Default,
+                &list(&["slow", files]),
+                "r.io",
+                "u",
+                "p",
+            )
+            .unwrap();
+            let keys = |f: &Path| {
+                AuthConfig::load_file(f)
+                    .export()
+                    .unwrap()
+                    .into_keys()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(keys(&file), ["other.io", "r.io"]);
+            // logout
+            std::fs::write(&file, "{}").unwrap();
+            store_credentials(&AuthTarget::File(file.clone()), &[], "r.io", "u", "p").unwrap();
+            remove_credentials(&AuthTarget::Default, &list(&["slow", files]), "r.io").unwrap_err();
+            assert_eq!(keys(&file), ["other.io"]);
+        });
+    }
+
+    /// A fetcher that lives on reads a login again, also when it went to a
+    /// helper: the default file changes, with no old entry in it.
+    #[test]
+    fn a_login_to_a_helper_changes_the_stamp() {
+        velarx_base::testing::in_child(|| {
+            let d = tempfile::tempdir().unwrap();
+            let bin = d.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            velarx_base::testing::write_script(
+                &bin.join("docker-credential-vault"),
+                "cat > /dev/null",
+            );
+            // child-only
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+            let file = d.path().join("auth.json");
+            // child-only
+            std::env::set_var("REGISTRY_AUTH_FILE", &file);
+            let files = vec![file.clone()];
+            let before = auth_files_stamp(&files);
+            store_credentials(
+                &AuthTarget::Default,
+                &["vault".to_string()],
+                "r.io",
+                "u",
+                "p",
+            )
+            .unwrap();
+            assert_ne!(auth_files_stamp(&files), before);
+        });
     }
 
     /// The helpers that misbehave: each ends in time, with an error, and

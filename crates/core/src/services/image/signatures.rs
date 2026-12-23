@@ -807,6 +807,52 @@ mod tests {
         assert!(said.contains("no transport is configured"), "{said}");
     }
 
+    /// Every origin that is a path or a daemon is judged by the policy of
+    /// its transport before anything is opened or asked: `reject` in
+    /// `default` refuses it, the transport's own entry (or, for a name of
+    /// a daemon, its scope) lets it go on, to the origin that this service
+    /// lacks.
+    #[tokio::test]
+    async fn a_path_origin_is_judged_by_the_policy_of_its_transport() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("x");
+        std::fs::write(&file, b"").unwrap();
+        let sources = [
+            ("oci", format!("oci:{}", tmp.path().display())),
+            ("oci-archive", format!("oci-archive:{}", file.display())),
+            ("dir", format!("dir:{}", tmp.path().display())),
+            (
+                "docker-archive",
+                format!("docker-archive:{}", file.display()),
+            ),
+            ("tarball", format!("rootfs:{}", file.display())),
+            ("docker-daemon", "docker-daemon:alpine:3".to_string()),
+        ];
+        let pull = |service: ImageService, source: String| async move {
+            let origin = velarx_content::origin::Origin::parse(&source).unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            service
+                .pull_origin(&origin, None, &Default::default(), tx)
+                .await
+                .unwrap_err()
+                .to_string()
+        };
+        for (transport, source) in sources {
+            let (_tmp, closed) = with_policy(r#"{"default": [{"type": "reject"}]}"#).await;
+            let said = pull(closed, source.clone()).await;
+            assert!(
+                said.contains("signature policy") && said.contains(transport),
+                "{source}: {said}"
+            );
+            let open = format!(
+                r#"{{"default": [{{"type": "reject"}}], "transports": {{"{transport}": {{"": [{{"type": "insecureAcceptAnything"}}]}}}}}}"#
+            );
+            let (_tmp, opened) = with_policy(&open).await;
+            let said = pull(opened, source.clone()).await;
+            assert!(!said.contains("signature policy"), "{source}: {said}");
+        }
+    }
+
     fn scope_of(service: &ImageService, name: &str) -> String {
         service
             .scoped_requirements_of(&ImageReference::parse(name).unwrap())

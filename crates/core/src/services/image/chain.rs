@@ -19,6 +19,7 @@
 use super::*;
 use crate::container::{ContainerConfig, TakenSettings};
 use velarx_db::LayerRecord;
+use velarx_registry::target::select_platform;
 use velarx_types::digest::Digest;
 use velarx_wire::chain::Chain;
 
@@ -58,8 +59,11 @@ type IndexPath = Vec<(Digest, usize)>;
 
 /// Whether the index `digest` (or one it names, `depth` levels deep) lists
 /// `target`, and for which platform.  The bytes of each index are hashed
-/// against the digest that named it.  The entry must be the first of the
-/// index for its platform: the one a pull for that platform takes.
+/// against the digest that named it.  The entry must be the one a pull for
+/// its platform takes ([`select_platform`]), in each index on the way; one
+/// that is not is passed over, and `other` says the first such: the index and
+/// the digest the pull takes.  (An entry without a platform is taken by no
+/// pull and has no other in its place: it is accepted.)
 fn lists(
     digest: &Digest,
     target: &Digest,
@@ -67,6 +71,7 @@ fn lists(
     depth: usize,
     refuse: &dyn Fn(String) -> ImageError,
     chain: &Chain,
+    other: &mut Option<(Digest, String)>,
 ) -> ImageResult<Option<(Platform, IndexPath)>> {
     let Some(bytes) = indexes.get(digest) else {
         return Ok(None);
@@ -96,29 +101,26 @@ fn lists(
         };
         (field("os"), field("architecture"), field("variant"))
     };
+    // (what a pull for the platform of the entry `m` takes instead of it)
+    let taken_instead = |m: &serde_json::Value| {
+        let (os, arch, variant) = platform(m);
+        let asked = velarx_registry::target::Platform {
+            os: os.unwrap_or_default(),
+            arch: arch.unwrap_or_default(),
+            variant,
+        };
+        select_platform(&entries, &asked)
+            .filter(|d| m.get("digest").and_then(|d| d.as_str()) != Some(d.as_str()))
+    };
     let wanted = target.to_string();
-    if let Some(at) = entries
-        .iter()
-        .position(|m| m.get("digest").and_then(|d| d.as_str()) == Some(wanted.as_str()))
-    {
-        let found = platform(&entries[at]);
-        if let Some(first) = entries[..at]
-            .iter()
-            .find(|m| found.0.is_some() && platform(m) == found)
-        {
-            let first = first.get("digest").and_then(|d| d.as_str()).unwrap_or("?");
-            chain.broken(|| {
-                (
-                    format!("{digest} index"),
-                    target.to_string(),
-                    first.to_string(),
-                )
-            });
-            return Err(refuse(format!(
-                "the index {digest} lists {first} first for the platform of the stored manifest {target}: the store was modified; pull the image again"
-            )));
+    for m in &entries {
+        if m.get("digest").and_then(|d| d.as_str()) != Some(wanted.as_str()) {
+            continue;
         }
-        return Ok(Some((found, vec![(*digest, bytes.len())])));
+        match taken_instead(m) {
+            None => return Ok(Some((platform(m), vec![(*digest, bytes.len())]))),
+            Some(first) => _ = other.get_or_insert((*digest, first)),
+        }
     }
     if depth + 1 < MAX_INDEXES {
         for m in entries.iter().take(MAX_ENTRIES) {
@@ -127,8 +129,12 @@ fn lists(
                 .and_then(|d| d.as_str()?.parse::<Digest>().ok())
             {
                 if let Some((found, mut path)) =
-                    lists(&d, target, indexes, depth + 1, refuse, chain)?
+                    lists(&d, target, indexes, depth + 1, refuse, chain, other)?
                 {
+                    if let Some(first) = taken_instead(m) {
+                        other.get_or_insert((*digest, first));
+                        continue;
+                    }
                     path.insert(0, (*digest, bytes.len()));
                     return Ok(Some((found, path)));
                 }
@@ -310,7 +316,15 @@ fn verify_links(
     let platform: Option<Platform> = if have == *root {
         None
     } else {
-        match lists(root, &have, indexes, 0, &refuse, chain)? {
+        let mut other = None;
+        let listed = lists(root, &have, indexes, 0, &refuse, chain, &mut other)?;
+        if let (None, Some((index, first))) = (&listed, other) {
+            chain.broken(|| (format!("{index} index"), have.to_string(), first.clone()));
+            return Err(refuse(format!(
+                "the index {index} lists {first} first for the platform of the stored manifest {have}: the store was modified; pull the image again"
+            )));
+        }
+        match listed {
             Some((p, path)) => {
                 for (n, (index, _)) in path.iter().enumerate() {
                     chain.link(|| match path.get(n + 1) {
@@ -1027,6 +1041,203 @@ mod tests {
             e.contains("linux/arm64/v7") && e.contains("linux/arm64/v8"),
             "{e}"
         );
+    }
+
+    /// `(platform, annotated as zstd, digest)`, an entry of an index.
+    type Listed = (&'static str, bool, usize);
+
+    /// The digests the indexes of the tests list, by number.
+    fn numbered(n: usize) -> Digest {
+        format!("sha256:{}", n.to_string().repeat(64))
+            .parse()
+            .unwrap()
+    }
+
+    /// An index of `entries`, their digests as `digest` numbers them.
+    fn index_of(entries: &[Listed], digest: impl Fn(usize) -> Digest) -> (Digest, String) {
+        let manifests: Vec<_> = entries
+            .iter()
+            .map(|(platform, zstd, n)| {
+                let mut entry = serde_json::json!({"digest": digest(*n), "size": 1});
+                let mut parts = platform.split('/');
+                for key in ["os", "architecture", "variant"] {
+                    if let Some(v) = parts.next().filter(|v| !v.is_empty()) {
+                        entry["platform"][key] = v.into();
+                    }
+                }
+                if *zstd {
+                    entry["annotations"][velarx_registry::target::ZSTD_INSTANCE] = "true".into();
+                }
+                entry
+            })
+            .collect();
+        let text = serde_json::json!({"schemaVersion": 2, "manifests": manifests}).to_string();
+        (hash(&text).parse().unwrap(), text)
+    }
+
+    /// The manifest a pull of the index `root` for `platform` takes.
+    fn pulled(root: &Digest, indexes: &HashMap<Digest, String>, platform: &str) -> Option<Digest> {
+        let platform = velarx_registry::target::Platform::parse(platform).unwrap();
+        let mut at = *root;
+        while let Some(text) = indexes.get(&at) {
+            let index: serde_json::Value = serde_json::from_str(text).unwrap();
+            let entries = index["manifests"].as_array().unwrap();
+            let taken = velarx_registry::target::select_platform(entries, &platform)?;
+            at = taken.parse().unwrap();
+        }
+        Some(at)
+    }
+
+    /// Whether the check of a start finds `target` from the index `root`.
+    fn found(root: &Digest, target: &Digest, indexes: &HashMap<Digest, String>) -> bool {
+        let refuse = |e: String| ImageError::Invalid(e);
+        let mut other = None;
+        lists(root, target, indexes, 0, &refuse, &Chain::off(), &mut other)
+            .unwrap()
+            .is_some()
+    }
+
+    const ASKED: [&str; 9] = [
+        "linux/amd64",
+        "linux/amd64/v3",
+        "linux/arm",
+        "linux/arm/v5",
+        "linux/arm/v6",
+        "linux/arm/v7",
+        "linux/arm/v8",
+        "linux/arm64",
+        "linux/arm64/v8",
+    ];
+
+    /// An index as `push --add-compression` writes it: the zstd instance is
+    /// the one a pull takes, and the one a start accepts.
+    #[test]
+    fn the_zstd_instance_after_the_gzip_one_is_the_image_of_the_index() {
+        let f = fixture("A=1");
+        let own = f.image.manifest_digest;
+        let digest = |n: usize| if n == 0 { own } else { numbered(n) };
+        let check = |entries: &[Listed]| {
+            let (d, text) = index_of(entries, digest);
+            run(&f, d, &HashMap::from([(d.to_string(), text)])).map_err(|e| e.to_string())
+        };
+        let amd64 = "linux/amd64";
+        check(&[(amd64, false, 1), (amd64, true, 0)]).unwrap();
+        // the gzip one, a second zstd one, and a second one like the first
+        for (entries, first) in [
+            (vec![(amd64, false, 0), (amd64, true, 1)], 1),
+            (
+                vec![(amd64, false, 1), (amd64, true, 2), (amd64, true, 0)],
+                2,
+            ),
+            (vec![(amd64, false, 1), (amd64, false, 0)], 1),
+            (vec![("linux/x86_64", false, 1), (amd64, false, 0)], 1),
+        ] {
+            let e = check(&entries).err().unwrap();
+            assert!(
+                e.contains(&format!(
+                    "lists {} first for the platform of the stored manifest {own}: the store was modified; pull the image again",
+                    numbered(first)
+                )),
+                "{entries:?}: {e}"
+            );
+        }
+        // an entry without a platform, which no pull takes, is accepted
+        check(&[(amd64, true, 1), ("", false, 0)]).unwrap();
+    }
+
+    /// Whatever the index and the platform asked for, the check of a start
+    /// accepts the manifest the pull took; and no other one that an entry
+    /// with a platform lists.
+    #[test]
+    fn a_start_accepts_what_a_pull_took_for_every_small_index() {
+        let platforms = [
+            "",
+            "linux/amd64",
+            "linux/x86_64",
+            "linux/arm",
+            "linux/arm/v6",
+            "linux/arm/v7",
+            "linux/arm64",
+            "linux/arm64/v8",
+        ];
+        let kinds: Vec<_> = platforms
+            .iter()
+            .flat_map(|p| [(*p, false), (*p, true)])
+            .collect();
+        let check = |entries: &[Listed]| {
+            let (root, text) = index_of(entries, numbered);
+            let indexes = HashMap::from([(root, text)]);
+            let taken: Vec<_> = ASKED
+                .iter()
+                .filter_map(|p| pulled(&root, &indexes, p))
+                .collect();
+            for (_, _, n) in entries {
+                let d = numbered(*n);
+                let bare = entries.iter().any(|(p, _, m)| m == n && p.is_empty());
+                assert_eq!(
+                    found(&root, &d, &indexes),
+                    bare || taken.contains(&d),
+                    "{n} of {entries:?}"
+                );
+            }
+        };
+        for &(p, z) in &kinds {
+            check(&[(p, z, 1)]);
+            for &(q, y) in &kinds {
+                for &(r, x) in &kinds {
+                    // (the third is another manifest, or one listed twice)
+                    for third in 1..=3 {
+                        check(&[(p, z, 1), (q, y, 2), (r, x, third)]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same for an index of indexes.
+    #[test]
+    fn a_start_accepts_what_a_pull_took_from_every_small_index_of_indexes() {
+        let platforms = ["linux/arm", "linux/arm/v6", "linux/arm/v7", "linux/amd64"];
+        let mut inner = Vec::new();
+        for p in platforms {
+            for q in platforms {
+                inner.push((p, q));
+            }
+        }
+        for &(p, q) in &inner {
+            for &(r, s) in &inner {
+                // (1 is in both, so that one may pass it over)
+                let one = index_of(&[(p, false, 2), (q, true, 1)], numbered);
+                let two = index_of(&[(r, false, 1), (s, false, 3)], numbered);
+                for &(a, b) in &inner {
+                    for zstd in [false, true] {
+                        let (root, text) = index_of(&[(a, false, 1), (b, zstd, 2)], |n| {
+                            if n == 1 {
+                                one.0
+                            } else {
+                                two.0
+                            }
+                        });
+                        let indexes = HashMap::from([(root, text), one.clone(), two.clone()]);
+                        for asked in ASKED {
+                            if let Some(d) = pulled(&root, &indexes, asked) {
+                                assert!(found(&root, &d, &indexes), "{asked} of {indexes:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // an outer entry that is passed over: its manifest is refused
+        let one = index_of(&[("linux/amd64", false, 1)], numbered);
+        let two = index_of(&[("linux/amd64", false, 2)], numbered);
+        let (root, text) = index_of(
+            &[("linux/amd64", false, 1), ("linux/amd64", true, 2)],
+            |n| if n == 1 { one.0 } else { two.0 },
+        );
+        let indexes = HashMap::from([(root, text), one, two]);
+        assert!(!found(&root, &numbered(1), &indexes));
+        assert!(found(&root, &numbered(2), &indexes));
     }
 
     fn container(f: &Fixture) -> (ContainerConfig, OciConfig) {

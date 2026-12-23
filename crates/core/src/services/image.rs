@@ -324,6 +324,18 @@ impl Tried {
     }
 }
 
+/// What of an origin the scopes of policy.json for its transport are
+/// matched against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OriginScope {
+    /// Nothing: only the scope of the transport (`""`) applies
+    None,
+    /// The file or directory, as the kernel names it
+    Path(std::path::PathBuf),
+    /// The name of an image, as for `docker`
+    Name(String),
+}
+
 impl ImageService {
     /// The service of a store of the composefs kind, with its files in `pool`.
     pub fn new(
@@ -881,11 +893,33 @@ impl ImageService {
     /// requirements for `scheme` need signatures (or reject it) is
     /// refused.
     pub(super) fn check_transport_policy(&self, scheme: &str) -> ImageResult<()> {
+        self.check_origin_policy(scheme, OriginScope::None)
+    }
+
+    /// The policy for an image that comes from `transport` of policy.json
+    /// (`oci`, `oci-archive`, `dir`, `docker-archive`, `docker-daemon`,
+    /// `tarball` or one of `[[transports]]`), judged by the scope that
+    /// `scope` selects, then the default of the transport, then the
+    /// default.  The signatures of these are not verified here, so a
+    /// requirement for one refuses, and `reject` does.
+    pub(super) fn check_origin_policy(
+        &self,
+        transport: &str,
+        scope: OriginScope,
+    ) -> ImageResult<()> {
         use velarx_signature::evaluate::{needs_signatures, Mode};
         let policy = self.signature_policy()?;
-        if needs_signatures(Mode::Whole, policy.transport_requirements(scheme)) {
+        let (scope, requirements) = match &scope {
+            OriginScope::None => policy.scoped_transport_requirements(transport),
+            OriginScope::Path(path) => policy.scoped_path_requirements(transport, Some(path)),
+            OriginScope::Name(name) => {
+                let image = signatures::intended(&ImageReference::parse(name)?)?;
+                policy.scoped_requirements_for(transport, &image)
+            }
+        };
+        if needs_signatures(Mode::Whole, requirements) {
             return Err(ImageError::Registry(format!(
-                "the signature policy does not accept an image of {scheme}:// without signatures, and a pull from it does not verify them"
+                "the signature policy ({scope}) does not accept an image of {transport}: without signatures, and they are not verified here"
             )));
         }
         Ok(())

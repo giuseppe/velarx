@@ -161,17 +161,25 @@ pub struct Notices {
     /// workers do not probe them
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schemes: Vec<(String, crate::target::Scheme)>,
+    /// The mirrors that could not be connected to: the next workers do not
+    /// ask them while there is another endpoint
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub down: Vec<String>,
 }
 
 impl Notices {
     pub fn is_empty(&self) -> bool {
-        self.warnings.is_empty() && self.hints.is_empty() && self.schemes.is_empty()
+        self.warnings.is_empty()
+            && self.hints.is_empty()
+            && self.schemes.is_empty()
+            && self.down.is_empty()
     }
 
     pub fn append(&mut self, mut other: Notices) {
         self.warnings.append(&mut other.warnings);
         self.hints.append(&mut other.hints);
         self.schemes.append(&mut other.schemes);
+        self.down.append(&mut other.down);
     }
 }
 

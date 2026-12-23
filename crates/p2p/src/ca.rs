@@ -39,7 +39,10 @@ const LISTS: &str = "revoked";
 /// A certificate is valid from a little before it is made: the clocks of the
 /// nodes differ.
 const BACKDATE: i64 = 300;
-const REQUEST_HEADER: &str = "velarx-enrolment/1";
+pub(crate) const REQUEST_HEADER: &str = match std::str::from_utf8(velarx_signed_core::ENROLMENT) {
+    Ok(header) => header,
+    Err(_) => panic!("the header of a request is text"),
+};
 /// The label of a PKCS#10 request in PEM.
 const PKCS10: &str = "CERTIFICATE REQUEST";
 
@@ -137,7 +140,7 @@ pub fn init(dir: &Path, days: u32) -> io::Result<String> {
 pub fn request(identity: &Keypair) -> String {
     let public = identity.public().encode_protobuf();
     let proof = identity
-        .sign(&[REQUEST_HEADER.as_bytes(), b" ", &public].concat())
+        .sign(&velarx_signed_core::enrolment(&public))
         .unwrap_or_default();
     format!(
         "{REQUEST_HEADER}\npeer {}\nkey {}\nproof {}\n",
@@ -264,7 +267,7 @@ fn read_request(text: &str) -> io::Result<(PeerId, [u8; 32])> {
         .map_err(|_| invalid("the proof of the request"))?;
     let public = identity::PublicKey::try_decode_protobuf(&key)
         .map_err(|e| invalid(format!("the key of the request: {e}")))?;
-    if !public.verify(&[REQUEST_HEADER.as_bytes(), b" ", &key].concat(), &proof) {
+    if !public.verify(&velarx_signed_core::enrolment(&key), &proof) {
         return Err(invalid("the proof of the request is wrong"));
     }
     let raw = public

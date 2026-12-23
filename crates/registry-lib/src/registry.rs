@@ -96,8 +96,12 @@ pub(crate) enum Reach {
     /// which the fetcher answers for
     Pull,
     /// To search, or to read the destination of a push: the registry
-    /// itself, never a mirror
+    /// itself, never a mirror, and no `namespace-proxy`: what it answers is
+    /// for the destination, not for the registry the proxy stands for
     Own,
+    /// To list the tags: the registry itself, never a mirror, with the
+    /// `namespace-proxy` of its block
+    Tags,
     /// To push: the registry itself, workers with the credentials of its
     /// endpoint
     Push,
@@ -283,7 +287,9 @@ impl RegistryService {
         };
         let target = match reach {
             Reach::Pull => client.target(&reference),
-            Reach::Own | Reach::Push => client.push_target(&reference),
+            Reach::Own => client.push_target(&reference),
+            Reach::Tags => client.own_target(&reference),
+            Reach::Push => client.push_target(&reference),
         }
         .map_err(failed)?;
         let host = target.endpoint.host.clone();
@@ -292,6 +298,7 @@ impl RegistryService {
             match reach {
                 Reach::Pull => "pull",
                 Reach::Own => "own",
+                Reach::Tags => "tags",
                 Reach::Push => "push",
             }
         );
@@ -313,7 +320,7 @@ impl RegistryService {
             ),
             // the credentials stay with the fetcher and the worker of
             // each endpoint
-            Reach::Pull | Reach::Own => {
+            Reach::Pull | Reach::Own | Reach::Tags => {
                 let (specs, auth) = client.brokered_specs(&target).map_err(failed)?;
                 Pool::new_brokered(exe, specs, auth, self.pull.max_workers)
             }
@@ -366,14 +373,15 @@ impl RegistryService {
 /// The repository calls: the registry fetcher is the one that serves them.
 #[async_trait]
 impl RegistryCalls for RegistryService {
-    /// The tags of a repository, every page of them, one a reply.
+    /// The tags of a repository, every page of them, one a reply: those of
+    /// the registry itself, never of a mirror, which may hold only some.
     async fn tags(
         &self,
         call: RemoteCall,
         max: u64,
         out: &Out<String>,
     ) -> Result<(), RegistryError> {
-        let (pool, _) = self.remote_pool(&call, Reach::Pull)?;
+        let (pool, _) = self.remote_pool(&call, Reach::Tags)?;
         let cancelled = call.cancel.clone();
         let body = tokio::select! {
             body = pool.tags(MAX_TAGS_BYTES) => body.map_err(refused)?,
@@ -901,5 +909,111 @@ pub(crate) mod pool_tests {
         assert!(Arc::ptr_eq(&pool(Some(empty)), &pool(Some(empty))));
         let creds = br#"{"creds":{"username":"u","password":"p"}}"#.as_slice();
         assert!(!Arc::ptr_eq(&pool(Some(creds)), &pool(Some(creds))));
+    }
+
+    /// Only the tag listing is sent with the `namespace-proxy` of the
+    /// registry: what a registry answers for the namespace may be what its
+    /// upstream has, which is not the destination of a push (its signatures,
+    /// its referrers), nor what a search is for.
+    #[test]
+    fn only_the_tags_go_with_the_namespace_proxy() {
+        let spawner = Arc::new(Spawner::start_beside_idle_threads(Vec::new(), |_| Ok(())).unwrap());
+        let service = RegistryService::with_client(
+            Default::default(),
+            RegistryClient::with_config(
+                velarx_registry::target::TransportConfig {
+                    registries: velarx_registry::RegistriesConfig::parse(
+                        "[[registry]]\nprefix = \"docker.io\"\nnamespace-proxy = \"docker.io\"\n",
+                    )
+                    .unwrap(),
+                    certs_dirs: Vec::new(),
+                    tls_verify: true,
+                },
+                velarx_registry::auth::AuthConfig::from_credentials(std::iter::empty()),
+            ),
+            spawner,
+        )
+        .unwrap();
+        let ns = |reach| {
+            service
+                .pool_for("docker.io/library/x", true, None, reach)
+                .unwrap()
+                .0
+                .namespaces()
+        };
+        assert_eq!(ns(Reach::Tags), [Some("docker.io".to_string())]);
+        assert_eq!(ns(Reach::Own), [None]);
+        assert_eq!(ns(Reach::Push), [None]);
+        assert_eq!(ns(Reach::Pull), [Some("docker.io".to_string())]);
+    }
+
+    /// A fetcher that lives on reads a login again after it went to a
+    /// credential helper: the default auth file changes, and the next call
+    /// gets the helper's credentials.
+    #[test]
+    fn a_login_to_a_helper_is_read_by_the_next_call() {
+        velarx_base::testing::in_child(|| {
+            let d = tempfile::tempdir().unwrap();
+            let bin = d.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let kept = d.path().join("kept");
+            let cat = velarx_base::testing::on_path("cat").expect("cat");
+            velarx_base::testing::write_script(
+                &bin.join("docker-credential-vault"),
+                &format!(
+                    "case \"$1\" in store) {} > {k} ;; get) if [ -s {k} ]; then echo '{{\"Username\":\"u\",\"Secret\":\"p\"}}'; else echo 'credentials not found'; exit 1; fi ;; esac",
+                    velarx_base::testing::sh_quote(&cat.to_string_lossy()),
+                    k = velarx_base::testing::sh_quote(&kept.to_string_lossy()),
+                ),
+            );
+            // child-only
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+            // child-only
+            std::env::set_var("REGISTRY_AUTH_FILE", d.path().join("auth.json"));
+            // child-only
+            std::env::set_var("XDG_RUNTIME_DIR", d.path().join("run"));
+            // child-only
+            std::env::set_var("XDG_CONFIG_HOME", d.path().join("config"));
+            // child-only
+            std::env::set_var("DOCKER_CONFIG", d.path().join("docker"));
+            let spawner =
+                Arc::new(Spawner::start_beside_idle_threads(Vec::new(), |_| Ok(())).unwrap());
+            let service = RegistryService::with_client(
+                Default::default(),
+                RegistryClient::with_config(
+                    velarx_registry::target::TransportConfig {
+                        registries: velarx_registry::RegistriesConfig::parse(
+                            "credential-helpers = [\"vault\"]",
+                        )
+                        .unwrap(),
+                        certs_dirs: Vec::new(),
+                        tls_verify: true,
+                    },
+                    velarx_registry::auth::AuthConfig::load().unwrap(),
+                ),
+                spawner,
+            )
+            .unwrap();
+            let lookup = || {
+                service
+                    .client()
+                    .resolver()
+                    .auth()
+                    .lookup("r.io", "x")
+                    .unwrap()
+            };
+            assert!(lookup().is_none());
+            let put = velarx_registry::auth::store_credentials(
+                &velarx_registry::auth::AuthTarget::Default,
+                &["vault".to_string()],
+                "r.io",
+                "u",
+                "p",
+            )
+            .unwrap();
+            assert_eq!(put, velarx_registry::auth::StoredIn::Helper("vault".into()));
+            let c = lookup().expect("the login of the helper is read");
+            assert_eq!((c.username.as_str(), c.password.as_str()), ("u", "p"));
+        });
     }
 }

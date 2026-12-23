@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What a pool asks of the registry: the operations on top of an exchange.
 
-use super::exchange::{error_of, refusal, Event, Exchange, Failure};
+use super::exchange::{error_of, refusal, refusal_text, Denied, Event, Exchange, Failure};
 use super::{lost, worker_failed, Pool, MESSAGE_TIMEOUT, PAYLOAD_TIMEOUT};
 use crate::net::proto::{
     parse, read_bytes, read_header, write_data, ChunkSpec, Kind, LayerTrailer, Request,
@@ -23,6 +23,19 @@ use velarx_xchg_core as xchg;
 pub struct Listing {
     /// An OCI index, not yet parsed: it comes from the registry
     pub index: Option<Bytes>,
+}
+
+/// How a push ended: the reply of the worker, or the port it was refused.
+enum Pushed {
+    Reply(Vec<u8>),
+    /// The kernel refused the worker a connection (`EACCES`): the error
+    Confined(ImageError),
+    Refused {
+        port: u16,
+        endpoint: usize,
+        had: bool,
+        why: ImageError,
+    },
 }
 
 /// The chunks a worker sends.
@@ -276,8 +289,12 @@ impl Pool {
         max_piece: usize,
         next: &mut (dyn FnMut(u64) -> futures::future::BoxFuture<'static, std::io::Result<Bytes>>
                   + Send),
-    ) -> ImageResult<Vec<u8>> {
-        let mut x = self.begin(request, 0, 0).await?;
+        plain: Option<Denied>,
+    ) -> ImageResult<Pushed> {
+        let mut x = match plain {
+            Some(denied) => self.begin_plain(request, 0, 0, denied).await?,
+            None => self.begin(request, 0, 0).await?,
+        };
         let (answer, all_sent) = {
             let stream = x.stream()?;
             let (mut rd, mut wr) = stream.split();
@@ -332,10 +349,27 @@ impl Pool {
         match verdict {
             xchg::Verdict::Reply if all_sent => {
                 x.state = state;
-                Ok(body)
+                Ok(Pushed::Reply(body))
             }
             xchg::Verdict::Reply => Err(worker_failed("it answered before the data ended")),
-            xchg::Verdict::Error => Err(error_of(&body)),
+            xchg::Verdict::Error => match parse::<crate::net::proto::ErrorMsg>(&body) {
+                Ok(crate::net::proto::ErrorMsg {
+                    kind: crate::net::proto::ErrorKind::Port,
+                    port: Some(port),
+                    endpoint,
+                    message,
+                    ..
+                }) => Ok(Pushed::Refused {
+                    port,
+                    endpoint: endpoint.unwrap_or(0),
+                    had: x.had_port(port),
+                    why: worker_failed(printable(&message)),
+                }),
+                Ok(crate::net::proto::ErrorMsg { confined: true, .. }) => {
+                    Ok(Pushed::Confined(error_of(&body)))
+                }
+                _ => Err(error_of(&body)),
+            },
             xchg::Verdict::Data | xchg::Verdict::Auth => {
                 Err(worker_failed("unexpected answer to a push"))
             }
@@ -386,14 +420,21 @@ impl Pool {
             size,
             chunk: chunk.clamp(1, crate::net::proto::MAX_UPLOAD_CHUNK),
         };
-        self.push_exchange(
-            &request,
-            size,
-            velarx_content::pull::stream::FRAME_SIZE,
-            next,
-        )
-        .await?;
-        Ok(())
+        match self
+            .push_exchange(
+                &request,
+                size,
+                velarx_content::pull::stream::FRAME_SIZE,
+                next,
+                None,
+            )
+            .await?
+        {
+            Pushed::Reply(_) => Ok(()),
+            Pushed::Confined(e) => Err(e),
+            // (the data of an upload was read: it is not sent again)
+            Pushed::Refused { why, .. } => Err(worker_failed(refusal_text(&why.to_string()))),
+        }
     }
 
     /// Put the manifest BODY as REFERENCE: the digest of what was put,
@@ -418,15 +459,43 @@ impl Pool {
             size,
             alg,
         };
-        let mut once = Some(body.clone());
-        let mut next = move |_at: u64| {
-            let piece = once.take().unwrap_or_default();
-            Box::pin(async move { Ok(piece) })
-                as futures::future::BoxFuture<'static, std::io::Result<Bytes>>
+        // (the body is held: a worker that was refused a port is replaced,
+        // as for the other requests)
+        let mut plain: Option<Denied> = None;
+        let reply = loop {
+            let mut once = Some(body.clone());
+            let mut next = move |_at: u64| {
+                let piece = once.take().unwrap_or_default();
+                Box::pin(async move { Ok(piece) })
+                    as futures::future::BoxFuture<'static, std::io::Result<Bytes>>
+            };
+            let pushed = self
+                .push_exchange(&request, size, size as usize, &mut next, plain.clone())
+                .await;
+            match (pushed, &plain) {
+                (Ok(Pushed::Reply(reply)), _) => break reply,
+                (
+                    Ok(Pushed::Refused {
+                        port,
+                        endpoint,
+                        had,
+                        why,
+                    }),
+                    _,
+                ) => {
+                    if self.open_port(port, had, endpoint) == xchg::Port::Refused {
+                        Denied::add(&mut plain, port, &why.to_string());
+                    }
+                }
+                // (a worker that asks for none of the ports that were
+                // refused failed on a connection the kernel refuses: the
+                // user is told the rule)
+                (Ok(Pushed::Confined(_)), Some(denied)) => {
+                    return Err(worker_failed(refusal_text(&denied.why)))
+                }
+                (Ok(Pushed::Confined(e)), None) | (Err(e), _) => return Err(e),
+            }
         };
-        let reply = self
-            .push_exchange(&request, size, size as usize, &mut next)
-            .await?;
         let r: crate::net::proto::ManifestReply = parse(&reply).map_err(lost)?;
         let ours = Digest::of(alg, &body);
         if !(r.digest == ours || (r.digest.alg() != alg && r.digest.verify(&body))) {
@@ -490,6 +559,8 @@ impl Pool {
                 match r.failure {
                     None => Ok(()),
                     Some(why) if r.unauthorized => Err(ImageError::Unauthorized(why)),
+                    // (the port of its token service was refused)
+                    Some(why) if r.confined => Err(ImageError::Registry(refusal_text(&why))),
                     Some(why) => Err(ImageError::Registry(why)),
                 }
             }

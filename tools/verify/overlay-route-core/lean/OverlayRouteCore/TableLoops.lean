@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
--- What this file shows: that the loops of the table of the claims return (`claimed`, `contains`,
--- `missing`, `holders`), what `without` answers (the claims that are not a peer's), and from it the
+-- What this file shows: what `without` answers (the claims that are not a peer's), and from it the
 -- claims of Spec.lean about `claim` and `remove`: they change the entries of their peer only, so a
 -- peer never has two claims and the claim of the node never changes.
 -- Why it is needed: the routes are read from the claims; a table in which a peer could take two
@@ -18,118 +17,6 @@ open Aeneas Aeneas.Std Result velarx_overlay_route_core
 namespace OverlayRouteCore
 
 noncomputable section
-
-/-- **The loop of `claimed`** returns, whatever the claims. -/
-@[step]
-theorem claimed_returns (claims : Slice Claim) (peer : Std.U64) :
-    claimed claims peer ⦃ _ => True ⦄ := by
-  unfold claimed claimed_loop
-  apply loop.spec_decr_nat (fun (i : Std.Usize) => claims.length - i.val) (fun _ => True)
-  · intro i _
-    unfold claimed_loop.body
-    by_cases below : i.val < claims.length
-    · have below' : i < Slice.len claims := by scalar_tac
-      simp only [below', ite_true]
-      step as ⟨ c, _ ⟩
-      by_cases mine : c.peer = peer
-      · simp only [mine, ite_true]
-        exact (WP.spec_ok _).mpr trivial
-      · simp only [mine, ite_false]
-        step as ⟨ i2, is_i2 ⟩
-        scalar_tac
-    · have below' : ¬ i < Slice.len claims := by scalar_tac
-      simp only [below', ite_false]
-      exact (WP.spec_ok _).mpr trivial
-  · trivial
-
-/-- **The loop of `contains`** returns, whatever the peers. -/
-@[step]
-theorem contains_returns (peers : Slice Std.U64) (peer : Std.U64) :
-    contains peers peer ⦃ _ => True ⦄ := by
-  unfold contains contains_loop
-  apply loop.spec_decr_nat (fun (i : Std.Usize) => peers.length - i.val) (fun _ => True)
-  · intro i _
-    unfold contains_loop.body
-    by_cases below : i.val < peers.length
-    · have below' : i < Slice.len peers := by scalar_tac
-      simp only [below', ite_true]
-      step as ⟨ c, _ ⟩
-      by_cases same : c = peer
-      · simp only [same, ite_true]
-        exact (WP.spec_ok _).mpr trivial
-      · simp only [same, ite_false]
-        step as ⟨ i3, is_i3 ⟩
-        scalar_tac
-    · have below' : ¬ i < Slice.len peers := by scalar_tac
-      simp only [below', ite_false]
-      exact (WP.spec_ok _).mpr trivial
-  · trivial
-
-/-- **The loop of `missing`** returns, whatever the peers.  (What it holds never grows past the place it has read to, so the vector is never full.) -/
-@[step]
-theorem missing_returns (peers others : Slice Std.U64) :
-    missing peers others ⦃ _ => True ⦄ := by
-  unfold missing missing_loop
-  apply loop.spec_decr_nat
-    (fun (q : alloc.vec.Vec Std.U64 × Std.Usize) => peers.length - q.2.val)
-    (fun (q : alloc.vec.Vec Std.U64 × Std.Usize) => q.1.length ≤ q.2.val)
-  · rintro ⟨out, i⟩ room
-    simp only at room ⊢
-    unfold missing_loop.body
-    by_cases below : i.val < peers.length
-    · have below' : i < Slice.len peers := by scalar_tac
-      simp only [below', ite_true]
-      step as ⟨ p, _ ⟩
-      obtain ⟨found, is_found, _⟩ := returned_answer (contains_returns others p)
-      rw [is_found]
-      simp only [bind_ok]
-      have : out.length < Std.Usize.max := by scalar_tac
-      by_cases listed : found = true
-      · simp only [listed, ite_true, bind_ok]
-        step as ⟨ i3, is_i3 ⟩
-        exact ⟨by scalar_tac, by scalar_tac⟩
-      · simp only [listed, Bool.false_eq_true, ite_false]
-        step as ⟨ out1, is_out1 ⟩
-        step as ⟨ i3, is_i3 ⟩
-        refine ⟨by scalar_tac, by scalar_tac⟩
-    · have below' : ¬ i < Slice.len peers := by scalar_tac
-      simp only [below', ite_false]
-      exact (WP.spec_ok _).mpr trivial
-  · simp [alloc.vec.Vec.new]
-
-/-- **The loop of `holders`** returns, whatever the claims. -/
-@[step]
-theorem holders_returns (claims : Slice Claim) (node : Std.U64) (subnets : Slice Std.U32) :
-    holders claims node subnets ⦃ _ => True ⦄ := by
-  unfold holders holders_loop
-  apply loop.spec_decr_nat
-    (fun (q : alloc.vec.Vec Std.U64 × Std.Usize) => subnets.length - q.2.val)
-    (fun (q : alloc.vec.Vec Std.U64 × Std.Usize) => q.1.length ≤ q.2.val)
-  · rintro ⟨out, i⟩ room
-    simp only at room ⊢
-    unfold holders_loop.body
-    by_cases below : i.val < subnets.length
-    · have below' : i < Slice.len subnets := by scalar_tac
-      simp only [below', ite_true]
-      step as ⟨ s, _ ⟩
-      obtain ⟨o, is_o, _⟩ := returned_answer (a_subnet_is_routed_to_its_only_claimant claims node s)
-      rw [is_o]
-      simp only [bind_ok]
-      have : out.length < Std.Usize.max := by scalar_tac
-      cases o with
-      | none =>
-        simp only
-        step as ⟨ i3, is_i3 ⟩
-        exact ⟨by scalar_tac, by scalar_tac⟩
-      | some peer =>
-        simp only
-        step as ⟨ out1, is_out1 ⟩
-        step as ⟨ i3, is_i3 ⟩
-        exact ⟨by scalar_tac, by scalar_tac⟩
-    · have below' : ¬ i < Slice.len subnets := by scalar_tac
-      simp only [below', ite_false]
-      exact (WP.spec_ok _).mpr trivial
-  · simp [alloc.vec.Vec.new]
 
 /-- **`without`** answers the claims that are not `peer`'s, in order. -/
 @[step]
@@ -188,87 +75,30 @@ theorem without_loop_answers (claims : Slice Claim) (peer : Std.U64) :
 theorem deref_val {α : Type} (v : alloc.vec.Vec α) : (alloc.vec.Vec.deref v).val = v.val := by
   simp [alloc.vec.Vec.deref]
 
-/-- **`claim` and `remove` change only the entries of their peer** (`AChangeTouchesOnlyItsPeer`): what the claim of the node itself and the entries of the other peers are is the same list; the answer about the routes is not read here. -/
+/-- **`claim` and `remove` change only the entries of their peer** (`AChangeTouchesOnlyItsPeer`): what the claim of the node itself and the entries of the other peers are is the same list. -/
 theorem a_change_touches_only_its_peer : AChangeTouchesOnlyItsPeer := by
   constructor
   · intro claims node peer subnet room
     unfold claim
     by_cases mine : peer = node
-    · simp only [mine, ite_true, nothing, bind_ok]
+    · simp only [mine, ite_true]
       exact (WP.spec_ok _).mpr rfl
     · simp only [mine, ite_false]
-      step as ⟨ y, y_is ⟩
-      step as ⟨ o ⟩
-      have tail : ∀ touched : alloc.vec.Vec Std.U32,
-          (do
-            let before ← holders claims.deref node touched.deref
-            let next ← without claims.deref peer
-            let next1 ← next.push { peer := peer, subnet := subnet }
-            let after ← holders next1.deref node touched.deref
-            let v ← missing before.deref after.deref
-            let v1 ← missing after.deref before.deref
-            ok (({ withdrawn := v, restored := v1 } : Routed), next1)) ⦃ r =>
-          r.2.val = WithoutPeer claims.val peer ++ [{ peer := peer, subnet := subnet }] ⦄ := by
-        intro touched
-        step as ⟨ before ⟩
-        step as ⟨ next, next_is ⟩
-        have next_room : next.length < Std.Usize.max := by
-          have : next.val.length ≤ claims.val.length := by
-            rw [next_is, deref_val]; exact List.length_filter_le _ (claims.val)
-          scalar_tac
-        step as ⟨ next1, next1_is ⟩
-        step as ⟨ after ⟩
-        step as ⟨ v ⟩
-        step as ⟨ v1 ⟩
-        simp only [next1_is, next_is, WithoutPeer, deref_val]
-      cases o with
-      | none =>
-        simp only [bind_ok]
-        exact tail _
-      | some old =>
-        simp only
-        by_cases same : (old != subnet) = true
-        · simp only [same, ite_true]
-          have room : (alloc.slice.Slice.into_vec y).length < Std.Usize.max := by
-            have : (alloc.slice.Slice.into_vec y).length = 1 := by
-              show y.length = 1
-              simp [y_is]
-            scalar_tac
-          step as ⟨ touched, _ ⟩
-          exact tail _
-        · simp only [same, Bool.false_eq_true, ite_false, bind_ok]
-          exact tail _
+      step as ⟨ next, next_is ⟩
+      have next_room : next.length < Std.Usize.max := by
+        have : next.val.length ≤ claims.val.length := by
+          rw [next_is, deref_val]; exact List.length_filter_le _ (claims.val)
+        scalar_tac
+      step as ⟨ next1, next1_is ⟩
+      simp only [next1_is, next_is, WithoutPeer, deref_val]
   · intro claims node peer
     unfold remove
     by_cases mine : peer = node
-    · simp only [mine, ite_true, nothing, bind_ok]
+    · simp only [mine, ite_true]
       exact (WP.spec_ok _).mpr rfl
     · simp only [mine, ite_false]
-      step as ⟨ o ⟩
-      have tail : ∀ touched : alloc.vec.Vec Std.U32,
-          (do
-            let before ← holders claims.deref node touched.deref
-            let next ← without claims.deref peer
-            let after ← holders next.deref node touched.deref
-            let v ← missing before.deref after.deref
-            let v1 ← missing after.deref before.deref
-            ok (({ withdrawn := v, restored := v1 } : Routed), next)) ⦃ r =>
-          r.2.val = WithoutPeer claims.val peer ⦄ := by
-        intro touched
-        step as ⟨ before ⟩
-        step as ⟨ next, next_is ⟩
-        step as ⟨ after ⟩
-        step as ⟨ v ⟩
-        step as ⟨ v1 ⟩
-        simp only [next_is, WithoutPeer, deref_val]
-      cases o with
-      | none =>
-        simp only [bind_ok]
-        exact tail _
-      | some old =>
-        simp only
-        step as ⟨ touched ⟩
-        exact tail _
+      step as ⟨ next, next_is ⟩
+      simp only [next_is, WithoutPeer, deref_val]
 
 /-- Without the entries of `peer`, a list of claims still has no peer twice. -/
 theorem without_peer_nodup (claims : List Claim) (peer : Std.U64)

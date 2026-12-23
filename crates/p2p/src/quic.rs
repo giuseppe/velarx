@@ -831,6 +831,11 @@ impl Quic {
                 .with_cert_resolver(authority.resolver()),
         };
         crypto.alpn_protocols = vec![ALPN.to_vec()];
+        // (no resumption: a resumed handshake carries the certificate of the
+        // old session and judges nothing, so a peer revoked since would be
+        // admitted again)
+        crypto.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        crypto.send_tls13_tickets = 0;
         let mut server = ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(crypto).map_err(other)?,
         ));
@@ -1605,7 +1610,7 @@ impl Quic {
         connection: &quinn::Connection,
     ) -> io::Result<()> {
         let who = authority
-            .admitted_quic(connection)
+            .admitted_quic(connection, crate::authority::Usage::Serves)
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
         let expected = self.expected.locked().get(&addr).copied();
         match expected {
@@ -1714,6 +1719,15 @@ enum How<'a> {
 /// What a client connects with: the certificates of the servers are not
 /// checked (the digests and the proofs are).
 fn client_config(transport: TransportConfig, auth: &Auth) -> io::Result<ClientConfig> {
+    let mut client = ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto(auth)?).map_err(other)?,
+    ));
+    client.transport_config(Arc::new(transport));
+    Ok(client)
+}
+
+/// The TLS configuration of [`client_config`].
+fn client_crypto(auth: &Auth) -> io::Result<rustls::ClientConfig> {
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -1729,11 +1743,9 @@ fn client_config(transport: TransportConfig, auth: &Auth) -> io::Result<ClientCo
             .with_client_cert_resolver(authority.resolver()),
     };
     verify.alpn_protocols = vec![ALPN.to_vec()];
-    let mut client = ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(verify).map_err(other)?,
-    ));
-    client.transport_config(Arc::new(transport));
-    Ok(client)
+    // (a resumed session does not check the certificate of the server again)
+    verify.resumption = rustls::client::Resumption::disabled();
+    Ok(verify)
 }
 
 /// What the client side of a connection accepts: the answers, large, and
@@ -2055,9 +2067,9 @@ impl Server {
         let each = self.limits.grace;
         let checked = match &self.auth {
             Auth::Key(key) => check_proof(connection, key, CLIENT, each).await,
-            // (admitted by the handshake)
+            // (judged now: it may have been revoked since the handshake)
             Auth::Authority(authority) => authority
-                .admitted_quic(connection)
+                .admitted_quic(connection, crate::authority::Usage::Asks)
                 .map(|_| ())
                 .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string())),
         };
@@ -3133,6 +3145,219 @@ mod tests {
         // (the connection was closed by the sweep, and a new one is refused)
         assert!(client.fetch(server.local_addr(), &asked).await.is_err());
         assert_eq!(server.served(), 1);
+    }
+
+    /// A client that resumes whatever it is given, and counts the tickets
+    /// it is given and the ones it takes to resume.
+    #[derive(Debug)]
+    struct Counting {
+        inner: rustls::client::ClientSessionMemoryCache,
+        tickets: std::sync::atomic::AtomicUsize,
+        taken: std::sync::atomic::AtomicUsize,
+    }
+
+    impl rustls::client::ClientSessionStore for Counting {
+        fn set_kx_hint(&self, name: rustls::pki_types::ServerName<'static>, g: rustls::NamedGroup) {
+            self.inner.set_kx_hint(name, g)
+        }
+        fn kx_hint(&self, name: &rustls::pki_types::ServerName<'_>) -> Option<rustls::NamedGroup> {
+            self.inner.kx_hint(name)
+        }
+        fn set_tls12_session(
+            &self,
+            name: rustls::pki_types::ServerName<'static>,
+            value: rustls::client::Tls12ClientSessionValue,
+        ) {
+            self.inner.set_tls12_session(name, value)
+        }
+        fn tls12_session(
+            &self,
+            name: &rustls::pki_types::ServerName<'_>,
+        ) -> Option<rustls::client::Tls12ClientSessionValue> {
+            self.inner.tls12_session(name)
+        }
+        fn remove_tls12_session(&self, name: &rustls::pki_types::ServerName<'static>) {
+            self.inner.remove_tls12_session(name)
+        }
+        fn insert_tls13_ticket(
+            &self,
+            name: rustls::pki_types::ServerName<'static>,
+            value: rustls::client::Tls13ClientSessionValue,
+        ) {
+            self.tickets
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.insert_tls13_ticket(name, value)
+        }
+        fn take_tls13_ticket(
+            &self,
+            name: &rustls::pki_types::ServerName<'static>,
+        ) -> Option<rustls::client::Tls13ClientSessionValue> {
+            let ticket = self.inner.take_tls13_ticket(name);
+            if ticket.is_some() {
+                self.taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            ticket
+        }
+    }
+
+    /// A peer revoked after it connected cannot come back by resuming the
+    /// TLS session of its first connection: a resumed handshake carries the
+    /// old certificate and judges nothing.  The client here resumes when it
+    /// can (the server is what must not allow it): it is given no ticket,
+    /// and the revoked peer is refused, not served.
+    #[tokio::test]
+    async fn a_revoked_peer_cannot_resume_its_session() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let swarm = Swarm::new();
+        let (provider, digests) = chunks(&[vec![1u8; 1000]]);
+        let asked = [(digests[0].clone(), None)];
+        let mut server_node = swarm.node("server", None, Role::Both);
+        let revoked = swarm.dir.path().join("revoked");
+        crate::ca::revoke(&swarm.ca(), &[]).unwrap();
+        std::fs::copy(swarm.ca().join("revoked"), &revoked).unwrap();
+        server_node.config.revocation_path = Some(revoked.clone());
+        let authority = server_node.authority();
+        let server =
+            Quic::bind("127.0.0.1:0".parse().unwrap(), provider, authority.clone()).unwrap();
+        let member = swarm.node("member", None, Role::Both);
+        let store = Arc::new(Counting {
+            inner: rustls::client::ClientSessionMemoryCache::new(8),
+            tickets: 0.into(),
+            taken: 0.into(),
+        });
+        let mut crypto = client_crypto(&Auth::Authority(member.authority())).unwrap();
+        crypto.resumption = rustls::client::Resumption::store(store.clone());
+        let mut config = ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap(),
+        ));
+        config.transport_config(Arc::new(client_transport()));
+        let endpoint = Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
+        let ask = |connection: quinn::Connection| {
+            let request = chunks_request(&asked);
+            async move {
+                let (mut send, mut recv) = connection.open_bi().await?;
+                send.write_all(&request).await.map_err(io::Error::other)?;
+                let mut first = [0u8; 9];
+                recv.read_exact(&mut first)
+                    .await
+                    .map_err(io::Error::other)?;
+                Ok::<_, io::Error>(first[0])
+            }
+        };
+        let first = endpoint
+            .connect_with(config.clone(), server.local_addr(), "velarx")
+            .unwrap()
+            .await
+            .unwrap();
+        // (the tickets of the server come with the first answer at the
+        // latest)
+        assert_eq!(ask(first.clone()).await.unwrap(), HERE);
+        assert_eq!(store.tickets.load(SeqCst), 0, "the server gave a ticket");
+        let judged = authority.refused();
+        crate::ca::revoke(&swarm.ca(), &[member.key.public().to_peer_id()]).unwrap();
+        std::fs::copy(swarm.ca().join("revoked"), &revoked).unwrap();
+        assert_eq!(authority.sweep().len(), 1);
+        first.closed().await;
+        let second = endpoint
+            .connect_with(config, server.local_addr(), "velarx")
+            .unwrap()
+            .await;
+        // (the client may complete its end before the server judges the
+        // certificate: what counts is that nothing is served)
+        if let Ok(connection) = second {
+            assert!(ask(connection).await.is_err(), "a revoked peer was served");
+        }
+        assert_eq!(store.taken.load(SeqCst), 0, "a session was resumed");
+        assert!(
+            authority.refused() > judged,
+            "the certificate was not judged"
+        );
+        assert_eq!(server.served(), 1);
+    }
+
+    /// A certificate revoked after the handshake is not admitted: the
+    /// admission judges it now, with no sweep between (the handshake judged
+    /// it when it was good).
+    #[tokio::test]
+    async fn a_certificate_revoked_since_the_handshake_is_not_admitted() {
+        let swarm = Swarm::new();
+        let (provider, _) = chunks(&[vec![1u8; 1000]]);
+        let server_node = swarm.node("server", None, Role::Both);
+        let server = certified_serving(&server_node, provider);
+        let member = swarm.node("member", None, Role::Both);
+        let authority = member.authority();
+        let config =
+            client_config(client_transport(), &Auth::Authority(authority.clone())).unwrap();
+        let endpoint = Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
+        let connection = endpoint
+            .connect_with(config, server.local_addr(), "velarx")
+            .unwrap()
+            .await
+            .unwrap();
+        let serves = crate::authority::Usage::Serves;
+        assert!(authority.admitted_quic(&connection, serves).is_ok());
+        // (a list from a peer: no file read, no sweep)
+        crate::ca::revoke(&swarm.ca(), &[server_node.key.public().to_peer_id()]).unwrap();
+        let list = std::fs::read_to_string(swarm.ca().join("revoked")).unwrap();
+        assert!(authority.adopt(&list));
+        assert!(matches!(
+            authority.admitted_quic(&connection, serves),
+            Err(crate::authority::Error::Revoked(_))
+        ));
+    }
+
+    /// What a server knows of a member is what its last certificate says.
+    #[tokio::test]
+    async fn a_renewed_certificate_replaces_what_is_known_of_the_member() {
+        let swarm = Swarm::new();
+        let (provider, digests) = chunks(&[vec![1u8; 1000]]);
+        let asked = [(digests[0].clone(), None)];
+        let server_node = swarm.node("server", None, Role::Both);
+        let authority = server_node.authority();
+        let server =
+            Quic::bind("127.0.0.1:0".parse().unwrap(), provider, authority.clone()).unwrap();
+        let member = swarm.node("member", None, Role::Both);
+        let client = Quic::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::default(),
+            member.authority(),
+        )
+        .unwrap();
+        let peer = member.key.public().to_peer_id();
+        assert_eq!(
+            client
+                .fetch(server.local_addr(), &asked)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(authority.who(&peer).unwrap().name, "member");
+        let (pem, _) = crate::ca::sign(
+            &swarm.ca(),
+            &crate::ca::request(&member.key),
+            "renamed",
+            None,
+            Role::Both,
+            30,
+        )
+        .unwrap();
+        std::fs::write(&member.config.certificate_path, pem).unwrap();
+        let again = Quic::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::default(),
+            member.authority(),
+        )
+        .unwrap();
+        assert_eq!(
+            again
+                .fetch(server.local_addr(), &asked)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(authority.who(&peer).unwrap().name, "renamed");
     }
 
     /// The proofs are HMAC-SHA256 as the crate computes it (a vector made

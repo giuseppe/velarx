@@ -509,7 +509,7 @@ async fn pull_origin_of(
             let file = crate::api::ops::image::spool(
                 &state.image_service,
                 input,
-                Some(velarx_content::archive::guard::Accept::Compressed),
+                Some(velarx_content::archive::guard::Accept::Image),
             )
             .await
             .map_err(|e| match e.kind() {

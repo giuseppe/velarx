@@ -69,6 +69,17 @@
 --                                         parts are given (where each is in the text does not
 --                                         matter, only its order among the verified ones)
 --
+--   Which parts the shell checks (`ask`, the checks of a text)
+--     AskMeansNewerAndFewAsked            `ask` is true exactly when the part is newer than what is
+--                                         held and fewer than two of its issuer were checked
+--     TheFirstTwoNewerHeadsOfAnIssuerAreAsked
+--                                         of a text, the first two newer heads of an issuer are
+--                                         checked, whatever the other issuers' heads are
+--     AtMostTwoAreAskedOfAnIssuer         no issuer has more than two parts checked
+--     AGenuineListIsAskedWhenFewNewerPartsComeBefore
+--                                         a newer part with fewer than two newer parts of its
+--                                         issuer before it is checked
+--
 --   What is held afterwards
 --     TheNumberHeldAfterIsTheGreatest     of each issuer, the number held after is the highest of
 --                                         the numbers held before and the numbers of its
@@ -89,10 +100,12 @@
 --   - the verification of a signature, and that the shell sets `verified` only for a signature
 --     that holds and builds the part from the bytes that were verified (a part that says the
 --     number 7 over a signature of a list of the number 3 is the shell's to refuse);
---   - the bound of the signatures the shell checks in a text, and that it asks `newer` before it
---     checks one (it checks at most two parts per authority, so two junk parts that name an
---     authority before its genuine list keep that list from the core; a relayer could drop it
---     anyway);
+--   - that the shell calls `ask` as the claims say (once for each part in the order of the text,
+--     the part added when the answer is true) and checks a signature only when it answers true;
+--     for a whole text the checked parts are the first two newer ones, not the highest: a node
+--     that holds 3 and a text of 4, 5, 6 adopts 5, never 6, and two junk parts of an authority
+--     before its genuine list, with newer numbers, keep that list from the core (a relayer could
+--     drop it anyway);
 --   - that the shell's update of its own state (one list per issuer) matches `StateAfter`, which
 --     is a Lean definition here;
 --   - the sets of revoked peers: the shell keeps them, a list holds its own;
@@ -161,6 +174,34 @@ other issuers stays. -/
 def StateAfter (held : List Held) (parts : List Part) (adopted : List Nat) : List Held :=
   let new := (adopted.filterMap fun i => parts[i]?).map HeldOf
   (held.filter fun h => ∀ a ∈ new, a.issuer ≠ h.issuer) ++ new
+
+/-! ### What is asked, and what a text asks -/
+
+/-- How many of the entries of `asked` from the place `i` on name `issuer`. -/
+def CountFrom (asked : List Held) (issuer : Std.U64) (i : Nat) : Nat :=
+  ((asked.drop i).filter fun h => h.issuer = issuer).length
+
+/-- How many of the entries of `asked` name `issuer`: the checks made of that authority. -/
+noncomputable def CountOf (asked : List Held) (issuer : Std.U64) : Nat := CountFrom asked issuer 0
+
+/-- The heads among the first `j` of `heads` that name `issuer` and are newer than what is held. -/
+noncomputable def NewerHeadsBefore (held : List Held) (heads : List (Std.U64 × Std.U64)) (j : Nat)
+    (issuer : Std.U64) : Nat :=
+  ((heads.take j).filter fun h => h.1 = issuer ∧ NewerThanHeld held h.1 h.2).length
+
+/-- The checks of a text, as `Authority::adopt` of the shell makes them: `ask` for each head in the order of the text,
+the head added to what was asked when the answer is true.  It answers the list of answers, and
+what was asked at the end. -/
+noncomputable def Asks (held : Slice Held) :
+    List Held → List (Std.U64 × Std.U64) → Result (List Bool × List Held)
+  | asked, [] => ok ([], asked)
+  | asked, h :: rest =>
+    if hl : asked.length ≤ Std.Usize.max then do
+      let r ← ask held (Slice.from asked hl) h.1 h.2
+      let more ← Asks held (if r then asked ++ [{ issuer := h.1, number := h.2 }] else asked) rest
+      ok (r :: more.1, more.2)
+    else fail .panic
+
 
 /-! ### The claims -/
 
@@ -297,6 +338,69 @@ def AdoptingAgainAdoptsNothing : Prop :=
     adopt held parts = ok adopted →
     held'.val = StateAfter held.val parts.val (Places adopted) →
       ∃ again, adopt held' parts = ok again ∧ again.val = []
+
+
+/-! ### Which parts the shell checks -/
+
+/-- **`ask` says whether the signature of the next part of a text is checked.**  It answers true
+exactly when the part is newer than what is held and fewer than two parts of its issuer were
+checked before.  Rules out: a check spent on a part that could change nothing (an old list is
+never checked) and a check that is not bounded (a text of a million parts of one authority would
+make the node verify a million signatures).
+
+Not said: what a whole text comes to (the next claims), and the verification itself. -/
+def AskMeansNewerAndFewAsked : Prop :=
+  ∀ (held asked : Slice Held) (issuer number : Std.U64),
+    ask held asked issuer number ⦃ r =>
+      r = true ↔ NewerThanHeld held.val issuer number ∧ CountOf asked.val issuer < 2 ⦄
+
+/-- **Of the heads of one issuer that are newer than what is held, the first two are checked,
+whatever the other issuers' heads are.**  `Asks` calls `ask` for each head in the order of the
+text, as `Authority::adopt` does, and adds a head to what was asked when `ask` says true.  The
+head at the place `j` is checked exactly when it is newer than what is held and fewer than two
+newer heads of its issuer come before it in the text.  Rules out: junk parts of one authority,
+however many, using up the checks of another authority, so that a genuine list of the other is
+not looked at.
+
+What is FALSE for a whole text, and so not claimed: the checked parts are the first two newer
+ones, not the highest.  A node that holds 3, and a text of the lists 4, 5, 6, checks 4 and 5 and
+adopts 5, never 6; and two junk parts of an issuer with numbers newer than what is held, before
+its genuine list, keep that list from the core (a relayer that wanted it hidden could drop it
+anyway).  The text must have fewer parts than a `usize` counts, which no text in memory fails.
+
+Not said: that the shell calls `ask` in this way (that it calls it once for each part in the order
+of the text, adds the part when the answer is true, and stops when the text ends: the loop of
+`Authority::adopt` is that and nothing else, and its tests run it). -/
+def TheFirstTwoNewerHeadsOfAnIssuerAreAsked : Prop :=
+  ∀ (held : Slice Held) (heads : List (Std.U64 × Std.U64)), heads.length ≤ Std.Usize.max →
+    Asks held [] heads ⦃ r =>
+      r.1.length = heads.length ∧
+      ∀ j h, heads[j]? = some h →
+        (r.1[j]? = some true ↔
+          NewerThanHeld held.val h.1 h.2 ∧ NewerHeadsBefore held.val heads j h.1 < 2) ⦄
+
+/-- **At most two parts of an issuer are checked in a text.**  Of what `Asks` has asked at the
+end, no issuer has more than two parts.  Rules out: a text that makes the node check a signature
+for each of its parts.
+
+Not said: that what was asked is the same as the places answered true (the shell adds the part
+exactly when the answer is true). -/
+def AtMostTwoAreAskedOfAnIssuer : Prop :=
+  ∀ (held : Slice Held) (heads : List (Std.U64 × Std.U64)), heads.length ≤ Std.Usize.max →
+    Asks held [] heads ⦃ r => ∀ k, CountOf r.2 k ≤ 2 ⦄
+
+/-- **A genuine list is checked when at most one newer part of its issuer comes before it.**
+If the head at the place `j` is newer than what is held and fewer than two newer heads of its
+issuer come before it, it is asked, whatever else the text holds (junk of other issuers, junk of
+its issuer that is old).  Rules out: a hostile relayer hiding a genuine list by filling the text
+with parts of other authorities or with old lists.
+
+Not said: the two newer junk parts before it (see the claim above). -/
+def AGenuineListIsAskedWhenFewNewerPartsComeBefore : Prop :=
+  ∀ (held : Slice Held) (heads : List (Std.U64 × Std.U64)), heads.length ≤ Std.Usize.max →
+    Asks held [] heads ⦃ r =>
+      ∀ j h, heads[j]? = some h → NewerThanHeld held.val h.1 h.2 →
+        NewerHeadsBefore held.val heads j h.1 < 2 → r.1[j]? = some true ⦄
 
 /-! ### Examples -/
 

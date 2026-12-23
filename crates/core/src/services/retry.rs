@@ -59,7 +59,7 @@ where
                     },
                 )
                 .await;
-                tokio::time::sleep(wait).await;
+                tokio::time::sleep(velarx_base::random::jittered(wait)).await;
             }
             r => return r,
         }

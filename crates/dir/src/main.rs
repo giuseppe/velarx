@@ -308,6 +308,12 @@ fn serve_origin(args: &Args, startup: &velarx_sys::fd::Startup) -> anyhow::Resul
             let staging = staging.clone();
             move |_, target| {
                 let target = rustix::io::dup(target).map_err(|e| e.to_string())?;
+                // (the spawner of the system's xz and bzip2 is made here,
+                // while this is the one thread and nothing is confined; a
+                // load of anything else starts nothing)
+                if is_xz_or_bzip2(&target) {
+                    velarx_content::external::Decompressors::start_for_worker()?;
+                }
                 let reach = origin_reach(&target, &staging).map_err(|e| e.to_string())?;
                 velarx_sandbox::fetch::enter(&reach, velarx_sandbox::fetch::Role::Dir)
                     .map(|_| ())
@@ -323,6 +329,20 @@ fn serve_origin(args: &Args, startup: &velarx_sys::fd::Startup) -> anyhow::Resul
         started.idle,
         started.limits,
     )?)
+}
+
+/// Whether `target` is a regular file that starts as an xz or a bzip2 file.
+fn is_xz_or_bzip2(target: &std::os::fd::OwnedFd) -> bool {
+    use std::os::unix::fs::FileExt;
+    let Ok(dup) = rustix::io::dup(target) else {
+        return false;
+    };
+    let file = std::fs::File::from(dup);
+    let mut head = [0u8; 6];
+    file.metadata().is_ok_and(|m| m.is_file())
+        && file
+            .read_at(&mut head, 0)
+            .is_ok_and(|n| velarx_content::external::format_of(&head[..n]).is_some())
 }
 
 /// `--origin --self-test SCHEME`: confine this process as the origin of the

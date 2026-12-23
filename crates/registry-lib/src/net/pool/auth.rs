@@ -42,7 +42,14 @@ impl Pool {
         let request = Request::Authorize(ask.clone());
         let mut x = self.begin(&request, 0, 0).await?;
         match x.next().await? {
-            Event::Reply(body) => parse(&body).map_err(lost),
+            Event::Reply(body) => {
+                let mut reply: crate::net::proto::AuthReply = parse(&body).map_err(lost)?;
+                // (the port of its token service was refused)
+                if let (true, Some(error)) = (reply.confined, &mut reply.error) {
+                    *error = super::exchange::refusal_text(error);
+                }
+                Ok(reply)
+            }
             Event::Data { .. } => Err(worker_failed("data for an authorization")),
         }
     }

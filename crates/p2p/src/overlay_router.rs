@@ -67,15 +67,6 @@ pub struct OverlayPeerEntry {
     pub peer_id: PeerId,
 }
 
-/// The peers whose route a change of the table took or gave back.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Routed {
-    /// Peers that have no route now (another peer claims their subnet)
-    pub withdrawn: Vec<PeerId>,
-    /// Peers that have a route again
-    pub restored: Vec<PeerId>,
-}
-
 /// What the router knows about the subnets: the claims, which the
 /// overlay-route core keeps over numbers, and the number of each peer (the
 /// node itself is [`LOCAL`]).  The routes are what the core says of the claims.
@@ -110,13 +101,6 @@ impl Table {
             .collect()
     }
 
-    fn routed(&self, routed: velarx_overlay_route_core::Routed) -> Routed {
-        Routed {
-            withdrawn: self.peers_of(routed.withdrawn),
-            restored: self.peers_of(routed.restored),
-        }
-    }
-
     /// The peer the packets for `subnet` go to: the one peer that claims
     /// it, unless that is this node.
     fn holder(&self, subnet: u32) -> Option<PeerId> {
@@ -125,30 +109,36 @@ impl Table {
     }
 
     /// `peer` claims `subnet`, in place of its previous claim.
-    fn claim(&mut self, peer: PeerId, subnet: Ipv4Net) -> Routed {
+    fn claim(&mut self, peer: PeerId, subnet: Ipv4Net) {
         let number = *self.numbers.entry(peer).or_insert_with(|| {
             self.next += 1;
             self.next - 1
         });
         self.peers.insert(number, peer);
-        let routed =
-            route_core::claim(&mut self.claims, LOCAL, number, u32::from(subnet.network()));
-        self.routed(routed)
+        route_core::claim(&mut self.claims, LOCAL, number, u32::from(subnet.network()));
     }
 
-    /// The claim of `peer` goes; the answer names the peers whose route
-    /// changed (`peer` too).
-    fn remove(&mut self, peer: &PeerId) -> Routed {
+    /// The claims that have a route, as the peer and its subnet.
+    fn routes(&self) -> Vec<(PeerId, Ipv4Net)> {
+        route_core::routes(&self.claims, LOCAL)
+            .into_iter()
+            .filter_map(|c| {
+                let peer = self.peers.get(&c.peer)?;
+                Some((*peer, Ipv4Net::new(Ipv4Addr::from(c.subnet), 24).ok()?))
+            })
+            .collect()
+    }
+
+    /// The claim of `peer` goes.
+    fn remove(&mut self, peer: &PeerId) {
         let Some(&number) = self.numbers.get(peer) else {
-            return Routed::default();
+            return;
         };
-        let routed = route_core::remove(&mut self.claims, LOCAL, number);
-        let routed = self.routed(routed);
+        route_core::remove(&mut self.claims, LOCAL, number);
         if number != LOCAL {
             self.numbers.remove(peer);
             self.peers.remove(&number);
         }
-        routed
     }
 
     /// The peers other than `peer` that claim `subnet`.
@@ -223,15 +213,6 @@ impl OverlayRouter {
         route_core::inbound(&table.claims, LOCAL, number, ip_packet).map(Ipv4Addr::from)
     }
 
-    /// Whether packets for the subnet of `peer` go to it.
-    pub async fn has_route(&self, peer: &PeerId) -> bool {
-        let table = self.table.read().await;
-        table
-            .numbers
-            .get(peer)
-            .is_some_and(|&number| route_core::has_route(&table.claims, LOCAL, number))
-    }
-
     /// Add or update a route from peer gossip.
     ///
     /// A peer says which subnet is its own, and that decides where packets
@@ -239,10 +220,10 @@ impl OverlayRouter {
     /// ([`subnet_for`] with one of the first [`MAX_SUBNET_ATTEMPTS`]
     /// attempts).  A subnet that another peer claims too, this node
     /// included, is routed to none of them.  A peer has one subnet at a
-    /// time.  The peers whose route this changed are returned.
-    pub async fn add_route(&self, peer_id: PeerId, node_subnet: Ipv4Net) -> OverlayResult<Routed> {
+    /// time.
+    pub async fn add_route(&self, peer_id: PeerId, node_subnet: Ipv4Net) -> OverlayResult<()> {
         if peer_id == self.local_peer_id {
-            return Ok(Routed::default());
+            return Ok(());
         }
         let refuse = |why: &str| {
             debug!(
@@ -256,7 +237,7 @@ impl OverlayRouter {
         }
         let mut table = self.table.write().await;
         // One subnet per peer: its previous one goes
-        let routed = table.claim(peer_id, node_subnet);
+        table.claim(peer_id, node_subnet);
         let others = table.others(&peer_id, node_subnet);
         if !others.is_empty() {
             let named: Vec<String> = others.iter().map(|p| p.to_string()).collect();
@@ -284,18 +265,24 @@ impl OverlayRouter {
                 &peer_id.to_string()[..12]
             );
         }
-        Ok(routed)
+        Ok(())
+    }
+
+    /// The claims that have a route now: the peers and their subnets (what
+    /// the names of the peers may point to).
+    pub async fn routes(&self) -> Vec<(PeerId, Ipv4Net)> {
+        self.table.read().await.routes()
     }
 
     /// The peer is gone: its claim goes, and a subnet it contested may be
     /// routed again.
-    pub async fn remove_peer(&self, peer_id: &PeerId) -> Routed {
+    pub async fn remove_peer(&self, peer_id: &PeerId) {
         let mut table = self.table.write().await;
         if *peer_id == self.local_peer_id {
-            return Routed::default();
+            return;
         }
         debug!("Removed the overlay claim of peer {}", peer_id);
-        table.remove(peer_id)
+        table.remove(peer_id);
     }
 
     /// Remove a container IP from this node's overlay
@@ -307,6 +294,16 @@ impl OverlayRouter {
     /// Check if an IP address belongs to a local container
     pub async fn is_local_container_ip(&self, ip: &Ipv4Addr) -> bool {
         self.local_container_ips.read().await.contains(ip)
+    }
+
+    /// Reserve `ip`, the address of a container that is there already (it
+    /// ran through a restart of the service): false when it is no container
+    /// address of the subnet (not its own, its gateway, its broadcast) or is
+    /// reserved.
+    pub async fn reserve_container_ip(&self, ip: Ipv4Addr) -> bool {
+        let net = self.node_subnet;
+        let is_host = net.hosts().skip(1).any(|h| h == ip);
+        is_host && self.local_container_ips.write().await.insert(ip)
     }
 
     /// Reserve the next available container IP in our subnet: the first
@@ -334,16 +331,15 @@ mod tests {
 
     impl OverlayRouter {
         async fn get_routes(&self) -> Vec<(Ipv4Net, OverlayPeerEntry)> {
-            let table = self.table.read().await;
-            table
-                .claims
-                .iter()
-                .filter_map(|c| {
-                    let peer_id = table.holder(c.subnet)?;
-                    let subnet = Ipv4Net::new(Ipv4Addr::from(c.subnet), 24).unwrap();
-                    Some((subnet, OverlayPeerEntry { peer_id }))
-                })
+            self.routes()
+                .await
+                .into_iter()
+                .map(|(peer_id, subnet)| (subnet, OverlayPeerEntry { peer_id }))
                 .collect()
+        }
+
+        async fn has_route(&self, peer: &PeerId) -> bool {
+            self.routes().await.iter().any(|(p, _)| p == peer)
         }
 
         async fn route_count(&self) -> usize {
@@ -519,11 +515,11 @@ mod tests {
         let subnet = own(&lower);
         for order in [[lower, higher], [higher, lower]] {
             let router = OverlayRouter::new(local, base(), own(&local));
-            let first = router.add_route(order[0], subnet).await.unwrap();
-            assert_eq!(first.restored, vec![order[0]]);
+            router.add_route(order[0], subnet).await.unwrap();
+            assert!(router.has_route(&order[0]).await);
             // the second claim takes the route of the first
-            let second = router.add_route(order[1], subnet).await.unwrap();
-            assert_eq!(second.withdrawn, vec![order[0]], "{order:?}");
+            router.add_route(order[1], subnet).await.unwrap();
+            assert!(!router.has_route(&order[0]).await, "{order:?}");
             assert_eq!(router.route_count().await, 0);
             assert!(router
                 .lookup_route(subnet.hosts().next().unwrap())
@@ -543,7 +539,8 @@ mod tests {
         let router = OverlayRouter::new(local, base(), own(&local));
         router.add_route(a, subnet).await.unwrap();
         router.add_route(b, subnet).await.unwrap();
-        assert_eq!(router.remove_peer(&b).await.restored, vec![a]);
+        router.remove_peer(&b).await;
+        assert!(router.has_route(&a).await);
         assert_eq!(
             router
                 .lookup_route(subnet.hosts().next().unwrap())
@@ -559,8 +556,7 @@ mod tests {
             .map(|k| subnet_for(base(), &b, k))
             .find(|n| *n != subnet && *n != own(&local) && *n != own(&a))
             .unwrap();
-        let routed = router.add_route(b, moved).await.unwrap();
-        assert_eq!(routed.restored.len(), 2);
+        router.add_route(b, moved).await.unwrap();
         assert!(router.has_route(&a).await && router.has_route(&b).await);
     }
 
@@ -675,8 +671,7 @@ mod tests {
     /// orders that differ (the announcements of one peer keep theirs, as
     /// gossip has them), with peers that move and leave, end with the same
     /// routes: a subnet one peer claims goes to it (not to the node
-    /// itself), one two claim to neither.  And what the calls returned
-    /// adds up to the routes.
+    /// itself), one two claim to neither.
     #[tokio::test]
     async fn the_routes_are_the_same_on_every_node_in_any_order() {
         use rand::seq::IndexedRandom;
@@ -733,7 +728,6 @@ mod tests {
                 let router = OverlayRouter::new(local, base(), local_subnet);
                 // a merge of the lines in a random order
                 let mut cursors = vec![0usize; lines.len()];
-                let mut routed: BTreeSet<PeerId> = BTreeSet::new();
                 loop {
                     let open: Vec<usize> = (0..lines.len())
                         .filter(|i| cursors[*i] < lines[*i].len())
@@ -743,19 +737,13 @@ mod tests {
                     };
                     let event = lines[i][cursors[i]];
                     cursors[i] += 1;
-                    let change = match event {
+                    match event {
                         Event::Claim(p, _) | Event::Gone(p) if p == local => continue,
                         Event::Claim(p, k) => router
                             .add_route(p, subnet_for(base(), &p, k))
                             .await
                             .unwrap(),
                         Event::Gone(p) => router.remove_peer(&p).await,
-                    };
-                    for p in change.withdrawn {
-                        assert!(routed.remove(&p), "seed {seed}: {p} withdrawn, not routed");
-                    }
-                    for p in change.restored {
-                        assert!(routed.insert(p), "seed {seed}: {p} restored, routed");
                     }
                 }
                 // what it should be: the claims at the end, this node's own
@@ -780,8 +768,6 @@ mod tests {
                     .collect();
                 got.sort();
                 assert_eq!(got, want, "seed {seed}, node {local}");
-                let got_peers: BTreeSet<PeerId> = got.iter().map(|(_, p)| *p).collect();
-                assert_eq!(routed, got_peers, "seed {seed}");
                 tables.push((local_subnet, got));
             }
             // the two nodes that are no peers route the same, but for the

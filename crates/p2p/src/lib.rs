@@ -18,6 +18,7 @@ pub mod bootstrap;
 pub mod broadcast;
 mod broadcast_service;
 pub mod ca;
+pub mod checked;
 pub mod cli;
 pub mod control;
 pub mod dial_filter;
@@ -837,6 +838,7 @@ impl P2PNode {
                 loop {
                     tokio::select! {
                         _ = tokio::time::sleep(authority.sweep_interval()) => {}
+                        _ = authority.adopted() => {}
                         _ = cmd_tx.closed() => return,
                     }
                     let a = authority.clone();
@@ -1508,12 +1510,15 @@ impl P2PNode {
     /// Add a DNS record for a container and announce it to peers
     pub async fn add_dns_record(&self, record: DnsRecord) -> P2PResult<()> {
         self.overlay.add_dns_record(record).await;
+        self.announce_names().await;
+        Ok(())
+    }
 
-        // Broadcast DNS records to all connected peers
+    /// Broadcast the DNS records of this node's containers to all connected
+    /// peers
+    pub async fn announce_names(&self) {
         let msg = self.overlay.get_dns_announce_message().await;
         self.tell(msg).await;
-
-        Ok(())
     }
 
     /// Remove a DNS record by container ID

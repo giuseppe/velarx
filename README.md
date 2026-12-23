@@ -162,7 +162,10 @@ Velarx reads only its own configuration in `/etc/velarx` (system) or
   see [docs/SIGNING.md](docs/SIGNING.md)).
 * `registries.conf`: registry mirrors and transport settings in
   `containers-registries.conf(5)` format, with stricter host/mirror
-  isolation ([docs/THREAT-MODEL.md](docs/THREAT-MODEL.md)).
+  isolation ([docs/THREAT-MODEL.md](docs/THREAT-MODEL.md)); its
+  `credential-helpers` list (`docker-credential-NAME` programs and
+  `containers-auth.json`, the auth files) says where `login` keeps
+  credentials and where they are looked up.
 
 ## Documentation
 

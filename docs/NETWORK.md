@@ -180,6 +180,20 @@ first `ethN` the container does not have, gives it its address and routes it.
 it.  A container connected so keeps the `resolv.conf` it was made with: the
 name server of the overlay is not in it.
 
+The containers outlive the service.  The helper writes on the host's end of
+each veth whose container it made the container's id and address, and, once
+the container has started, its MAC and its name.  A service that starts
+(after a restart, or a crash) waits until the one before it and its helper
+have ended, then its helper finds those veths: a pair whose container's end
+is still on the host has no container and is deleted; each other is given
+back to the service with a packet socket, which serves it again, with its
+address (no new container gets it), its DNS and its name, announced to the
+peers.  A container that cannot be served again (no memory, no socket)
+keeps its address and is not served: `network disconnect` and `connect`,
+or its restart, bring it back.  A name that cannot be written on the veth
+(it is too long with the rest) is not found again: the container has its
+address and its packets, and not its name.
+
 ## Conformance
 
 `velarx_netkernel::conformance::check` holds a driver to the contract of

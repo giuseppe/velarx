@@ -271,16 +271,16 @@ fn uris_of(cert: &[u8]) -> Option<Vec<String>> {
 /// handshake verified it, and the certificate.
 fn quic_certificate(
     connection: &quinn::Connection,
-) -> Result<(Admitted, CertificateDer<'static>), Error> {
+) -> Result<(Admitted, Vec<CertificateDer<'static>>), Error> {
     let chain = connection
         .peer_identity()
         .and_then(|i| i.downcast::<Vec<CertificateDer<'static>>>().ok())
         .ok_or(Error::NoCertificate)?;
     let end = chain.first().ok_or(Error::NoCertificate)?;
-    // (verified by the handshake: this reads what it said)
+    // (this reads what the handshake said)
     let parsed = ParsedCertificate::try_from(end).map_err(|e| Error::Malformed(e.to_string()))?;
     let who = describe(parsed.subject_public_key_info().as_ref(), end.as_ref())?;
-    Ok((who, end.clone()))
+    Ok((who, *chain))
 }
 
 /// The peer the certificate of a QUIC connection, verified by its
@@ -525,7 +525,7 @@ impl RevocationList {
     }
 
     /// The issuer and the number a list says it has, not checked.
-    fn head(text: &str) -> Option<([u8; 32], u64)> {
+    pub(crate) fn head(text: &str) -> Option<([u8; 32], u64)> {
         let mut lines = text.lines().skip(1);
         let issuer = hex::decode(lines.next()?.strip_prefix("issuer ")?).ok()?;
         let number = lines.next()?.strip_prefix("number ")?.parse().ok()?;
@@ -629,6 +629,8 @@ pub struct Authority {
     files: Mutex<Files>,
     book: Mutex<HashMap<PeerId, Entry>>,
     refused: tokio::sync::watch::Sender<u64>,
+    /// Told when a newer list came from a peer: the peers are judged now
+    wake: tokio::sync::Notify,
 }
 
 impl std::fmt::Debug for Authority {
@@ -701,6 +703,7 @@ impl Authority {
             files: Mutex::new(files),
             book: Mutex::default(),
             refused: tokio::sync::watch::channel(0).0,
+            wake: tokio::sync::Notify::new(),
         }))
     }
 
@@ -759,6 +762,14 @@ impl Authority {
         revoked: &HashSet<PeerId>,
         config: &Config,
     ) -> Result<Admitted, Error> {
+        // (the certificates are signed by the authorities themselves, the
+        // libp2p side shows one certificate, and the sweep judges the
+        // certificate alone: a chain with more is refused in every place)
+        if !intermediates.is_empty() {
+            return Err(Error::Malformed(
+                "a chain with intermediate certificates is not used".into(),
+            ));
+        }
         let parsed =
             ParsedCertificate::try_from(end).map_err(|e| Error::Malformed(e.to_string()))?;
         rustls::client::verify_server_cert_signed_by_trust_anchor(
@@ -919,6 +930,19 @@ impl Authority {
         allowed: &Config,
     ) -> Result<Admitted, Error> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        self.judge_in(&state, end, intermediates, now, usage, allowed)
+    }
+
+    /// [`Self::judge_as`] with the `state` the caller holds.
+    fn judge_in(
+        &self,
+        state: &State,
+        end: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+        usage: Usage,
+        allowed: &Config,
+    ) -> Result<Admitted, Error> {
         let max_age = self.config.revocation_max_age;
         if !max_age.is_zero()
             && self.config.revocation_path.is_some()
@@ -1030,16 +1054,16 @@ impl Authority {
             (state.keys.clone(), state.held())
         };
         let mut judged = Vec::new();
-        let mut checks = vec![0; keys.len()];
+        let mut asked = Vec::new();
         for part in RevocationList::split(text).1 {
             let Some((issuer, number)) = RevocationList::head(part) else {
                 continue;
             };
-            let asked = keys.iter().position(|k| *k == issuer);
-            if let Some(id) = asked.filter(|id| {
-                checks[*id] < 2 && velarx_revoke_core::newer(&held, *id as u64, number)
-            }) {
-                checks[id] += 1;
+            let Some(id) = keys.iter().position(|k| *k == issuer).map(|i| i as u64) else {
+                continue;
+            };
+            if velarx_revoke_core::ask(&held, &asked, id, number) {
+                asked.push(Held { issuer: id, number });
                 judged.push((issuer, number, RevocationList::parse(part, &keys).ok()));
             }
             if judged.len() == 2 * keys.len() {
@@ -1057,7 +1081,18 @@ impl Authority {
                 state.revoked.len()
             );
         }
-        !numbers.is_empty()
+        let newer = !numbers.is_empty();
+        if newer {
+            self.wake.notify_one();
+        }
+        newer
+    }
+
+    /// Wait until a list that came from a peer revoked something that may
+    /// be connected: the caller judges the peers ([`Self::sweep`]) without
+    /// waiting for its interval.
+    pub async fn adopted(&self) {
+        self.wake.notified().await;
     }
 
     /// Remember a peer admitted on libp2p.
@@ -1093,10 +1128,30 @@ impl Authority {
         }
     }
 
-    /// A QUIC connection admitted by the handshake: the identity it proved,
-    /// from the certificates of the connection.
-    pub fn admitted_quic(&self, connection: &quinn::Connection) -> Result<Admitted, Error> {
-        let (who, end) = quic_certificate(connection)?;
+    /// A QUIC connection: the identity it proved, from the certificates of
+    /// the connection, judged now (a handshake may have been made when the
+    /// certificate was still good).
+    pub fn admitted_quic(
+        &self,
+        connection: &quinn::Connection,
+        usage: Usage,
+    ) -> Result<Admitted, Error> {
+        let (_, chain) = quic_certificate(connection)?;
+        let end = chain.first().ok_or(Error::NoCertificate)?.clone();
+        // (the state is held until the connection is in the book: a list
+        // taken and a sweep made after the judgement find it there, and
+        // close it; the order is the sweep's, the state then the book)
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let who = self
+            .judge_in(
+                &state,
+                &end,
+                &chain[1..],
+                UnixTime::now(),
+                usage,
+                &self.config,
+            )
+            .map_err(|e| self.refuse(None, e))?;
         let mut book = self.book.locked();
         let entry = book.entry(who.peer_id).or_insert_with(|| Entry {
             cert: end.clone(),
@@ -1105,6 +1160,7 @@ impl Authority {
             quic: Vec::new(),
         });
         entry.cert = end;
+        entry.who = who.clone();
         entry.quic.retain(|c| c.close_reason().is_none());
         entry.quic.push(connection.clone());
         Ok(who)
@@ -1268,16 +1324,14 @@ impl Authority {
         lists: &[&str],
     ) -> Result<Admitted, Error> {
         self.adopt(&lists.join("\n"));
-        let revoked = self
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .revoked
-            .contains(&who.peer_id);
-        if revoked {
+        // (the state is held until the peer is in the book: a list taken
+        // and a sweep made after the check find it there)
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if state.revoked.contains(&who.peer_id) {
             return Err(self.refuse(Some(&who.peer_id), Error::Revoked(who.peer_id)));
         }
         self.remember(who.clone(), cert, true);
+        drop(state);
         Ok(who)
     }
 }
@@ -1480,7 +1534,7 @@ where
 }
 
 /// The texts of a part of lists (each with its length), as they lie in it.
-fn list_texts(mut rest: &[u8]) -> Vec<&str> {
+pub(crate) fn list_texts(mut rest: &[u8]) -> Vec<&str> {
     let mut texts = Vec::new();
     while rest.len() >= 4 {
         let n = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
@@ -1639,6 +1693,19 @@ pub(crate) mod tests {
 
     fn days(n: u64) -> UnixTime {
         UnixTime::since_unix_epoch(Duration::from_secs(UnixTime::now().as_secs() + n * 86400))
+    }
+
+    #[test]
+    fn a_chain_with_intermediate_certificates_is_not_admitted() {
+        let swarm = Swarm::new();
+        let authority = swarm.node("a", None, Role::Both).authority();
+        let b = swarm.node("b", None, Role::Both);
+        let other = swarm.node("c", None, Role::Both);
+        let refused = authority.verify(&b.der(), &[other.der()], UnixTime::now(), Usage::Control);
+        assert!(matches!(refused, Err(Error::Malformed(_))), "{refused:?}");
+        assert!(authority
+            .verify(&b.der(), &[], UnixTime::now(), Usage::Control)
+            .is_ok());
     }
 
     #[test]
@@ -2190,6 +2257,126 @@ pub(crate) mod tests {
         assert!(authority
             .verify(&b.der(), &[], UnixTime::now(), Usage::Control)
             .is_ok());
+    }
+
+    /// Who is admitted, for every combination of a stale list, a revoked
+    /// peer, an allow-list, the end of the connection and the role of the
+    /// peer, against the rules in words:
+    /// 1. when the lists were not read for longer than the maximum age,
+    ///    nobody is admitted;
+    /// 2. else a revoked peer is refused, whatever the allow-list says;
+    /// 3. else, when the allow-list is not empty, a peer that it names
+    ///    neither by id nor by name is refused;
+    /// 4. else a peer that only serves is not admitted as one that asks, and
+    ///    one that only pulls is not admitted as one that is asked; the
+    ///    control connection has no role rule.
+    #[test]
+    fn who_is_admitted_follows_the_rules_for_every_combination() {
+        let swarm = Swarm::new();
+        let judge = swarm.node("judge", None, Role::Both);
+        let peers = [
+            (Role::Both, swarm.node("both", None, Role::Both)),
+            (Role::Serve, swarm.node("serve", None, Role::Serve)),
+            (Role::Pull, swarm.node("pull", None, Role::Pull)),
+        ];
+        let id = |n: &Node| n.key.public().to_peer_id();
+        ca::revoke(&swarm.ca(), &[]).unwrap();
+        let clean = swarm.dir.path().join("clean");
+        std::fs::copy(swarm.ca().join("revoked"), &clean).unwrap();
+        let all: Vec<PeerId> = peers.iter().map(|(_, n)| id(n)).collect();
+        ca::revoke(&swarm.ca(), &all).unwrap();
+        let revoked = swarm.dir.path().join("revoked");
+        std::fs::copy(swarm.ca().join("revoked"), &revoked).unwrap();
+        let other = swarm.node("other", None, Role::Both);
+        #[derive(Clone, Copy, Debug)]
+        enum Allow {
+            Empty,
+            ItsId,
+            ItsName,
+            Another,
+        }
+        let mut judged = 0;
+        for stale in [false, true] {
+            for is_revoked in [false, true] {
+                for allow in [Allow::Empty, Allow::ItsId, Allow::ItsName, Allow::Another] {
+                    for (role, peer) in &peers {
+                        let mut config = judge.config.clone();
+                        config.revocation_path =
+                            Some(if is_revoked { &revoked } else { &clean }.clone());
+                        config.revocation_max_age = Duration::from_secs(10);
+                        let name = format!("{role:?}").to_lowercase();
+                        match allow {
+                            Allow::Empty => {}
+                            Allow::ItsId => config.allow_peers = vec![id(peer)],
+                            Allow::ItsName => config.allow_names = vec![name.clone()],
+                            Allow::Another => config.allow_peers = vec![id(&other)],
+                        }
+                        let authority = Authority::load(config, &judge.key).unwrap();
+                        if stale {
+                            authority.state.write().unwrap().lists_read =
+                                Instant::now() - Duration::from_secs(100);
+                        }
+                        for usage in [Usage::Asks, Usage::Serves, Usage::Control] {
+                            let got = authority.verify(&peer.der(), &[], UnixTime::now(), usage);
+                            let at = format!(
+                                "stale {stale}, revoked {is_revoked}, {allow:?}, {usage:?}, {role:?}"
+                            );
+                            match (stale, is_revoked, allow, usage, role) {
+                                (true, ..) => {
+                                    assert!(matches!(got, Err(Error::RevocationStale(_))), "{at}")
+                                }
+                                (false, true, ..) => {
+                                    assert!(matches!(got, Err(Error::Revoked(_))), "{at}")
+                                }
+                                (false, false, Allow::Another, ..) => {
+                                    assert!(matches!(got, Err(Error::NotAllowed(_))), "{at}")
+                                }
+                                (_, _, _, Usage::Asks, Role::Serve)
+                                | (_, _, _, Usage::Serves, Role::Pull) => {
+                                    assert!(matches!(got, Err(Error::Role { .. })), "{at}")
+                                }
+                                _ => assert_eq!(got.unwrap().peer_id, id(peer), "{at}"),
+                            }
+                            judged += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(judged, 2 * 2 * 4 * 3 * 3);
+    }
+
+    /// The peers revoked are the union of the lists held, one of each
+    /// authority: a peer in two of them counts once, and a newer list of
+    /// one authority adds to what the others say.
+    #[test]
+    fn the_revoked_peers_are_the_union_of_the_lists_held() {
+        let (first, second) = (Swarm::new(), Swarm::new());
+        let mut node = first.node("node", None, Role::Both);
+        let (in_both, only_first, only_second, later) = (
+            Keypair::generate_ed25519().public().to_peer_id(),
+            Keypair::generate_ed25519().public().to_peer_id(),
+            Keypair::generate_ed25519().public().to_peer_id(),
+            Keypair::generate_ed25519().public().to_peer_id(),
+        );
+        ca::revoke(&first.ca(), &[in_both, only_first]).unwrap();
+        ca::revoke(&second.ca(), &[in_both, only_second]).unwrap();
+        let read = |swarm: &Swarm| std::fs::read_to_string(swarm.ca().join("revoked")).unwrap();
+        let file = first.dir.path().join("lists");
+        std::fs::write(&file, format!("{}\n{}", read(&first), read(&second))).unwrap();
+        let bundle = format!(
+            "{}{}",
+            std::fs::read_to_string(first.ca().join("ca.crt")).unwrap(),
+            std::fs::read_to_string(second.ca().join("ca.crt")).unwrap()
+        );
+        std::fs::write(&node.config.ca_path, bundle).unwrap();
+        node.config.revocation_path = Some(file.clone());
+        let authority = node.authority();
+        assert_eq!(authority.revoked_count(), 3);
+        ca::revoke(&first.ca(), &[later]).unwrap();
+        std::fs::write(&file, format!("{}\n{}", read(&first), read(&second))).unwrap();
+        authority.sweep();
+        assert_eq!(authority.revoked_count(), 4);
     }
 
     #[test]

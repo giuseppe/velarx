@@ -488,14 +488,15 @@ impl Netlink {
     }
 
     /// A route to DST/PREFIX on the link INDEX, through GATEWAY if any
-    /// (`onlink`: the gateway is on the link whatever its address); no
-    /// error if it is there.
+    /// (`onlink`: the gateway is on the link whatever its address); when
+    /// the route is there already, that is no error only with `may_exist`.
     pub fn route_add(
         &mut self,
         dst: Ipv4Addr,
         prefix: u8,
         gateway: Option<Ipv4Addr>,
         index: u32,
+        may_exist: bool,
     ) -> io::Result<()> {
         const RT_SCOPE_LINK: u8 = 253;
         const RTNH_F_ONLINK: u32 = 4;
@@ -516,7 +517,7 @@ impl Netlink {
             m.attr(RTA_GATEWAY, &gw.octets());
         }
         m.attr_u32(RTA_OIF, index);
-        self.checked(m, true, &format!("add the route {dst}/{prefix}"))
+        self.checked(m, may_exist, &format!("add the route {dst}/{prefix}"))
     }
 
     /// The link of the IPv4 default route of the main table, 0 if none.
@@ -572,7 +573,8 @@ impl Netlink {
     /// Set the alias of the link INDEX (the kernel ignores it at creation).
     pub fn link_set_alias(&mut self, index: u32, alias: &str) -> io::Result<()> {
         let mut m = Msg::new(RTM_NEWLINK, NLM_F_ACK, &ifinfomsg(index as i32, 0, 0));
-        m.attr_str(IFLA_IFALIAS, alias);
+        // (no NUL: the kernel takes 255 bytes of it, and counts the NUL in them)
+        m.attr(IFLA_IFALIAS, alias.as_bytes());
         self.checked(m, false, "set the alias of the link")
     }
 

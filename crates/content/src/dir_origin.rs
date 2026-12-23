@@ -39,6 +39,9 @@ use velarx_base::sync::Locked;
 use velarx_types::digest::{Algorithm, Digest, DigestWriter};
 use velarx_types::ImageReference;
 
+/// The annotation of the index an `archive:` origin serves, with what the
+/// archive was read as: `oci`, `oci-archive` or `docker-archive`.
+pub const ORIGIN_KIND: &str = "org.velarx.origin";
 const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const REF_NAME: &str = "org.opencontainers.image.ref.name";
 
@@ -300,6 +303,27 @@ fn read_origin(
     let meta = target
         .metadata()
         .map_err(|e| FetcherError::failed(e.to_string()))?;
+    // (the size of the file that was handed over: what it inflates to, in
+    // all its steps, is held to a ratio of this)
+    let original = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    // (an xz or bzip2 file is unpacked first: what is in it, the archive or
+    // the layer of an import, may be compressed again)
+    let (target, meta) = if scheme != PathScheme::DockerDaemon && meta.is_file() {
+        let max = if scheme == PathScheme::Rootfs {
+            layer
+        } else {
+            max
+        };
+        let limit = crate::pull::inflate_limit(original, ratio, floor, max);
+        let unpacked = crate::external::unpacked(target, staging, limit)
+            .map_err(|e| FetcherError::failed(e.to_string()))?;
+        let meta = unpacked
+            .metadata()
+            .map_err(|e| FetcherError::failed(e.to_string()))?;
+        (unpacked, meta)
+    } else {
+        (target, meta)
+    };
     // (`archive:` and `rootfs:` are of either kind: a load of a layout
     // directory or of a tar, a directory or a tar that is the layer)
     if scheme != PathScheme::Archive
@@ -318,6 +342,7 @@ fn read_origin(
             ),
         });
     }
+    let mut read_as = None;
     let (archive, images) = if scheme == PathScheme::Rootfs {
         // (the selector of `rootfs:` is the algorithm of the digests)
         let alg = selector
@@ -329,39 +354,60 @@ fn read_origin(
                     selector.unwrap_or_default()
                 ),
             })?;
-        let inflate = |size: u64| {
-            crate::pull::inflate_limit(i64::try_from(size).unwrap_or(i64::MAX), ratio, floor, layer)
-        };
+        let inflate = |_: u64| crate::pull::inflate_limit(original, ratio, floor, layer);
         let (archive, image) = crate::rootfs::image(&target, staging, alg, inflate, layer)?;
         (archive, vec![image])
     } else {
         let archive = if meta.is_dir() {
             Archive::tree(target)
         } else {
-            Archive::open(target, staging, |size| {
-                crate::pull::inflate_limit(
-                    i64::try_from(size).unwrap_or(i64::MAX),
-                    ratio,
-                    floor,
-                    max,
-                )
+            Archive::open(target, staging, |_| {
+                crate::pull::inflate_limit(original, ratio, floor, max)
             })
         }?;
         let images = if scheme == PathScheme::Dir {
             vec![archive.dir_image()?]
         } else {
-            archive.images().map_err(|e| {
-                // (a docker-archive read as an OCI one, and the other way
-                // round, is said so)
-                let message = e.to_string();
-                if e.kind() == std::io::ErrorKind::InvalidData && message.contains("no index.json")
-                {
-                    if archive.find("manifest.json").is_some() {
-                        return FetcherError::NotSupported {
-                            feature: velarx_types::docker::archive_refusal(),
-                        };
+            // (the reader is the scheme's: an archive of the other kind is
+            // refused, one with both files is read as either)
+            let kind = match scheme {
+                PathScheme::Oci | PathScheme::OciArchive => Some(crate::archive::ArchiveKind::Oci),
+                PathScheme::DockerArchive | PathScheme::DockerDaemon => {
+                    Some(crate::archive::ArchiveKind::Docker)
+                }
+                _ => None,
+            };
+            let kind = match kind {
+                Some(kind) => kind,
+                None => archive.kind()?,
+            };
+            read_as = Some(match (kind, meta.is_dir()) {
+                (crate::archive::ArchiveKind::Docker, _) => "docker-archive",
+                (crate::archive::ArchiveKind::Oci, true) => "oci",
+                (crate::archive::ArchiveKind::Oci, false) => "oci-archive",
+            });
+            archive.images_as(kind).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    match kind {
+                        crate::archive::ArchiveKind::Oci
+                            if archive.find("manifest.json").is_some() =>
+                        {
+                            return FetcherError::NotSupported {
+                                feature: velarx_types::docker::archive_refusal(),
+                            };
+                        }
+                        crate::archive::ArchiveKind::Oci
+                            if archive.find("index.json").is_none() =>
+                        {
+                            return invalid("no index.json: this is no OCI archive");
+                        }
+                        crate::archive::ArchiveKind::Docker
+                            if archive.find("manifest.json").is_none() =>
+                        {
+                            return invalid("no manifest.json: this is no docker-archive");
+                        }
+                        _ => {}
                     }
-                    return invalid("no index.json: this is no OCI archive");
                 }
                 FetcherError::from(e)
             })?
@@ -391,12 +437,16 @@ fn read_origin(
             descriptors.push(descriptor(Some(name)));
         }
     }
-    let index = serde_json::to_vec(&serde_json::json!({
+    let mut index = serde_json::json!({
         "schemaVersion": 2,
         "mediaType": OCI_INDEX,
         "manifests": descriptors,
-    }))
-    .map_err(|e| FetcherError::failed(e.to_string()))?;
+    });
+    // (`archive:` is of either kind: the engine judges what it was read as)
+    if let (PathScheme::Archive, Some(kind)) = (scheme, read_as) {
+        index["annotations"] = serde_json::json!({ ORIGIN_KIND: kind });
+    }
+    let index = serde_json::to_vec(&index).map_err(|e| FetcherError::failed(e.to_string()))?;
     let index_digest = Digest::of(Algorithm::Sha256, &index);
     manifests.insert(index_digest, index);
     Ok(Read_ {

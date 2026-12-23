@@ -39,6 +39,26 @@ impl Body {
         }
     }
 
+    /// This body goes on what `earlier` was (the rest of a blob after a
+    /// break): the time waited and the bytes of the window it was in count
+    /// for it, so that a server that stalls and is asked again is not given
+    /// a new window each time.
+    pub fn carrying(mut self, earlier: &Body) -> Self {
+        self.waited = earlier.waited;
+        self.bytes = earlier.bytes;
+        self
+    }
+
+    /// Whether the window of waiting is over and the server was slower than
+    /// the minimum.
+    fn too_slow(&self) -> bool {
+        if self.speed.bytes_per_sec == 0 || self.waited < self.speed.window {
+            return false;
+        }
+        let enough = self.waited.as_secs_f64() * self.speed.bytes_per_sec as f64;
+        (self.bytes as f64) < enough
+    }
+
     /// The next chunk of the body.
     pub async fn chunk(&mut self) -> ImageResult<Option<Bytes>> {
         self.next().await.transpose()
@@ -69,16 +89,18 @@ impl Stream for Body {
         Poll::Ready(match item {
             Some(Ok(chunk)) => {
                 self.bytes += chunk.len() as u64;
+                if self.too_slow() {
+                    return Poll::Ready(Some(Err(self.slow())));
+                }
                 if self.speed.bytes_per_sec != 0 && self.waited >= self.speed.window {
-                    let enough = self.waited.as_secs_f64() * self.speed.bytes_per_sec as f64;
-                    if (self.bytes as f64) < enough {
-                        return Poll::Ready(Some(Err(self.slow())));
-                    }
                     self.waited = Duration::ZERO;
                     self.bytes = 0;
                 }
                 Some(Ok(chunk))
             }
+            // (a server that is slow and then breaks is slow, not broken:
+            // it is not asked again)
+            Some(Err(_)) if self.too_slow() => Some(Err(self.slow())),
             Some(Err(e)) => Some(Err(e.into())),
             None => None,
         })
@@ -142,6 +164,20 @@ mod tests {
             n += c.len();
         }
         assert_eq!(n, 3);
+    }
+
+    /// The rest of a blob goes on the window of the body that broke: a
+    /// server that stalls, is asked again and stalls again is slow.
+    #[tokio::test(start_paused = true)]
+    async fn the_rest_of_a_body_goes_on_its_window() {
+        let mut first = Body::of(trickle(Duration::from_secs(100), 1), Speed::default());
+        assert!(first.chunk().await.unwrap().is_some());
+        let mut alone = Body::of(trickle(Duration::from_secs(30), 1), Speed::default());
+        assert!(alone.chunk().await.unwrap().is_some(), "a new window");
+        let mut rest =
+            Body::of(trickle(Duration::from_secs(30), 1), Speed::default()).carrying(&first);
+        let err = rest.chunk().await.unwrap_err().to_string();
+        assert!(err.contains("min_speed_kib"), "{err}");
     }
 
     #[tokio::test(start_paused = true)]

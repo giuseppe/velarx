@@ -659,3 +659,31 @@ async fn test_a_sha256_manifest_or_a_digest_reference_is_put_once() {
     conn.push_commit(&manifest, &[], &body).await.unwrap();
     assert_eq!(puts.lock().unwrap().len(), 2);
 }
+
+/// The tags of a repository are those of the registry itself: a mirror
+/// that holds some of them, or others, is not asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_the_tags_are_those_of_the_registry_not_of_a_mirror() {
+    let (primary, a) = start_registry().await;
+    let (mirror, m) = start_registry().await;
+    *a.tags.lock().unwrap() = vec!["one".into(), "two".into()];
+    *m.tags.lock().unwrap() = vec!["only-here".into()];
+    let dir = tempfile::tempdir().unwrap();
+    let conf = format!(
+        "[[registry]]\nprefix = \"{primary}\"\ninsecure = true\n\
+         [[registry.mirror]]\nlocation = \"{mirror}\"\ninsecure = true\n"
+    );
+    let (spawner, _) = fetcher_spawner(dir.path(), &conf);
+    let origin = velarx_content::list::RegistryOrigin::with_shared(spawner, &Default::default());
+    let tags = OriginRemote::new(
+        origin,
+        &format!("{primary}/test"),
+        false,
+        &RegistryAccess::default(),
+    )
+    .unwrap()
+    .tags()
+    .await
+    .unwrap();
+    assert_eq!(tags, ["one", "two"]);
+}

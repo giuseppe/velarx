@@ -74,3 +74,10 @@ path = "fuzz_targets/p2p_dns.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "p2p_stream"
+path = "fuzz_targets/p2p_stream.rs"
+test = false
+doc = false
+bench = false

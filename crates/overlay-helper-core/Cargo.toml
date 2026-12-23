@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-overlay-helper-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "What the privileged helper of the peer overlay checks of the numbers a request carries: the node's subnet, a container's address, the DNS routing, and the names and addresses already made"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on integers: no dependency, no I/O.  The shell that
+# parses the requests and talks to the kernel is the crate of the peers
+# (overlay_helper.rs).
+
+[lib]
+name = "velarx_overlay_helper_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

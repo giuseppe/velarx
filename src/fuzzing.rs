@@ -99,7 +99,11 @@ fn tar(data: &[u8]) {
     let mut buf = [0u8; 4096];
     for _ in 0..10_000 {
         match r.next_entry() {
-            Ok(Some(_)) => {
+            Ok(Some(h)) => {
+                // the entry a layer keeps of the header
+                if let Ok(e) = velarx_content::pull::entry::header_entry(&h) {
+                    layer_entry_holds(&e);
+                }
                 // the contents of the entry
                 while let Ok(n) = r.read(&mut buf) {
                     if n == 0 {
@@ -111,6 +115,57 @@ fn tar(data: &[u8]) {
         }
     }
     let _ = r.finish();
+}
+
+/// What a layer keeps of any entry, from a tar header or from a table of
+/// contents (`pull::entry`): a name with no empty, `.` or `..` component and
+/// no NUL (the root is `./`), the permission bits of the mode, a size and
+/// content only for a regular file, device numbers only for a device, a
+/// target only for a link, and that of a hard link a name of the same rule.
+fn layer_entry_holds(e: &velarx_storage::TocEntry) {
+    use velarx_content::pull::tar::MAX_NAME_LEN;
+    use velarx_storage::TocEntryType as Kind;
+    let name_ok = |n: &str| {
+        n.len() <= MAX_NAME_LEN
+            && !n.contains('\0')
+            && n.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+    };
+    assert!(
+        e.name == "./" || name_ok(&e.name),
+        "a name a layer keeps: {:?}",
+        e.name
+    );
+    assert!(
+        e.mode <= 0o7777,
+        "a mode with more than the permission bits"
+    );
+    if e.entry_type != Kind::Reg {
+        assert!(
+            (e.size, e.offset, e.end_offset) == (0, 0, 0)
+                && e.digest.is_none()
+                && e.fsverity.is_none()
+                && e.chunk_digest.is_none(),
+            "content on what is no regular file"
+        );
+    }
+    let device = matches!(e.entry_type, Kind::Char | Kind::Block);
+    assert_eq!(
+        (e.dev_major.is_some(), e.dev_minor.is_some()),
+        (device, device),
+        "device numbers"
+    );
+    let link = matches!(e.entry_type, Kind::Symlink | Kind::Hardlink);
+    assert_eq!(e.link_name.is_some(), link, "a target");
+    if let Some(t) = &e.link_name {
+        assert!(
+            !t.is_empty() && t.len() <= MAX_NAME_LEN && !t.contains('\0'),
+            "a target a layer keeps: {t:?}"
+        );
+        assert!(
+            e.entry_type != Kind::Hardlink || name_ok(t),
+            "the target of a hard link: {t:?}"
+        );
+    }
 }
 
 /// A tar whose bytes are checked against the canonical rules, and the table
@@ -247,8 +302,19 @@ fn toc(data: &[u8]) {
         &velarx_types::digest::Digest::of(velarx_types::digest::Algorithm::Sha256, b""),
         u64::MAX,
     );
-    // and as JSON, as the store reads it
-    let _ = serde_json::from_slice::<velarx_storage::Toc>(data);
+    // and as JSON, as the store reads it, and what a layer keeps of its
+    // entries (a chunk entry is the place of a piece, not an entry)
+    if let Ok(toc) = serde_json::from_slice::<velarx_storage::Toc>(data) {
+        for e in toc.entries {
+            if let Ok(kept) =
+                velarx_content::pull::entry::from_toc(e, velarx_types::digest::Algorithm::Sha256)
+            {
+                if kept.entry_type != velarx_storage::TocEntryType::Chunk {
+                    layer_entry_holds(&kept);
+                }
+            }
+        }
+    }
 }
 
 /// The binary table of a zstd:chunked layer.  A table that is accepted is

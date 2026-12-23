@@ -25,12 +25,39 @@ use velarx_proto::info::Info;
 /// (`network::overlay_helper::main`).
 pub const OVERLAY_HELPER: &str = "overlay-helper";
 
+/// The lock that lets one overlay service run at a time, from its start to
+/// the end of its helper: the file beside the socket of the network driver,
+/// held for the life of the process, and by the helper (`start_overlay_helper`)
+/// until it has removed what it routed.  A service that starts while another
+/// runs, or while its helper has not ended, waits here (no polling: the
+/// kernel wakes it), so the old helper never removes the rules of the new one.
+pub fn only_service(config: &Config, settings: &Settings) -> anyhow::Result<std::fs::File> {
+    use rustix::fs::FlockOperation;
+    let socket = settings.network_socket(config);
+    if let Some(dir) = socket.parent() {
+        velarx_base::ipc::ensure_private_dir(dir)
+            .map_err(|e| anyhow::anyhow!("cannot prepare {}: {e}", dir.display()))?;
+    }
+    let lock = velarx_base::ipc::lock_beside(&socket)
+        .map_err(|e| anyhow::anyhow!("cannot open the lock of {}: {e}", socket.display()))?;
+    match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => {
+            info!("waiting for the overlay service that still runs, or its helper");
+            velarx_sys::flock::flock_retrying(&lock, FlockOperation::LockExclusive)?;
+        }
+        Err(e) => return Err(anyhow::anyhow!("cannot lock {}: {e}", socket.display())),
+    }
+    Ok(lock)
+}
+
 /// Start the overlay helper: before the process confines itself (it starts
 /// no process afterwards).  The helper is the one process of the node that
 /// keeps capabilities: this one gives them up at once, before it forks the
 /// remover of its socket.
 pub fn start_overlay_helper(
     settings: &Settings,
+    lock: &std::fs::File,
 ) -> anyhow::Result<(crate::overlay_helper::Client, std::process::Child)> {
     let overlay: ipnet::Ipv4Net = settings
         .overlay
@@ -38,7 +65,7 @@ pub fn start_overlay_helper(
         .parse()
         .map_err(|e| anyhow::anyhow!("Invalid overlay CIDR: {}", e))?;
     let exe = std::env::current_exe()?;
-    let helper = crate::overlay_helper::spawn(&exe, &[OVERLAY_HELPER], &overlay)?;
+    let helper = crate::overlay_helper::spawn(&exe, &[OVERLAY_HELPER], &overlay, lock)?;
     velarx_sandbox::drop_privileges().map_err(|e| anyhow::anyhow!(e))?;
     Ok(helper)
 }
@@ -139,6 +166,12 @@ pub async fn run_overlay(
         helper,
         dns_upstreams,
     );
+    // (the containers that ran through the restart of the one before: no
+    // request of the engine is served before this has ended)
+    manager
+        .adopt()
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot take over the containers of the overlay: {e}"))?;
     manager
         .start()
         .await
@@ -152,6 +185,7 @@ pub async fn run_overlay(
         .announce()
         .await
         .map_err(|e| anyhow::anyhow!("cannot announce the overlay: {e}"))?;
+    manager.announce_names().await;
     let manager = Arc::new(manager);
     // The overlay network is a network driver on a socket of its own
     let _network = serve_on_thread(listener, "p2p-network", limits, network::Network(manager))?;
@@ -349,6 +383,55 @@ mod tests {
             .flat_map(str::chars)
             .filter(|c| !c.is_whitespace())
             .collect()
+    }
+
+    /// A second overlay service waits while the first, or its helper, holds
+    /// the lock, and goes on when it is let go (no polling: the wait is seen
+    /// and the lock's release wakes it).
+    #[test]
+    fn a_second_overlay_service_waits_for_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            socket: Some(dir.path().join("run/p2p.sock")),
+            ..Settings::default()
+        };
+        let config = Config::default();
+        let first = only_service(&config, &settings).unwrap();
+        let reached = velarx_sys::flock::on_wait(&dir.path().join("run/p2p-network.sock.lock"));
+        let second = std::thread::spawn(move || only_service(&config, &settings).map(|_| ()));
+        reached.recv().unwrap();
+        drop(first);
+        second.join().unwrap().unwrap();
+    }
+
+    /// The helper holds the lock as its standard output: with the service's
+    /// file gone, the lock is held until the helper has ended.
+    #[test]
+    fn the_lock_is_held_until_the_helper_has_ended() {
+        use rustix::fs::{flock, FlockOperation};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("run/p2p.sock");
+        let settings = Settings {
+            socket: Some(socket.clone()),
+            ..Settings::default()
+        };
+        let service = only_service(&Config::default(), &settings).unwrap();
+        let overlay = "10.213.0.0/16".parse().unwrap();
+        let (_client, mut helper) = crate::overlay_helper::spawn(
+            std::path::Path::new("/bin/sh"),
+            &["-c", "exec sleep 600", "sh"],
+            &overlay,
+            &service,
+        )
+        .unwrap();
+        drop(service);
+        let probe =
+            velarx_base::ipc::lock_beside(&dir.path().join("run/p2p-network.sock")).unwrap();
+        let taken = flock(&probe, FlockOperation::NonBlockingLockExclusive);
+        assert_eq!(taken, Err(rustix::io::Errno::WOULDBLOCK));
+        helper.kill().unwrap();
+        helper.wait().unwrap();
+        flock(&probe, FlockOperation::NonBlockingLockExclusive).unwrap();
     }
 
     /// A request for an address or a MAC address is refused, as the overlay

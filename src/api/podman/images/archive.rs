@@ -75,7 +75,7 @@ pub(crate) async fn import_of(
         None => crate::api::ops::image::spool(
             &state.image_service,
             input,
-            Some(velarx_content::archive::guard::Accept::Compressed),
+            Some(velarx_content::archive::guard::Accept::Image),
         )
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?,

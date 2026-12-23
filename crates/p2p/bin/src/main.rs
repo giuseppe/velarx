@@ -183,7 +183,9 @@ fn run_overlay(
     ready: Option<Notifier>,
 ) -> anyhow::Result<()> {
     let settings = settings.of_overlay(&config)?;
-    let helper = overlay_service::start_overlay_helper(&settings)?;
+    // (held for the life of the process, and by the helper)
+    let lock = overlay_service::only_service(&config, &settings)?;
+    let helper = overlay_service::start_overlay_helper(&settings, &lock)?;
     let (listener, socket) = overlay_service::bind_socket(&config, &settings)?;
     // (made or read before: the confined node makes no file)
     let identity = velarx_p2p::identity::load_or_create(&settings.identity_file(&config))

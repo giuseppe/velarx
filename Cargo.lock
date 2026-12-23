@@ -4765,6 +4765,10 @@ name = "velarx-bpf-core"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-broadcast-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-caps-core"
 version = "0.1.0"
 
@@ -4841,6 +4845,7 @@ dependencies = [
  "tokio",
  "tracing",
  "velarx-base",
+ "velarx-bpf-core",
  "velarx-chunk-core",
  "velarx-commit-core",
  "velarx-config",
@@ -4900,7 +4905,6 @@ dependencies = [
  "tracing",
  "velarx-answer-core",
  "velarx-base",
- "velarx-bpf-core",
  "velarx-composefs",
  "velarx-config",
  "velarx-content",
@@ -5342,6 +5346,10 @@ name = "velarx-overlay-core"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-overlay-helper-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-overlay-route-core"
 version = "0.1.0"
 
@@ -5384,6 +5392,7 @@ dependencies = [
  "velarx",
  "velarx-addr-core",
  "velarx-base",
+ "velarx-broadcast-core",
  "velarx-config",
  "velarx-content",
  "velarx-core",
@@ -5392,6 +5401,7 @@ dependencies = [
  "velarx-group-core",
  "velarx-netdetach",
  "velarx-netkernel",
+ "velarx-overlay-helper-core",
  "velarx-overlay-route-core",
  "velarx-proto",
  "velarx-recv-core",
@@ -5400,6 +5410,7 @@ dependencies = [
  "velarx-revoke-core",
  "velarx-runtime",
  "velarx-sandbox",
+ "velarx-signed-core",
  "velarx-storage",
  "velarx-sys",
  "velarx-types",
@@ -5711,6 +5722,10 @@ dependencies = [
  "yaml-rust2",
  "zeroize",
 ]
+
+[[package]]
+name = "velarx-signed-core"
+version = "0.1.0"
 
 [[package]]
 name = "velarx-sigparse-core"

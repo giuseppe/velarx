@@ -8,9 +8,11 @@
 //! it on a socket pair.  What crosses the socket, in frames of a 32 bit
 //! length and JSON:
 //!
-//! * a request: its number, the auth file the asker found the registry in
-//!   (it has to be one of the auth files of this process:
-//!   [`auth::default_auth_files`]) and the registry;
+//! * a request: its number, where the helper comes from (the auth file the
+//!   asker found the registry in, which has to be one of the auth files of
+//!   this process: [`auth::default_auth_files`]; or the name of a helper
+//!   that `credential-helpers` of registries.conf lists, which the runner
+//!   reads itself) and the registry;
 //! * the reply: the number of the request, the credentials (or none), or why
 //!   there are none.  The asker takes only the reply to the request it made:
 //!   a late reply to an earlier one it gave up waiting for is dropped, never
@@ -55,10 +57,19 @@ const MAX_REGISTRY: usize = 512;
 /// What the asker waits for a reply beyond the time of the helper.
 const SLACK: Duration = Duration::from_secs(30);
 
+/// Where the helper to run comes from.
+#[derive(Serialize, Deserialize)]
+enum Source {
+    /// The one the auth file names for the registry.
+    File(PathBuf),
+    /// A helper named in `credential-helpers` of registries.conf.
+    Listed(String),
+}
+
 #[derive(Serialize, Deserialize)]
 struct Request {
     id: u64,
-    file: PathBuf,
+    from: Source,
     registry: String,
 }
 
@@ -169,13 +180,23 @@ impl HelperRunner {
     /// The credentials the helper that `file` (one of the auth files)
     /// names for `registry` gives; none when it has none.
     pub(crate) fn get(&self, file: &Path, registry: &str) -> Result<HelperAnswer, String> {
+        self.ask(Source::File(file.to_path_buf()), registry)
+    }
+
+    /// The credentials the helper `name` gives for `registry`; the runner
+    /// refuses a name that registries.conf does not list.
+    pub(crate) fn get_listed(&self, name: &str, registry: &str) -> Result<HelperAnswer, String> {
+        self.ask(Source::Listed(name.to_string()), registry)
+    }
+
+    fn ask(&self, from: Source, registry: &str) -> Result<HelperAnswer, String> {
         let mut guard = self.stream.locked();
         let (stream, last) = &mut *guard;
         *last += 1;
         let id = *last;
         let request = serde_json::to_vec(&Request {
             id,
-            file: file.to_path_buf(),
+            from,
             registry: registry.to_string(),
         })
         .map_err(|e| e.to_string())?;
@@ -328,17 +349,40 @@ fn answer(request: &Request, limits: HelperLimits) -> Answer {
     if !valid_registry(&request.registry) {
         return Answer::Failed("invalid registry name".into());
     }
+    let file = match &request.from {
+        Source::File(file) => file,
+        Source::Listed(name) => {
+            // (the configuration is read here, not taken from the asker:
+            // what is asked cannot make the runner run what the
+            // configuration does not name)
+            let config = super::config::RegistriesConfig::load();
+            if let Err(e) = config.check() {
+                return Answer::Failed(e);
+            }
+            if name == super::config::AUTH_FILE_HELPER
+                || !config.credential_helpers().contains(name)
+            {
+                return Answer::Failed(format!(
+                    "`{name}` is not in credential-helpers of registries.conf"
+                ));
+            }
+            return match auth::helper_listed_credentials(name, &request.registry, limits) {
+                Ok(c) => Answer::Credentials(c),
+                Err(e) => Answer::Failed(e),
+            };
+        }
+    };
     let files = match auth::default_auth_files() {
         Ok(files) => files,
         Err(e) => return Answer::Failed(e.to_string()),
     };
-    if !files.contains(&request.file) {
+    if !files.contains(file) {
         return Answer::Failed(format!(
             "`{}` is not an auth file of this process",
-            request.file.display()
+            file.display()
         ));
     }
-    match auth::helper_credentials(&request.file, &request.registry, limits) {
+    match auth::helper_credentials(file, &request.registry, limits) {
         Ok(c) => Answer::Credentials(c),
         Err(e) => Answer::Failed(e),
     }
@@ -420,6 +464,39 @@ mod tests {
                 .credentials
                 .unwrap();
             assert_eq!(hub.password, "secret-of-https://index.docker.io/v1/");
+        });
+    }
+
+    /// A name that `credential-helpers` of registries.conf lists runs, and
+    /// one that it does not, which the asker may name, is refused.
+    #[test]
+    fn the_runner_runs_the_listed_helpers_only() {
+        velarx_base::testing::in_child(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let _ = world(dir.path(), "{}", &[("fake", GOOD), ("other", GOOD)]);
+            let conf = dir.path().join("registries.conf");
+            std::fs::write(
+                &conf,
+                "credential-helpers = [\"containers-auth.json\", \"fake\"]\n",
+            )
+            .unwrap();
+            // child-only
+            std::env::set_var("VELARX_REGISTRIES_CONF", &conf);
+            let runner = HelperRunner::start().unwrap();
+            let c = runner.get_listed("fake", "docker.io").unwrap();
+            assert_eq!(
+                c.credentials.unwrap(),
+                crate::Credentials::basic("u", "secret-of-docker.io")
+            );
+            let e = runner.get_listed("other", "r.io").unwrap_err();
+            assert!(e.contains("not in credential-helpers"), "{e}");
+            // (the entry that stands for the auth files is no program)
+            let e = runner
+                .get_listed("containers-auth.json", "r.io")
+                .unwrap_err();
+            assert!(e.contains("not in credential-helpers"), "{e}");
+            let e = runner.get_listed("../fake", "r.io").unwrap_err();
+            assert!(e.contains("not in credential-helpers"), "{e}");
         });
     }
 
@@ -694,14 +771,14 @@ mod tests {
                 PathBuf::from(""),
             ];
             for (n, f) in files.iter().enumerate() {
-                let body = serde_json::json!({"id": n, "file": f, "registry": "r.io"});
+                let body = serde_json::json!({"id": n, "from": {"File": f}, "registry": "r.io"});
                 let why = failed(raw(&runner, body.to_string().as_bytes()).unwrap());
                 assert!(why.contains("not an auth file"), "{f:?}: {why}");
             }
             // registries that would add to what the helper reads, or that
             // are not names
             for bad in ["r.io\nx", "r.io\0", " r.io", "r.io x", "", "é.io"] {
-                let body = serde_json::json!({"id": 1, "file": file, "registry": bad});
+                let body = serde_json::json!({"id": 1, "from": {"File": file}, "registry": bad});
                 let body = body.to_string();
                 let why = failed(raw(&runner, body.as_bytes()).unwrap());
                 assert!(why.contains("invalid registry"), "{bad:?}: {why}");

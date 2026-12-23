@@ -89,6 +89,15 @@ pub struct ArchiveFile<'a> {
     pub digest: Option<&'a Digest>,
 }
 
+/// The kind of image archive: what its members say it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveKind {
+    /// An OCI image layout: `index.json`
+    Oci,
+    /// The archive of `docker save`: `manifest.json`
+    Docker,
+}
+
 /// An image of an archive.
 #[derive(Debug, Clone)]
 pub struct ArchiveImage {
@@ -558,14 +567,40 @@ impl Archive {
         Ok(self.section(&f)?.reader())
     }
 
+    /// What the archive is read as: an OCI layout when it has an
+    /// `index.json` (also when it has a `manifest.json`), else a Docker
+    /// archive, else it is none of them.
+    pub fn kind(&self) -> io::Result<ArchiveKind> {
+        if self.find("index.json").is_some() {
+            Ok(ArchiveKind::Oci)
+        } else if self.find("manifest.json").is_some() {
+            Ok(ArchiveKind::Docker)
+        } else {
+            Err(invalid("not an image archive: no index.json"))
+        }
+    }
+
     /// The images of the archive.
     pub fn images(&self) -> io::Result<Vec<ArchiveImage>> {
-        let images = if let Some(f) = self.find("index.json") {
-            self.oci_images(&self.read_file(&f, MAX_METADATA, "index.json")?)?
-        } else if let Some(f) = self.find("manifest.json") {
-            self.docker_images(&self.read_file(&f, MAX_METADATA, "manifest.json")?)?
-        } else {
-            return Err(invalid("not an image archive: no index.json"));
+        self.images_as(self.kind()?)
+    }
+
+    /// The images of the archive read as `kind`: an archive that has the
+    /// other kind's file only is invalid as this kind.
+    pub fn images_as(&self, kind: ArchiveKind) -> io::Result<Vec<ArchiveImage>> {
+        let images = match kind {
+            ArchiveKind::Oci => {
+                let f = self
+                    .find("index.json")
+                    .ok_or_else(|| invalid("no index.json in the archive"))?;
+                self.oci_images(&self.read_file(&f, MAX_METADATA, "index.json")?)?
+            }
+            ArchiveKind::Docker => {
+                let f = self
+                    .find("manifest.json")
+                    .ok_or_else(|| invalid("no manifest.json in the archive"))?;
+                self.docker_images(&self.read_file(&f, MAX_METADATA, "manifest.json")?)?
+            }
         };
         if images.is_empty() {
             return Err(not_found("no image in the archive"));

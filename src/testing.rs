@@ -929,7 +929,7 @@ mod tests {
     /// the peers (`crates/` + that name): the file, the part of a line that
     /// makes it allowed, and why.  Everything else in the engine knows the
     /// service as a source or a provider named in the configuration.
-    const MAY_NAME_THE_SERVICE: [(&str, &str, &str); 4] = [
+    const MAY_NAME_THE_SERVICE: [(&str, &str, &str); 8] = [
         ("Cargo.toml", "crates/p2p", "the workspace member"),
         (
             "Cargo.toml",
@@ -945,6 +945,26 @@ mod tests {
             "deny.toml",
             "velarx-p2p",
             "the package whose dependency graph it is about",
+        ),
+        (
+            "crates/signed-core/src/lib.rs",
+            "velarx-p2p",
+            "the labels of what the key signs, which are on the wire",
+        ),
+        (
+            "crates/signed-core/src/lib.rs",
+            "libp2p",
+            "the Noise handshake of libp2p, and the label it has the key sign",
+        ),
+        (
+            "crates/signed-core/src/tests.rs",
+            "velarx-p2p",
+            "the labels of what the key signs, which are on the wire",
+        ),
+        (
+            "crates/signed-core/src/tests.rs",
+            "libp2p",
+            "the Noise handshake of libp2p, and the label it has the key sign",
         ),
     ];
 

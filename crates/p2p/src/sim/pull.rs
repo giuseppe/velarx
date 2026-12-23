@@ -8,6 +8,7 @@
 use super::content::{Image, Layer};
 use super::net::REGISTRY;
 use super::node::Node;
+use crate::checked::Checked;
 use crate::provider::{Item, Sink};
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -67,7 +68,14 @@ struct Collect {
 
 #[async_trait]
 impl Sink for Collect {
-    async fn put(&mut self, digest: &str, data: &[u8]) -> Result<(), String> {
+    async fn put_document(&mut self, _digest: &str, _data: &[u8]) -> Result<(), String> {
+        Err("a sink of chunks takes no document".into())
+    }
+
+    async fn put(&mut self, chunk: &Checked) -> Result<(), String> {
+        // (checked by the type already; the second look stays as the oracle
+        // of the simulation)
+        let (digest, data) = (chunk.digest(), chunk.data());
         if !crate::limits::names(digest, data) {
             self.wrong += 1;
             return Err(format!("{digest} is not what it says"));

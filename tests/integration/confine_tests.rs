@@ -1374,6 +1374,8 @@ async fn test_workers_connect_to_the_cdn_before_the_first_range() {
         scheme: None,
         by_digest: None,
         tag: None,
+        ns: None,
+        down: false,
     };
     let pool = velarx_registry_lib::net::pool::Pool::new(spawner(), vec![spec], 3);
     pool.warm(3);
@@ -1408,6 +1410,365 @@ async fn test_workers_connect_to_the_cdn_before_the_first_range() {
         6,
         "a request in advance and a range, on the same connection, for each"
     );
+}
+
+/// A registry that sends the client to a token service on a port of its
+/// own (127.0.0.1, a port above 1024), and what the two saw.
+async fn registry_with_token_service_on_another_port() -> Anonymous {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    let tokens = Arc::new(AtomicUsize::new(0));
+    let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let realm = format!("http://{}/token", service.local_addr().unwrap());
+    let asked = tokens.clone();
+    let app = axum::Router::new().route(
+        "/token",
+        get(move || async move {
+            asked.fetch_add(1, Ordering::SeqCst);
+            ([("content-type", "application/json")], r#"{"token": "t1"}"#).into_response()
+        }),
+    );
+    tokio::spawn(async move { axum::serve(service, app).await.unwrap() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let challenge = move || {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(
+                "www-authenticate",
+                format!(r#"Bearer realm="{realm}",service="t""#),
+            )],
+        )
+            .into_response()
+    };
+    let (c2, challenge_v2) = (challenge.clone(), challenge);
+    let app = axum::Router::new()
+        .route(
+            "/v2/",
+            get(move |headers: HeaderMap| async move {
+                match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                    Some("Bearer t1") => StatusCode::OK.into_response(),
+                    _ => challenge_v2(),
+                }
+            }),
+        )
+        .route(
+            "/v2/{a}/{b}/manifests/{r}",
+            get(move |headers: HeaderMap| async move {
+                let ok =
+                    headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer t1");
+                if !ok {
+                    return c2();
+                }
+                (
+                    [("content-type", "application/vnd.oci.image.manifest.v1+json")],
+                    AUTH_MANIFEST,
+                )
+                    .into_response()
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Anonymous {
+        host,
+        tokens,
+        seen: Default::default(),
+        accepts: Arc::new(AtomicUsize::new(1)),
+    }
+}
+
+/// The registry sends the client to a token service on another port: the
+/// worker that holds the endpoint's token is refused it by its
+/// confinement, the daemon opens it for a new one, and the pull works at
+/// the first try.
+#[tokio::test]
+async fn test_a_token_service_on_another_port_is_reached() {
+    let registry = registry_with_token_service_on_another_port().await;
+    manifests(&anonymous_pool(&registry, 2), 3).await;
+    assert_eq!(registry.tokens.load(Ordering::SeqCst), 1);
+}
+
+/// What a registry on the loopback that sends its blob to a store on
+/// another port needs: its specs (no hint of the store).
+fn spec_of(host: &str) -> velarx_registry::target::EndpointSpec {
+    velarx_registry::target::EndpointSpec {
+        host: host.into(),
+        repository: "r".into(),
+        insecure: true,
+        allow_private: false,
+        credentials: None,
+        certs: Default::default(),
+        brokered: false,
+        shared_token: false,
+        hint: None,
+        hints: true,
+        min_speed: Default::default(),
+        scheme: Some(velarx_registry::target::Scheme::Http),
+        by_digest: None,
+        tag: None,
+        down: false,
+        ns: None,
+    }
+}
+
+/// A registry that redirects every blob to `store`, and how many requests
+/// it got.
+async fn redirecting_registry(store: &str) -> (String, Arc<AtomicUsize>) {
+    use axum::routing::get;
+    let location = format!("http://{store}/blob");
+    let got = Arc::new(AtomicUsize::new(0));
+    let counted = got.clone();
+    let app = axum::Router::new().route(
+        "/v2/r/blobs/{digest}",
+        get(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let location = location.clone();
+            async move { (StatusCode::FOUND, [(header::LOCATION, location)]) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (host, got)
+}
+
+/// A thousand bytes of `blob` from `pool`.
+async fn first_thousand(
+    pool: &Arc<velarx_registry_lib::net::pool::Pool>,
+    digest: &velarx_types::digest::Digest,
+) -> velarx_types::ImageResult<Vec<u8>> {
+    let mut got = Vec::new();
+    let mut sink = |piece: velarx_content::pull::ranges::Piece| {
+        got.extend_from_slice(&piece.data);
+        Box::pin(async { Ok(()) })
+            as futures::future::BoxFuture<'_, Result<(), velarx_types::ImageError>>
+    };
+    pool.ranges(digest, &[0..1000], None, &mut sink)
+        .await
+        .map_err(|e| match e {
+            velarx_content::pull::ranges::RangesError::Other(e) => e,
+            other => velarx_types::ImageError::Registry(format!("{other:?}")),
+        })?;
+    Ok(got)
+}
+
+/// The registry redirects a blob to a store on another port: the worker is
+/// refused it, a new worker has the port, and the first pull gets the
+/// blob.
+#[tokio::test]
+async fn test_a_blob_store_on_another_port_is_reached() {
+    let blob: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
+    let (store, _, _, _) = counting_cdn(blob.clone()).await;
+    let (host, _) = redirecting_registry(&store).await;
+    let pool = velarx_registry_lib::net::pool::Pool::new(spawner(), vec![spec_of(&host)], 1);
+    assert_eq!(
+        first_thousand(&pool, &sha(&blob)).await.unwrap(),
+        blob[..1000]
+    );
+}
+
+/// A mirror whose blob store is on another port is used: the worker that
+/// is refused the port goes on with the mirror, and the registry behind it
+/// gets no request.
+#[tokio::test]
+async fn test_a_mirror_with_its_store_on_another_port_is_used() {
+    let blob: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
+    let (store, _, _, _) = counting_cdn(blob.clone()).await;
+    let (mirror, at_mirror) = redirecting_registry(&store).await;
+    let (registry, at_registry) = redirecting_registry(&store).await;
+    let pool = velarx_registry_lib::net::pool::Pool::new(
+        spawner(),
+        vec![spec_of(&mirror), spec_of(&registry)],
+        1,
+    );
+    assert_eq!(
+        first_thousand(&pool, &sha(&blob)).await.unwrap(),
+        blob[..1000]
+    );
+    assert!(at_mirror.load(Ordering::SeqCst) >= 1);
+    assert_eq!(at_registry.load(Ordering::SeqCst), 0);
+}
+
+/// A registry that sends the client to a new port each time is followed to
+/// two ports for its endpoint and no further.
+#[tokio::test]
+async fn test_a_registry_that_sends_the_client_to_ports_without_end_is_stopped() {
+    use axum::routing::get;
+    let blob: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
+    let mut stores = Vec::new();
+    for _ in 0..3 {
+        stores.push(counting_cdn(blob.clone()).await.0);
+    }
+    // (each digest is sent to a store of its own: a request that is sent
+    // again is sent to the same)
+    let stores: std::collections::HashMap<String, String> = (0..3u8)
+        .map(|n| (sha(&[n]).to_string(), stores[n as usize].clone()))
+        .collect();
+    let app = axum::Router::new().route(
+        "/v2/r/blobs/{digest}",
+        get(
+            move |axum::extract::Path(digest): axum::extract::Path<String>| {
+                let store = stores[&digest].clone();
+                async move {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, format!("http://{store}/blob"))],
+                    )
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let pool = velarx_registry_lib::net::pool::Pool::new(spawner(), vec![spec_of(&host)], 1);
+    // (a digest for each: one that was sent somewhere is sent there again)
+    for n in 0..2u8 {
+        let digest = sha(&[n]);
+        assert_eq!(first_thousand(&pool, &digest).await.unwrap(), blob[..1000]);
+    }
+    let e = first_thousand(&pool, &sha(&[2]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("two ports from 1024 on"), "{e}");
+}
+
+/// A mirror that sends the client to a port the pool does not open (its
+/// two are used) is passed over, not the pull failed: the request goes to a
+/// worker that asks for no port, and the registry serves it.  The ports of
+/// the mirror are not the registry's.
+#[tokio::test]
+async fn test_a_mirror_whose_third_port_is_refused_is_passed_over() {
+    use axum::routing::get;
+    let blob: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
+    let mut stores = Vec::new();
+    for _ in 0..3 {
+        stores.push(counting_cdn(blob.clone()).await.0);
+    }
+    let stores: std::collections::HashMap<String, String> = (0..3u8)
+        .map(|n| (sha(&[n]).to_string(), stores[n as usize].clone()))
+        .collect();
+    let app = axum::Router::new().route(
+        "/v2/r/blobs/{digest}",
+        get(
+            move |axum::extract::Path(digest): axum::extract::Path<String>| {
+                let store = stores[&digest].clone();
+                async move {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, format!("http://{store}/blob"))],
+                    )
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (registry, _, at_registry, _) = counting_cdn(blob.clone()).await;
+    let pool = velarx_registry_lib::net::pool::Pool::new(
+        spawner(),
+        vec![spec_of(&mirror), spec_of(&registry)],
+        1,
+    );
+    for n in 0..2u8 {
+        assert_eq!(
+            first_thousand(&pool, &sha(&[n])).await.unwrap(),
+            blob[..1000]
+        );
+    }
+    assert_eq!(at_registry.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        first_thousand(&pool, &sha(&[2])).await.unwrap(),
+        blob[..1000]
+    );
+    assert!(
+        at_registry.load(Ordering::SeqCst) >= 1,
+        "the registry served"
+    );
+}
+
+/// The port a mirror was refused is the only one its request goes on
+/// without: the registry that sends the client to a store on another port
+/// of its own is followed there.
+#[tokio::test]
+async fn test_a_port_that_is_refused_to_a_mirror_is_not_refused_to_the_registry() {
+    use axum::routing::get;
+    let blob: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
+    let mut stores = Vec::new();
+    for _ in 0..3 {
+        stores.push(counting_cdn(blob.clone()).await.0);
+    }
+    let stores: std::collections::HashMap<String, String> = (0..3u8)
+        .map(|n| (sha(&[n]).to_string(), stores[n as usize].clone()))
+        .collect();
+    let app = axum::Router::new().route(
+        "/v2/r/blobs/{digest}",
+        get(
+            move |axum::extract::Path(digest): axum::extract::Path<String>| {
+                let store = stores[&digest].clone();
+                async move {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, format!("http://{store}/blob"))],
+                    )
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (store, _, at_store, _) = counting_cdn(blob.clone()).await;
+    let (registry, _) = redirecting_registry(&store).await;
+    let pool = velarx_registry_lib::net::pool::Pool::new(
+        spawner(),
+        vec![spec_of(&mirror), spec_of(&registry)],
+        1,
+    );
+    for n in 0..2u8 {
+        assert_eq!(
+            first_thousand(&pool, &sha(&[n])).await.unwrap(),
+            blob[..1000]
+        );
+    }
+    assert_eq!(at_store.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        first_thousand(&pool, &sha(&[2])).await.unwrap(),
+        blob[..1000]
+    );
+    assert!(
+        at_store.load(Ordering::SeqCst) >= 1,
+        "the store of the registry served"
+    );
+}
+
+/// A registry that sends the client to a port below 1024 is not followed:
+/// the user is told what a registry may do.
+#[tokio::test]
+async fn test_a_port_below_1024_is_refused_with_what_a_registry_may_do() {
+    let (host, _) = redirecting_registry("127.0.0.1:22").await;
+    let pool = velarx_registry_lib::net::pool::Pool::new(spawner(), vec![spec_of(&host)], 1);
+    let e = first_thousand(&pool, &sha(b"x"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("two ports from 1024 on"), "{e}");
+    assert!(e.contains("127.0.0.1:22"), "{e}");
+}
+
+/// `login` to a registry whose token service is on another port.
+#[tokio::test]
+async fn test_a_login_to_a_token_service_on_another_port_is_checked() {
+    use velarx_registry_lib::net::url::Fetcher;
+    let registry = registry_with_token_service_on_another_port().await;
+    let access = velarx_registry::auth::RegistryAccess::default();
+    Fetcher::new(spawner(), &Default::default())
+        .login(&registry.host, &access, false)
+        .await
+        .unwrap();
+    assert_eq!(registry.tokens.load(Ordering::SeqCst), 1);
 }
 
 #[test]

@@ -18,7 +18,7 @@ use velarx_content::pusher::push::{
 use velarx_content::serve_fetch::{Described, Out};
 use velarx_content::serve_push::{CommitCall, PushScope, Pushing, PutCall};
 use velarx_types::digest::{Algorithm, Digest};
-use velarx_types::ImageError;
+use velarx_types::{printable, ImageError};
 
 /// The objects of one `Put` or `Probe` of the registry.
 const MAX_OBJECTS: u32 = 15;
@@ -149,16 +149,25 @@ impl Pushing for RegistryPush {
             } else {
                 let mut linked = false;
                 for from in object.known_at.iter().flatten() {
-                    if pool.mount(&digest, from).await.map_err(fail)? {
-                        // (registry:3 answers 201 to the mount of a blob by a
-                        // sha512 and does not link it: it is looked for, and
-                        // it is not linked if it is not there)
-                        linked = digest.alg() == Algorithm::Sha256
-                            || pool.blob_exists(&digest).await.map_err(fail)?;
-                        if !linked {
-                            debug!("Blob {digest} was not mounted from {from}: the registry says it did");
+                    match pool.mount(&digest, from).await {
+                        Ok(true) => {
+                            // (registry:3 answers 201 to the mount of a blob by a
+                            // sha512 and does not link it: it is looked for, and
+                            // it is not linked if it is not there)
+                            linked = digest.alg() == Algorithm::Sha256
+                                || pool.blob_exists(&digest).await.map_err(fail)?;
+                            if !linked {
+                                debug!("Blob {digest} was not mounted from {from}: the registry says it did");
+                            }
+                            break;
                         }
-                        break;
+                        Ok(false) => {}
+                        Err(e) => {
+                            debug!(
+                                "Blob {digest} was not mounted from {from}: {}",
+                                printable(&e.to_string())
+                            );
+                        }
                     }
                 }
                 if linked {

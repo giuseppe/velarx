@@ -10,6 +10,7 @@
 //! each registry are in [`super::transport`].
 
 use super::auth::{AuthConfig, Credentials};
+use super::backoff;
 use super::hints::{Auth as HintAuth, HintStore, Note, Notices};
 use super::netpolicy::{local_host, local_ip, lookup};
 use super::target::{
@@ -90,6 +91,11 @@ pub struct AuthAsk {
     /// to go by a worker)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer: Option<Bearer>,
+    /// An answer of 429 of the token service is waited for: the request is
+    /// for the last endpoint of its chain, not for a mirror that is left
+    /// at once
+    #[serde(default)]
+    pub wait: bool,
 }
 
 /// The `Bearer` challenge of a registry.
@@ -106,6 +112,7 @@ impl std::fmt::Debug for AuthAsk {
             .field("refresh", &self.refresh)
             .field("refused", &self.refused.as_ref().map(|_| "<redacted>"))
             .field("bearer", &self.bearer)
+            .field("wait", &self.wait)
             .finish()
     }
 }
@@ -167,6 +174,93 @@ struct Hinting {
     /// Registries whose hint did not work: what `/v2/` says next replaces it
     relearn: Mutex<std::collections::HashSet<String>>,
     notices: Mutex<Notices>,
+    /// The mirrors that could not be connected to, until when they are not
+    /// asked while there is another endpoint
+    down: Mutex<HashMap<String, Instant>>,
+}
+
+/// How long a mirror that could not be connected to is left alone.
+pub const DOWN_FOR: Duration = Duration::from_secs(300);
+
+/// Whether `e` says that the host could not be connected to (refused, timed
+/// out, no such name, TLS failed), not that it answered something: a miss
+/// is normal for a cache.
+pub fn is_unreachable(e: &ImageError) -> bool {
+    match e {
+        ImageError::Unreachable(_) => true,
+        ImageError::Http(h) => h
+            .cause()
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_connect),
+        _ => false,
+    }
+}
+
+/// The TCP ports this process may connect to, and which others it may ask
+/// for: set by a confined worker, whose Landlock rules are those of the
+/// process.
+static PORTS: std::sync::OnceLock<(Vec<u16>, Vec<u16>)> = std::sync::OnceLock::new();
+
+/// The place in its chain of the endpoint whose request was refused a port,
+/// for the worker to tell (`usize::MAX`: none)
+static ASKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// This process is confined to `open` (TCP ports), and reports the port of
+/// a connection the kernel refuses ([`port_asked`]) unless it is one of
+/// `denied`, which the daemon refused already; the daemon decides.  Once.
+pub fn set_ports(open: Vec<u16>, denied: Vec<u16>) {
+    let _ = PORTS.set((open, denied));
+}
+
+/// The endpoint (its place in the chain) of the request that was refused a
+/// port, once.
+pub fn take_asking_endpoint() -> Option<usize> {
+    match ASKING.swap(usize::MAX, std::sync::atomic::Ordering::Relaxed) {
+        usize::MAX => None,
+        i => Some(i),
+    }
+}
+
+/// The port `e` says the kernel refused a connection to (`EACCES`, which
+/// is what Landlock answers), not one the process has.  The refusal of a
+/// private address is no errno and is never taken for this; a proxied
+/// request connects to the port of the proxy, which is always open.
+/// `None` without [`set_ports`].
+pub fn port_asked(e: &ImageError) -> Option<u16> {
+    let (open, denied) = PORTS.get()?;
+    let port = refused_port(e)?;
+    (!open.contains(&port) && !denied.contains(&port)).then_some(port)
+}
+
+/// Whether `e` is the kernel refusing a connection (`EACCES`), whatever
+/// the port.
+pub fn connection_denied(e: &ImageError) -> bool {
+    refused_port(e).is_some()
+}
+
+fn refused_port(e: &ImageError) -> Option<u16> {
+    let ImageError::Http(h) = e else {
+        return None;
+    };
+    let err = h.cause().downcast_ref::<reqwest::Error>()?;
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    let refused = std::iter::from_fn(|| {
+        let s = source?;
+        source = s.source();
+        Some(s)
+    })
+    .filter_map(|s| s.downcast_ref::<std::io::Error>())
+    .any(|io| io.raw_os_error() == Some(libc::EACCES));
+    let port = err.url()?.port_or_known_default()?;
+    refused.then_some(port)
+}
+
+/// Every `WWW-Authenticate` line of an answer that is text.
+fn challenge_lines(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all("www-authenticate")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
 }
 
 /// A text for a line of the user's terminal: no control characters, short.
@@ -221,6 +315,9 @@ struct SendUrl<'a> {
     body: Option<Bytes>,
     actions: &'a str,
     cache_key: Option<&'a str>,
+    /// Whether an answer of 429 is waited for (false: it is the answer, for
+    /// an endpoint that has another behind it)
+    wait: bool,
 }
 
 impl<'a> SendUrl<'a> {
@@ -232,6 +329,7 @@ impl<'a> SendUrl<'a> {
             body: None,
             actions,
             cache_key: None,
+            wait: true,
         }
     }
 }
@@ -355,6 +453,12 @@ impl RegistryClient {
         self.resolver.push_target(image_ref)
     }
 
+    /// The registry of `image_ref` itself, never a mirror, for a request
+    /// that is not a push (the tags): its `namespace-proxy` is kept.
+    pub fn own_target(&self, image_ref: &ImageReference) -> ImageResult<Target> {
+        self.resolver.own_target(image_ref)
+    }
+
     /// The endpoints of `t` (the mirrors, then the registry) with the
     /// credentials and the certificates to reach them.
     pub fn endpoint_specs(&self, t: &Target) -> ImageResult<Vec<EndpointSpec>> {
@@ -384,14 +488,19 @@ impl RegistryClient {
             }
             _ => false,
         };
-        self.authorization_for(t, (&ask.actions, ask.refresh), ask.refused.as_deref(), told)
-            .await?
-            .map(|v| {
-                v.to_str()
-                    .map(str::to_string)
-                    .map_err(|_| ImageError::Registry("invalid authorization".into()))
-            })
-            .transpose()
+        self.authorization_for(
+            t,
+            (&ask.actions, ask.refresh),
+            ask.refused.as_deref(),
+            (told, ask.wait),
+        )
+        .await?
+        .map(|v| {
+            v.to_str()
+                .map(str::to_string)
+                .map_err(|_| ImageError::Registry("invalid authorization".into()))
+        })
+        .transpose()
     }
 
     /// The endpoints of `t` for pull workers that hold no credentials
@@ -450,8 +559,16 @@ impl RegistryClient {
             specs.iter().any(|s| s.hints),
             std::sync::atomic::Ordering::Relaxed,
         );
-        for spec in specs {
+        let last = specs.len().saturating_sub(1);
+        for (i, spec) in specs.iter().enumerate() {
             client.seed(spec);
+            if spec.down && i < last {
+                client
+                    .hinting
+                    .down
+                    .locked()
+                    .insert(spec.host.clone(), Instant::now());
+            }
         }
         if let Some(spec) = specs.first() {
             client.resolver.set_min_speed(spec.min_speed);
@@ -468,6 +585,7 @@ impl RegistryClient {
                     command_line: false,
                     by_digest: spec.by_digest,
                     tag: spec.tag.clone(),
+                    ns: spec.ns.clone(),
                 },
                 certs: spec.certs.clone(),
                 mount_from: None,
@@ -505,27 +623,20 @@ impl RegistryClient {
             && matches!(self.credentials_blocking(t).await, Ok(None))
     }
 
-    async fn challenge(&self, t: &Target, refresh: bool) -> ImageResult<Challenge> {
+    async fn challenge(&self, t: &Target, refresh: bool, wait: bool) -> ImageResult<Challenge> {
         let key = t.endpoint.host.clone();
         if refresh {
             self.drop_hint(&key, "the registry refused the token");
         } else if let Some(c) = self.challenges.locked().get(&key) {
             return Ok(c.clone());
         }
-        let url = format!("{}/v2/", self.host(t)?.base_url().await?);
-        let resp = self.host(t)?.client()?.get(&url).send().await?;
+        let url = with_ns(format!("{}/v2/", self.host(t)?.base_url().await?), t);
+        let host = self.host(t)?;
+        let client = host.client()?;
+        let resp = backoff::send(wait, || client.get(&url)).await?;
         let challenge = match resp.status() {
             s if s.is_success() => Challenge::None,
-            StatusCode::UNAUTHORIZED => {
-                let header = resp
-                    .headers()
-                    .get("www-authenticate")
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| {
-                        ImageError::Registry("Missing WWW-Authenticate header".into())
-                    })?;
-                Challenge::parse(header)?
-            }
+            StatusCode::UNAUTHORIZED => Challenge::first(challenge_lines(resp.headers()))?,
             s => {
                 return Err(ImageError::Registry(format!(
                     "Unexpected response from registry: {s}"
@@ -687,6 +798,108 @@ impl RegistryClient {
         });
     }
 
+    /// The chain of `t` without the mirrors that could not be connected to
+    /// lately, each with its place in the chain.  The last endpoint is
+    /// always in it: when every other is down it is still asked, and it is
+    /// never marked.
+    fn alive<'a>(&self, t: &'a Target) -> Vec<(usize, &'a Target)> {
+        let ends = t.chain().count();
+        let down = self.hinting.down.locked();
+        t.chain()
+            .enumerate()
+            .filter(|(i, e)| {
+                let skipped = i + 1 < ends
+                    && down
+                        .get(&e.endpoint.host)
+                        .is_some_and(|since| since.elapsed() < DOWN_FOR);
+                if skipped {
+                    debug!("{} is down: not asked", printable(&e.endpoint.host));
+                }
+                !skipped
+            })
+            .collect()
+    }
+
+    /// The mirrors of `t` that are left alone for now, with their place in
+    /// the chain: asked after the others when those gave nothing, so that
+    /// one refused connection does not hide an image only the mirror has.
+    fn skipped<'a>(&self, t: &'a Target) -> Vec<(usize, &'a Target)> {
+        let alive: Vec<usize> = self.alive(t).into_iter().map(|(i, _)| i).collect();
+        t.chain()
+            .enumerate()
+            .filter(|(i, _)| !alive.contains(i))
+            .collect()
+    }
+
+    /// `endpoint` answered: it is no longer left alone.
+    fn reachable(&self, endpoint: &Target) {
+        self.hinting.down.locked().remove(&endpoint.endpoint.host);
+    }
+
+    /// Whether the connection that failed with `e` was to `endpoint` or to
+    /// its token service.
+    fn own_connection(&self, endpoint: &Target, e: &ImageError) -> bool {
+        let ImageError::Http(h) = e else {
+            // (told by the worker of the token service)
+            return true;
+        };
+        let Some(url) = h
+            .cause()
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::url)
+        else {
+            return false;
+        };
+        let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+            return false;
+        };
+        let named = |authority: &str| {
+            let Ok(own) = reqwest::Url::parse(&format!("http://{authority}/")) else {
+                return false;
+            };
+            let same_port = match own.port() {
+                Some(p) => p == port,
+                None => port == 80 || port == 443,
+            };
+            own.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)) && same_port
+        };
+        if named(&endpoint.endpoint.host) {
+            return true;
+        }
+        match self.challenges.locked().get(&endpoint.endpoint.host) {
+            Some(Challenge::Bearer { realm, .. }) => {
+                reqwest::Url::parse(realm).ok().is_some_and(|r| {
+                    r.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host))
+                        && r.port_or_known_default() == Some(port)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// `endpoint` (not the last of its chain) failed with `e`: when it
+    /// could not be connected to, it is left alone for a while and the next
+    /// workers are told.
+    fn note_down(&self, endpoint: &Target, e: &ImageError) {
+        // (a port the worker is not confined to, a CDN that is refused, a
+        // redirect to a private address: not a mirror that is down)
+        if !is_unreachable(e) || port_asked(e).is_some() || !self.own_connection(endpoint, e) {
+            return;
+        }
+        let host = &endpoint.endpoint.host;
+        let fresh = {
+            let mut down = self.hinting.down.locked();
+            let fresh = down
+                .get(host)
+                .is_none_or(|since| since.elapsed() >= DOWN_FOR);
+            down.insert(host.clone(), Instant::now());
+            fresh
+        };
+        if fresh {
+            self.hinting.notices.locked().down.push(host.clone());
+        }
+    }
+
     /// What the requests found out since the last call.
     pub fn take_notices(&self) -> Notices {
         let mut notices = std::mem::take(&mut *self.hinting.notices.locked());
@@ -734,13 +947,27 @@ impl RegistryClient {
     /// pulling, as the first request would, so that the requests that
     /// follow find them.
     pub async fn warm(&self, t: &Target) -> ImageResult<()> {
-        self.authorization(t, "pull", false).await?;
-        if self.credentialed() {
-            // (the token did not come from this connection)
-            let url = format!("{}/v2/", self.host(t)?.base_url().await?);
-            self.host(t)?.client()?.get(&url).send().await?;
+        let ends = t.chain().count();
+        let (i, first) = self.alive(t).first().map_or((0, t), |(i, e)| (*i, *e));
+        let warmed = async {
+            self.authorization(first, "pull", false, false).await?;
+            if self.credentialed() {
+                // (the token did not come from this connection)
+                let url = with_ns(
+                    format!("{}/v2/", self.host(first)?.base_url().await?),
+                    first,
+                );
+                self.host(first)?.client()?.get(&url).send().await?;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        if let Err(e) = &warmed {
+            if i + 1 < ends {
+                self.note_down(first, e);
+            }
+        }
+        warmed
     }
 
     /// Whether the credentials of an endpoint are the broker's.
@@ -762,16 +989,20 @@ impl RegistryClient {
                 go_cause(&host, e)
             ))
         };
+        // (a port the worker is not confined to is returned as it is, for the
+        // daemon to see)
         let base = match self.host(t)?.base_url().await {
             Ok(b) => b,
+            Err(e) if port_asked(&e).is_some() => return Err(e),
             Err(ImageError::Http(e)) => {
                 return Err(unreachable(&format!("https://{host}/v2/"), e.cause()))
             }
             Err(e) => return Err(e),
         };
         let url = format!("{base}/v2/");
-        let auth = match self.authorization(t, "", false).await {
+        let auth = match self.authorization(t, "", false, false).await {
             Ok(a) => a,
+            Err(e) if port_asked(&e).is_some() => return Err(e),
             Err(ImageError::Http(e)) => return Err(unreachable(&url, e.cause())),
             Err(_) => return Err(invalid()),
         };
@@ -782,7 +1013,11 @@ impl RegistryClient {
         let status = request
             .send()
             .await
-            .map_err(|e| unreachable(&url, &e))?
+            .map_err(|e| match ImageError::from(e) {
+                refused if port_asked(&refused).is_some() => refused,
+                ImageError::Http(e) => unreachable(&url, e.cause()),
+                other => other,
+            })?
             .status();
         match status {
             s if s.is_success() => Ok(()),
@@ -887,8 +1122,9 @@ impl RegistryClient {
         t: &Target,
         actions: &str,
         refresh: bool,
+        wait: bool,
     ) -> ImageResult<Option<HeaderValue>> {
-        self.authorization_for(t, (actions, refresh), None, false)
+        self.authorization_for(t, (actions, refresh), None, (false, wait))
             .await
     }
 
@@ -896,13 +1132,14 @@ impl RegistryClient {
     /// `Authorization` that was refused (a newer token is the answer), and
     /// `told` that the challenge kept for the registry is what the
     /// registry said to a request for the repository, not to be asked of
-    /// `/v2/` again.
+    /// `/v2/` again.  `wait`: an answer of 429 to a request of the token is
+    /// waited for.
     async fn authorization_for(
         &self,
         t: &Target,
         (actions, refresh): (&str, bool),
         refused: Option<&str>,
-        told: bool,
+        (told, wait): (bool, bool),
     ) -> ImageResult<Option<HeaderValue>> {
         if let Some(b) = self.brokered.as_ref().filter(|b| !b.endpoints.is_empty()) {
             let key = format!("{}/{}", t.endpoint.host, t.endpoint.repository);
@@ -931,6 +1168,7 @@ impl RegistryClient {
                     refresh,
                     refused,
                     bearer: None,
+                    wait,
                 };
                 let value = b.broker.authorization(i, &ask).await?;
                 let value = value.unwrap_or_default();
@@ -958,7 +1196,7 @@ impl RegistryClient {
                 }
             }
         }
-        let challenge = self.challenge(t, refresh && !told).await?;
+        let challenge = self.challenge(t, refresh && !told, wait).await?;
         let value = match challenge {
             Challenge::None => return Ok(None),
             Challenge::Basic => {
@@ -1018,11 +1256,12 @@ impl RegistryClient {
                                 realm: realm.clone(),
                                 service: service.clone(),
                             }),
+                            wait,
                         };
                         self.shared_token(b, i, &ask).await
                     }
                     None => {
-                        self.fetch_token(t, &realm, service.as_deref(), actions)
+                        self.fetch_token(t, &realm, service.as_deref(), actions, wait)
                             .await
                     }
                 };
@@ -1040,7 +1279,7 @@ impl RegistryClient {
                             }
                         };
                         if self.drop_hint(&t.endpoint.host, &format!("token endpoint: {why}")) {
-                            return Box::pin(self.authorization(t, actions, false)).await;
+                            return Box::pin(self.authorization(t, actions, false, wait)).await;
                         }
                         return Err(e);
                     }
@@ -1083,6 +1322,7 @@ impl RegistryClient {
         realm: &str,
         service: Option<&str>,
         actions: &str,
+        wait: bool,
     ) -> ImageResult<CachedToken> {
         let url = reqwest::Url::parse(realm)
             .map_err(|e| ImageError::Registry(format!("invalid token realm `{realm}`: {e}")))?;
@@ -1116,13 +1356,9 @@ impl RegistryClient {
                 ("scope", scopes.as_str()),
                 ("refresh_token", refresh),
             ];
-            let r = self
-                .host(t)?
-                .client()?
-                .post(url.clone())
-                .form(&form)
-                .send()
-                .await?;
+            let host = self.host(t)?;
+            let client = host.client()?;
+            let r = backoff::send(wait, || client.post(url.clone()).form(&form)).await?;
             if !matches!(
                 r.status(),
                 StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
@@ -1144,11 +1380,16 @@ impl RegistryClient {
                         q.append_pair("scope", m);
                     }
                 }
-                let mut req = self.host(t)?.client()?.get(url);
-                if let Some(c) = credentials.as_ref().filter(|c| c.has_basic()) {
-                    req = req.basic_auth(&c.username, Some(&c.password));
-                }
-                req.send().await?
+                let host = self.host(t)?;
+                let client = host.client()?;
+                backoff::send(wait, || {
+                    let req = client.get(url.clone());
+                    match credentials.as_ref().filter(|c| c.has_basic()) {
+                        Some(c) => req.basic_auth(&c.username, Some(&c.password)),
+                        None => req,
+                    }
+                })
+                .await?
             }
         };
         if !resp.status().is_success() {
@@ -1173,7 +1414,8 @@ impl RegistryClient {
         let parsed: TokenResponse = serde_json::from_slice(&body)?;
         let value = parsed
             .token
-            .or(parsed.access_token)
+            .filter(|t| !t.is_empty())
+            .or(parsed.access_token.filter(|t| !t.is_empty()))
             .ok_or_else(|| ImageError::Registry("No token in response".into()))?;
         Ok(CachedToken {
             value,
@@ -1194,6 +1436,7 @@ impl RegistryClient {
             body,
             actions,
             cache_key,
+            wait,
         } = request;
         let mut start = reqwest::Url::parse(url)
             .map_err(|e| ImageError::Registry(format!("invalid URL `{url}`: {e}")))?;
@@ -1232,7 +1475,7 @@ impl RegistryClient {
                     auth = if probe {
                         None
                     } else {
-                        self.authorization(t, actions, refresh).await?
+                        self.authorization(t, actions, refresh, wait).await?
                     };
                     current = start.clone();
                     Event::Authed {
@@ -1263,18 +1506,25 @@ impl RegistryClient {
                     // found out by the request that uses it: a request that
                     // reads is sent again on another.
                     let mut again = 0;
+                    let client = host.client()?;
+                    let sent_body = body.as_ref().filter(|_| has_body);
+                    // (a body that is more than nothing is not sent again
+                    // for a 429: an upload has its own tries)
+                    let waits = wait && sent_body.is_none_or(|b| b.is_empty());
                     let resp = loop {
-                        let mut req = host
-                            .client()?
-                            .request(verb.clone(), current.clone())
-                            .headers(headers.clone());
-                        if let (true, Some(a)) = (authorized, &auth) {
-                            req = req.header(AUTHORIZATION, a.clone());
-                        }
-                        if let Some(b) = body.as_ref().filter(|_| has_body) {
-                            req = req.body(b.clone());
-                        }
-                        match req.send().await {
+                        let make = || {
+                            let mut req = client
+                                .request(verb.clone(), current.clone())
+                                .headers(headers.clone());
+                            if let (true, Some(a)) = (authorized, &auth) {
+                                req = req.header(AUTHORIZATION, a.clone());
+                            }
+                            if let Some(b) = sent_body {
+                                req = req.body(b.clone());
+                            }
+                            req
+                        };
+                        match backoff::send(waits, make).await {
                             Ok(r) => break r,
                             Err(e)
                                 if again < 2
@@ -1347,7 +1597,7 @@ impl RegistryClient {
                     // for the host, so no request probes again) is used for
                     // one more try.  When `/v2/` does not say, the answer
                     // stands.
-                    let learned = self.challenge(t, true).await;
+                    let learned = self.challenge(t, true, wait).await;
                     debug!(
                         "{}: refused without a token, /v2/: {learned:?}",
                         t.endpoint.host
@@ -1389,12 +1639,7 @@ impl RegistryClient {
     /// The challenge a registry gave to a request without a token, kept
     /// for it; false when it gave none that is understood.
     async fn learn(&self, t: &Target, resp: &Response) -> bool {
-        let Some(c) = resp
-            .headers()
-            .get("www-authenticate")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|h| Challenge::parse(h).ok())
-        else {
+        let Ok(c) = Challenge::first(challenge_lines(resp.headers())) else {
             return false;
         };
         self.challenges
@@ -1405,7 +1650,7 @@ impl RegistryClient {
     }
 
     fn api_url(base: &str, t: &Target, path: &str) -> String {
-        format!("{}/v2/{}/{}", base, t.endpoint.repository, path)
+        with_ns(format!("{}/v2/{}/{}", base, t.endpoint.repository, path), t)
     }
 
     /// GET a blob (the whole of it, or the bytes of `range`, a value for the
@@ -1419,9 +1664,19 @@ impl RegistryClient {
         range: Option<&str>,
     ) -> ImageResult<Response> {
         let mut last = Err(ImageError::Registry("no endpoint".into()));
-        for (i, endpoint) in t.chain().enumerate() {
-            match self.get_blob_from(endpoint, digest, range).await {
+        let ends = t.chain().count();
+        let live = self.alive(t);
+        let alive = live.len();
+        for (at, (i, endpoint)) in live.into_iter().chain(self.skipped(t)).enumerate() {
+            // (a mirror that was left alone counts only when it has the
+            // answer: it does not replace what the others said)
+            let left = at >= alive;
+            match self
+                .get_blob_from(endpoint, digest, range, i + 1 == ends)
+                .await
+            {
                 Ok(resp) if resp.status().is_success() => {
+                    self.reachable(endpoint);
                     // where the others sent it led nowhere
                     for other in t
                         .chain()
@@ -1441,7 +1696,21 @@ impl RegistryClient {
                             Err(e) => e.to_string(),
                         }
                     );
-                    last = other;
+                    if other.is_ok() {
+                        self.reachable(endpoint);
+                    }
+                    if let Err(e) = &other {
+                        if port_asked(e).is_some() {
+                            ASKING.store(i, std::sync::atomic::Ordering::Relaxed);
+                            return other;
+                        }
+                        if i + 1 < ends {
+                            self.note_down(endpoint, e);
+                        }
+                    }
+                    if !left {
+                        last = other;
+                    }
                 }
             }
         }
@@ -1451,7 +1720,9 @@ impl RegistryClient {
     /// The answer of `tags/list` for the repository of T: every page of the
     /// tags (the `Link` to the next one, a `tags/list` of the same
     /// repository only, at most `TAG_PAGES` pages) as the JSON
-    /// `{"name", "tags"}`, at most MAX_MANIFEST_SIZE bytes of pages.
+    /// `{"name", "tags"}`, at most MAX_MANIFEST_SIZE bytes of pages.  Only
+    /// the first endpoint of T is asked: the caller gives it the registry
+    /// itself, not a mirror.
     pub async fn list_tags_raw(&self, t: &Target) -> ImageResult<Bytes> {
         let base = self.host(t)?.base_url().await?;
         let first = Self::api_url(&base, t, "tags/list");
@@ -1502,7 +1773,7 @@ impl RegistryClient {
                     t.endpoint.repository
                 )));
             }
-            url = format!("{base}{next}");
+            url = with_ns(format!("{base}{next}"), t);
         }
         Ok(Bytes::from(serde_json::to_vec(
             &serde_json::json!({ "name": name, "tags": tags }),
@@ -1528,18 +1799,34 @@ impl RegistryClient {
     ) -> ImageResult<Option<Bytes>> {
         let mut unserved = false;
         let mut failure = None;
-        for endpoint in t.chain() {
+        let ends = t.chain().count();
+        let live = self.alive(t);
+        let alive = live.len();
+        for (at, (i, endpoint)) in live.into_iter().chain(self.skipped(t)).enumerate() {
+            // (a mirror that was left alone counts only when it has the
+            // answer: it does not replace what the others said)
+            let left = at >= alive;
             match self
-                .referrers_from(endpoint, digest, artifact_type, max_descriptors)
+                .referrers_from(
+                    endpoint,
+                    digest,
+                    artifact_type,
+                    max_descriptors,
+                    i + 1 == ends,
+                )
                 .await
             {
-                Ok(Some(index)) => return Ok(Some(index)),
+                Ok(Some(index)) => {
+                    self.reachable(endpoint);
+                    return Ok(Some(index));
+                }
                 Ok(None) => {
+                    self.reachable(endpoint);
                     debug!(
                         "{} does not serve the referrers of {digest}",
                         printable(&endpoint.endpoint.host)
                     );
-                    unserved = true;
+                    unserved |= !left;
                 }
                 Err(e) => {
                     debug!(
@@ -1547,7 +1834,16 @@ impl RegistryClient {
                         printable(&endpoint.endpoint.host),
                         printable(&e.to_string())
                     );
-                    failure.get_or_insert(e);
+                    if port_asked(&e).is_some() {
+                        ASKING.store(i, std::sync::atomic::Ordering::Relaxed);
+                        return Err(e);
+                    }
+                    if i + 1 < ends {
+                        self.note_down(endpoint, &e);
+                    }
+                    if !left {
+                        failure.get_or_insert(e);
+                    }
                 }
             }
         }
@@ -1563,12 +1859,16 @@ impl RegistryClient {
         digest: &Digest,
         artifact_type: &str,
         max_descriptors: usize,
+        last: bool,
     ) -> ImageResult<Option<Bytes>> {
         let base = self.host(t)?.base_url().await?;
         let list = format!("/v2/{}/referrers/{digest}", t.endpoint.repository);
-        let mut url = format!(
-            "{base}{list}?artifactType={}",
-            utf8_percent_encode(artifact_type, QUERY_VALUE)
+        let mut url = with_ns(
+            format!(
+                "{base}{list}?artifactType={}",
+                utf8_percent_encode(artifact_type, QUERY_VALUE)
+            ),
+            t,
         );
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(REFERRERS_INDEX));
@@ -1578,7 +1878,13 @@ impl RegistryClient {
         let mut cut = false;
         for page in 1..=REFERRERS_PAGES {
             let resp = self
-                .send_url(t, SendUrl::new(Method::GET, &url, &headers, "pull"))
+                .send_url(
+                    t,
+                    SendUrl {
+                        wait: last,
+                        ..SendUrl::new(Method::GET, &url, &headers, "pull")
+                    },
+                )
                 .await;
             let resp = match resp {
                 Ok(resp) => resp,
@@ -1638,7 +1944,7 @@ impl RegistryClient {
             manifests.truncate(max_descriptors);
             match next {
                 Some(next) if manifests.len() < max_descriptors && page < REFERRERS_PAGES => {
-                    url = format!("{base}{next}")
+                    url = with_ns(format!("{base}{next}"), t)
                 }
                 Some(_) => {
                     cut = true;
@@ -1753,6 +2059,7 @@ impl RegistryClient {
         t: &Target,
         digest: &Digest,
         range: Option<&str>,
+        last: bool,
     ) -> ImageResult<Response> {
         let mut headers = HeaderMap::new();
         if let Some(range) = range {
@@ -1773,14 +2080,9 @@ impl RegistryClient {
             None => None,
         };
         if let Some(cached) = cached {
-            match self
-                .host(t)?
-                .client()?
-                .get(&cached)
-                .headers(headers.clone())
-                .send()
-                .await
-            {
+            let host = self.host(t)?;
+            let client = host.client()?;
+            match backoff::send(last, || client.get(&cached).headers(headers.clone())).await {
                 Ok(resp)
                     if !matches!(
                         resp.status(),
@@ -1809,6 +2111,7 @@ impl RegistryClient {
             t,
             SendUrl {
                 cache_key: Some(&key),
+                wait: last,
                 ..SendUrl::new(Method::GET, &url, &headers, "pull")
             },
         )
@@ -1860,7 +2163,13 @@ impl RegistryClient {
         reference: &str,
     ) -> ImageResult<Result<(Bytes, Digest), ImageError>> {
         let mut last = Err(ImageError::Registry("no endpoint".into()));
-        for endpoint in t.chain() {
+        let ends = t.chain().count();
+        let live = self.alive(t);
+        let alive = live.len();
+        for (at, (i, endpoint)) in live.into_iter().chain(self.skipped(t)).enumerate() {
+            // (a mirror that was left alone counts only when it has the
+            // answer: it does not replace what the others said)
+            let left = at >= alive;
             // the tag of the image is not what a mirror for digests is asked
             // by; another tag (the cosign tag of a signature, the tag of the
             // referrers) is not the image's, the mirror would answer it with
@@ -1879,15 +2188,33 @@ impl RegistryClient {
                 }
                 _ => reference.to_string(),
             };
-            match self.fetch_manifest_from(endpoint, &asked).await {
-                Ok(Ok(found)) => return Ok(Ok(found)),
+            match self
+                .fetch_manifest_from(endpoint, &asked, i + 1 == ends)
+                .await
+            {
+                Ok(Ok(found)) => {
+                    self.reachable(endpoint);
+                    return Ok(Ok(found));
+                }
                 Ok(Err(e)) => {
+                    self.reachable(endpoint);
                     debug!("{} does not have {reference}: {e}", endpoint.endpoint.host);
-                    last = Ok(Err(e));
+                    if !left {
+                        last = Ok(Err(e));
+                    }
                 }
                 Err(e) => {
                     debug!("{} did not give {reference}: {e}", endpoint.endpoint.host);
-                    last = Err(e);
+                    if port_asked(&e).is_some() {
+                        ASKING.store(i, std::sync::atomic::Ordering::Relaxed);
+                        return Err(e);
+                    }
+                    if i + 1 < ends {
+                        self.note_down(endpoint, &e);
+                    }
+                    if !left {
+                        last = Err(e);
+                    }
                 }
             }
         }
@@ -1898,6 +2225,7 @@ impl RegistryClient {
         &self,
         t: &Target,
         reference: &str,
+        last: bool,
     ) -> ImageResult<Result<(Bytes, Digest), ImageError>> {
         manifest_reference(reference)?;
         let base = self.host(t)?.base_url().await?;
@@ -1905,7 +2233,13 @@ impl RegistryClient {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(MANIFEST_ACCEPT));
         let resp = self
-            .send_url(t, SendUrl::new(Method::GET, &url, &headers, "pull"))
+            .send_url(
+                t,
+                SendUrl {
+                    wait: last,
+                    ..SendUrl::new(Method::GET, &url, &headers, "pull")
+                },
+            )
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
@@ -2080,6 +2414,7 @@ impl RegistryClient {
                 t,
                 SendUrl {
                     body: Some(data),
+                    wait: false,
                     ..SendUrl::new(Method::PATCH, session.as_str(), &headers, "pull,push")
                 },
             )
@@ -2208,7 +2543,10 @@ impl RegistryClient {
         let resp = match self
             .send_url(
                 t,
-                SendUrl::new(Method::PUT, url.as_str(), &headers, "pull,push"),
+                SendUrl {
+                    wait: false,
+                    ..SendUrl::new(Method::PUT, url.as_str(), &headers, "pull,push")
+                },
             )
             .await
         {
@@ -2511,6 +2849,20 @@ fn next_page_of(headers: &HeaderMap, list: &str) -> ImageResult<Option<String>> 
             ))),
         },
     }
+}
+
+/// `url` with `ns=` of the `namespace-proxy` of the endpoint of `t`, unless
+/// it has one (the `Link` of a page may keep it).
+fn with_ns(url: String, t: &Target) -> String {
+    let Some(ns) = &t.endpoint.ns else {
+        return url;
+    };
+    let query = url.split_once('?').map_or("", |(_, q)| q);
+    if query.split('&').any(|p| p.starts_with("ns=")) {
+        return url;
+    }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}ns={}", utf8_percent_encode(ns, QUERY_VALUE))
 }
 
 /// The error for a registry that answered STATUS to a request: the registry
@@ -2855,6 +3207,13 @@ mod tests {
             resolve_manifest(&r, None, lying).await,
             Err(ImageError::DigestMismatch { .. })
         ));
+        // (a tag takes the digest of the bytes, not the one the fetch reports)
+        let report_other = |_: String| {
+            let body = manifest.clone();
+            async move { Ok::<_, ImageError>((Bytes::from(body), sha256_of(b"other"))) }
+        };
+        let (_, digest, _) = resolve_manifest(&r, None, report_other).await.unwrap();
+        assert_eq!(digest, sha256_of(manifest.as_bytes()));
         let both = index_of(&manifest, &format!(",{config}"));
         let typed_manifest = index_of(&manifest, &format!(r#","mediaType":"{manifest_type}""#));
         let typed_index = format!(r#"{{"schemaVersion":2,"mediaType":"{index_type}",{config}}}"#);
@@ -3081,6 +3440,51 @@ mod tests {
             Some("sha256:c")
         );
         assert_eq!(select_platform(&idx[..2], &Platform::host()), None);
+    }
+
+    /// Of equal instances the first one annotated as zstd; the platform
+    /// goes first, and an attestation is never chosen.
+    #[test]
+    fn the_zstd_instance_of_an_index_is_chosen() {
+        let inst = |d: &str, arch: &str, variant: &str, note: &str| {
+            let variant = if variant.is_empty() {
+                String::new()
+            } else {
+                format!(r#","variant":"{variant}""#)
+            };
+            format!(
+                r#"{{"digest":"sha256:{d}","platform":{{"os":"linux","architecture":"{arch}"{variant}}},"annotations":{{{note}}}}}"#
+            )
+        };
+        let zstd = r#""io.github.containers.compression.zstd":"true""#;
+        let no = r#""io.github.containers.compression.zstd":"false""#;
+        let idx = |list: &[String]| format!("[{}]", list.join(","));
+        // gzip first, then zstd
+        let i = idx(&[inst("a", "amd64", "", ""), inst("b", "amd64", "", zstd)]);
+        assert_eq!(select(&i, "linux/amd64").as_deref(), Some("sha256:b"));
+        // other values do not count
+        let i = idx(&[inst("a", "amd64", "", no), inst("b", "amd64", "", "")]);
+        assert_eq!(select(&i, "linux/amd64").as_deref(), Some("sha256:a"));
+        // the platform goes first
+        let i = idx(&[
+            inst("a", "arm", "v7", ""),
+            inst("b", "arm", "v6", zstd),
+            inst("c", "arm", "v6", zstd),
+        ]);
+        assert_eq!(select(&i, "linux/arm/v7").as_deref(), Some("sha256:a"));
+        // two annotated: the first
+        let i = idx(&[
+            inst("a", "amd64", "", ""),
+            inst("b", "amd64", "", zstd),
+            inst("c", "amd64", "", zstd),
+        ]);
+        assert_eq!(select(&i, "linux/amd64").as_deref(), Some("sha256:b"));
+        // an annotated attestation is no image
+        let att = format!(
+            r#"{{"digest":"sha256:z","platform":{{"os":"unknown","architecture":"unknown"}},"annotations":{{{zstd}}}}}"#
+        );
+        let i = idx(&[att, inst("a", "amd64", "", "")]);
+        assert_eq!(select(&i, "linux/amd64").as_deref(), Some("sha256:a"));
     }
 
     fn select(index: &str, platform: &str) -> Option<String> {
@@ -4984,9 +5388,11 @@ mod tests {
             }),
             hints: false,
             min_speed: Default::default(),
+            down: false,
             scheme: None,
             by_digest: None,
             tag: None,
+            ns: None,
         }
     }
 

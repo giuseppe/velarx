@@ -340,7 +340,9 @@ docker_socket = "/var/run/docker.sock"
 # Signature policy, in the format of containers-policy.json(5) (default: the first
 # of ~/.config/velarx/policy.json (rootless only), /etc/velarx/policy.json;
 # without either file the built-in default accepts every image and verifies
-# nothing).  The signatures an image needs are looked for where registries.d
+# nothing).  `load`, `import` and the paths and daemon of `pull` are judged by the
+# transports `oci`, `oci-archive`, `dir`, `docker-archive`, `docker-daemon` and
+# `tarball`: with a `default` of `reject` they need an entry (docs/SIGNING.md).  The signatures an image needs are looked for where registries.d
 # says (`use-sigstore-attachments`: the cosign tag and the OCI referrers of the
 # image; `sigstore-attachments-write: cosign-tag | referrers | both`, default
 # cosign-tag, where a push that signs writes them).
@@ -367,7 +369,20 @@ docker_socket = "/var/run/docker.sock"
 # endpoint.  An https registry that answers an upload with an http://
 # location is refused, unless it is the registry's own address (then it is
 # asked over https): fix the registry (distribution `http.relativeurls:
-# true`, or the proxy passing `X-Forwarded-Proto: https`).  The certificates of a registry are in certs.d/HOST[:PORT] of
+# true`, or the proxy passing `X-Forwarded-Proto: https`).  `credential-helpers =
+# ["pass", "containers-auth.json"]` of registries.conf (default: the auth files
+# only) is where credentials are looked up and where `login` keeps them, in
+# order: a name is the program docker-credential-NAME, `containers-auth.json` the
+# auth files; the first that has credentials wins, and an error with nothing
+# found fails the lookup.  `login` uses the first that takes them (at the
+# place of `containers-auth.json` the helper that a `credHelpers` entry of the
+# auth file names for the registry gets them, else the file); `logout` erases
+# from all; an explicit --authfile or --compat-auth-file does not use the list.  `namespace-proxy =
+# "docker.io"` of a registry or of a mirror adds `?ns=docker.io` to every pull
+# request to it (a pull-through cache of that registry).  A registry may send the
+# client to another port for its token service or its blobs: from 1024 on,
+# two ports for each registry or mirror of a pull (the ports a mirror needs
+# beyond those are left, and the registry is asked).  The certificates of a registry are in certs.d/HOST[:PORT] of
 # /etc/velarx, ~/.config/velarx (rootless) or /etc/docker; the credentials in
 # $XDG_RUNTIME_DIR/velarx/auth/auth.json (/run/velarx/auth/auth.json for
 # root), ~/.config/velarx/auth/auth.json, or the file $REGISTRY_AUTH_FILE
@@ -937,8 +952,8 @@ private_key_path = "/etc/velarx/swarm.key"
 # certificate_path = "/etc/velarx/node.crt"
 # The revocation lists of the authority (`ca revoke`: every peer revoked so
 # far, signed), read again when the file changes and passed to the peers a node
-# connects to; a revoked peer is disconnected at the next sweep.  A file that
-# is set and not valid stops the start.
+# connects to; a revoked peer is disconnected at once when the list came from a
+# peer, else at the next sweep.  A file that is set and not valid stops the start.
 # revocation_path = "/etc/velarx/revoked"
 # No peer is admitted when the file was not read for this many seconds (a
 # file that is not valid does not count as read; 0: not checked)

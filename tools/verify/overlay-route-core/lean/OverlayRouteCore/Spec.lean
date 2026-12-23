@@ -12,7 +12,15 @@
 -- its source is routed to the peer that sent it.  A subnet that two peers claim is routed to none of
 -- them (a peer cannot take the subnet of a victim, only make it unreachable).  A mistake in a check
 -- is a spoofing hole that a test with a few packets does not find; each claim below is the same rule
--- for EVERY packet and every table.  A proof is worth what its statement says, so each claim has a
+-- for EVERY packet and every table.
+--
+-- The names of the containers (DNS) lean on the same routes.  A peer announces the names of its
+-- containers and their addresses; a name may answer with an address only where packets for it go to
+-- the peer that announced it, or else a member could point a name at the container of another node
+-- (or at any address at all: a peer announces the subnet it likes, and it counts only once the
+-- router has judged it).  The shell
+-- hands the names the list of the routes ([`routes`]) after every change, and settles which record
+-- answers a name with [`settle`].  A proof is worth what its statement says, so each claim has a
 -- comment of what it claims and of what it does NOT.
 --
 -- Words.  A PEER is a number the shell gives each peer id (the node itself has the number `node`).
@@ -25,6 +33,8 @@
 -- Index.  What each claim is about (each is for every input, the functions return, nothing panics):
 --   Routes
 --     ASubnetIsRoutedToItsOnlyClaimant   `holder` answers `p` exactly when `RoutedTo`
+--     TheRoutesAreTheClaimsNobodyContests
+--                                        `routes`: exactly the claims that have a route
 --     ASubnetIsAWholeTwentyFourInsideTheRange
 --                                        the subnet a peer id gives is a /24 inside the range
 --   Packets
@@ -36,18 +46,29 @@
 --     AChangeTouchesOnlyItsPeer          `claim` and `remove` change the entries of their peer only
 --     APeerHasOneClaimAtMost             so a peer never has two claims
 --     TheNodesOwnClaimNeverChanges       and the claim of the node itself never changes
+--   The names
+--     TheNameAnswersFromTheFirstRecordThatMay
+--                                        `settle`: exactly the first record that may answer
+--     ANameAnswersOnlyFromARecordThatAnswers
+--                                        so never from a record whose address has no route to its peer
+--     ANameIsNotTakenFromItsOwner        and never from another peer's record while its owner has one
 --
 -- Trusted: Charon and Aeneas (../../pins) and Lean; nothing else (the crate calls no function of the
 -- standard library that has to be modelled by hand).
 --
 -- Not claimed:
---   - which peers lose or get a route in a change (`Routed`, what `claim` and `remove` answer): the
---     shell tells the peers by it, and it is checked by the walk of every series of up to four
---     changes of a small world (src/walk.rs) and the fuzz target `p2p_overlay`, not proved;
+--   - that the shell hands `settle` the records of one name in the order of the container id and then
+--     the peer, and marks them right: `answers` when the address is in the subnet `routes` gives
+--     that peer (`overlay_gossip.rs`, `decide`), `owners` when the peer owns the name; the walk of
+--     the small world (src/walk.rs) and the fuzz target `p2p_overlay` run the functions, no proof;
+--   - who owns a name: the first peer whose record answered, an owner that disconnects loses it, and
+--     the order in which the peers announce is the network's; only that an owner is not displaced
+--     while it still announces the name;
 --   - that the hash gives every peer another subnet (two peers can get the same: the claims say what
 --     happens then), and that the shell passes the hash of a peer id (SHA-256, outside the crate);
---   - that the shell numbers the peers one to one, applies the answers of `claim` and `remove`, and
---     asks the claim of a peer only when its peer id gives the subnet (`add_route` of the shell);
+--   - that the shell numbers the peers one to one, hands the names the routes after each change
+--     (and before it does, a peer has no name), and asks the claim of a peer only when its peer id
+--     gives the subnet (`add_route` of the shell);
 --   - what happens to a packet after the check: the kernel's routing on the veth, the MACs.
 --
 -- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
@@ -88,6 +109,14 @@ subnet two peers claim, and the node's own. -/
 def ASubnetIsRoutedToItsOnlyClaimant : Prop :=
   ∀ (claims : Slice Claim) (node : Std.U64) (subnet : Std.U32),
     holder claims node subnet ⦃ r => ∀ p, r = some p ↔ RoutedTo claims.val node subnet.val p ⦄
+
+/-- The claims `routes` answers are exactly those in the table whose subnet is claimed by their peer
+alone, and not by the node itself (`RoutedTo`): a claim whose subnet two peers claim has no route, nor
+has one of the node, nor has a claim that is not in the table.  The names answer from these only. -/
+def TheRoutesAreTheClaimsNobodyContests : Prop :=
+  ∀ (claims : Slice Claim) (node : Std.U64),
+    routes claims node ⦃ r => ∀ c, c ∈ r.val ↔
+      (c ∈ claims.val ∧ RoutedTo claims.val node c.subnet.val c.peer) ⦄
 
 /-- A frame of the container whose address is `own` is sent on to the address `d` exactly when it holds
 a whole IPv4 header (14 bytes of Ethernet, 20 of IP), its source (the bytes 26 to 29) is `own`, and
@@ -146,6 +175,39 @@ def ArpAnswersOnlyForTheNode : Prop :=
               node.val % 256] ++
             Bytes frame.val 22 6 ++ Bytes frame.val 28 4) ⦄
 
+/-- Some record of the name is the owner's (the shell marks the records of the peer the name belongs
+to). -/
+def HasOwner (records : List NameClaim) : Prop :=
+  ∃ r ∈ records, r.owners = true
+
+/-- The record at the place `i` may answer the name: its address has a route to its peer (`answers`),
+and it is the owner's when the owner has a record at all. -/
+def MayAnswer (records : List NameClaim) (i : Nat) : Prop :=
+  ∃ r, records[i]? = some r ∧ r.answers = true ∧ (r.owners = true ∨ ¬ HasOwner records)
+
+/-- `settle` answers the place `i` exactly when the record there may answer and no record before it
+may: the first that may answer.  It answers nothing when none may.  So the owner of a name that is
+not routed leaves the name unanswered, and no other peer takes its place. -/
+def TheNameAnswersFromTheFirstRecordThatMay : Prop :=
+  ∀ (records : Slice NameClaim),
+    settle records ⦃ r => ∀ i : Std.Usize,
+      r = some i ↔ (MayAnswer records.val i.val ∧ ∀ j, j < i.val → ¬ MayAnswer records.val j) ⦄
+
+/-- A name answers only with a record whose address is in a subnet routed to the peer that announced
+it: a peer cannot point a name at an address of another node, or at one that goes nowhere. -/
+def ANameAnswersOnlyFromARecordThatAnswers : Prop :=
+  ∀ (records : Slice NameClaim),
+    settle records ⦃ r => ∀ i : Std.Usize, r = some i →
+      ∃ c, records.val[i.val]? = some c ∧ c.answers = true ⦄
+
+/-- When the owner of a name has a record, the name answers from the owner's record or from none: a
+peer that announces the name later, or whose record has the smaller container id, does not take it
+from its owner, whether the owner has a route or not. -/
+def ANameIsNotTakenFromItsOwner : Prop :=
+  ∀ (records : Slice NameClaim),
+    settle records ⦃ r => HasOwner records.val → ∀ i : Std.Usize, r = some i →
+      ∃ c, records.val[i.val]? = some c ∧ c.owners = true ⦄
+
 /-- The claims that are not `peer`'s. -/
 def WithoutPeer (claims : List Claim) (peer : Std.U64) : List Claim :=
   claims.filter fun c => decide (c.peer ≠ peer)
@@ -159,20 +221,20 @@ def AChangeTouchesOnlyItsPeer : Prop :=
   (∀ (claims : alloc.vec.Vec Claim) (node peer : Std.U64) (subnet : Std.U32),
     claims.length < Std.Usize.max →
     claim claims node peer subnet ⦃ r =>
-      r.2.val = if peer = node then claims.val
+      r.val = if peer = node then claims.val
         else WithoutPeer claims.val peer ++ [{ peer := peer, subnet := subnet }] ⦄) ∧
   (∀ (claims : alloc.vec.Vec Claim) (node peer : Std.U64),
     remove claims node peer ⦃ r =>
-      r.2.val = if peer = node then claims.val else WithoutPeer claims.val peer ⦄)
+      r.val = if peer = node then claims.val else WithoutPeer claims.val peer ⦄)
 
 /-- If no peer has two claims, none has after `claim` or `remove`. -/
 def APeerHasOneClaimAtMost : Prop :=
   (∀ (claims : alloc.vec.Vec Claim) (node peer : Std.U64) (subnet : Std.U32),
     claims.length < Std.Usize.max → (claims.val.map fun c => c.peer).Nodup →
-    claim claims node peer subnet ⦃ r => (r.2.val.map fun c => c.peer).Nodup ⦄) ∧
+    claim claims node peer subnet ⦃ r => (r.val.map fun c => c.peer).Nodup ⦄) ∧
   (∀ (claims : alloc.vec.Vec Claim) (node peer : Std.U64),
     (claims.val.map fun c => c.peer).Nodup →
-    remove claims node peer ⦃ r => (r.2.val.map fun c => c.peer).Nodup ⦄)
+    remove claims node peer ⦃ r => (r.val.map fun c => c.peer).Nodup ⦄)
 
 /-- The claim of the node itself (its entries) is the same after `claim` and after `remove`,
 whoever they are about. -/
@@ -180,11 +242,11 @@ def TheNodesOwnClaimNeverChanges : Prop :=
   (∀ (claims : alloc.vec.Vec Claim) (node peer : Std.U64) (subnet : Std.U32),
     claims.length < Std.Usize.max →
     claim claims node peer subnet ⦃ r =>
-      r.2.val.filter (fun c => decide (c.peer = node)) =
+      r.val.filter (fun c => decide (c.peer = node)) =
         claims.val.filter fun c => decide (c.peer = node) ⦄) ∧
   (∀ (claims : alloc.vec.Vec Claim) (node peer : Std.U64),
     remove claims node peer ⦃ r =>
-      r.2.val.filter (fun c => decide (c.peer = node)) =
+      r.val.filter (fun c => decide (c.peer = node)) =
         claims.val.filter fun c => decide (c.peer = node) ⦄)
 
 end

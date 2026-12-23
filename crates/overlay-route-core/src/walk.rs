@@ -48,15 +48,15 @@ fn the_packets_and_the_ranges_satisfy_the_rules() {
     check_inbound();
     check_arp();
     check_subnet();
+    check_settle();
 }
 
 /// A bigger world and longer series than the walk above reaches: nine
 /// peers and the node, five subnets (so most are contested now and then),
-/// series of 80 changes drawn at random.  After each change the answer
-/// is exactly the change of the routes (`step`), a peer is never in both
-/// lists, none is listed twice, and the node never is.
+/// series of 80 changes drawn at random.  After each change the
+/// claims that have a route are exactly those of the model (`step`).
 #[test]
-fn long_series_in_a_wide_world_answer_exactly_the_change_of_the_routes() {
+fn long_series_in_a_wide_world_route_exactly_the_model_peers() {
     let subnets: Vec<u32> = (1..=5).map(|k| 0x0ac8_0000 + k * 256).collect();
     // (a small generator: the crate has no dependency)
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -74,44 +74,23 @@ fn long_series_in_a_wide_world_answer_exactly_the_change_of_the_routes() {
         let mut model: Model = [(LOCAL, subnets[0])].into();
         for _ in 0..80 {
             let peer = next(10);
-            let before = routed_peers(&model);
-            let routed = if next(3) == 0 {
+            if next(3) == 0 {
                 if peer != LOCAL {
                     model.remove(&peer);
                 }
-                remove(&mut claims, LOCAL, peer)
+                remove(&mut claims, LOCAL, peer);
             } else {
                 let subnet = subnets[next(5) as usize];
                 if peer != LOCAL {
                     model.insert(peer, subnet);
                 }
-                claim(&mut claims, LOCAL, peer, subnet)
-            };
-            let after = routed_peers(&model);
-            assert_eq!(model_of(&claims), model);
-            let mut withdrawn = routed.withdrawn.clone();
-            let mut restored = routed.restored.clone();
-            withdrawn.sort();
-            restored.sort();
-            let lost: Vec<u64> = before
-                .iter()
-                .filter(|p| !after.contains(p))
-                .copied()
-                .collect();
-            let got: Vec<u64> = after
-                .iter()
-                .filter(|p| !before.contains(p))
-                .copied()
-                .collect();
-            // (equal to the model's lists: no peer twice, none that kept its route)
-            assert_eq!(withdrawn, lost);
-            assert_eq!(restored, got);
-            assert!(withdrawn.iter().all(|p| !restored.contains(p)));
-            assert!(!withdrawn.contains(&LOCAL) && !restored.contains(&LOCAL));
-            // and the routes of every peer are those of the model
-            for p in 0..10 {
-                assert_eq!(has_route(&claims, LOCAL, p), after.contains(&p));
+                claim(&mut claims, LOCAL, peer, subnet);
             }
+            assert_eq!(model_of(&claims), model);
+            // the claims that have a route are those of the model's routed peers
+            let mut peers: Vec<u64> = routes(&claims, LOCAL).iter().map(|c| c.peer).collect();
+            peers.sort();
+            assert_eq!(peers, routed_peers(&model));
         }
     }
 }

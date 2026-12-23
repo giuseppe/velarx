@@ -144,13 +144,49 @@ pub(super) fn build_access(
 pub(super) fn one_authfile(
     authfile: Option<std::path::PathBuf>,
     compat: Option<std::path::PathBuf>,
-) -> anyhow::Result<Option<std::path::PathBuf>> {
+) -> anyhow::Result<registry::auth::AuthTarget> {
+    use registry::auth::AuthTarget;
     if authfile.is_some() && compat.is_some() {
         anyhow::bail!(
             "options for paths to the credential file and to the Docker-compatible credential file can not be set simultaneously"
         );
     }
-    Ok(authfile.or(compat))
+    Ok(match (authfile, compat) {
+        (Some(p), _) => AuthTarget::File(p),
+        (None, Some(p)) => AuthTarget::Docker(p),
+        (None, None) => AuthTarget::Default,
+    })
+}
+
+/// The registry a `login` or `logout` argument names: a URL of a registry
+/// (`https://host:port/v1/`) is its `host[:port]`, as podman reads it; any
+/// other text, `s3://bucket` included, as it is.  A text with credentials in
+/// it is refused without being repeated.
+pub(super) fn server_name(server: &str) -> anyhow::Result<String> {
+    velarx_types::transport::ImageLocation::external(server)?;
+    if let Some((scheme, rest)) = server.split_once("://") {
+        if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+            anyhow::ensure!(!host.is_empty(), "the URL of the registry has no host");
+            return Ok(host.to_string());
+        }
+    }
+    Ok(server.to_string())
+}
+
+/// `credential-helpers` of registries.conf: a configuration that cannot be
+/// read stops the command.
+fn credential_helpers() -> anyhow::Result<Vec<String>> {
+    let config = registry::RegistriesConfig::load();
+    config.check().map_err(|e| anyhow::anyhow!(e))?;
+    Ok(config.credential_helpers())
+}
+
+/// `--verbose`: where the credentials went, when it is not a file.
+fn told(verbose: bool, put: &registry::auth::StoredIn) {
+    if let (true, registry::auth::StoredIn::Helper(name)) = (verbose, put) {
+        eprintln!("Stored in the credential helper docker-credential-{name}");
+    }
 }
 
 /// Log in to a container registry
@@ -158,7 +194,7 @@ pub(super) struct LoginArgs {
     pub(super) username: Option<String>,
     pub(super) password: Option<String>,
     pub(super) password_stdin: bool,
-    pub(super) authfile: Option<std::path::PathBuf>,
+    pub(super) target: registry::auth::AuthTarget,
     pub(super) tls_verify: bool,
     pub(super) cert_dir: Option<std::path::PathBuf>,
     pub(super) get_login: bool,
@@ -182,13 +218,14 @@ pub(super) fn run_login_command(
         username,
         password,
         password_stdin,
-        authfile,
+        target,
         tls_verify,
         cert_dir,
         get_login,
         verbose,
     } = args;
-    let server = server.unwrap_or_else(|| "docker.io".to_string());
+    let server = server_name(&server.unwrap_or_else(|| "docker.io".to_string()))?;
+    let helpers = credential_helpers()?;
     // (the server of a push transport, `s3://bucket`: the entry of exactly
     // `SCHEME://AUTHORITY`, which nothing can check; a secret in the text
     // is refused before anything is asked)
@@ -196,24 +233,19 @@ pub(super) fn run_login_command(
         velarx_types::transport::ImageLocation::credential_key(&server),
     );
     if verbose {
-        let file = match &authfile {
-            Some(p) => Ok(p.clone()),
-            None => registry::auth::default_auth_file(),
-        };
-        if let Ok(file) = file {
+        if let Ok(file) = target.path() {
             eprintln!("Used: {}", file.display());
         }
     }
     if get_login {
         // as podman: the user name of the server, else an error
-        let found = registry::AuthConfig::load_file(
-            &authfile
-                .clone()
-                .or_else(|| registry::auth::default_auth_file().ok())
-                .unwrap_or_default(),
-        )
-        .lookup(&server, "")
-        .map_err(|e| anyhow::anyhow!(e))?;
+        let auth = match &target {
+            registry::auth::AuthTarget::Default => registry::AuthConfig::load()
+                .map_err(|e| anyhow::anyhow!(e))?
+                .with_credential_helpers(&helpers),
+            _ => registry::AuthConfig::load_file(&target.path().unwrap_or_default()),
+        };
+        let found = auth.lookup(&server, "").map_err(|e| anyhow::anyhow!(e))?;
         return match found.map(|c| c.username).filter(|u| !u.is_empty()) {
             Some(u) => {
                 println!("{u}");
@@ -263,8 +295,9 @@ pub(super) fn run_login_command(
     }
 
     if let Some(key) = transport_key {
-        registry::auth::store_credentials(authfile.as_deref(), &key, &username, &password)
+        let put = registry::auth::store_credentials(&target, &helpers, &key, &username, &password)
             .map_err(|e| anyhow::anyhow!("Failed to save credentials: {}", e))?;
+        told(verbose, &put);
         println!("Login Succeeded!");
         return Ok(());
     }
@@ -284,8 +317,9 @@ pub(super) fn run_login_command(
             anyhow::anyhow!("logging into \"{server}\": {e}")
         }
     })?;
-    registry::auth::store_credentials(authfile.as_deref(), &server, &username, &password)
+    let put = registry::auth::store_credentials(&target, &helpers, &server, &username, &password)
         .map_err(|e| anyhow::anyhow!("Failed to save credentials: {}", e))?;
+    told(verbose, &put);
     println!("Login Succeeded!");
     Ok(())
 }
@@ -293,16 +327,16 @@ pub(super) fn run_login_command(
 /// Log out from a container registry
 pub(super) fn run_logout_command(
     all: bool,
-    authfile: Option<std::path::PathBuf>,
+    target: registry::auth::AuthTarget,
     server: Option<String>,
 ) -> anyhow::Result<()> {
     if all {
-        registry::auth::remove_all_credentials(authfile.as_deref())
+        registry::auth::remove_all_credentials(&target, &credential_helpers()?)
             .map_err(|e| anyhow::anyhow!("Failed to remove credentials: {}", e))?;
         println!("Removed login credentials for all registries");
     } else {
-        let server = server.unwrap_or_else(|| "docker.io".to_string());
-        registry::auth::remove_credentials(authfile.as_deref(), &server)
+        let server = server_name(&server.unwrap_or_else(|| "docker.io".to_string()))?;
+        registry::auth::remove_credentials(&target, &credential_helpers()?, &server)
             .map_err(|e| anyhow::anyhow!("Failed to remove credentials: {}", e))?;
         println!("Removed login credentials for {}", server);
     }
@@ -312,6 +346,59 @@ pub(super) fn run_logout_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_url_is_the_registry_it_names() {
+        for (given, name) in [
+            ("https://quay.io", "quay.io"),
+            ("https://index.docker.io/v1/", "index.docker.io"),
+            ("http://r.test:5000/v2/x?y=1#z", "r.test:5000"),
+            ("https://r.test?x", "r.test"),
+            ("HTTPS://r.test/", "r.test"),
+            ("https://[::1]:5000/v1/", "[::1]:5000"),
+            ("quay.io", "quay.io"),
+            ("r.test:5000", "r.test:5000"),
+            ("s3://bucket", "s3://bucket"),
+            ("s3://Bucket/x", "s3://Bucket/x"),
+        ] {
+            assert_eq!(server_name(given).unwrap(), name, "{given}");
+        }
+        for given in [
+            "https://",
+            "https:///x",
+            "https://AKID:SECRET@r.test/",
+            "s3://AKID:SECRET@bucket",
+        ] {
+            let e = server_name(given).unwrap_err();
+            let text = format!("{e:#} {e:?}");
+            assert!(!text.contains("SECRET") && !text.contains("AKID"), "{text}");
+        }
+    }
+
+    /// A URL of a registry is asked like its host: with a configuration that
+    /// cannot be read the login fails and writes nothing (it was stored
+    /// unchecked as the entry of an unknown scheme).
+    #[cfg(feature = "engine")]
+    #[test]
+    fn a_login_by_url_is_asked_and_not_stored_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[pull\nmax_workers = ").unwrap();
+        let args = LoginArgs {
+            username: Some("u".into()),
+            password: Some("pw".into()),
+            password_stdin: false,
+            target: registry::auth::AuthTarget::File(file.clone()),
+            tls_verify: true,
+            cert_dir: None,
+            get_login: false,
+            verbose: false,
+        };
+        let e = run_login_command(&config, args, Some("https://127.0.0.1:1/".into())).unwrap_err();
+        assert!(e.to_string().contains("failed to parse config"), "{e:#}");
+        assert!(!file.exists());
+    }
 
     /// `--authfile` of a push to `s3://bucket/x:1` sends the entry of
     /// `s3://bucket` and nothing a docker reference could resolve to:
@@ -361,7 +448,7 @@ mod tests {
             username: Some("AKID".into()),
             password: Some(password.into()),
             password_stdin: false,
-            authfile: Some(file.clone()),
+            target: registry::auth::AuthTarget::File(file.clone()),
             tls_verify: true,
             cert_dir: None,
             get_login: false,
@@ -382,7 +469,12 @@ mod tests {
             .unwrap_err();
         let text = format!("{e:#} {e:?}");
         assert!(!text.contains("SECRET") && !text.contains("AKID"), "{text}");
-        run_logout_command(false, Some(file.clone()), Some("s3://bucket".into())).unwrap();
+        run_logout_command(
+            false,
+            registry::auth::AuthTarget::File(file.clone()),
+            Some("s3://bucket".into()),
+        )
+        .unwrap();
         assert!(registry::AuthConfig::load_file(&file)
             .export_exact("s3://bucket")
             .unwrap()

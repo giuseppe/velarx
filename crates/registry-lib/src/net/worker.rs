@@ -23,6 +23,7 @@ use velarx_content::pull::net::origin::UrlTrailer;
 use velarx_content::pull::ranges::{Piece, RangesError};
 use velarx_content::pull::stream::{self, Frame, CHANNEL_DEPTH, FRAME_SIZE};
 use velarx_registry::client::RegistryClient;
+use velarx_registry::resume::Resumed;
 use velarx_registry::target::Target;
 use velarx_sandbox as sandbox;
 use velarx_types::digest::{Algorithm, Digest, DigestWriter};
@@ -108,6 +109,7 @@ impl velarx_registry::client::AuthBroker for SocketBroker {
             )
             .map_err(ImageError::Io)?;
             match reply.error {
+                Some(e) if reply.unreachable => Err(ImageError::Unreachable(e)),
                 Some(e) => Err(ImageError::Registry(e)),
                 None => Ok(reply.header),
             }
@@ -119,6 +121,9 @@ fn failed(e: impl std::fmt::Display) -> ErrorMsg {
     ErrorMsg {
         kind: ErrorKind::Failed,
         status: None,
+        port: None,
+        endpoint: None,
+        confined: false,
         message: e.to_string(),
         notices: Default::default(),
     }
@@ -127,6 +132,9 @@ fn failed(e: impl std::fmt::Display) -> ErrorMsg {
 /// A failure of the registry client: `Unauthorized` when the registry
 /// refused the credentials.
 fn image_failed(e: ImageError) -> ErrorMsg {
+    if let Some(port) = velarx_registry::client::port_asked(&e) {
+        return refused_port(port, &e);
+    }
     let kind = match &e {
         ImageError::Transfer { failure, .. } => {
             use velarx_proto::transfer::FailureClass as C;
@@ -144,13 +152,29 @@ fn image_failed(e: ImageError) -> ErrorMsg {
         ImageError::Contradicted(_) => ErrorKind::Contradicted,
         _ => ErrorKind::Failed,
     };
+    let confined = velarx_registry::client::connection_denied(&e);
     match e {
         // (the kind says what it is)
         ImageError::Contradicted(reason) => ErrorMsg {
             kind,
             ..failed(reason)
         },
-        e => ErrorMsg { kind, ..failed(e) },
+        e => ErrorMsg {
+            kind,
+            confined,
+            ..failed(e)
+        },
+    }
+}
+
+/// The kernel refused the connection to `port`, which the worker was not
+/// started with; `e` says how.
+fn refused_port(port: u16, e: &ImageError) -> ErrorMsg {
+    ErrorMsg {
+        kind: ErrorKind::Port,
+        port: Some(port),
+        endpoint: velarx_registry::client::take_asking_endpoint(),
+        ..failed(e)
     }
 }
 
@@ -191,19 +215,19 @@ impl State {
 
     /// A blob as the registry has it, in data frames, exactly SIZE bytes.
     async fn blob(&self, digest: &Digest, size: u64) -> Result<(), ErrorMsg> {
-        let resp = self
-            .client
-            .get_blob(&self.target, digest, None)
+        let mut body = match Resumed::open(&self.client, &self.target, digest)
             .await
-            .map_err(image_failed)?;
-        if !resp.status().is_success() {
-            return Err(image_failed(velarx_registry::client::answered(
-                resp.status(),
-                format!("blob {digest}: {}", resp.status()),
-            )));
-        }
+            .map_err(image_failed)?
+        {
+            Ok(body) => body,
+            Err(resp) => {
+                return Err(image_failed(velarx_registry::client::answered(
+                    resp.status(),
+                    format!("blob {digest}: {}", resp.status()),
+                )))
+            }
+        };
         let mut at = 0u64;
-        let mut body = self.client.body(resp);
         while let Some(chunk) = body.chunk().await.map_err(failed)? {
             if at + chunk.len() as u64 > size {
                 return Err(failed(format!(
@@ -440,17 +464,18 @@ impl State {
     /// A layer, decompressed.  The compressed bytes are hashed here; the
     /// daemon hashes the tar stream and checks both.
     async fn layer(&self, digest: Digest, size: i64, max: u64) -> Result<(), ErrorMsg> {
-        let resp = self
-            .client
-            .get_blob(&self.target, &digest, None)
+        let body = match Resumed::open(&self.client, &self.target, &digest)
             .await
-            .map_err(image_failed)?;
-        if !resp.status().is_success() {
-            return Err(image_failed(velarx_registry::client::answered(
-                resp.status(),
-                format!("Failed to download layer: {}", resp.status()),
-            )));
-        }
+            .map_err(image_failed)?
+        {
+            Ok(body) => body,
+            Err(resp) => {
+                return Err(image_failed(velarx_registry::client::answered(
+                    resp.status(),
+                    format!("Failed to download layer: {}", resp.status()),
+                )))
+            }
+        };
         let (compressed_tx, compressed_rx) = mpsc::channel::<Frame>(CHANNEL_DEPTH * 2);
         let (frames_tx, mut frames_rx) = mpsc::channel::<Frame>(CHANNEL_DEPTH);
         let inflate =
@@ -458,14 +483,12 @@ impl State {
 
         let read = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let reading = read.clone();
-        let client = self.client.clone();
         let network = async move {
-            use futures::StreamExt;
+            let mut body = body;
             let mut hasher = DigestWriter::for_digest(&digest);
             let mut total = 0u64;
-            let mut body = client.body(resp);
             let mut failure = None;
-            while let Some(chunk) = body.next().await {
+            while let Some(chunk) = body.chunk().await.transpose() {
                 match chunk {
                     Ok(chunk) => {
                         total += chunk.len() as u64;
@@ -683,7 +706,13 @@ fn ranges_error(e: RangesError) -> ErrorMsg {
             ..failed("the registry cannot give the ranges of the blob")
         },
         RangesError::Other(e @ ImageError::Contradicted(_)) => image_failed(e),
-        RangesError::Other(e) => failed(e),
+        RangesError::Other(e) => match velarx_registry::client::port_asked(&e) {
+            Some(port) => refused_port(port, &e),
+            None => ErrorMsg {
+                confined: velarx_registry::client::connection_denied(&e),
+                ..failed(e)
+            },
+        },
     }
 }
 
@@ -744,14 +773,25 @@ async fn serve(socket: tokio::net::UnixStream) -> io::Result<()> {
                 let failure = super::login::check(&host, &access, tls_verify, Vec::new())
                     .await
                     .err();
-                out.reply(&super::proto::LoginReply {
-                    unauthorized: failure.as_ref().is_some_and(ImageError::is_refusal),
-                    failure: failure
-                        .as_ref()
-                        .map(velarx_content::pull::net::origin::failure_text),
-                })
-                .await
-                .map_err(failed)
+                match failure {
+                    // (the daemon starts another worker for the port and asks
+                    // again)
+                    Some(e) if velarx_registry::client::port_asked(&e).is_some() => {
+                        Err(image_failed(e))
+                    }
+                    failure => out
+                        .reply(&super::proto::LoginReply {
+                            confined: failure
+                                .as_ref()
+                                .is_some_and(velarx_registry::client::connection_denied),
+                            unauthorized: failure.as_ref().is_some_and(ImageError::is_refusal),
+                            failure: failure
+                                .as_ref()
+                                .map(velarx_content::pull::net::origin::failure_text),
+                        })
+                        .await
+                        .map_err(failed),
+                }
             }
             (Request::Hello { endpoints }, None) => match RegistryClient::from_specs(&endpoints) {
                 Ok((mut client, target)) => {
@@ -787,19 +827,32 @@ async fn serve(socket: tokio::net::UnixStream) -> io::Result<()> {
             },
             (Request::Hello { .. }, Some(_)) => Err(failed("hello twice")),
             (Request::Authorize(ask), Some(s)) => {
-                let reply = match s.client.authorization_value(&s.target, &ask).await {
-                    Ok(header) => AuthReply {
-                        header,
-                        error: None,
-                        notices: s.client.take_notices(),
-                    },
-                    Err(e) => AuthReply {
-                        header: None,
-                        error: Some(e.to_string()),
-                        notices: s.client.take_notices(),
-                    },
-                };
-                out.reply(&reply).await.map_err(failed)
+                match s.client.authorization_value(&s.target, &ask).await {
+                    // (the daemon starts another worker for the port and asks
+                    // again: an error frame, not an answer)
+                    Err(e) if velarx_registry::client::port_asked(&e).is_some() => {
+                        Err(image_failed(e))
+                    }
+                    answer => {
+                        let reply = match answer {
+                            Ok(header) => AuthReply {
+                                header,
+                                error: None,
+                                unreachable: false,
+                                confined: false,
+                                notices: s.client.take_notices(),
+                            },
+                            Err(e) => AuthReply {
+                                header: None,
+                                error: Some(e.to_string()),
+                                unreachable: velarx_registry::client::is_unreachable(&e),
+                                confined: velarx_registry::client::connection_denied(&e),
+                                notices: s.client.take_notices(),
+                            },
+                        };
+                        out.reply(&reply).await.map_err(failed)
+                    }
+                }
             }
             (_, None) => Err(failed("no hello")),
             (Request::Warm, Some(s)) => s.warm().await,
@@ -910,7 +963,7 @@ async fn serve(socket: tokio::net::UnixStream) -> io::Result<()> {
         };
         if let Err(mut e) = result {
             if let Some(s) = &state {
-                e.notices = s.client.take_notices();
+                e.notices = Box::new(s.client.take_notices());
             }
             out.error(e).await?;
         }
@@ -951,6 +1004,21 @@ pub fn main(startup: &velarx_sys::fd::Startup) -> anyhow::Result<()> {
             }
         }
     }
+    // (the ports the daemon refused it already: it asks for none of them)
+    let mut denied = Vec::new();
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        if a == "--no-port-request" {
+            match rest.next().and_then(|p| p.to_str()?.parse::<u16>().ok()) {
+                Some(p) => denied.push(p),
+                None => {
+                    report_start_failure("--no-port-request needs a port");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+    velarx_registry::client::set_ports(ports.clone(), denied);
     let sandbox::Sockets {
         daemon: socket,
         names,
@@ -1043,6 +1111,49 @@ mod tests {
         State::receive(&mut reader, size, 8, &mut sink).await?;
         let v = got.lock().await.clone();
         Ok(v)
+    }
+
+    /// The daemon says that the token service of an endpoint could not be
+    /// connected to: the worker that asked gets an unreachable endpoint,
+    /// not a refusal.
+    #[tokio::test]
+    async fn a_token_service_that_is_down_is_told_as_unreachable() {
+        use velarx_registry::client::{AuthAsk, AuthBroker};
+        for (unreachable, want_unreachable) in [(true, true), (false, false)] {
+            let (a, mut daemon) = tokio::net::UnixStream::pair().unwrap();
+            let (reader, writer) = a.into_split();
+            let broker = SocketBroker {
+                out: Out {
+                    socket: Arc::new(Mutex::new(writer)),
+                },
+                reader: Arc::new(Mutex::new(reader)),
+            };
+            tokio::spawn(async move {
+                let header = read_header(&mut daemon, 0).await.unwrap();
+                read_bytes(&mut daemon, header.json_len).await.unwrap();
+                let reply = AuthReply {
+                    error: Some("no route to host".into()),
+                    unreachable,
+                    ..Default::default()
+                };
+                write_frame(&mut daemon, Kind::AuthReply, &json(&reply).unwrap(), &[])
+                    .await
+                    .unwrap();
+            });
+            let ask = AuthAsk {
+                actions: "pull".into(),
+                refresh: false,
+                refused: None,
+                bearer: None,
+                wait: true,
+            };
+            let err = broker.authorization(0, &ask).await.unwrap_err();
+            assert_eq!(matches!(err, ImageError::Unreachable(_)), want_unreachable);
+            assert_eq!(
+                velarx_registry::client::is_unreachable(&err),
+                want_unreachable
+            );
+        }
     }
 
     /// The bytes of a push: in order, never more than announced, frames of
