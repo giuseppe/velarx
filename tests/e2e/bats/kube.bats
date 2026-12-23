@@ -420,6 +420,20 @@ a$i: &a$i [*a$((i - 1)), *a$((i - 1))]"; done
     check "an unknown kind fails" 125 $?
 }
 
+@test "kube down takes several files, and --force=false" {
+    local n
+    for n in 1 2; do
+        printf 'apiVersion: v1\nkind: Pod\nmetadata:\n  name: down%s\nspec:\n  containers:\n  - name: c\n    image: %s\n    command: ["sleep", "inf"]\n' \
+            "$n" "$IMAGE" > "$WORKDIR/down$n.yaml"
+    done
+    kc play --tls-verify=false --start=false "$WORKDIR/down1.yaml" "$WORKDIR/down2.yaml" > /dev/null
+    check "a play of two files" 0 $?
+    kc down --force=false "$WORKDIR/down1.yaml" "$WORKDIR/down2.yaml" > /dev/null
+    check "kube down of both" 0 $?
+    check "the first pod is gone" 404 "$(exists pods down1)"
+    check "the second too" 404 "$(exists pods down2)"
+}
+
 @test "kube down --force removes the volumes" {
     kc down --force "$WORKDIR/kube.yaml" > /dev/null
     check "kube down --force removes the volumes" 404 "$(exists volumes kubeplayvol)"

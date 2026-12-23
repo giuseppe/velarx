@@ -137,6 +137,21 @@ async fn keep_engine(
         .map_err(|e| anyhow::anyhow!(e))
 }
 
+/// The documents of several YAML files (or addresses), as one YAML.
+async fn read_yamls(files: &[String]) -> anyhow::Result<Vec<u8>> {
+    if files.len() > 1 && files.iter().any(|f| f == "-") {
+        bail!("- (the standard input) is the only YAML when it is given");
+    }
+    let mut data = Vec::new();
+    for (n, file) in files.iter().enumerate() {
+        if n > 0 {
+            data.extend_from_slice(b"\n---\n");
+        }
+        data.extend(read_yaml(file).await?);
+    }
+    Ok(data)
+}
+
 /// The YAML of a file, of an http(s) address, or of the standard input for
 /// `-`, at most
 /// [`yaml::MAX_SIZE`] bytes.
@@ -341,16 +356,7 @@ async fn run(
             if context_dir.is_some() && build != Some(true) {
                 bail!("--build must be specified when using --context-dir option");
             }
-            if files.len() > 1 && files.iter().any(|f| f == "-") {
-                bail!("- (the standard input) is the only YAML when it is given");
-            }
-            let mut data = Vec::new();
-            for (n, f) in files.iter().enumerate() {
-                if n > 0 {
-                    data.extend_from_slice(b"\n---\n");
-                }
-                data.extend(read_yaml(f).await?);
-            }
+            let mut data = read_yamls(&files).await?;
             // what --wait takes down: the YAML of the files
             let files_docs = documents(&data)?;
             // the ConfigMaps, as more documents of the YAML (as podman's
@@ -482,8 +488,8 @@ async fn run(
             };
             become_ready(&mut waiter, &pods, &ready.healthy, start, None::<fn()>).await?;
         }
-        Command::Down { force, file } => {
-            let docs = documents(&read_yaml(&file).await?)?;
+        Command::Down { force, files } => {
+            let docs = documents(&read_yamls(&files).await?)?;
             confine::enter(&needs)?;
             print!(
                 "{}",
