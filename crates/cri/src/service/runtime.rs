@@ -2,9 +2,10 @@
 //! `runtime.v1.RuntimeService`.
 
 use super::convert::*;
+use super::creation::{Admitted, Creations, Task};
 use super::{once, status, Cri, Stream, CRI_API_VERSION, KUBE_RUNTIME_API};
 use crate::api::*;
-use crate::engine::{Engine, EngineError};
+use crate::engine::{found, Engine, EngineError};
 use crate::meta;
 use crate::stream::Session;
 use std::collections::HashMap;
@@ -93,10 +94,10 @@ fn event_type(action: &str, pod_event: bool) -> Option<ContainerEventType> {
 /// made.  An engine that cannot answer is an error: the event is not dropped.
 async fn relayed<E: Engine>(
     engine: &E,
+    creations: &Creations,
     sandboxes: &mut std::collections::HashSet<String>,
     ev: crate::engine::EngineEvent,
 ) -> Result<Option<ContainerEventResponse>, Status> {
-    use crate::engine::found;
     let pod_event = ev.object == "pod";
     let Some(kind) = event_type(&ev.action, pod_event) else {
         return Ok(None);
@@ -130,8 +131,11 @@ async fn relayed<E: Engine>(
     } else {
         found(engine.pod_inspect(&ev.pod_id).await).map_err(status)?
     };
-    let statuses = found(engine.container_inspect(&ev.container_id).await)
-        .map_err(status)?
+    let container = found(engine.container_inspect(&ev.container_id).await).map_err(status)?;
+    if container.as_ref().is_some_and(|c| creations.withheld(c)) {
+        return Ok(None);
+    }
+    let statuses = container
         .iter()
         .map(container_status_of)
         .collect::<Result<_, _>>()?;
@@ -232,9 +236,9 @@ fn check_restored_config(
     Ok(())
 }
 
-/// What a create does with the container it made, in its task: a container
-/// that the call does not get to answer is removed.
-enum Then {
+/// What a create does with the container it made, in its task.
+#[derive(Clone, PartialEq)]
+pub(super) enum Then {
     /// Initialize it (in a sandbox with no infra container)
     Init,
     /// Stage the restore of the archive of the directory, file (it is
@@ -242,19 +246,32 @@ enum Then {
     Stage(String, String),
 }
 
+/// A container as the plugins of NRI see it, in its sandbox.
+type Seen = Option<(velarx_nri_proto::PodSandbox, velarx_nri_proto::Container)>;
+
 /// Remove the container `id`, made for a caller that does not get it: the
-/// plugins that saw it made are told it goes.  One that is not removed is
-/// told of by the removal that follows, not twice.
-async fn discard<E: Engine>(engine: &E, nri: &Option<std::sync::Arc<crate::nri::Nri>>, id: &str) {
+/// plugins that saw it made are told it goes, as `made` when it went before
+/// (with its sandbox or its image) and nobody told them.  One that is not
+/// removed is told of by the removal that follows, not twice.
+async fn discard<E: Engine>(
+    engine: &E,
+    nri: &Option<std::sync::Arc<crate::nri::Nri>>,
+    id: &str,
+    made: Seen,
+) {
     let _held = hold(nri).await;
+    let known = nri.as_ref().and_then(|n| n.known(id));
     let seen = match nri {
-        Some(n) => n.view_container(engine, id).await,
+        Some(n) => n.view_container(engine, id).await.or(made),
         None => None,
     };
-    match engine.container_remove(id).await {
-        Ok(()) => {
+    let removed = engine.container_remove(id).await;
+    match removed {
+        // (nothing known: who removed it told them)
+        Err(EngineError::NotFound(_)) if known.is_none() => {}
+        Ok(()) | Err(EngineError::NotFound(_)) => {
             if let Some(n) = nri {
-                n.container_removed(engine, id, seen).await;
+                n.container_removed(engine, id, known, seen).await;
             }
         }
         Err(r) => tracing::warn!("The container {id} is not removed: {r}"),
@@ -408,18 +425,37 @@ impl<E: Engine> Cri<E> {
         // The container is made and initialized in a task of its own: a
         // kubelet that gives up drops this handler, and a container made so
         // far would be left, in the way of the retry (its name is taken).
-        // The task removes it then.
+        // The retry waits for the task or gets what it made; the task
+        // removes a container that no request gets.
+        let (creation, waiting) = loop {
+            let waiting = match self.creations.admit(&pod.id, r, &then)? {
+                Admitted::First(creation, waiting) => break (creation, waiting),
+                Admitted::Again(waiting) => waiting,
+            };
+            // (one made before may be gone since, with its image)
+            if let Some(id) = waiting.made() {
+                let there = found(self.engine.container_inspect(&id).await);
+                if there.map_err(status)?.is_none() {
+                    self.creations.lost(waiting);
+                    continue;
+                }
+            }
+            return self.creations.answer(waiting).await;
+        };
+        let task = Task {
+            creations: self.creations.clone(),
+            creation,
+        };
         let engine = self.engine.clone();
         let nri = self.nri.clone();
         let pod_id = pod.id.clone();
         let init = pod.infra_id.is_empty() && matches!(then, Then::Init);
-        let (answer, asked) = tokio::sync::oneshot::channel();
-        // (the handler says it has the id: until then a container made is
-        // the task's to remove)
-        let (taken, took) = tokio::sync::oneshot::channel::<()>();
         // (the plugins are not synchronized while they are told of it, but
         // may be while it is made in the runtime)
         tokio::spawn(async move {
+            let (creations, creation) = (&task.creations, &task.creation);
+            creations.replaced(creation).await;
+            let mut seen = None;
             let made = async {
                 let mut held = hold(&nri).await;
                 let id = match &nri {
@@ -432,10 +468,16 @@ impl<E: Engine> Cri<E> {
                 // (with no infra container the monitors of the members keep
                 // the namespaces of the sandbox: each has one from its
                 // creation)
+                if let Some(nri) = &nri {
+                    seen = nri.view_container(engine.as_ref(), &id).await;
+                    if seen.is_some() {
+                        nri.told(&id);
+                    }
+                }
                 if init {
                     drop(held.take());
                     if let Err(e) = engine.container_init(&id).await {
-                        discard(engine.as_ref(), &nri, &id).await;
+                        discard(engine.as_ref(), &nri, &id, seen.take()).await;
                         return Err(status(e));
                     }
                 }
@@ -446,9 +488,9 @@ impl<E: Engine> Cri<E> {
                     };
                     nri.container_created(engine.as_ref(), &id).await;
                 }
-                if let Then::Stage(dir, archive) = &then {
+                if let Then::Stage(dir, archive) = &creation.then {
                     if let Err(e) = engine.container_restore_staged(&id, dir, archive).await {
-                        discard(engine.as_ref(), &nri, &id).await;
+                        discard(engine.as_ref(), &nri, &id, seen.take()).await;
                         return Err(status(e));
                     }
                 }
@@ -456,16 +498,14 @@ impl<E: Engine> Cri<E> {
             }
             .await;
             let id = made.as_ref().ok().cloned();
-            let handed = answer.send(made).is_ok() && took.await.is_ok();
-            if let Some(id) = id.filter(|_| !handed) {
-                discard(engine.as_ref(), &nri, &id).await;
+            creations.ended(creation, made);
+            if let Some(id) = id {
+                if creations.unclaimed(creation).await {
+                    discard(engine.as_ref(), &nri, &id, seen).await;
+                }
             }
         });
-        let id = asked
-            .await
-            .map_err(|e| Status::internal(format!("velarx: the container was not made: {e}")))??;
-        let _ = taken.send(());
-        Ok(Response::new(CreateContainerResponse { container_id: id }))
+        self.creations.answer(waiting).await
     }
 
     /// A container restored from the checkpoint archive `archive`, the
@@ -558,6 +598,13 @@ impl<E: Engine> Cri<E> {
             .is_some_and(|t| t.elapsed() < self.cni_grace)
     }
 
+    /// The id of the sandbox `pod`, which may be the start of it or its name;
+    /// `pod` when the engine does not say.
+    async fn sandbox_id(&self, pod: &str) -> String {
+        let found = self.engine.pod_inspect(pod).await;
+        found.map_or_else(|_| pod.to_string(), |p| p.id)
+    }
+
     async fn sandbox_meta(
         &self,
         pod: &str,
@@ -581,7 +628,7 @@ impl<E: Engine> Cri<E> {
         id: &str,
     ) -> Result<velarx_proto::workload::ContainerRecord, Status> {
         let c = self.engine.container_inspect(id).await.map_err(status)?;
-        if !meta::is_kind(&c.labels, "container") {
+        if !meta::is_kind(&c.labels, "container") || self.creations.withheld(&c) {
             return Err(Status::not_found(format!(
                 "{id} is not a container of the CRI"
             )));
@@ -604,7 +651,7 @@ impl<E: Engine> Cri<E> {
         let mut out = Vec::new();
         for c in all
             .into_iter()
-            .filter(|c| meta::is_kind(&c.labels, "container"))
+            .filter(|c| meta::is_kind(&c.labels, "container") && !self.creations.withheld(c))
         {
             let (_, user): (meta::ContainerMeta, _) = meta::decode(&c.labels)?;
             let keep = f.is_none_or(|f| {
@@ -1052,7 +1099,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         &self,
         req: Request<StopPodSandboxRequest>,
     ) -> Result<Response<StopPodSandboxResponse>, Status> {
-        let id = &req.get_ref().pod_sandbox_id;
+        let id = &self.sandbox_id(&req.get_ref().pod_sandbox_id).await;
         let _held = hold(&self.nri).await;
         match self.engine.pod_stop(id, STOP_POD_TIMEOUT).await {
             Ok(()) => {
@@ -1070,7 +1117,9 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         &self,
         req: Request<RemovePodSandboxRequest>,
     ) -> Result<Response<RemovePodSandboxResponse>, Status> {
-        let id = &req.get_ref().pod_sandbox_id;
+        let id = &self.sandbox_id(&req.get_ref().pod_sandbox_id).await;
+        // (before the hold, which their removal takes)
+        self.creations.sandbox_goes(id).await;
         let _held = hold(&self.nri).await;
         let pod = match &self.nri {
             Some(n) => n.view_pod(self.engine.as_ref(), id).await,
@@ -1221,6 +1270,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
     ) -> Result<Response<RemoveContainerResponse>, Status> {
         let id = &req.get_ref().container_id;
         let _held = hold(&self.nri).await;
+        let known = self.nri.as_ref().and_then(|n| n.known(id));
         let seen = match &self.nri {
             Some(n) => n.view_container(self.engine.as_ref(), id).await,
             None => None,
@@ -1228,7 +1278,8 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         match self.engine.container_remove(id).await {
             Ok(()) => {
                 if let Some(n) = &self.nri {
-                    n.container_removed(self.engine.as_ref(), id, seen).await;
+                    n.container_removed(self.engine.as_ref(), id, known, seen)
+                        .await;
                 }
                 Ok(Response::new(RemoveContainerResponse {}))
             }
@@ -1938,6 +1989,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             .map(|p| p.id)
             .collect();
         let engine = self.engine.clone();
+        let creations = self.creations.clone();
         let (tx, out) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
             // (a kubelet that went away ends the relay at once, and with it
@@ -1948,7 +2000,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                     () = tx.closed() => return,
                 };
                 let Some(ev) = ev else { return };
-                let msg = match relayed(engine.as_ref(), &mut sandboxes, ev).await {
+                let msg = match relayed(engine.as_ref(), &creations, &mut sandboxes, ev).await {
                     Ok(Some(msg)) => msg,
                     Ok(None) => continue,
                     Err(e) => {

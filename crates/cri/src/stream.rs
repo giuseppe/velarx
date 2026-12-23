@@ -5,7 +5,7 @@
 //! remotecommand and portforward streams, and the first ones,
 //! `channel.k8s.io` and `base64.channel.k8s.io`) or SPDY/3.1 (`crate::spdy`).
 
-use crate::engine::{Engine, ExecSpec, ExecStream};
+use crate::engine::{Engine, EngineError, ExecSpec, ExecStream, StreamOf};
 use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::Full;
@@ -659,11 +659,13 @@ pub struct Channels {
     pub input_ends: bool,
 }
 
-/// The new size of the terminal of an exec session, as the client sends it
+/// The new size of the terminal of an exec session, or of the container of an
+/// attach, as the client sends it
 /// (`{"Width": W, "Height": H}`).  The session goes on when the size is
-/// not applied: the reason is logged (a session that ended meanwhile is no
-/// reason).
-async fn resize<E: Engine>(engine: &E, id: &str, size: &[u8]) {
+/// not applied: the reason is logged (a session or a container that ended
+/// meanwhile is no reason).  An empty message is no size, nor is one of zero,
+/// which a client without a terminal sends.
+async fn resize<E: Engine>(engine: &E, of: &StreamOf, size: &[u8]) {
     #[derive(serde::Deserialize)]
     struct Size {
         #[serde(rename = "Width")]
@@ -671,16 +673,26 @@ async fn resize<E: Engine>(engine: &E, id: &str, size: &[u8]) {
         #[serde(rename = "Height")]
         h: u16,
     }
+    if size.is_empty() {
+        return;
+    }
     let size = match serde_json::from_slice::<Size>(size) {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!("the terminal size of the exec session {id} cannot be read: {e}");
+            tracing::warn!("the terminal size of {of:?} cannot be read: {e}");
             return;
         }
     };
-    match engine.exec_resize(id, size.w, size.h).await {
-        Ok(()) | Err(crate::engine::EngineError::NotFound(_)) => {}
-        Err(e) => tracing::warn!("cannot resize the terminal of the exec session {id}: {e}"),
+    if size.w == 0 || size.h == 0 {
+        return;
+    }
+    let resized = match of {
+        StreamOf::Exec(id) => engine.exec_resize(id, size.w, size.h).await,
+        StreamOf::Container(id) => engine.container_resize(id, size.w, size.h).await,
+    };
+    match resized {
+        Ok(()) | Err(EngineError::NotFound(_) | EngineError::Precondition(_)) => {}
+        Err(e) => tracing::warn!("cannot resize the terminal of {of:?}: {e}"),
     }
 }
 
@@ -690,13 +702,13 @@ async fn resize<E: Engine>(engine: &E, id: &str, size: &[u8]) {
 /// stream (an attach, which has no session of its own, is left running).
 async fn ended<E: Engine>(
     engine: &E,
-    id: &str,
+    of: &StreamOf,
     client_gone: bool,
     exit_status: bool,
 ) -> Result<i32, String> {
-    if id.is_empty() {
+    let StreamOf::Exec(id) = of else {
         return Ok(0);
-    }
+    };
     if client_gone {
         if let Err(e) = engine.exec_kill(id).await {
             tracing::debug!("cannot kill the exec session {id}: {e}");
@@ -769,7 +781,7 @@ pub async fn run_exec_wire<E: Engine, T>(
             let _ = out_tx.send(wire.frame(ch, &[])).await;
         }
     }
-    let ExecStream { id, framed, io } = es;
+    let ExecStream { of, framed, io } = es;
     let (mut eng_rd, mut eng_wr) = tokio::io::split(io);
     let (stdin_tx, mut stdin_rx) = mpsc::channel::<Option<Vec<u8>>>(16);
     tokio::spawn(async move {
@@ -807,7 +819,7 @@ pub async fn run_exec_wire<E: Engine, T>(
                     let data = data.as_slice();
                     match ch {
                         0 if stdin => held.push_back(Some(data.to_vec())),
-                        4 if !id.is_empty() => resize(&*engine, &id, data).await,
+                        4 => resize(&*engine, &of, data).await,
                         255 if data.first() == Some(&0) => {
                             held.push_back(None);
                             input_done = channels.input_ends;
@@ -832,7 +844,7 @@ pub async fn run_exec_wire<E: Engine, T>(
             },
         }
     }
-    let code = ended(&*engine, &id, client_gone, exit_status).await;
+    let code = ended(&*engine, &of, client_gone, exit_status).await;
     if let Some(status) = wire.status(&code) {
         let _ = out_tx.send(wire.frame(3, status.as_bytes())).await;
     }
@@ -1061,7 +1073,7 @@ async fn run_exec_spdy<E: Engine, T>(
         h.finish().await;
         return;
     }
-    let ExecStream { id, framed, io } = es;
+    let ExecStream { of, framed, io } = es;
     let (mut eng_rd, mut eng_wr) = tokio::io::split(io);
     let (stdin_tx, mut stdin_rx) = mpsc::channel::<Option<Vec<u8>>>(16);
     tokio::spawn(async move {
@@ -1106,8 +1118,8 @@ async fn run_exec_spdy<E: Engine, T>(
                             held.push_back(None);
                             input_done = channels.input_ends;
                         }
-                    } else if Some(sid) == resize_id && !id.is_empty() {
-                        resize(&*engine, &id, &data).await;
+                    } else if Some(sid) == resize_id {
+                        resize(&*engine, &of, &data).await;
                     }
                 }
                 Some(crate::spdy::Event::Reset { id: sid }) if Some(sid) == stdin_id => {
@@ -1132,7 +1144,7 @@ async fn run_exec_spdy<E: Engine, T>(
             },
         }
     }
-    let code = ended(&*engine, &id, client_gone, exit_status).await;
+    let code = ended(&*engine, &of, client_gone, exit_status).await;
     for sid in [out_id, err_id].into_iter().flatten() {
         h.data(sid, &[], true).await;
     }

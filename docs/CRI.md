@@ -322,6 +322,50 @@ runtime that is not crun, runc or youki (a virtual machine runtime needs a
 container for the sandbox); `infra_container` of `[runtimes.NAME]` says it for
 a runtime.  Its sandbox is Ready while that container runs.
 
+## A create slower than the kubelet's deadline
+
+A `CreateContainer` whose caller goes away (the kubelet's
+`--runtime-request-timeout`) goes on, and the retry gets its container: at
+once when it is made, else when it is.  The retry is a request with the same
+sandbox, name, attempt and configuration.  What the kubelet makes anew for each
+request does not count: the host file of the termination message
+(`io.kubernetes.container.terminationMessagePath`) and the order of the
+variables, the devices, the CDI devices, the supplemental groups and the mounts
+(but of a mount below the target of another).  Nor do the labels and
+annotations of the pod in it, which a CNI plugin may have written to since: a
+container gets those its sandbox was made with.  A request of that name and
+attempt for anything else is refused (`AlreadyExists`) while the container is
+made, and then replaces it.
+
+Until a retry gets it, the container is not listed, has no status, and cannot
+be started; of its events only that of its removal is sent.  It is removed when
+no retry gets it within two minutes, when the next attempt of the container is
+created, and with its sandbox.  The two minutes run once, from when it is made,
+or from when the caller goes away if that is later: a retry that goes away too
+does not start them again.  The plugins of NRI are told of it once, and that it is removed.  This
+is in the memory of `velarx-cri`: after a restart of it such a container is
+listed like any other, and its name is in use until the kubelet removes it.
+
+The kubelet's retry is for the same attempt, and gets the container:
+
+* when the container ran before and its last attempt is still there (a
+  restart): the kubelet counts from that one;
+* in a sandbox with an infra container: the log file is made when the
+  container starts;
+* in a sandbox with no infra container, for the first attempt, when it comes
+  before the log file is made: while the plugins of NRI are asked and the
+  engine creates the container.  The container's monitor makes the log file when
+  it starts, before it mounts the image and the runtime makes the container.
+
+It is for the next attempt, and gets another container, when the kubelet sees
+no container of that name but finds its log file: the first attempt in a
+sandbox with no infra container, once the log file is made.  The first container
+is removed then.  So a first attempt that is slow in the mount or in the runtime
+there, and always slower than the deadline, does not succeed by its retries.
+
+A `RunPodSandbox` whose caller goes away is undone, and a second one of a name
+in use is refused, as containerd does.
+
 ## CNI
 
 `velarx-cri --pod-network cni:` (or `cni:NAME`) puts the pods on the CNI
@@ -537,7 +581,9 @@ tracker's gap analysis.
 
 The RPCs answer with a URL of the streaming server of `velarx-cri`
 (`--stream-address`, `127.0.0.1:0` by default, its only TCP listener); a URL
-is good once and for a minute.  The streams are SPDY/3.1 or WebSocket.  A
+is good once and for a minute.  The streams are SPDY/3.1 or WebSocket.  The
+size of the client's terminal is that of the command of an `exec`, or of the
+container of an `attach`, as it changes.  A
 port-forward session idle for `--stream-idle-timeout` seconds (1800; 0:
 never) is closed.  With `--stream-tls-cert` and `--stream-tls-key` (PEM files,
 read at the start) the server speaks TLS 1.3 and the URLs are `https`, as with

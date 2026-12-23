@@ -5,7 +5,7 @@ use crate::mock::Mock;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use velarx_cri::engine::{Engine, ExecSpec, ExecStream};
+use velarx_cri::engine::{Engine, ExecSpec, ExecStream, StreamOf};
 use velarx_cri::stream::{encode_frame, parse_frame, run_exec, run_exec_wire, Channels, Wire};
 
 fn masked(payload: &[u8]) -> Vec<u8> {
@@ -108,7 +108,8 @@ async fn exec_echo_and_status() {
         text.contains("NonZeroExitCode") && text.contains("\"message\":\"3\""),
         "{text}"
     );
-    assert!(mock.calls().contains(&"resize 80x24".to_string()));
+    let resizes: Vec<_> = mock.calls();
+    assert_eq!(resizes, ["resize 80x24"], "the exec's terminal, no other");
 }
 
 /// A size that cannot be applied does not end the session, and is not
@@ -716,6 +717,120 @@ async fn the_streaming_server_speaks_tls() {
     task.abort();
 }
 
+/// The size that the client of an attach with a terminal sends is that of the
+/// terminal of the container, over WebSocket and SPDY; an exec session has a
+/// terminal of its own.
+#[tokio::test]
+async fn an_attach_resizes_the_terminal_of_its_container() {
+    use velarx_cri::spdy::{data_frame, syn_stream, Encoder};
+    use velarx_cri::stream::{Session, Sessions, StreamServer};
+    let (mock, cri) = Mock::cri();
+    drop(cri);
+    let container = velarx_proto::workload::ContainerRecord {
+        id: "c".into(),
+        ..Default::default()
+    };
+    mock.st.lock().unwrap().containers.push(container);
+    let sessions = Arc::new(Sessions::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Arc::new(StreamServer {
+        engine: mock.clone(),
+        sessions: sessions.clone(),
+        idle_timeout: Duration::ZERO,
+    });
+    let task = tokio::spawn(server.serve(listener, None));
+
+    let size = b"{\"Width\":100,\"Height\":30}\n";
+    let websocket = masked(&[&[4u8], &size[..]].concat());
+    let mut spdy = Vec::new();
+    let mut enc = Encoder::new();
+    for (id, kind) in [(1, "error"), (3, "stdin"), (5, "stdout"), (7, "resize")] {
+        let headers = [("streamtype".to_string(), kind.to_string())];
+        spdy.extend(syn_stream(&mut enc, id, &headers, false));
+    }
+    spdy.extend(data_frame(7, false, size));
+    for (upgrade, frames) in [
+        (
+            "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: v5.channel.k8s.io",
+            websocket,
+        ),
+        (
+            "Upgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: v4.channel.k8s.io",
+            spdy,
+        ),
+    ] {
+        let token = sessions.add(Session::Attach {
+            container: "c".into(),
+            stdin: true,
+            stdin_once: false,
+            tty: true,
+            stdout: true,
+            stderr: false,
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let ask = format!(
+            "GET /attach/{token} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n{upgrade}\r\n\r\n"
+        );
+        client.write_all(ask.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(client.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"), "{upgrade}");
+        client.write_all(&frames).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), mock.resized.notified())
+            .await
+            .unwrap_or_else(|_| panic!("no resize: {upgrade}"));
+    }
+    assert_eq!(mock.calls(), ["resize container c 100x30"; 2]);
+    task.abort();
+}
+
+/// An empty size, one of zero, and one that comes as the container ends are
+/// nothing to warn of; the ones of zero are not asked of the engine.
+#[tokio::test]
+async fn a_size_that_is_none_is_no_warning() {
+    let log = velarx_wire::logcapture::capture(tracing::Level::WARN);
+    let (mock, cri) = Mock::cri();
+    drop(cri);
+    mock.st.lock().unwrap().resize_fails = Some(crate::mock::Fail::Precondition);
+    let (ours, _container) = tokio::io::duplex(4096);
+    let es = ExecStream {
+        of: StreamOf::Container("c".into()),
+        framed: false,
+        io: Box::new(ours),
+    };
+    let channels = Channels {
+        stdin: true,
+        stdout: true,
+        stderr: false,
+        input_ends: false,
+    };
+    let (server, mut client) = tokio::io::duplex(8192);
+    let task = tokio::spawn(run_exec(mock.clone(), server, es, channels, false));
+    for size in [
+        "",
+        r#"{"Width":0,"Height":0}"#,
+        r#"{"Width":80,"Height":24}"#,
+    ] {
+        let message = [b"\x04", size.as_bytes()].concat();
+        client.write_all(&masked(&message)).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(10), mock.resized.notified())
+        .await
+        .expect("the size that is one is asked for");
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mock.calls(), ["resize container c 80x24"]);
+    let text = log.text();
+    assert!(!text.contains("terminal"), "{text}");
+}
+
 /// An attach without a terminal and without `stdin_once` ends with the
 /// input of its client: what the client sent is passed on, the attach
 /// stream of the engine gets the end of the input (the engine keeps the
@@ -727,7 +842,7 @@ async fn an_attach_ends_with_the_input_of_its_client() {
     drop(cri);
     let (ours, mut container) = tokio::io::duplex(4096);
     let es = ExecStream {
-        id: String::new(),
+        of: StreamOf::Container("c".into()),
         framed: false,
         io: Box::new(ours),
     };

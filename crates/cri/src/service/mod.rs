@@ -4,6 +4,7 @@
 pub(crate) mod convert;
 pub use convert::host_name;
 use velarx_base::sync::Locked;
+mod creation;
 mod image;
 mod runtime;
 
@@ -73,6 +74,9 @@ pub struct Cri<E: Engine> {
     pub(crate) controllers: tokio::sync::OnceCell<Vec<String>>,
     /// The infra image of the engine (its configuration), once asked
     pub(crate) engine_infra_image: tokio::sync::OnceCell<String>,
+    /// The containers being made, or made for a request that ended before it
+    /// was answered
+    pub(crate) creations: Arc<creation::Creations>,
     /// NRI, when it is on
     pub(crate) nri: Option<Arc<crate::nri::Nri>>,
 }
@@ -101,6 +105,7 @@ impl<E: Engine> Cri<E> {
             handler_annotations: tokio::sync::OnceCell::new(),
             controllers: tokio::sync::OnceCell::new(),
             engine_infra_image: tokio::sync::OnceCell::new(),
+            creations: Default::default(),
             nri: None,
         }
     }
