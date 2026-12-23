@@ -2924,11 +2924,14 @@ impl EngineClient {
     // Healthcheck methods
     /// Run the health check of a container that runs now: its health after
     /// it, the result last in its log.
-    pub fn healthcheck_run(&self, container: &str) -> ClientResult<velarx_proto::health::Health> {
+    pub fn healthcheck_run(
+        &self,
+        container: &str,
+    ) -> ClientResult<velarx_proto::health::HealthStatus> {
         let checked = self.typed("ContainerHealthcheck", |conn| {
             ask(conn.container_healthcheck(container))
         })?;
-        Ok(checked.health)
+        Ok(checked.result)
     }
 
     /// The steps of the history of an image, the newest first.

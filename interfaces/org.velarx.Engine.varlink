@@ -3969,7 +3969,12 @@ method ContainerAmend(name: string, spec: UpdateSpec) -> (id: string)
 
 # Run the health check of a container that runs now: its health
 # after it (the result last in its log).
-method ContainerHealthcheck(name: string) -> (health: HealthState)
+method ContainerHealthcheck(name: string) -> (
+	health: HealthState,
+	# How this check ended, as podman's `healthcheck run` says it:
+	# `starting` for a startup check that failed in the start period
+	result: HealthStatus
+)
 
 # Checkpoint a container.  `archive` names a descriptor the client
 # opened: an empty regular file open for writing (not appending), in

@@ -644,7 +644,7 @@ pub(super) async fn healthcheck(
             podman::containers::healthcheck_of(&state, &name).await
         })
         .await
-        .map(|health| HealthChecked { health })
+        .map(|(health, result)| HealthChecked { health, result })
 }
 
 pub(super) async fn checkpoint(

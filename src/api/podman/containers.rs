@@ -1617,11 +1617,15 @@ pub(crate) async fn log_reopen_of(state: &AppState, name: &str) -> ApiResult<()>
     Ok(state.container_service.reopen_log(&rec.id).await?)
 }
 
-/// Run the health check of the container `name` now: its health after it.
+/// Run the health check of the container `name` now: its health after it,
+/// and how the check ended.
 pub(crate) async fn healthcheck_of(
     state: &Arc<AppState>,
     name: &str,
-) -> ApiResult<velarx_proto::health::Health> {
+) -> ApiResult<(
+    velarx_proto::health::Health,
+    velarx_proto::health::HealthStatus,
+)> {
     let rec = lifecycle::resolve(state, name).await?;
     let info = cinfo::load(state, rec).await?;
     if !info.req().is_some_and(|r| r.healthcheck.is_some()) {
@@ -1636,11 +1640,23 @@ pub(crate) async fn healthcheck_of(
             info.rec.id
         )));
     }
-    state
+    let asked_ns = velarx_wire::events::now_nanos();
+    let health = state
         .container_service
         .run_health_check(&info.rec.id)
         .await
-        .map_err(|e| ApiError::internal(format!("healthcheck: {e}")))
+        .map_err(|e| ApiError::internal(format!("healthcheck: {e}")))?;
+    let in_period = info
+        .req()
+        .and_then(|r| r.healthcheck.as_ref())
+        .is_some_and(|h| {
+            let period = i64::try_from(h.start_period_ns).unwrap_or(i64::MAX);
+            h.startup.is_some()
+                && health.status == velarx_proto::health::HealthStatus::Starting
+                && asked_ns < info.status.started_ns.saturating_add(period)
+        });
+    let result = health.last_check(in_period);
+    Ok((health, result))
 }
 
 /// A file of the engine's for an archive in transit (not /tmp: it holds

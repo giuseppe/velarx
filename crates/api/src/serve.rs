@@ -63,12 +63,13 @@ async fn accept_loop(
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let socket = match &listener {
-        Listener::Unix(l) => l.local_addr().ok().and_then(|a| {
-            a.as_pathname()
-                .map(|p| crate::podman::call::LocalSocket(Arc::new(p.to_path_buf())))
-        }),
-        Listener::Tcp(..) => None,
-    };
+        Listener::Unix(l) => l
+            .local_addr()
+            .ok()
+            .and_then(|a| a.as_pathname().map(|p| format!("unix://{}", p.display()))),
+        Listener::Tcp(l, _) => l.local_addr().ok().map(|a| format!("tcp://{a}")),
+    }
+    .map(|a| crate::podman::call::ListenAddress(a.into()));
     loop {
         let accepted = tokio::select! {
             accepted = accept(&listener, peers) => accepted,
@@ -101,11 +102,12 @@ async fn accept_loop(
                         router,
                         active,
                         &activity,
-                        None,
+                        socket.clone(),
                     ),
                     // (the handshake is not the accept loop's: a client that
                     // stalls in it holds only its own task, for a while)
                     Some(config) => {
+                        let socket = socket.clone();
                         tokio::spawn(async move {
                             let handshake = tokio_rustls::TlsAcceptor::from(config).accept(stream);
                             match tokio::time::timeout(TLS_HANDSHAKE, handshake).await {
@@ -115,7 +117,7 @@ async fn accept_loop(
                                     router,
                                     active,
                                     &activity,
-                                    None,
+                                    socket,
                                 ),
                                 Ok(Err(e)) => debug!("TLS handshake failed: {e}"),
                                 Err(_) => debug!("TLS handshake timed out"),
@@ -194,7 +196,7 @@ fn spawn_connection<S>(
     router: Router,
     active: Active,
     activity: &Arc<Activity>,
-    socket: Option<crate::podman::call::LocalSocket>,
+    socket: Option<crate::podman::call::ListenAddress>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {

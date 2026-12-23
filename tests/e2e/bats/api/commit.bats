@@ -109,7 +109,7 @@ hi" "$out"
     commit_vars
     out=$(api -s -X POST 'http://d/v5.0.0/libpod/commit?container=commit1&repo=localhost/committed&tag=stream&stream=true' | jq -r .stream)
     check_match "commit with stream" "^[0-9a-f]{64}$" "$out"
-    out=$(api -s -X POST 'http://d/v5.0.0/libpod/commit?container=commit1&repo=localhost/committed&tag=bad&stream=true&changes=BOGUS%20x' | jq -r '.error.message // empty')
+    out=$(api -s -X POST 'http://d/v5.0.0/libpod/commit?container=commit1&repo=localhost/committed&tag=bad&stream=true&changes=BOGUS%20x' | jq -r 'select(.errorDetail.message == .error) | .error')
     check_match "commit with stream reports the error" "." "$out"
     pm rmi localhost/committed:stream > /dev/null 2>&1
     # the body of a commit: settings of the new configuration

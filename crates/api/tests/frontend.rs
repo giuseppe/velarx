@@ -1434,6 +1434,7 @@ mod service {
                         output: "ok".into(),
                     }],
                 },
+                result: HealthStatus::Healthy,
             })
         }
 

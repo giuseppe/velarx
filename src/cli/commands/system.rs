@@ -57,16 +57,15 @@ pub(super) fn run_healthcheck_command(
             container,
             ignore_result,
         } => {
-            // podman's: nothing when it passes, `unhealthy` and 1 when not
-            let health = client.healthcheck_run(&container)?;
-            if health.status == velarx_proto::health::HealthStatus::Stopped {
-                println!("stopped");
-                exit_with(1);
-            }
-            if health.log.last().is_some_and(|r| r.exit_code != 0) {
-                println!("unhealthy");
-                if !ignore_result {
-                    exit_with(1);
+            // podman's: nothing when it passes, else how it ended and 1
+            use velarx_proto::health::HealthStatus;
+            match client.healthcheck_run(&container)? {
+                HealthStatus::Healthy => {}
+                result => {
+                    println!("{}", result.word());
+                    if !ignore_result {
+                        exit_with(1);
+                    }
                 }
             }
         }

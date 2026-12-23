@@ -108,15 +108,17 @@ async fn version(call: Call) -> ApiResult {
     Ok(reply::json(200, &velarx_shape::system::version(&v)))
 }
 
-/// `GET /info`: podman's (`remoteSocket`: the socket of the request), or
+/// `GET /info`: podman's (`remoteSocket`: the address of the request), or
 /// Docker's.
 async fn info(call: Call) -> ApiResult {
     let system = engine_call!(call.engine, system_inspect())?.system;
     let shown = if call.libpod {
-        let socket = call.socket.as_ref().map(|s| s.0.as_path());
-        let path = socket.map(|s| s.to_string_lossy().into_owned());
-        let exists = socket.is_some_and(|s| s.exists());
-        velarx_shape::system::libpod_info(&system, path.as_deref().map(|p| (p, exists)))
+        // (podman's: only the path of a unix socket is looked up)
+        let socket = call.socket.as_ref().map(|s| {
+            let path = s.0.strip_prefix("unix://");
+            (&*s.0, path.is_none_or(|p| std::path::Path::new(p).exists()))
+        });
+        velarx_shape::system::libpod_info(&system, socket)
     } else {
         velarx_shape::system::docker_info(&system, call.version, velarx_shape::time::now_ns())
     };

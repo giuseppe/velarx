@@ -121,7 +121,12 @@ serve every TCP listener with TLS 1.3; the certificate file holds the chain.
 .B \-\-tls\-client\-ca
 .I PEM
 (\fItls_client_ca\fR) serves only the clients whose certificate that CA
-signed, and the certificate then authenticates: no token is needed.  The
+signed, and the certificate then authenticates: no token is needed.  A client
+certificate that is itself a CA (CA:TRUE, what
+.B openssl req \-x509
+makes without
+.BR "\-addext basicConstraints=CA:FALSE" )
+is refused; podman's service takes it.  The
 files are read once, at the start.  A listener with no TLS is warned about, and puts the token on the network in clear text on an address
 that is not loopback.  The podman client:
 .B podman \-\-url tcp://HOST:PORT \-\-tls\-ca CA \-\-tls\-cert CERT \-\-tls\-key KEY

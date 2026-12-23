@@ -538,7 +538,10 @@ async fn commit(mut call: Call) -> ApiResult {
     let id = match call.engine.container_commit(spec, body, stream).await? {
         Ok(id) => id,
         Err(message) => {
-            return Ok(reply::json(200, &json!({"error": {"message": message}})));
+            return Ok(reply::json(
+                200,
+                &json!({"errorDetail": {"message": message}, "error": message}),
+            ));
         }
     };
     if stream {

@@ -32,8 +32,8 @@ pub struct Call {
     hold: Option<Hold>,
     /// The connection of the client
     pub peer: Option<PeerFd>,
-    /// The unix socket the request came in on
-    pub socket: Option<LocalSocket>,
+    /// The address the request came in on
+    pub socket: Option<ListenAddress>,
 }
 
 /// The most of a request body that nobody read that is read and thrown
@@ -79,9 +79,10 @@ impl Drop for Call {
 #[derive(Clone)]
 pub struct PeerFd(pub std::sync::Arc<std::os::fd::OwnedFd>);
 
-/// The path of the unix socket the request came in on.
+/// The address the request came in on, as podman's `--url` has it
+/// (`unix:///PATH`, `tcp://HOST:PORT`).
 #[derive(Clone)]
-pub struct LocalSocket(pub std::sync::Arc<std::path::PathBuf>);
+pub struct ListenAddress(pub std::sync::Arc<str>);
 
 /// Keeps the frontend from leaving while it lives (it is put in the
 /// request by the server, and lasts as long as a connection taken over).
