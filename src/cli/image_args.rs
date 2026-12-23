@@ -27,10 +27,12 @@ pub enum ImageCommands {
         /// always (the default), missing, never or newer
         #[arg(long, default_value = "always", value_parser = parse_pull_policy)]
         policy: PullPolicy,
-        /// How many times a failed pull is tried again (default 3)
+        /// How many times a failed pull is tried again
+        /// [default: [engine] retry of the configuration, else 3]
         #[arg(long, value_name = "N")]
         retry: Option<u32>,
-        /// The time between the tries of --retry (default: 1s)
+        /// The time between the tries of --retry [default: [engine] retry_delay of
+        /// the configuration, else 1s]
         #[arg(long, value_name = "DURATION")]
         retry_delay: Option<String>,
         /// Pull all tagged images in the repository
@@ -362,10 +364,12 @@ pub enum ImageCommands {
         /// Write the digest of the pushed image to this file
         #[arg(long)]
         digestfile: Option<PathBuf>,
-        /// How many times a failed push is tried again (default 3)
+        /// How many times a failed push is tried again
+        /// [default: [engine] retry of the configuration, else 3]
         #[arg(long, value_name = "N")]
         retry: Option<u32>,
-        /// The time between the tries of --retry (default: 1s)
+        /// The time between the tries of --retry [default: [engine] retry_delay of
+        /// the configuration, else 1s]
         #[arg(long, value_name = "DURATION")]
         retry_delay: Option<String>,
         /// Copy no signature (velarx pushes none)
@@ -990,10 +994,12 @@ pub struct BuildExtra {
     /// How the RUN steps are isolated: oci (the default) or rootless (the same here)
     #[arg(long)]
     pub isolation: Option<String>,
-    /// How many times a failed pull of a base image is tried again (default 3)
+    /// How many times a failed pull of a base image is tried again
+    /// [default: [engine] retry of the configuration, else 3]
     #[arg(long, value_name = "N")]
     pub retry: Option<u32>,
-    /// The time between the tries of --retry (default: 2s)
+    /// The time between the tries of --retry [default: [engine] retry_delay of
+    /// the configuration, else 2s]
     #[arg(long, value_name = "DURATION")]
     pub retry_delay: Option<String>,
     /// The creation time of the image and its history, and the time of its files (seconds since the epoch)

@@ -48,6 +48,15 @@ fn parse_duration(s: &str, days: bool) -> Option<std::time::Duration> {
     std::time::Duration::try_from_secs_f64(total).ok()
 }
 
+/// A duration as podman's flags take it: Go's, or a number of seconds.
+pub fn parse_duration_or_seconds(s: &str) -> Option<std::time::Duration> {
+    let s = s.trim();
+    match s.parse::<f64>() {
+        Ok(secs) => std::time::Duration::try_from_secs_f64(secs).ok(),
+        Err(_) => parse_go_duration(s),
+    }
+}
+
 /// [`parse_go_duration`] in nanoseconds (what the documents of the engine
 /// carry).
 pub fn parse_go_duration_ns(s: &str) -> Option<i64> {

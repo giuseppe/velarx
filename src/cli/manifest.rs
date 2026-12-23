@@ -205,10 +205,12 @@ pub enum ManifestCommands {
         /// Write the digest of the pushed list to this file
         #[arg(long)]
         digestfile: Option<std::path::PathBuf>,
-        /// How many times a failed push is tried again (default 3)
+        /// How many times a failed push is tried again
+        /// [default: [engine] retry of the configuration, else 3]
         #[arg(long, value_name = "N")]
         retry: Option<u32>,
-        /// The time between the tries of --retry (default: 1s)
+        /// The time between the tries of --retry [default: [engine] retry_delay of
+        /// the configuration, else 1s]
         #[arg(long, value_name = "DURATION")]
         retry_delay: Option<String>,
         /// Print nothing

@@ -87,10 +87,12 @@ pub struct CreateArgs {
     pub http_proxy: bool,
 
     /// How many times a failed pull of the image is tried again
+    /// [default: [engine] retry of the configuration, else 3]
     #[arg(long, value_name = "N")]
     pub retry: Option<u32>,
 
-    /// The time between the tries of --retry (default: 1s)
+    /// The time between the tries of --retry [default: [engine] retry_delay of
+    /// the configuration, else 1s]
     #[arg(long, value_name = "DURATION")]
     pub retry_delay: Option<String>,
 
@@ -545,13 +547,10 @@ pub struct CreateArgs {
     )]
     pub lazy: velarx_proto::lazy::LazyPolicy,
 
-    /// Pull policy: always, missing, never or newer (true is always, false is never)
-    #[arg(
-        long,
-        default_value = "missing",
-        value_parser = parse_pull_policy
-    )]
-    pub pull: PullPolicy,
+    /// Pull policy: always, missing, never or newer (true is always, false is
+    /// never) [default: [engine] pull_policy of the configuration, else missing]
+    #[arg(long, value_parser = parse_pull_policy)]
+    pub pull: Option<PullPolicy>,
 
     /// The platform of the image, OS/ARCH[/VARIANT] (pulled when the one of
     /// the store is another)

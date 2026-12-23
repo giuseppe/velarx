@@ -12,7 +12,8 @@ impl ContainerService {
     /// Complete `req` with the defaults of the configuration.  A request that
     /// has them already stays as it is.
     pub fn apply_defaults(&self, req: &mut CreateContainerRequest) -> ContainerResult<()> {
-        apply(&self.containers_config, req).map_err(ContainerError::InvalidArgument)
+        apply(&self.containers_config, self.default_stop_timeout, req)
+            .map_err(ContainerError::InvalidArgument)
     }
 
     /// The DNS settings of the configuration, for a container whose network is
@@ -57,10 +58,15 @@ pub(super) fn env_of_defaults(
     env.iter().filter(ours).cloned().collect()
 }
 
-fn apply(conf: &ContainersConfig, req: &mut CreateContainerRequest) -> Result<(), String> {
+fn apply(
+    conf: &ContainersConfig,
+    stop_timeout: Option<u32>,
+    req: &mut CreateContainerRequest,
+) -> Result<(), String> {
     if req.restored {
         return Ok(());
     }
+    req.stop_timeout = req.stop_timeout.or(stop_timeout);
     // (the RUN steps of a build have these too, as buildah's)
     let limits = conf.ulimits()?;
     let same = |a: &Ulimit, b: &Ulimit| rlimit_type(&a.name).ok() == rlimit_type(&b.name).ok();
@@ -140,9 +146,9 @@ mod tests {
     fn made(f: impl FnOnce(&mut CreateContainerRequest)) -> CreateContainerRequest {
         let mut req = CreateContainerRequest::default();
         f(&mut req);
-        apply(&conf(), &mut req).unwrap();
+        apply(&conf(), Some(7), &mut req).unwrap();
         let once = serde_json::to_value(&req).unwrap();
-        apply(&conf(), &mut req).unwrap();
+        apply(&conf(), Some(7), &mut req).unwrap();
         assert_eq!(serde_json::to_value(&req).unwrap(), once, "applied twice");
         req
     }
@@ -157,7 +163,7 @@ mod tests {
     #[test]
     fn with_no_key_set_a_request_stays_as_it_is() {
         let mut req = CreateContainerRequest::default();
-        apply(&ContainersConfig::default(), &mut req).unwrap();
+        apply(&ContainersConfig::default(), None, &mut req).unwrap();
         assert_eq!(
             serde_json::to_value(&req).unwrap(),
             serde_json::to_value(CreateContainerRequest::default()).unwrap()
@@ -244,6 +250,12 @@ mod tests {
     }
 
     #[test]
+    fn the_stop_timeout_is_that_of_the_request_if_it_has_one() {
+        assert_eq!(made(|_| {}).stop_timeout, Some(7));
+        assert_eq!(made(|r| r.stop_timeout = Some(0)).stop_timeout, Some(0));
+    }
+
+    #[test]
     fn a_limit_of_the_request_replaces_the_default_of_its_name() {
         let limits = |r: &CreateContainerRequest| -> Vec<(String, u64, u64)> {
             (r.ulimits.iter())
@@ -267,7 +279,7 @@ mod tests {
             ..Default::default()
         };
         let mut req = CreateContainerRequest::default();
-        apply(&twice, &mut req).unwrap();
+        apply(&twice, None, &mut req).unwrap();
         assert_eq!(
             limits(&req),
             [defaults[1].clone(), ("RLIMIT_NOFILE".to_string(), 2, 2)]

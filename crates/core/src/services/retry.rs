@@ -47,14 +47,14 @@ where
     let mut n = 0;
     loop {
         match op().await {
-            Err(e) if n < retry.count && e.is_transient() => {
+            Err(e) if n < retry.tries() && e.is_transient() => {
                 n += 1;
                 let wait = retry.wait();
                 told(
                     e.to_string(),
                     Attempt {
                         n,
-                        of: retry.count,
+                        of: retry.tries(),
                         wait,
                     },
                 )
@@ -81,7 +81,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_transient_failure_is_tried_again_up_to_the_count() {
         let retry = Retry {
-            count: 3,
+            count: Some(3),
             delay_ms: None,
         };
         let calls = Cell::new(0);
@@ -122,7 +122,7 @@ mod tests {
         let calls = Cell::new(0);
         let last = retried::<(), _, _, _, _>(
             &Retry {
-                count: 2,
+                count: Some(2),
                 delay_ms: Some(10),
             },
             || {
@@ -164,7 +164,7 @@ mod tests {
         let calls = Cell::new(0);
         let r = retried::<(), _, _, _, _>(
             &Retry {
-                count: 5,
+                count: Some(5),
                 delay_ms: Some(1),
             },
             || {

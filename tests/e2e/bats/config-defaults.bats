@@ -191,3 +191,37 @@ dns_searches = ["conf.test"]'
     sh_ pod rm -f -t 0 ckpod netpod > /dev/null
     events_daemon ""
 }
+
+# engine_conf LINE...: the lines added to the [engine] table, the engine
+# restarted on it
+engine_conf () {
+    stop_daemon
+    [ -e "$CONFIG.orig" ] || cp "$CONFIG" "$CONFIG.orig"
+    awk -v lines="$(printf '%s\n' "$@")" '{ print } /^\[engine\]$/ { print lines }' "$CONFIG.orig" > "$CONFIG"
+    start_daemon
+}
+
+@test "the timeout of a stop, the pull policy and the tries of a pull" {
+    engine_conf 'stop_timeout = 3' 'pull_policy = "never"' 'retry = 1' 'retry_delay = "10ms"'
+    sh_ container create --name st --network none "$IMAGE" true > /dev/null
+    sh_ container create --name st0 --stop-timeout 0 --network none "$IMAGE" true > /dev/null
+    check "stop_timeout, and --stop-timeout over it" "3 0" \
+        "$(sh_ container inspect --format '{{.Config.StopTimeout}}' st st0 | xargs)"
+    sh_ container rm -f st st0 > /dev/null
+    missing=$E2E_REGISTRY/no-such-image-of-the-defaults
+    check_match "pull_policy = never" "image not known" "$(run_ "$missing" true)"
+    check_match "--pull wins" "Trying to pull" "$(run_ --pull missing "$missing" true)"
+    # a registry that refuses the connection is tried again
+    out=$(sh_ image pull 127.0.0.1:1/x/y 2>&1)
+    check_match "retry and retry_delay" 'retrying in 10ms \.\.\. \(1/1\)' "$out"
+    out=$(sh_ image pull --retry 2 --retry-delay 20ms 127.0.0.1:1/x/y 2>&1)
+    check_match "--retry and --retry-delay win" 'retrying in 20ms \.\.\. \(2/2\)' "$out"
+    printf 'FROM 127.0.0.1:1/x/y\n' > "$WORKDIR/Containerfile.retry"
+    out=$(sh_ image build --tls-verify=false -f "$WORKDIR/Containerfile.retry" "$WORKDIR" 2>&1)
+    check_match "a build too" 'retrying in 10ms \.\.\. \(1/1\)' "$out"
+    engine_conf 'pull_policy = "newer"' 'retry = 1'
+    out=$(sh_ image build --tls-verify=false -f "$WORKDIR/Containerfile.retry" "$WORKDIR" 2>&1)
+    check_match "which waits 2 s unless it is told" 'retrying in 2s \.\.\. \(1/1\)' "$out"
+    check "a policy that finds the image" yes "$(run_ "$IMAGE" echo yes)"
+    events_daemon ""
+}

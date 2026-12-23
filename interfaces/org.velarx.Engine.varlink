@@ -642,10 +642,11 @@ type ArtifactAddSpec (
 	digest: ?string
 )
 
-# The tries after the first and the time between them.
+# The tries after the first and the time between them.  What is not said is
+# what the engine is set to (`[engine] retry` and `retry_delay`).
 type Retry (
-	# The tries after the first.
-	count: int,
+	# The tries after the first; none: 3, as podman's.
+	count: ?int,
 	# The time between the tries in milliseconds; none: 1 s (podman's).
 	delay_ms: ?int
 )

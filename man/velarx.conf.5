@@ -50,6 +50,17 @@ The engine service
 .RB ( "velarx varlink" ):
 its socket and how long it stays with no client connected
 .RB ( idle_exit ).
+Also the defaults of podman's section of this name: when
+.B run
+and
+.B create
+pull the image
+.RB ( pull_policy ),
+how a pull or a push that fails on the way is tried again
+.RB ( retry ", " retry_delay )
+and the seconds a container has to end when it is stopped
+.RB ( stop_timeout ,
+10).
 .TP
 .B kube
 What

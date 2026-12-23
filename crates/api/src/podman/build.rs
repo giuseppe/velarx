@@ -363,9 +363,8 @@ fn flags_of(call: &Call) -> ApiResult<BuildFlags> {
     let flags = BuildFlags {
         from: call.q_set("from"),
         retry: Retry {
-            // (podman's: 3 tries, 2 s apart)
-            count: q_number(call, "retry")?.unwrap_or(3),
-            delay_ms: Some(duration("retry-delay")?.unwrap_or(2000)),
+            count: q_number(call, "retry")?,
+            delay_ms: duration("retry-delay")?,
         },
         timestamp: q_number(call, "timestamp")?,
         source_date_epoch: q_number(call, "sourcedateepoch")?,

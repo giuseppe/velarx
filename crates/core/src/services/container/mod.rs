@@ -265,6 +265,8 @@ pub struct ContainerService {
     /// Bridge networks, pasta, CNI: the network of every container
     pub(crate) network: Arc<ContainerNetworks>,
     pub(crate) containers_config: velarx_config::ContainersConfig,
+    /// `[engine] stop_timeout`
+    default_stop_timeout: Option<u32>,
     /// `[containers] base_hosts_file`: the file whose entries the
     /// /etc/hosts of the containers starts with.
     base_hosts_file: Option<PathBuf>,
@@ -402,6 +404,7 @@ impl ContainerService {
             cgroup_manager,
             network,
             containers_config: Default::default(),
+            default_stop_timeout: None,
             base_hosts_file: None,
             monitor_env: None,
             caller_supervised: false,
@@ -444,6 +447,13 @@ impl ContainerService {
 
     pub fn with_containers_config(mut self, config: velarx_config::ContainersConfig) -> Self {
         self.containers_config = config;
+        self
+    }
+
+    /// The seconds a container that gives none has to end when it is stopped
+    /// (`[engine] stop_timeout`).
+    pub fn with_default_stop_timeout(mut self, secs: Option<u32>) -> Self {
+        self.default_stop_timeout = secs;
         self
     }
 

@@ -103,6 +103,21 @@ shutdown_timeout_secs = 30
 # follows them again; 0 keeps it.  One that was started by hand stays until it
 # is stopped (`varlink --time SECONDS` makes it leave too)
 # idle_exit = 30
+# When `run` and `create` pull the image, if they have no --pull: "missing",
+# "always", "never" or "newer" (when the registry has another).  The command
+# reads it, so it is that of the configuration of the client.  `pull` (always)
+# and kube play (the imagePullPolicy of the container) do not take it
+# pull_policy = "missing"
+# How many times a pull or a push that fails on the way is tried again, if the
+# command has no --retry, the API request no `retry`.  The pulls of the CRI, of
+# kube play and of auto-update are not tried again by the engine
+# retry = 3
+# The time between those tries (--retry-delay): "500ms", "2s", "1m30s".  Empty:
+# 1 s, 2 s for the pulls of a build
+# retry_delay = "2s"
+# The seconds a container has to end when it is stopped, before it is killed, if
+# it was made without --stop-timeout.  A container keeps what it was made with
+# stop_timeout = 10
 
 [kube]
 # `velarx-kube`: what it reads of its own besides the engine's socket above.

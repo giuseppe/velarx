@@ -220,13 +220,13 @@ pub(super) fn delay_ms(call: &Call, name: &str) -> ApiResult<Option<u64>> {
     }
 }
 
-/// The attempts of a pull or a push that fails on the way.
-fn retries(call: &Call) -> ApiResult<u32> {
-    match call.q("retry").filter(|r| !r.is_empty()) {
-        Some(r) => r.parse::<u32>().map_err(|_| call.bad_parameter("retry")),
-        // (podman's: libimage tries 3 times when the query has no count)
-        None => Ok(3),
-    }
+/// The attempts of a pull or a push that fails on the way (none in the
+/// query: the engine's).
+fn retries(call: &Call) -> ApiResult<Option<u32>> {
+    call.q("retry")
+        .filter(|r| !r.is_empty())
+        .map(|r| r.parse::<u32>().map_err(|_| call.bad_parameter("retry")))
+        .transpose()
 }
 
 /// Search registries (podman search): `registry/term` searches that

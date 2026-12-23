@@ -48,11 +48,15 @@ def main(base, paths):
             for table, values in tomllib.load(f).items():
                 conf.setdefault(table, {}).update(values)
 
-    api, containers, pools = [], [], []
+    api, engine, containers, pools = [], [], [], []
     for table, values in conf.items():
         for key, value in values.items():
             if (table, key) == ("engine", "compat_api_enforce_docker_hub"):
                 api.append("compat_api_enforce_docker_hub = " + str(bool(value)).lower())
+            elif table == "engine" and key in ("pull_policy", "retry_delay") and plain(value):
+                engine.append(f"{key} = {quote(value)}")
+            elif table == "engine" and key in ("retry", "stop_timeout"):
+                engine.append(f"{key} = {int(value)}")
             elif table == "containers" and key in ("no_hosts",):
                 containers.append(f"{key} = " + str(bool(value)).lower())
             elif table == "containers" and key in ("netns", "base_hosts_file"):
@@ -79,6 +83,13 @@ def main(base, paths):
         out += ["[containers]"] + containers
     out += pools
     text = "\n".join(out) + "\n"
+    if engine:
+        # (CONFIG may have an [engine] table: the keys go in it)
+        lines = text.split("\n")
+        if "[engine]" not in lines:
+            lines.append("[engine]")
+        at = lines.index("[engine]") + 1
+        text = "\n".join(lines[:at] + engine + lines[at:]) + "\n"
     # (each setting is where it was meant to be: a CONFIG that does not end
     # in [api], or that has the tables already, is refused)
     try:

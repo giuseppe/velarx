@@ -304,6 +304,12 @@ pub(crate) fn complete_build_flags(
     config: &velarx_config::Config,
     flags: &mut velarx_wire::buildopts::BuildFlags,
 ) -> std::result::Result<(), String> {
+    // (podman's build waits 2 s between the tries)
+    let every = velarx_proto::retry::Retry {
+        count: None,
+        delay_ms: Some(2000),
+    };
+    flags.retry = flags.retry.or(config.engine.retries()?).or(every);
     // (the proxy variables of `[containers] env`, for the RUN steps too)
     for (name, value) in config.containers.proxy_vars() {
         if !flags.proxy_env.iter().any(|p| p.name == name) {
@@ -398,4 +404,44 @@ pub(crate) async fn build(
         .build(&context, &options, progress, cancel)
         .await
         .map_err(Error::internal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velarx_proto::retry::Retry;
+
+    #[test]
+    fn a_build_takes_from_the_configuration_what_its_flags_do_not_say() {
+        let mut config: velarx_config::Config = toml::from_str(
+            "[engine]\nretry = 5\n[containers]\nenv = [\"http_proxy=conf\", \"no_proxy=conf\", \"A=1\"]",
+        )
+        .unwrap();
+        let made = |config: &velarx_config::Config, retry, proxy: &[&str]| {
+            let mut flags = velarx_wire::buildopts::BuildFlags {
+                retry,
+                proxy_env: proxy.iter().map(|p| (*p).into()).collect(),
+                ..Default::default()
+            };
+            complete_build_flags(config, &mut flags).unwrap();
+            let proxy = flags.proxy_env.into_iter();
+            let proxy: Vec<_> = proxy.map(|p| format!("{}={}", p.name, p.value)).collect();
+            (flags.retry.count, flags.retry.delay_ms, proxy)
+        };
+        assert_eq!(
+            made(&config, Retry::UNSET, &["http_proxy=flag"]),
+            (
+                Some(5),
+                Some(2000),
+                vec!["http_proxy=flag".into(), "no_proxy=conf".into()]
+            )
+        );
+        config.engine.retry_delay = "7s".into();
+        let own = Retry {
+            count: Some(0),
+            delay_ms: None,
+        };
+        let (count, delay, _) = made(&config, own, &[]);
+        assert_eq!((count, delay), (Some(0), Some(7000)));
+    }
 }

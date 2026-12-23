@@ -173,6 +173,44 @@ pub struct EngineConfig {
     /// monitors go on and the next engine follows them again); the next
     /// connection to its socket starts it again.  0 keeps it.
     pub idle_exit: u64,
+    /// When `run` and `create` pull the image, as `--pull` has it: `missing`
+    /// (also when empty), `always`, `never` or `newer`
+    pub pull_policy: String,
+    /// How many times a pull or a push that fails on the way is tried again
+    /// (none: 3)
+    pub retry: Option<u32>,
+    /// The time between the tries, as `--retry-delay` has it (empty: 1 s;
+    /// 2 s for the pulls of a build)
+    pub retry_delay: String,
+    /// The seconds a container that gives none has to end when it is stopped,
+    /// before it is killed (none: 10)
+    pub stop_timeout: Option<u32>,
+}
+
+impl EngineConfig {
+    /// `pull_policy`, read.
+    pub fn default_pull_policy(&self) -> Result<velarx_proto::pull::PullPolicy, String> {
+        velarx_proto::pull::parse_pull_policy(&self.pull_policy)
+            .map_err(|e| format!("[engine] pull_policy: {e}"))
+    }
+
+    /// `retry` and `retry_delay`, read.
+    pub fn retries(&self) -> Result<velarx_proto::retry::Retry, String> {
+        let delay = self.retry_delay.trim();
+        let delay_ms = if delay.is_empty() {
+            None
+        } else {
+            let delay =
+                velarx_proto::duration::parse_duration_or_seconds(delay).ok_or_else(|| {
+                    format!("[engine] retry_delay = {delay:?}: a duration (500ms, 2s, 1m30s)")
+                })?;
+            Some(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX))
+        };
+        Ok(velarx_proto::retry::Retry {
+            count: self.retry,
+            delay_ms,
+        })
+    }
 }
 
 impl Default for EngineConfig {
@@ -180,6 +218,10 @@ impl Default for EngineConfig {
         Self {
             socket: None,
             idle_exit: 30,
+            pull_policy: String::new(),
+            retry: None,
+            retry_delay: String::new(),
+            stop_timeout: None,
         }
     }
 }
@@ -1782,6 +1824,10 @@ impl Config {
                 CGROUPS_MODES.join(", ")
             )));
         }
+        self.engine
+            .default_pull_policy()
+            .map_err(ConfigError::Invalid)?;
+        self.engine.retries().map_err(ConfigError::Invalid)?;
         self.containers
             .validate_defaults()
             .map_err(ConfigError::Invalid)?;
@@ -2954,6 +3000,32 @@ mode = "ro"
             }
         }
         assert!(missing.is_empty(), "config.toml.example has no {missing:?}");
+    }
+
+    #[test]
+    fn the_defaults_of_the_engine_are_checked() {
+        use velarx_proto::{pull::PullPolicy, retry::Retry};
+        let c = parse("").unwrap().engine;
+        assert_eq!(c.default_pull_policy(), Ok(PullPolicy::Missing));
+        assert_eq!(c.retries().unwrap(), Retry::UNSET);
+        assert_eq!(c.stop_timeout, None);
+        let c = parse(
+            "[engine]\npull_policy = \"newer\"\nretry = 0\nretry_delay = \"1m30s\"\nstop_timeout = 0",
+        )
+        .unwrap()
+        .engine;
+        assert_eq!(c.default_pull_policy(), Ok(PullPolicy::Newer));
+        assert_eq!((c.retry, c.stop_timeout), (Some(0), Some(0)));
+        assert_eq!(c.retries().unwrap().delay_ms, Some(90_000));
+        for (key, bad) in [
+            ("pull_policy", "\"often\""),
+            ("retry_delay", "\"soon\""),
+            ("retry", "-1"),
+            ("stop_timeout", "-1"),
+        ] {
+            let e = parse(&format!("[engine]\n{key} = {bad}")).unwrap_err();
+            assert!(e.to_string().contains(key), "{key}: {e}");
+        }
     }
 
     #[test]

@@ -264,6 +264,11 @@ pub(crate) async fn pull_images(
         policy_namespace,
     } = args;
     use velarx_proto::engine::PullPolicy;
+    let retry = retry.or(state
+        .config
+        .engine
+        .retries()
+        .map_err(ApiError::bad_request)?);
     // the lazy pulls that have no completer go on
     state.image_service.resume_pulls();
     let origin = velarx_content::origin::Origin::parse(&source)
