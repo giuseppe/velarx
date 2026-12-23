@@ -14,7 +14,7 @@ use super::backoff;
 use super::hints::{Auth as HintAuth, HintStore, Note, Notices};
 use super::netpolicy::{local_host, local_ip, lookup};
 use super::target::{
-    manifest_digest, manifest_reference, resolve_manifest, Challenge, Endpoint, EndpointSpec,
+    checked_manifest, manifest_reference, resolve_manifest, Challenge, Endpoint, EndpointSpec,
     Platform, Resolver, Target, TransportConfig, MAX_MANIFEST_SIZE,
 };
 use super::transport::{HostTransport, RedirectCache, Transport};
@@ -2146,7 +2146,7 @@ impl RegistryClient {
     }
 
     /// A manifest from the first endpoint that has it, with the digest of
-    /// its bytes ([`manifest_digest`]).
+    /// its bytes ([`checked_manifest`]).
     pub async fn fetch_manifest(
         &self,
         t: &Target,
@@ -2264,8 +2264,8 @@ impl RegistryClient {
             return Err(e);
         }
         let body = read_limited_by(resp, MAX_MANIFEST_SIZE, self.resolver.speed()).await?;
-        let digest = manifest_digest(reference, &body)?;
-        Ok(Ok((body, digest)))
+        let manifest = checked_manifest(reference, body)?;
+        Ok(Ok((manifest.bytes().clone(), manifest.digest())))
     }
 
     /// Check if a blob exists in the repository of `t`.
@@ -3261,10 +3261,10 @@ mod tests {
         let has = |_: &Digest| -> futures::future::BoxFuture<'_, Option<Bytes>> {
             Box::pin(async { Some(Bytes::from(manifest.clone())) })
         };
-        let (_, digest, body, _) = resolve_manifest_chain(&r, None, Some(&has), &fetch)
+        let (got, _) = resolve_manifest_chain(&r, None, Some(&has), &fetch)
             .await
             .unwrap();
-        assert_eq!((digest, &body[..]), (named, &manifest[..]));
+        assert_eq!((got.digest(), &got.bytes()[..]), (named, &manifest[..]));
         assert_eq!(*asked.lock().unwrap(), ["latest"]);
         // what the store has under that digest is another manifest, or no
         // manifest at all, or too much: the registry is asked
@@ -3280,10 +3280,10 @@ mod tests {
                 let wrong = wrong.clone().map(Bytes::from);
                 Box::pin(async move { wrong })
             };
-            let (_, digest, body, _) = resolve_manifest_chain(&r, None, Some(&has), &fetch)
+            let (got, _) = resolve_manifest_chain(&r, None, Some(&has), &fetch)
                 .await
                 .unwrap();
-            assert_eq!((digest, &body[..]), (named, &manifest[..]));
+            assert_eq!((got.digest(), &got.bytes()[..]), (named, &manifest[..]));
             assert_eq!(
                 *asked.lock().unwrap(),
                 ["latest".to_string(), named.to_string()]

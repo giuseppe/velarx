@@ -19,7 +19,7 @@ use tracing::{debug, warn};
 use velarx_http_core as http_core;
 use velarx_platform_core as plat;
 use velarx_types::digest::Digest;
-use velarx_types::{ImageError, ImageReference, ImageResult, OciManifest};
+use velarx_types::{Checked, ImageError, ImageReference, ImageResult, OciManifest, Parsed};
 
 /// Largest manifest accepted (container-libs uses the same limit).
 pub const MAX_MANIFEST_SIZE: u64 = velarx_manifest_core::MAX_MANIFEST;
@@ -734,17 +734,21 @@ pub(crate) fn manifest_reference(reference: &str) -> ImageResult<Option<Digest>>
     })
 }
 
-/// The digest of the manifest `body` fetched as `reference`: the digest it
-/// names, checked with that digest's algorithm (a request never goes on
-/// unchecked), or for a tag the digest of the bytes in the algorithm of the
-/// image ([`image_algorithm`]), whatever the registry addresses it by.
-pub fn manifest_digest(reference: &str, body: &[u8]) -> ImageResult<Digest> {
-    match manifest_reference(reference)? {
-        Some(wanted) => {
-            verify_digest(&wanted, body)?;
-            Ok(wanted)
-        }
-        None => Ok(Digest::of(image_algorithm(body), body)),
+/// The manifest `body` fetched as `reference`, a digest or a tag, checked
+/// (`manifest_named`; a request never goes on unchecked).
+pub fn checked_manifest(reference: &str, body: impl Into<Bytes>) -> ImageResult<Checked> {
+    manifest_named(manifest_reference(reference)?.as_ref(), body)
+}
+
+/// The manifest `body` under the digest `named`, checked with that digest's
+/// algorithm, or, where only a tag names it, under the digest of the bytes in
+/// the algorithm of the image ([`image_algorithm`]), whatever the registry
+/// addresses it by.
+fn manifest_named(named: Option<&Digest>, body: impl Into<Bytes>) -> ImageResult<Checked> {
+    let body = body.into();
+    match named {
+        Some(named) => Checked::of(named, body),
+        None => Ok(Checked::hashed(image_algorithm(&body), body)),
     }
 }
 
@@ -795,9 +799,9 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = ImageResult<(Bytes, Digest)>>,
 {
-    let (manifest, digest, body, _) =
-        resolve_manifest_chain(image_ref, platform, None, fetch).await?;
-    Ok((manifest, digest, body))
+    let (manifest, _) = resolve_manifest_chain(image_ref, platform, None, fetch).await?;
+    let (manifest, checked) = manifest.into_parts();
+    Ok((manifest, checked.digest(), checked.bytes().clone()))
 }
 
 /// The bytes of the manifest with a digest that the caller has already (a
@@ -812,14 +816,14 @@ pub type KnownManifests<'a> =
 /// the request for it is saved.  The first manifest, the one `image_ref`
 /// names, always comes from `fetch`: it is what tells that the registry
 /// still has, and lets the user have, this image.
-/// Besides the manifest, the indexes it went through to the instance,
-/// `(digest, bytes)`, the one `image_ref` names first.
+/// Besides the manifest, the indexes it went through to the instance, the
+/// one `image_ref` names first.
 pub async fn resolve_manifest_chain<F, Fut>(
     image_ref: &ImageReference,
     platform: Option<&Platform>,
     known: Option<KnownManifests<'_>>,
     fetch: F,
-) -> ImageResult<(OciManifest, Digest, Bytes, Vec<(Digest, Bytes)>)>
+) -> ImageResult<(Parsed<OciManifest>, Vec<Checked>)>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = ImageResult<(Bytes, Digest)>>,
@@ -834,22 +838,16 @@ where
             return Err(ImageError::Manifest("No tag or digest specified".into()))
         }
     };
-    let mut body = fetch(reference).await?.0;
+    let body = fetch(reference).await?.0;
     check_size(&body)?;
     // (the digest `fetch` reports is not taken: it is the pinned one, checked
     // here, or for a tag the one of the bytes in the algorithm of the image)
-    let mut digest = match &image_ref.digest {
-        Some(pinned) => {
-            verify_digest(pinned, &body)?;
-            *pinned
-        }
-        None => Digest::of(image_algorithm(&body), &body),
-    };
-    velarx_types::docker::refuse_manifest(&body)?;
+    let mut at = manifest_named(image_ref.digest.as_ref(), body)?;
+    velarx_types::docker::refuse_manifest(at.bytes())?;
     // An index: pick the instance for this platform (an index may list
     // indexes, two levels of them).
     for level in 0.. {
-        let value: serde_json::Value = serde_json::from_slice(&body)?;
+        let value: serde_json::Value = serde_json::from_slice(at.bytes())?;
         let Some(instances) = instances_of(&value)? else {
             break;
         };
@@ -869,29 +867,27 @@ where
             ))
         })?;
         let kept = match known {
-            Some(known) => known(&wanted).await.filter(|b| {
-                velarx_manifest_core::fits(b.len() as u64, MAX_MANIFEST_SIZE) && wanted.verify(b)
-            }),
+            Some(known) => known(&wanted)
+                .await
+                .filter(|b| velarx_manifest_core::fits(b.len() as u64, MAX_MANIFEST_SIZE))
+                .and_then(|b| Checked::of(&wanted, b).ok()),
             None => None,
         };
-        indexes.push((digest, body.clone()));
-        body = match kept {
-            Some(body) => body,
+        let instance = match kept {
+            Some(kept) => kept,
             None => {
                 let body = fetch(wanted.to_string()).await?.0;
                 check_size(&body)?;
                 // whoever fetched it (a confined worker too), the instance
                 // is the one the index names: its bytes are hashed here,
                 // before they are read
-                verify_digest(&wanted, &body)?;
-                body
+                Checked::of(&wanted, body)?
             }
         };
-        velarx_types::docker::refuse_manifest(&body)?;
-        digest = wanted;
+        velarx_types::docker::refuse_manifest(instance.bytes())?;
+        indexes.push(std::mem::replace(&mut at, instance));
     }
-    let manifest: OciManifest = serde_json::from_slice(&body)?;
-    Ok((manifest, digest, body, indexes))
+    Ok((Parsed::read(at)?, indexes))
 }
 
 /// A manifest or index of the registry is read only when it is no larger

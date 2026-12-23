@@ -20,7 +20,6 @@ use velarx_content::pull::net::Net;
 use velarx_content::pull::stored::stored_tocs;
 
 const MEDIA_TYPE_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
-const MEDIA_TYPE_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 
 /// An edit of the `config` object of an image configuration.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -366,12 +365,12 @@ fn now() -> String {
 /// The configuration of the new image: the parent's (or an empty one), the
 /// edits and changes, one more diff id and one more history entry.
 pub(super) fn new_config(
-    parent: Option<&str>,
+    parent: Option<&[u8]>,
     opts: &CommitOptions,
     diff_id: Option<&str>,
 ) -> ImageResult<Value> {
     let mut config: Value = match parent {
-        Some(p) => serde_json::from_str(p)?,
+        Some(p) => serde_json::from_slice(p)?,
         None => json!({
             "architecture": velarx_registry::target::host_arch(),
             "os": "linux",
@@ -600,14 +599,13 @@ impl ImageService {
         ))
     }
 
-    /// The merged tree of the layers of an image and the bytes of its
-    /// regular files.
+    /// The merged tree of the layers `keys` of an image and the bytes of
+    /// its regular files.
     async fn merged_tree_of(
         &self,
-        image_id: &str,
+        keys: &[LayerKey],
     ) -> ImageResult<(Arc<velarx_fuse::MergedTree>, u64)> {
-        let layers = self.db.get_image_layers(image_id).await?;
-        let tocs = stored_tocs(&self.db, &layers.iter().map(|l| l.key).collect::<Vec<_>>()).await?;
+        let tocs = stored_tocs(&self.db, keys).await?;
         tokio::task::spawn_blocking(move || {
             let tree = velarx_fuse::MergedTree::build(&tocs.iter().collect::<Vec<_>>())
                 .map_err(ImageError::Layer)?;
@@ -655,12 +653,19 @@ impl ImageService {
         // The changes are checked before the directory is read.
         new_config(None, opts, None)?;
         let parent = match parent {
-            Some(p) => Some(self.get(p).await?),
+            Some(p) => {
+                let image = self.get(p).await?;
+                let layers = self.db.get_image_layers(&image.id).await?;
+                // (the new image has what the parent has, under digests of
+                // its own)
+                let opened = super::seal::opened(p, &image, &layers)?;
+                Some((image.id, opened, layers))
+            }
             None => None,
         };
         let alg = opts
             .digest
-            .or_else(|| parent.as_ref().map(|p| p.manifest_digest.alg()))
+            .or_else(|| parent.as_ref().map(|(_, p, _)| p.manifest().digest().alg()))
             .unwrap_or(Algorithm::Sha256);
         self.check_digest_algorithm(alg)?;
         let mut layers = Vec::new();
@@ -669,30 +674,21 @@ impl ImageService {
         // whole)
         let mut recorded = Vec::new();
         let mut tree = None;
-        if let Some(image) = &parent {
-            let manifest: OciManifest = serde_json::from_str(&image.manifest)?;
-            let config: OciConfig = serde_json::from_str(&image.config)?;
-            recorded = self
-                .db
-                .get_image_layers(&image.id)
-                .await?
-                .into_iter()
-                .map(|l| l.key)
-                .collect::<Vec<_>>();
+        if let Some((id, image, rows)) = &parent {
+            recorded = rows.iter().map(|l| l.key).collect::<Vec<_>>();
             // The layers are shared: they must all be stored.
-            let stored = self.stored_layers(&recorded, &config).await?;
-            if recorded.len() != manifest.layers.len() || stored.iter().any(|ok| !ok) {
+            let stored = self.stored_layers(&recorded, image.config()).await?;
+            if stored.iter().any(|ok| !ok) {
                 return Err(ImageError::Layer(format!(
-                    "the image {} is not complete: pull it again before committing on top of it",
-                    image.id
+                    "the image {id} is not complete: pull it again before committing on top of it"
                 )));
             }
             if opts.squash_all {
-                tree = Some(self.merged_tree_of(&image.id).await?);
+                tree = Some(self.merged_tree_of(&recorded).await?);
                 recorded.clear();
             } else {
                 // (an image pulled in the Docker format is committed as OCI)
-                layers = manifest.layers;
+                layers = image.manifest().layers.clone();
                 for l in &mut layers {
                     l.media_type = velarx_types::docker::as_oci(&l.media_type).to_string();
                 }
@@ -742,11 +738,10 @@ impl ImageService {
 
         let new_diff_id = blob.as_ref().map(|b| b.made.ingested.diff_id.to_string());
         let config = new_config(
-            parent.as_ref().map(|p| p.config.as_str()),
+            parent.as_ref().map(|(_, p, _)| &p.config().bytes()[..]),
             opts,
             new_diff_id.as_deref(),
         )?;
-        let config_bytes = serde_json::to_vec(&config)?;
         if layers.is_empty() && blob.is_none() {
             return Err(ImageError::Layer(
                 "nothing to commit without a parent image and a directory".into(),
@@ -763,37 +758,26 @@ impl ImageService {
             });
             made.push(Arc::new(b.made));
         }
-        let manifest = OciManifest {
+        let image = Image::made(alg, &config, |config| OciManifest {
             schema_version: 2,
             media_type: Some(MEDIA_TYPE_MANIFEST.into()),
-            config: OciDescriptor {
-                media_type: MEDIA_TYPE_CONFIG.into(),
-                digest: Digest::of(alg, &config_bytes),
-                size: config_bytes.len() as i64,
-                annotations: HashMap::new(),
-            },
+            config,
             layers,
             annotations: opts.annotations.clone(),
-        };
-        let manifest_bytes = serde_json::to_vec(&manifest)?;
-        let manifest_digest = Digest::of(alg, &manifest_bytes);
+        })?;
         // the id of the image is the digest of its configuration: it holds
         // the diff ids, whatever the compression of the layers is when they
         // are pushed
         let image_id = self
             .db
-            .image_id_for(&manifest_digest, &manifest.config.digest)
+            .image_id_for(&image.manifest().digest(), &image.config().digest())
             .await?;
         let tags = names
             .iter()
             .filter_map(|n| archive_tag(n, &image_id).map(|(_, t)| t))
             .collect();
         let incoming = Incoming {
-            config: serde_json::from_slice(&config_bytes)?,
-            manifest,
-            manifest_bytes: Bytes::from(manifest_bytes),
-            manifest_digest,
-            config_bytes: Bytes::from(config_bytes),
+            image,
             via: None,
             made,
             registry_ref: None,
@@ -854,7 +838,7 @@ mod tests {
             created_by: "test".into(),
             ..CommitOptions::default()
         };
-        let c = new_config(Some(parent), &opts, Some("sha256:bb")).unwrap();
+        let c = new_config(Some(parent.as_bytes()), &opts, Some("sha256:bb")).unwrap();
         assert_eq!(c["config"]["Env"], json!(["PATH=/bin", "A=2", "B=x y"]));
         assert_eq!(c["config"]["Labels"], json!({"a": "1", "b": "2"}));
         assert!(c["config"].get("Cmd").is_none());
@@ -870,7 +854,7 @@ mod tests {
         assert_eq!(h[1]["comment"], json!("msg"));
         assert!(h[1].get("empty_layer").is_none());
         // The configuration only: an empty layer in the history.
-        let c = new_config(Some(parent), &CommitOptions::default(), None).unwrap();
+        let c = new_config(Some(parent.as_bytes()), &CommitOptions::default(), None).unwrap();
         assert_eq!(c["rootfs"]["diff_ids"], json!(["sha256:aa"]));
         assert_eq!(c["history"][1]["empty_layer"], json!(true));
         // A bad change is an error.
@@ -878,7 +862,7 @@ mod tests {
             changes: vec!["FROB x".into()],
             ..CommitOptions::default()
         };
-        assert!(new_config(Some(parent), &bad, None).is_err());
+        assert!(new_config(Some(parent.as_bytes()), &bad, None).is_err());
     }
 
     #[test]

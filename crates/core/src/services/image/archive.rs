@@ -193,22 +193,14 @@ impl ImageService {
         for change in changes {
             changes::apply(&mut config, change).map_err(ImageError::Manifest)?;
         }
-        let config_bytes = serde_json::to_vec(&config)?;
-        let config_digest = Digest::of(alg, &config_bytes);
-        let manifest = OciManifest {
+        let image = Image::made(alg, &config, |config| OciManifest {
             schema_version: 2,
             media_type: Some("application/vnd.oci.image.manifest.v1+json".into()),
-            config: OciDescriptor {
-                media_type: "application/vnd.oci.image.config.v1+json".into(),
-                digest: config_digest,
-                size: config_bytes.len() as i64,
-                annotations: HashMap::new(),
-            },
+            config,
             layers: vec![layer],
             annotations: HashMap::new(),
-        };
-        let manifest_bytes = serde_json::to_vec(&manifest)?;
-        let manifest_digest = Digest::of(alg, &manifest_bytes);
+        })?;
+        let manifest_digest = image.manifest().digest();
         let image_id = self
             .db
             .image_id_for(&manifest_digest, &manifest_digest)
@@ -218,11 +210,7 @@ impl ImageService {
             .filter_map(|t| archive_tag(t, &image_id).map(|(_, t)| t))
             .collect();
         let incoming = Incoming {
-            config: serde_json::from_slice(&config_bytes)?,
-            manifest,
-            manifest_bytes: Bytes::from(manifest_bytes),
-            manifest_digest,
-            config_bytes: Bytes::from(config_bytes),
+            image,
             via: Some(Via::Path(started)),
             made: Vec::new(),
             registry_ref: None,
@@ -264,8 +252,8 @@ async fn one_layer(net: &Net) -> ImageResult<(OciDescriptor, Digest)> {
         return Err(refuse("the origin of an import has not one image"));
     };
     let image_ref = ImageReference::parse(&format!("localhost/image@{digest}"))?;
-    let (manifest, _, _, _) = net.manifest_raw(&image_ref, None, None).await?;
-    let (config, _) = net.config_raw(&manifest.config).await?;
+    let (manifest, _) = net.manifest_raw(&image_ref, None, None).await?;
+    let config = net.config_raw(&manifest.config).await?;
     match (
         manifest.layers.as_slice(),
         config.rootfs.diff_ids.as_slice(),

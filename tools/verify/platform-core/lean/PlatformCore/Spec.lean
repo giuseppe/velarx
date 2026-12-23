@@ -64,6 +64,8 @@
 --                                         the first of the index
 --     NothingIsChosenExactlyWhenNothingMatches
 --                                         nothing is chosen exactly when no image entry matches
+--     WhatAPullTakesTheStartAccepts       the entry chosen for any request is the one chosen when
+--                                         its own platform is asked for
 --
 --   Examples
 --     WorkedExamples                      the table of `arm` and `arm64`; `arm` with `v7` against
@@ -208,6 +210,19 @@ Not said: which entry is named otherwise (the two claims before). -/
 def NothingIsChosenExactlyWhenNothingMatches : Prop :=
   ∀ (entries : Slice Entry) (want : Platform), choose entries want ⦃ r =>
     r = none ↔ ∀ j k : Nat, ¬ ImageMatches entries want j k ⦄
+
+/-- **What a pull takes, the start accepts.**  If `choose` names the entry at the place `i` for any
+platform asked for, then `choose` asked for the platform of that entry names the entry `i` again.
+A pull knows the platform asked for; the check of a start has only the index and the manifest that
+was stored, so it asks for the platform of the entry that lists the manifest, and refuses the
+image when that names another entry.  By this claim it never refuses what the pull took.
+
+Not said: that both are given the same entries in the same order (the shell does that, one function
+for the two), or that the start refuses what no pull takes. -/
+def WhatAPullTakesTheStartAccepts : Prop :=
+  ∀ (entries : Slice Entry) (want : Platform), choose entries want ⦃ r =>
+    ∀ i : Std.Usize, r = some i → ∃ entry, entries.val[i.val]? = some entry ∧
+      choose entries entry.platform ⦃ again => again = some i ⦄ ⦄
 
 /-- The entry `entry` is an entry of `os`, `arch` and `variant` (as words), image or not. -/
 def IsEntry (entry : Entry) (description : String × String × String × Bool) : Prop :=

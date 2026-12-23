@@ -296,7 +296,11 @@ under
 .B require
 an image without a name, no tag and never pulled, cannot be judged and is
 refused, as under
-.BR "\-\-security\-opt signature=check" ),
+.BR "\-\-security\-opt signature=check" ;
+the checkpoint image of
+.B container restore
+.I IMAGE
+is judged as the image of a create),
 the infra containers of pods, the CDI devices, the output of a container
 and its clients, the cgroups and the network mode of a container that asks
 for neither, the

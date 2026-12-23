@@ -30,7 +30,7 @@ QSGFaQFE7Zydj1mCzfDh04I5w3jAN/qNAPyq+1IDO890Q8MinNL9NNNEuQ==
 -----END PUBLIC KEY-----
 ";
 
-fn signer() -> Arc<Signer> {
+pub fn signer() -> Arc<Signer> {
     Arc::new(
         Signer::load(&KeyFiles {
             key: KEY.as_bytes().to_vec(),
@@ -43,12 +43,12 @@ fn signer() -> Arc<Signer> {
 /// The configuration of a service that finds sigstore attachments and
 /// requires the key's signature of `scope`: its directories, written by
 /// `allow`.
-struct Dirs {
+pub struct Dirs {
     dir: tempfile::TempDir,
 }
 
 impl Dirs {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("registries.d")).unwrap();
         std::fs::write(dir.path().join("key.pub"), PUBLIC).unwrap();
@@ -60,7 +60,7 @@ impl Dirs {
         Self { dir }
     }
 
-    fn config(&self) -> PullConfig {
+    pub fn config(&self) -> PullConfig {
         PullConfig {
             policy_path: Some(self.dir.path().join("policy.json")),
             registries_d: Some(self.dir.path().join("registries.d")),
@@ -70,7 +70,7 @@ impl Dirs {
 
     /// Attachments are written and read for the registry `host`; its
     /// repository `repo` needs the signature of the key.
-    fn allow(&self, host: &str, repo: &str) {
+    pub fn allow(&self, host: &str, repo: &str) {
         self.allow_writing(host, repo, None);
     }
 

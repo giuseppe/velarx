@@ -498,6 +498,9 @@ infra image of a pod is judged too, and the pause image Velarx builds
 signatures, or whose policy asks a signature of that name (a `default` rule
 of `sigstoreSigned`, say), set `[containers] infra_image` to a signed
 image.  A container made with `--rootfs` has no image and is not checked.
+The checkpoint image of `container restore IMAGE` is judged as the image of a
+create is, by the policy or, with `image_signature = "require"`, for a
+signature.
 
 ## A tag among peers, with no registry
 

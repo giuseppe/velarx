@@ -71,8 +71,9 @@ impl ImageService {
         self.check_policy(&image_ref)?;
         let net = self.inspect_net(&image_ref, tls_verify, access)?;
         let tag = image_ref.tag.clone().unwrap_or_else(|| "latest".into());
-        let (bytes, digest) = net.manifest_top(&tag).await?;
-        self.store_oci_artifact(store, reference, tls_verify, access, (&bytes, digest))
+        let top = net.manifest_top(&tag).await?;
+        let manifest = (&top.bytes()[..], top.digest());
+        self.store_oci_artifact(store, reference, tls_verify, access, manifest)
             .await
     }
 

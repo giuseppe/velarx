@@ -86,7 +86,7 @@ c = sqlite3.connect(sys.argv[1])
 c.execute("UPDATE images SET manifest = manifest || char(10)")
 c.commit()' "$(db_of "$store")" || exit 1
     out=$(run_in "$store" "$SEALED")
-    check_match "the manifest is not the one its id names" "the stored manifest of image [0-9a-f]{12} is not the one its id names .*pull the image again" "$out"
+    check_match "the manifest is not the one its id names" "the stored manifest of image [0-9a-f]{12} is not the one its id names .*pull or load the image again" "$out"
 }
 
 @test "the digest of a layer edited in the database is refused at an enforced start" {

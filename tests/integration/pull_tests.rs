@@ -433,7 +433,7 @@ async fn test_a_manifest_edited_after_the_pull_is_refused_at_the_start() {
         .unwrap_err();
     assert!(
         err.to_string().contains("is not the one its id names")
-            && err.to_string().contains("pull the image again"),
+            && err.to_string().contains("pull or load the image again"),
         "{err}"
     );
 }

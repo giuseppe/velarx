@@ -372,10 +372,10 @@ impl ImageService {
         }
         let reference = ImageLocation::registry(reference, "an artifact subject")
             .map_err(|e| ImageError::Invalid(e.to_string()))?;
-        let (body, digest) = self
+        let top = self
             .remote_manifest_raw(&reference, tls_verify, access)
             .await?;
-        let v: Value = serde_json::from_slice(&body)?;
+        let v: Value = serde_json::from_slice(top.bytes())?;
         let media_type = v["mediaType"].as_str().unwrap_or(OCI_MANIFEST).to_string();
         let artifact_type = if v.get("manifests").is_none() {
             v["artifactType"].as_str().map(str::to_string)
@@ -384,8 +384,8 @@ impl ImageService {
         };
         Ok(Descriptor {
             media_type,
-            digest,
-            size: body.len() as u64,
+            digest: top.digest(),
+            size: top.bytes().len() as u64,
             annotations: None,
             data: None,
             artifact_type,

@@ -656,7 +656,8 @@ insecure_entitlements = []
 # image velarx builds has no signature, so set infra_image to a signed image
 # under "require", or where the policy asks a signature of
 # localhost/velarx-pause.  A --rootfs container has no image and is not
-# checked.  --security-opt signature=require asks for "require" for one
+# checked.  The checkpoint image of `container restore IMAGE` is judged as
+# the image of a create, with either value.  --security-opt signature=require asks for "require" for one
 # container; signature=check judges the whole policy, "reject" included (an image the
 # policy accepts without a signature runs), at the create, keeps that in the
 # container and judges again at every start by the engine; an image with no name (no tag, asked for by

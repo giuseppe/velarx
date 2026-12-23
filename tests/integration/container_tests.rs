@@ -1930,6 +1930,49 @@ async fn until_lock_waited(told: std::sync::mpsc::Receiver<()>) {
     assert!(waited, "nothing waits for the lock");
 }
 
+/// `restore IMAGE` judges the image as a create does where the node requires
+/// signatures, before anything of the image is used.
+#[tokio::test]
+async fn a_checkpoint_image_is_restored_only_with_the_signature_the_node_requires() {
+    use velarx_core::services::CommitOptions;
+    // (of another runtime: what an image that is not refused fails with)
+    let annotation = |name: &str| format!("io.podman.annotations.checkpoint.{name}");
+    let options = CommitOptions {
+        names: vec!["localhost/checkpoint:1".into()],
+        annotations: [("name", "c"), ("runtime.name", "other")]
+            .map(|(k, v)| (annotation(k), v.to_string()))
+            .into(),
+        ..CommitOptions::default()
+    };
+    for (signature, said) in [
+        ("policy", "requires runtime: \"other\""),
+        ("require", "[containers] image_signature is \"require\""),
+    ] {
+        let e = super::common::env().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let made = tmp.path().join("made");
+        std::fs::create_dir(&made).unwrap();
+        std::fs::write(made.join("checkpoint.tar"), b"x").unwrap();
+        e.service
+            .commit_dir(None, Some(&made), &options)
+            .await
+            .unwrap();
+        let config = velarx_config::ContainersConfig {
+            image_signature: signature.into(),
+            ..Default::default()
+        };
+        let with = WithRuntime::new(&e, tmp.path()).await;
+        let containers = std::sync::Arc::into_inner(with.containers).unwrap();
+        let error = containers
+            .with_containers_config(config)
+            .checkpoint_image("localhost/checkpoint:1")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(said), "{signature}: {error}");
+    }
+}
+
 /// The staging of a checkpoint in a container (root: CRIU's) takes the
 /// lock of its start before it changes its files and holds it until the
 /// staging is recorded: a start meanwhile finds it staged whole or not at

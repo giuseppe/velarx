@@ -283,17 +283,27 @@ pub fn start_lists(
     })
 }
 
-fn start_links(
+/// The error of a stored image that is not what its digests name (`why`),
+/// with what repairs it.
+fn modified(why: String) -> ImageError {
+    ImageError::Invalid(format!(
+        "{why}: the store was modified; pull or load the image again, or build it with --no-cache"
+    ))
+}
+
+/// The manifest of the stored image `id`, hashed: it has the digest recorded
+/// for the image, which the id names, and `layers`, those recorded for the
+/// image, are its layers.  Else what is not so.
+fn stored_manifest(
     id: &str,
     manifest_digest: &Digest,
     manifest: &str,
     layers: &[LayerRecord],
-    lazy: bool,
-    enforcing: Enforcing,
     chain: &Chain,
-) -> ImageResult<Vec<Vec<String>>> {
+) -> Result<Parsed<OciManifest>, String> {
     let short = &id[..id.len().min(12)];
-    let have = Digest::of(manifest_digest.alg(), manifest.as_bytes());
+    let checked = Checked::hashed(manifest_digest.alg(), manifest.to_string());
+    let have = checked.digest();
     // (the id of an image made here is the digest of its configuration)
     let named_by_config =
         || serde_json::from_str::<OciManifest>(manifest).is_ok_and(|m| m.config.digest.hex() == id);
@@ -312,21 +322,74 @@ fn start_links(
                 have.to_string(),
             ),
         });
-        return Err(ImageError::Invalid(format!(
-            "the stored manifest of image {short} is not the one its id names ({have}): the store was modified; pull the image again"
-        )));
+        return Err(format!(
+            "the stored manifest of image {short} is not the one its id names ({have})"
+        ));
     }
-    let manifest: OciManifest = serde_json::from_str(manifest).map_err(|e| {
+    let manifest: Parsed<OciManifest> = Parsed::read(checked).map_err(|e| {
         chain.broken(|| (format!("{have} manifest"), "json".into(), "invalid".into()));
-        ImageError::Invalid(format!(
-            "the stored manifest of image {short} is not valid: {e}"
-        ))
+        format!("the stored manifest of image {short} is not valid: {e}")
     })?;
     if super::chain::layers_differ(&manifest, layers, chain).is_some() {
-        return Err(ImageError::Invalid(format!(
-            "the layers of image {short} are not those of its manifest: the store was modified; pull the image again"
-        )));
+        return Err(format!(
+            "the layers of image {short} are not those of its manifest"
+        ));
     }
+    Ok(manifest)
+}
+
+/// The stored `image`, hashed: its manifest and configuration are those its
+/// digests name, `layers` are those of the manifest, and their diff ids, where
+/// one is recorded, those of the configuration.  (An image made here is named
+/// by its configuration: only the diff ids tell that the manifest is its own.)
+/// Else what is not so.
+pub(super) fn hashed(
+    image: &velarx_db::ImageRecord,
+    layers: &[LayerRecord],
+) -> Result<Image, String> {
+    let (id, digest) = (&image.id, &image.manifest_digest);
+    let short = &id[..id.len().min(12)];
+    let manifest = stored_manifest(id, digest, &image.manifest, layers, &Chain::off())?;
+    let config = Checked::hashed(manifest.config.digest.alg(), image.config.clone());
+    if config.digest() != manifest.config.digest {
+        return Err(format!(
+            "the stored configuration of image {short} hashes to {}, its manifest names {}",
+            config.digest(),
+            manifest.config.digest
+        ));
+    }
+    let config: Parsed<OciConfig> = Parsed::read(config)
+        .map_err(|e| format!("the stored configuration of image {short} is not valid: {e}"))?;
+    super::chain::diff_ids_differ(&manifest, &config, layers, &Chain::off())
+        .map_or(Ok(()), |why| Err(format!("image {short}: {why}")))?;
+    Image::new(manifest, config).map_err(|e| e.to_string())
+}
+
+/// The stored `image` ([`hashed`]), for what makes another image of it or
+/// sends it elsewhere (a commit, a push), under digests that would vouch for
+/// whatever the store has.  `name`: the image as the caller was given it, for
+/// the errors.
+pub(crate) fn opened(
+    name: &str,
+    image: &velarx_db::ImageRecord,
+    layers: &[LayerRecord],
+) -> ImageResult<Image> {
+    hashed(image, layers).map_err(|why| modified(format!("{name}: {why}")))
+}
+
+fn start_links(
+    id: &str,
+    manifest_digest: &Digest,
+    manifest: &str,
+    layers: &[LayerRecord],
+    lazy: bool,
+    enforcing: Enforcing,
+    chain: &Chain,
+) -> ImageResult<Vec<Vec<String>>> {
+    let short = &id[..id.len().min(12)];
+    let manifest =
+        stored_manifest(id, manifest_digest, manifest, layers, chain).map_err(modified)?;
+    let have = manifest.digest();
     if enforcing != Enforcing::No && lazy {
         chain.broken(|| ("layers".into(), "complete".into(), "lazy".into()));
         return Err(ImageError::ComposefsDigest(format!(
@@ -1068,7 +1131,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            e.contains("not the one its id names") && e.contains("pull the image again"),
+            e.contains("not the one its id names") && e.contains("pull or load the image again"),
             "{e}"
         );
         // the row and the id changed together with the manifest

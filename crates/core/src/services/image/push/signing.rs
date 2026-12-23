@@ -236,8 +236,8 @@ impl ImageService {
         destination.validate()?;
         let reader = self.inspect_destination(destination, tls_verify, access)?;
         let mut layers = match reader.manifest_opt(&tag).await? {
-            Some((body, _)) => {
-                serde_json::from_slice::<OciManifest>(&body)
+            Some(manifest) => {
+                serde_json::from_slice::<OciManifest>(manifest.bytes())
                     .map_err(|e| {
                         ImageError::Registry(format!("invalid sigstore attachment manifest: {e}"))
                     })?
@@ -414,7 +414,7 @@ impl ImageService {
             .ok_or_else(|| ImageError::Invalid(format!("{} is not a digest", subject.digest)))?;
         let existing = reader.manifest_opt(&tag).await?;
         let index = referrers::merged(
-            existing.as_ref().map(|(body, _)| &body[..]),
+            existing.as_ref().map(|index| &index.bytes()[..]),
             &artifact_digest,
             artifact.len() as u64,
         )

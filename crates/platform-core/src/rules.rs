@@ -72,6 +72,8 @@ pub fn check(entries: &[Entry], want: Platform) {
             assert!(entries[..i].iter().all(|e| place(e) != Some(k)));
             // (and the same is told by the rank of the platform)
             assert_eq!(rank(entries[i].platform, want), Some(k));
+            // rule 6: asked for its own platform, the same entry
+            assert_eq!(choose(entries, entries[i].platform), Some(i));
         }
     }
 }

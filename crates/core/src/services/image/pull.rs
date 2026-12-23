@@ -132,17 +132,6 @@ fn utf8(bytes: &[u8], what: &str) -> ImageResult<String> {
         .map_err(|_| ImageError::Manifest(format!("the {what} is not UTF-8")))
 }
 
-/// What a manifest is asked for: its digest, or the tag when the digest is
-/// not one the registry addresses manifests by (`NAME:TAG@sha512:D`), else
-/// the tag.
-pub(crate) fn manifest_reference(image_ref: &ImageReference) -> String {
-    match (&image_ref.locator_tag, &image_ref.digest, &image_ref.tag) {
-        (Some(tag), _, _) | (None, None, Some(tag)) => tag.clone(),
-        (None, Some(digest), _) => digest.to_string(),
-        (None, None, None) => "latest".into(),
-    }
-}
-
 /// The names a pull gives the image it brings.
 #[derive(Clone, Copy)]
 pub(super) struct PullNames<'a> {
@@ -197,15 +186,11 @@ pub(super) struct EngineOptions {
     pub platform: Option<Platform>,
 }
 
-/// An image to install: its manifest and configuration as they were
-/// received, and where its layers are.
+/// An image to install, as it was received or made, and where its layers
+/// are.
 #[derive(Clone)]
 pub(super) struct Incoming {
-    pub manifest: OciManifest,
-    pub manifest_bytes: Bytes,
-    pub manifest_digest: Digest,
-    pub config: OciConfig,
-    pub config_bytes: Bytes,
+    pub image: Image,
     /// The origin that unpacks the layers of a pull of a path or a
     /// transport
     pub via: Option<super::pull_origin::Via>,
@@ -239,7 +224,7 @@ pub(super) struct Incoming {
     pub pulled: Vec<(String, Vec<u8>)>,
     /// The indexes that led to the manifest, by digest, kept once the store
     /// is locked for the pull ([`ImageService::keep_indexes`]).
-    pub indexes: Vec<(Digest, Bytes)>,
+    pub indexes: Vec<velarx_types::Checked>,
     /// The credentials and certificates the layers are fetched with (a pull
     /// from a registry)
     pub access: Option<velarx_registry::auth::RegistryAccess>,
@@ -371,11 +356,11 @@ impl ImageService {
         Ok(locks)
     }
 
-    /// Whether the store has the image of the manifest `digest`, with every
-    /// layer of it.
+    /// Whether the store has the image of the manifest `digest`, as it was
+    /// pulled, with every layer of it.
     pub(super) async fn image_stored(&self, digest: &Digest) -> bool {
         match self.db.get_image_by_digest(digest).await {
-            Ok(image) => self.layers_stored(&image).await,
+            Ok(image) => self.is_as_pulled(&image).await && self.layers_stored(&image).await,
             Err(_) => false,
         }
     }
@@ -428,6 +413,18 @@ impl ImageService {
             }
         }
         true
+    }
+
+    /// Whether a stored image is the one its digests name; one that was
+    /// changed in the store is pulled again, which writes its rows again.
+    async fn is_as_pulled(&self, image: &ImageRecord) -> bool {
+        let hashed = match self.db.get_image_layers(&image.id).await {
+            Ok(layers) => seal::hashed(image, &layers).map(|_| ()),
+            Err(e) => Err(e.to_string()),
+        };
+        hashed
+            .inspect_err(|why| warn!("{why}: the store was modified, its rows are written again"))
+            .is_ok()
     }
 
     /// For each layer of an image (`keys` are the keys the layers are looked
@@ -534,10 +531,10 @@ impl ImageService {
                 self.policy_for(&image_ref)?;
                 image_ref.validate()?;
                 let net = self.inspect_net(&image_ref, options.tls_verify, &options.access)?;
-                let (_, digest, _, _) = net
+                let (manifest, _) = net
                     .manifest_raw(&image_ref, platform.as_ref(), None)
                     .await?;
-                Ok::<_, ImageError>(digest)
+                Ok::<_, ImageError>(manifest.digest())
             }
             .await;
             match result {
@@ -565,13 +562,8 @@ impl ImageService {
                 self.policy_for(&image_ref)?;
                 image_ref.validate()?;
                 let net = self.inspect_net(&image_ref, options.tls_verify, &options.access)?;
-                let wanted = manifest_reference(&image_ref);
-                let (body, mut digest) = net.manifest_top(&wanted).await?;
-                if let Some(pinned) = &image_ref.digest {
-                    velarx_registry::target::verify_digest(pinned, &body)?;
-                    digest = *pinned;
-                }
-                let value: serde_json::Value = serde_json::from_slice(&body)?;
+                let top = net.manifest_of(&image_ref).await?;
+                let value: serde_json::Value = serde_json::from_slice(top.bytes())?;
                 let mut platforms = Vec::new();
                 match value.get("manifests").and_then(|m| m.as_array()) {
                     Some(list) => {
@@ -582,8 +574,8 @@ impl ImageService {
                         }
                     }
                     None => {
-                        let manifest: OciManifest = serde_json::from_slice(&body)?;
-                        let (config, _) = net.config_raw(&manifest.config).await?;
+                        let manifest: OciManifest = serde_json::from_slice(top.bytes())?;
+                        let config = net.config_raw(&manifest.config).await?;
                         platforms.push(serde_json::json!({
                             "architecture": config.architecture,
                             "os": config.os,
@@ -597,8 +589,8 @@ impl ImageService {
                     .to_string();
                 Ok::<_, ImageError>(RemoteDescriptor {
                     media_type,
-                    digest,
-                    size: body.len() as u64,
+                    digest: top.digest(),
+                    size: top.bytes().len() as u64,
                     platforms,
                 })
             }
@@ -1031,8 +1023,7 @@ impl ImageService {
     /// An image that is stored is not fetched again: the names are added.
     pub(super) async fn already_stored(
         &self,
-        manifest_digest: &Digest,
-        manifest: &OciManifest,
+        manifest: &Parsed<OciManifest>,
         names: PullNames<'_>,
         platform: Option<(&Platform, &mpsc::Sender<TransferProgress>)>,
         start: std::time::Instant,
@@ -1040,10 +1031,10 @@ impl ImageService {
         // (the removal of an image holds the lock of the store exclusive:
         // the rows read here do not go before the names are added)
         let _store = self.lock_store().await?;
-        let image = self.db.get_image_by_digest(manifest_digest).await.ok();
+        let image = self.db.get_image_by_digest(&manifest.digest()).await.ok();
         velarx_lock_core::traced!(saw_store(|s| s.image = Some(image.is_some())));
         let layers = match &image {
-            Some(image) => self.layers_stored(image).await,
+            Some(image) => self.is_as_pulled(image).await && self.layers_stored(image).await,
             None => false,
         };
         velarx_lock_core::traced!(saw_store(|s| s.layer = Some(layers)));
@@ -1097,9 +1088,11 @@ impl ImageService {
     /// the store, staged, or the store is locked for the pull, so that the
     /// collection, which forgets the indexes that list no image, never sees
     /// them first.
-    async fn keep_indexes(&self, indexes: &[(Digest, Bytes)]) -> ImageResult<()> {
-        for (digest, bytes) in indexes {
-            self.db.set_index(digest, &utf8(bytes, "index")?).await?;
+    async fn keep_indexes(&self, indexes: &[velarx_types::Checked]) -> ImageResult<()> {
+        for index in indexes {
+            self.db
+                .set_index(&index.digest(), &utf8(index.bytes(), "index")?)
+                .await?;
         }
         Ok(())
     }
@@ -1265,26 +1258,21 @@ impl ImageService {
                 Some(bytes::Bytes::from(image.manifest))
             })
         };
-        let (manifest, manifest_digest, manifest_bytes, indexes) = net
+        let (manifest, indexes) = net
             .manifest_raw(&fetched_ref, platform.as_ref(), Some(&stored))
             .await?;
+        let manifest_digest = manifest.digest();
         velarx_base::trace::point("pull manifest");
         if !velarx_types::oci::is_image_config(&manifest.config.media_type) {
             return Err(ImageError::Artifact {
                 reference: reference.to_string(),
                 digest: manifest_digest.to_string(),
-                manifest: manifest_bytes.to_vec(),
+                manifest: manifest.bytes().to_vec(),
             });
         }
         // the policy, before anything else of the image is read
         let signatures = self
-            .verify_signatures(
-                &net,
-                &image_ref,
-                &manifest_digest,
-                &manifest_bytes,
-                &requirements,
-            )
+            .verify_signatures(&net, &image_ref, &manifest, &requirements)
             .await?;
         // (recorded with the image: a pull that fails records nothing)
         let signed = vec![self.pull_record(&image_ref, &signatures)?];
@@ -1308,7 +1296,7 @@ impl ImageService {
             (None, Some(d)) => vec![(image_ref.name(), *d)],
             (Some(_), None) => indexes
                 .first()
-                .map(|(d, _)| (image_ref.name(), *d))
+                .map(|index| (image_ref.name(), index.digest()))
                 .into_iter()
                 .collect(),
             _ => Vec::new(),
@@ -1321,7 +1309,6 @@ impl ImageService {
         // The configuration of a stored image is not fetched either.
         if let Some(done) = self
             .already_stored(
-                &manifest_digest,
                 &manifest,
                 names,
                 platform.as_ref().map(|p| (p, &progress_tx)),
@@ -1369,16 +1356,12 @@ impl ImageService {
             return Ok(done);
         }
 
-        let (config, config_bytes) = net.config_raw(&manifest.config).await?;
+        let config = net.config_raw(&manifest.config).await?;
         if let Some(p) = platform {
             Self::check_platform(&config, p, &progress_tx);
         }
         let incoming = Incoming {
-            manifest,
-            manifest_bytes,
-            manifest_digest,
-            config,
-            config_bytes,
+            image: Image::new(manifest, config)?,
             via: None,
             made: Vec::new(),
             registry_ref: Some(image_ref.full_name()),
@@ -1453,11 +1436,7 @@ impl ImageService {
         count_on_store: bool,
     ) -> ImageResult<PullResult> {
         let Incoming {
-            mut manifest,
-            mut manifest_bytes,
-            mut manifest_digest,
-            config,
-            config_bytes,
+            image,
             via,
             made,
             registry_ref,
@@ -1474,6 +1453,8 @@ impl ImageService {
             access,
             recorded,
         } = incoming;
+        let (manifest, config) = (image.manifest(), image.config());
+        let manifest_digest = manifest.digest();
         let lazy = policy.is_lazy();
         let started_at = chrono::Utc::now().to_rfc3339();
         let inline = self.inline_threshold;
@@ -1492,8 +1473,8 @@ impl ImageService {
             .unwrap_or_else(|| manifest_digest.to_string());
         Self::check_image(
             &image_name,
-            &manifest,
-            &config,
+            manifest,
+            config,
             &self.pull_config,
             self.storage.mountable(lazy)?,
         )?;
@@ -1523,13 +1504,13 @@ impl ImageService {
         // (a merged EROFS digest the layers cannot check: refused before any
         // layer, a lazy pull too)
         seal::check_statable(
-            &manifest,
+            manifest,
             &expected
                 .iter()
                 .map(|k| k.digest().alg())
                 .collect::<Vec<_>>(),
         )?;
-        let stored_before = self.stored_layers(&expected, &config).await?;
+        let stored_before = self.stored_layers(&expected, config).await?;
         let missing: Vec<&OciDescriptor> = manifest
             .layers
             .iter()
@@ -1545,12 +1526,11 @@ impl ImageService {
             .await?;
         let store = self.lock_store().await?;
         self.keep_indexes(&indexes).await?;
-        let mut stored = self.stored_layers(&expected, &config).await?;
+        let mut stored = self.stored_layers(&expected, config).await?;
         if stored.iter().any(|ok| !ok) {
             if let Some(done) = self
                 .already_stored(
-                    &manifest_digest,
-                    &manifest,
+                    manifest,
                     PullNames {
                         tags: &tags,
                         digest_names: &digest_names,
@@ -1567,7 +1547,7 @@ impl ImageService {
                 }
                 return Ok(done);
             }
-            stored = self.stored_layers(&expected, &config).await?;
+            stored = self.stored_layers(&expected, config).await?;
         }
 
         let mut limits = Limits::from_config(&self.pull_config);
@@ -1606,7 +1586,7 @@ impl ImageService {
         // without one (unpacked whole) come from the fetchers.
         let staged = match (&registry_ref, &via) {
             (_, Some(via)) => Some(
-                self.staged_origin(via, sources.as_deref(), &manifest_bytes)
+                self.staged_origin(via, sources.as_deref(), manifest.bytes())
                     .await?,
             ),
             (Some(repository), _) => Some(
@@ -1614,7 +1594,7 @@ impl ImageService {
                     (repository, sources.as_deref()),
                     reach.tls_verify,
                     access.as_ref(),
-                    &manifest_bytes,
+                    manifest.bytes(),
                 )
                 .await?,
             ),
@@ -1637,7 +1617,7 @@ impl ImageService {
             super::lazy_fetch::PulledFrom {
                 repository: repository.clone(),
                 reach,
-                manifest: manifest_bytes.to_vec(),
+                manifest: manifest.bytes().to_vec(),
             }
         });
         let (accepted_tx, accepted_rx) = futures::channel::mpsc::unbounded();
@@ -1664,7 +1644,7 @@ impl ImageService {
                 let image = registry_ref.clone().unwrap_or_default();
                 self.accept_lazy(
                     staged,
-                    &manifest,
+                    manifest,
                     &stored,
                     (&image, limits.max_layer_bytes, inline),
                     &accepted_tx,
@@ -1722,7 +1702,7 @@ impl ImageService {
         let _let_go = LetGo(&feed);
 
         let check = self.settled(Settling {
-            manifest: &manifest,
+            manifest,
             manifest_digest: &manifest_digest,
             expected: &expected,
             seal,
@@ -1775,9 +1755,10 @@ impl ImageService {
             "Layers pulled and their images made after {:?}",
             start.elapsed()
         );
+        let mut stated = OciManifest::clone(manifest);
         let mut restated = false;
         if states {
-            for (l, k) in manifest.layers.iter_mut().zip(&layer_keys) {
+            for (l, k) in stated.layers.iter_mut().zip(&layer_keys) {
                 let erofs = made
                     .get(k)
                     .map(|m| m.image_digest.clone())
@@ -1796,18 +1777,19 @@ impl ImageService {
         if let (true, Some((alg, id))) = (seal, merged_id) {
             // the manifest states it, and is the image's id (and no other
             // statement of a merged EROFS, which nothing here made)
-            manifest
+            stated
                 .annotations
                 .retain(|k, _| !seal::is_merged_annotation(k));
-            manifest
-                .annotations
-                .insert(seal::merged_annotation(alg), id);
+            stated.annotations.insert(seal::merged_annotation(alg), id);
             restated = true;
         }
+        let image = match restated {
+            true => image.restated(&stated)?,
+            false => image,
+        };
+        let (manifest, config) = (image.manifest(), image.config());
+        let manifest_digest = manifest.digest();
         if restated {
-            let bytes = serde_json::to_vec(&manifest)?;
-            manifest_digest = Digest::of(manifest_digest.alg(), &bytes);
-            manifest_bytes = Bytes::from(bytes);
             image_id = self
                 .db
                 .image_id_for(&manifest_digest, &named_by(manifest_digest))
@@ -1837,13 +1819,13 @@ impl ImageService {
                 .collect::<ImageResult<Vec<velarx_db::LayerCommit>>>()?
         };
         debug!("Rows prepared after {:?}", start.elapsed());
-        let image = ImageRecord {
+        let record = ImageRecord {
             id: image_id.clone(),
             manifest_digest,
             config_digest: manifest.config.digest,
             // The bytes the digests are of: push sends them back as they are.
-            manifest: utf8(&manifest_bytes, "manifest")?,
-            config: utf8(&config_bytes, "configuration")?,
+            manifest: utf8(manifest.bytes(), "manifest")?,
+            config: utf8(config.bytes(), "configuration")?,
             created_at: chrono::Utc::now().to_rfc3339(),
             is_lazy: false,
         };
@@ -1852,7 +1834,7 @@ impl ImageService {
             // recorded now, the lazy ones wait in the staging area with the
             // image, which the store gets when its last layer is complete.
             self.db
-                .commit_layers(commits, blob_sources(&manifest, registry_ref.as_deref()))
+                .commit_layers(commits, blob_sources(manifest, registry_ref.as_deref()))
                 .await?;
             velarx_base::trace::point("pull rows committed");
             // (the files a start reads are planned while the barrier waits)
@@ -1900,10 +1882,10 @@ impl ImageService {
             lazy.sort_unstable_by_key(|(d, ..)| d.key.file_stem());
             let staged = velarx_content::pull::staged::StagedPull {
                 id: image_id.clone(),
-                manifest_digest: image.manifest_digest,
-                config_digest: image.config_digest,
-                manifest: image.manifest.clone(),
-                config: image.config.clone(),
+                manifest_digest: record.manifest_digest,
+                config_digest: record.config_digest,
+                manifest: record.manifest,
+                config: record.config,
                 layers: layer_keys.iter().map(|k| k.to_string()).collect(),
                 tags: tags
                     .iter()
@@ -1967,9 +1949,9 @@ impl ImageService {
             self.db
                 .commit_pull(PullCommit {
                     layers: commits,
-                    image,
+                    image: record,
                     image_layers: layer_keys.clone(),
-                    sources: blob_sources(&manifest, registry_ref.as_deref()),
+                    sources: blob_sources(manifest, registry_ref.as_deref()),
                     tags,
                     digest_names,
                     pulled,
@@ -2557,6 +2539,11 @@ mod stored_tests {
         );
     }
 
+    fn manifest_of(text: &str) -> Parsed<OciManifest> {
+        let checked = velarx_types::Checked::hashed(Algorithm::Sha256, text.to_string());
+        Parsed::read(checked).unwrap()
+    }
+
     /// The fast path of a pull reads the rows of the image and adds its names:
     /// the removal of an image holds the lock of the store exclusive, so the
     /// rows are not taken away between the reads (a pull failed with a
@@ -2569,16 +2556,14 @@ mod stored_tests {
             StorageLock::exclusive(&StorageLock::path_of_staging(&tmp.path().join("pulls")))
                 .await
                 .unwrap();
-        let manifest: OciManifest = serde_json::from_str(
+        let manifest = manifest_of(
             r#"{"schemaVersion":2,"config":{"mediaType":"x","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0},"layers":[]}"#,
-        )
-        .unwrap();
+        );
         let pull = {
             let service = service.clone();
             tokio::spawn(async move {
                 service
                     .already_stored(
-                        &digest("none"),
                         &manifest,
                         PullNames {
                             tags: &[],
@@ -2763,23 +2748,26 @@ mod stored_tests {
         use velarx_lock_core::trace::{replay, start_record, take_record, Store};
         let tmp = tempfile::tempdir().unwrap();
         let service = service_of(&tmp).await;
-        let id = "abcdef0123456789".repeat(4);
         let config = format!(
             r#"{{"architecture":"amd64","os":"linux","rootfs":{{"type":"layers","diff_ids":["{}"]}}}}"#,
             digest("diff1")
         );
-        let manifest: OciManifest = serde_json::from_str(&format!(
-            r#"{{"schemaVersion":2,"config":{{"mediaType":"x","digest":"{0}","size":0}},"layers":[{{"mediaType":"x","digest":"{1}","size":1}}]}}"#,
-            digest("c"),
+        let text = format!(
+            r#"{{"schemaVersion":2,"config":{{"mediaType":"x","digest":"{}","size":{}}},"layers":[{{"mediaType":"x","digest":"{}","size":1}}]}}"#,
+            digest(&config),
+            config.len(),
             digest("blob1")
-        ))
-        .unwrap();
+        );
+        let manifest = manifest_of(&text);
+        let absent = manifest_of(&format!("{text} "));
+        let id = manifest.digest().hex();
         service
             .db
             .insert_image(&velarx_db::ImageRecord {
                 id: id.clone(),
-                manifest_digest: digest("m"),
-                config_digest: digest("c"),
+                manifest_digest: manifest.digest(),
+                config_digest: manifest.config.digest,
+                manifest: text,
                 config,
                 created_at: "2024-01-01T00:00:00Z".into(),
                 ..Default::default()
@@ -2798,7 +2786,7 @@ mod stored_tests {
         let now = std::time::Instant::now;
         start_record();
         let found = service
-            .already_stored(&digest("m"), &manifest, names, None, now())
+            .already_stored(&manifest, names, None, now())
             .await
             .unwrap();
         let record = take_record();
@@ -2810,7 +2798,7 @@ mod stored_tests {
         );
         start_record();
         let found = service
-            .already_stored(&digest("none"), &manifest, names, None, now())
+            .already_stored(&absent, names, None, now())
             .await
             .unwrap();
         let record = take_record();

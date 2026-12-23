@@ -33,6 +33,9 @@ example : PlatformCore.TheChosenEntryIsTheBestAndTheFirst :=
 example : PlatformCore.NothingIsChosenExactlyWhenNothingMatches :=
   PlatformCore.nothing_is_chosen_exactly_when_nothing_matches
 #proved PlatformCore.nothing_is_chosen_exactly_when_nothing_matches
+example : PlatformCore.WhatAPullTakesTheStartAccepts :=
+  PlatformCore.what_a_pull_takes_the_start_accepts
+#proved PlatformCore.what_a_pull_takes_the_start_accepts
 example : PlatformCore.WorkedExamples :=
   PlatformCore.worked_examples
 #proved PlatformCore.worked_examples

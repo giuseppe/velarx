@@ -212,9 +212,23 @@ lengths before allocating and verifies every digest.
   verity=enforce` or `[storage] composefs_digests = "require"` an image
   whose manifest does not state those digests is refused (the digest the
   engine recorded for a layer is no link: a writer could edit it with the
-  image), so the image, its record and the bundle cannot be changed
-  together and believed.  Signatures kept with the pull that no longer
-  verify refuse the start where the policy of now requires one.  The writable layer of a container is outside
+  image), so an image that was changed is not believed.  The settings of a
+  container are the store's own: what its record says the image gave (the
+  command, the user, a variable) is held to the configuration of the image,
+  and the process of the bundle to the record, but a writer of the record
+  can always claim that the user asked for the change, or for one more
+  variable, and the mounts, the capabilities, the hooks and the times of the
+  health check are compared with nothing.  Signatures kept with the pull that no longer
+  verify refuse the start where the policy of now requires one.  A push
+  (`image save` too) and a commit or a build on top of an image hash its
+  stored manifest and configuration first, signed or not, and refuse an
+  image that was changed, which they would give a new digest or a
+  signature; a new pull of the image writes it again.  So do a list that is
+  given an image of the store and a `COPY --from`.  For an image made here
+  (a build, a commit) only the configuration is anchored, by the id of the
+  image: that the manifest is its own is told by the diff ids recorded for
+  its layers, and a layer with a table of contents has at most a recorded
+  claim there, or none.  The writable layer of a container is outside
   the chain in every mode and the engine never mounts it as a lower
   layer: a writer of the store can change what a container sees there,
   and `run --rm` by digest starts from the image alone.
