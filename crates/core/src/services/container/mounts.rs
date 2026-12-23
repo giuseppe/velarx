@@ -421,10 +421,10 @@ impl ContainerService {
 
         let mode = match req.image_volume.as_str() {
             "" | "bind" => "bind",
-            m @ ("tmpfs" | "ignore") => m,
+            m @ ("tmpfs" | "ignore" | "mkdir") => m,
             m => {
                 return Err(ContainerError::Volume(VolumeError::Parse(format!(
-                    "invalid image volume mode `{m}`: bind, tmpfs or ignore"
+                    "invalid image volume mode `{m}`: bind, tmpfs, ignore or mkdir"
                 ))))
             }
         };
@@ -432,7 +432,7 @@ impl ContainerService {
         wanted.sort();
         for path in wanted {
             let target = crate::services::clean_target(path)?;
-            if mode == "ignore" || mounts.iter().any(|m| m.target == target) {
+            if matches!(mode, "ignore" | "mkdir") || mounts.iter().any(|m| m.target == target) {
                 continue;
             }
             let spec = image_volume_spec(&target, mode == "tmpfs")?;
@@ -522,6 +522,60 @@ impl ContainerService {
             }
         }
         Ok(mounts)
+    }
+
+    /// The image volume mode `mkdir`: the `volumes` of the image that nothing
+    /// is mounted on are directories of the root file system.  One the image
+    /// lacks is made in the writable layer (of a read-only container too),
+    /// and belongs to the user of the container, as with CRI-O.
+    pub(super) fn make_image_volumes(
+        &self,
+        config: &ContainerConfig,
+        layers: &[LayerRecord],
+        volumes: &HashMap<String, serde_json::Value>,
+    ) -> ContainerResult<()> {
+        let mut targets = Vec::new();
+        for path in volumes.keys() {
+            let target = crate::services::clean_target(path)?;
+            if !config.mounts.iter().any(|m| m.target == target) {
+                targets.push(target);
+            }
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        targets.sort();
+        let tree = self.image_view(layers)?;
+        let digests: Vec<String> = layers.iter().map(|l| l.key.to_string()).collect();
+        let translate = self.translation(&config.uid_mappings, &config.gid_mappings);
+        let objects = self.image_service.objects();
+        let view = velarx_graph::writable::stopped_view(
+            &**self.storage(),
+            &self.writable(&config.id),
+            super::super::imagecopy::TreeSource {
+                tree: &*tree,
+                layers: &digests,
+                objects: &objects,
+                verity: self.image_service.verity(),
+                fetcher: None,
+                translate: &translate,
+            },
+        )
+        .map_err(|e| ContainerError::Io(e.into_io()))?;
+        let (uid, gid) = config
+            .process_user
+            .as_ref()
+            .map_or((0, 0), |u| (u.uid, u.gid));
+        let owner = (translate.uid_of(uid), translate.gid_of(gid));
+        for target in targets {
+            view.make_dirs(&target, owner.0, owner.1).map_err(|e| {
+                ContainerError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("the volume {target:?} of the image: {e}"),
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     /// What the mounts need from the root file system once it is mounted:

@@ -1404,6 +1404,7 @@ pub(crate) fn import_request(
         tty: a.tty,
         stdin_open: a.stdin_open,
         init: a.init,
+        image_volume: a.image_volume,
         read_only_rootfs: a.read_only_rootfs,
         tmpfs: a.tmpfs,
         cap_drop: a.cap_drop,
@@ -1602,6 +1603,17 @@ mod tests {
             .unwrap();
             assert_eq!((r.read_only_rootfs, r.no_read_only_tmpfs), (true, none));
         }
+    }
+
+    /// What the volumes of the image were is in the archive: with another
+    /// mode, new volumes would hide the files that come back.
+    #[test]
+    fn an_import_keeps_the_image_volume_mode() {
+        let r = import_request(
+            dumped(|r| r.image_volume = "mkdir".into()),
+            &RestoreOptions::default(),
+        );
+        assert_eq!(r.unwrap().image_volume, "mkdir");
     }
 
     #[test]

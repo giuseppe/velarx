@@ -270,7 +270,9 @@ pub struct CreateContainerRequest {
     /// Mounts of an image as values
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_mounts: Vec<ImageMountRequest>,
-    /// `bind` (default), `tmpfs` or `ignore`: what to do with the `VOLUME`s of the image
+    /// What to do with the `VOLUME`s of the image: `bind` (default, an
+    /// anonymous volume each), `tmpfs`, `ignore`, or `mkdir` (a directory of
+    /// the root file system, made when the image lacks it)
     #[serde(default)]
     pub image_volume: String,
     #[serde(default)]

@@ -2823,7 +2823,9 @@ type CreateContainerRequest (
 	volume_mounts: []VolumeMountRequest,
 	# Mounts of an image as values
 	image_mounts: []ImageMountRequest,
-	# `bind` (default), `tmpfs` or `ignore`: what to do with the `VOLUME`s of the image
+	# What to do with the `VOLUME`s of the image: `bind` (default, an
+	# anonymous volume each), `tmpfs`, `ignore`, or `mkdir` (a directory of
+	# the root file system, made when the image lacks it)
 	image_volume: string,
 	tmpfs: []string,
 	read_only_rootfs: bool,

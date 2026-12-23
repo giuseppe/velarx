@@ -61,6 +61,16 @@ teardown_file () { userns_teardown_file; }
     check_match "--image-volume ignore" "in-image" "$out"
     out=$(sh_ container run --rm --image-volume tmpfs localhost/withvolume:1 sh -c 'mount | grep " /vdata " | cut -d" " -f5' 2>&1)
     check "--image-volume tmpfs" "tmpfs" "$out"
+    # (a build makes the directories of its VOLUMEs, a commit only names them)
+    sh_ container create --name vbase localhost/withvolume:1 true > /dev/null
+    sh_ container commit --change 'VOLUME /vdata /vnew/sub' vbase localhost/newvolume:1 > /dev/null 2>&1
+    sh_ container rm -v vbase > /dev/null
+    for opts in "" "$MAPOPTS"; do
+        # shellcheck disable=SC2086
+        out=$(sh_ container run --rm $opts --image-volume mkdir --user 7:8 localhost/newvolume:1 sh -c 'cat /vdata/file; stat -c "%u:%g %a" /vnew/sub; mount | grep -cE " /v(data|new/sub) "' | tr '\n' ' ')
+        check "--image-volume mkdir $opts" "in-image 7:8 755 0 " "$out"
+    done
+    sh_ image rm localhost/newvolume:1 > /dev/null 2>&1
     out=$(sh_ container run --rm -v named:/vdata localhost/withvolume:1 cat /vdata/file 2>&1)
     check "VOLUME: a mount at the same place wins" "in-image" "$out"
     sh_ volume remove named > /dev/null 2>&1
