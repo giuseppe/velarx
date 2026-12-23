@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Bytes that were hashed, so that a function that needs a manifest or a
 //! configuration that is the one its digest names says so in its type: a
-//! [`Checked`] is made only by hashing its bytes, and a [`Parsed`] only from
-//! a `Checked`.
+//! [`Checked`] is made only by hashing its bytes, a [`Parsed`] only from a
+//! `Checked`, and an [`Image`] only of a manifest and the configuration that
+//! manifest names.
 
 use crate::digest::{Algorithm, Digest};
-use crate::{ImageError, ImageResult};
+use crate::{ImageError, ImageResult, OciConfig, OciDescriptor, OciManifest};
 use bytes::Bytes;
 
 /// Bytes and the digest they have.
@@ -72,6 +73,10 @@ impl<T> Parsed<T> {
         &self.checked.bytes
     }
 
+    pub fn checked(&self) -> &Checked {
+        &self.checked
+    }
+
     /// The document and the bytes it was read from.
     pub fn into_parts(self) -> (T, Checked) {
         (self.value, self.checked)
@@ -83,6 +88,63 @@ impl<T> std::ops::Deref for Parsed<T> {
 
     fn deref(&self) -> &T {
         &self.value
+    }
+}
+
+/// The media type of the configuration of an image made here.
+const OCI_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
+
+/// The manifest of an image and the configuration it names.
+#[derive(Debug, Clone)]
+pub struct Image {
+    manifest: Parsed<OciManifest>,
+    config: Parsed<OciConfig>,
+}
+
+impl Image {
+    pub fn new(manifest: Parsed<OciManifest>, config: Parsed<OciConfig>) -> ImageResult<Self> {
+        if config.digest() != manifest.config.digest {
+            return Err(ImageError::DigestMismatch {
+                expected: manifest.config.digest.to_string(),
+                actual: config.digest().to_string(),
+            });
+        }
+        Ok(Self { manifest, config })
+    }
+
+    /// The image made here of the configuration `config`, with the manifest
+    /// that `manifest` gives for the descriptor of it, under digests of `alg`.
+    pub fn made(
+        alg: Algorithm,
+        config: &serde_json::Value,
+        manifest: impl FnOnce(OciDescriptor) -> OciManifest,
+    ) -> ImageResult<Self> {
+        let config: Parsed<OciConfig> =
+            Parsed::read(Checked::hashed(alg, serde_json::to_vec(config)?))?;
+        let manifest = manifest(OciDescriptor {
+            media_type: OCI_CONFIG.into(),
+            digest: config.digest(),
+            size: config.bytes().len() as i64,
+            annotations: Default::default(),
+        });
+        let bytes = serde_json::to_vec(&manifest)?;
+        Self::new(Parsed::read(Checked::hashed(alg, bytes))?, config)
+    }
+
+    /// The image with `manifest` instead of its own, under a digest of the
+    /// same algorithm.
+    pub fn restated(self, manifest: &OciManifest) -> ImageResult<Self> {
+        let bytes = serde_json::to_vec(manifest)?;
+        let alg = self.manifest.digest().alg();
+        Self::new(Parsed::read(Checked::hashed(alg, bytes))?, self.config)
+    }
+
+    pub fn manifest(&self) -> &Parsed<OciManifest> {
+        &self.manifest
+    }
+
+    pub fn config(&self) -> &Parsed<OciConfig> {
+        &self.config
     }
 }
 
@@ -101,6 +163,37 @@ mod tests {
             assert!(matches!(e, ImageError::DigestMismatch { .. }), "{e}");
             // (the same bits as the name of an object are another digest)
             assert!(Checked::of(&named.as_fsverity(), &b"[1]"[..]).is_err());
+        }
+    }
+
+    #[test]
+    fn an_image_has_the_configuration_its_manifest_names() {
+        let image = |alg, os: &str| {
+            let config = serde_json::json!({"architecture": "amd64", "os": os});
+            Image::made(alg, &config, |config| OciManifest {
+                schema_version: 2,
+                media_type: None,
+                config,
+                layers: Vec::new(),
+                annotations: Default::default(),
+            })
+            .unwrap()
+        };
+        for alg in Algorithm::ALL {
+            let (one, other) = (image(alg, "linux"), image(alg, "linuz"));
+            assert_eq!(one.manifest().digest().alg(), alg);
+            Image::new(one.manifest().clone(), one.config().clone()).unwrap();
+            let e = Image::new(one.manifest().clone(), other.config().clone()).unwrap_err();
+            assert!(matches!(e, ImageError::DigestMismatch { .. }), "{e}");
+            // another manifest names the configuration still
+            let mut manifest = OciManifest::clone(one.manifest());
+            manifest.annotations.insert("a".into(), "b".into());
+            let restated = one.clone().restated(&manifest).unwrap();
+            assert_ne!(restated.manifest().digest(), one.manifest().digest());
+            assert_eq!(restated.manifest().annotations, manifest.annotations);
+            // ... or is refused
+            manifest.config.digest = other.config().digest();
+            assert!(one.restated(&manifest).is_err());
         }
     }
 }

@@ -843,12 +843,12 @@ impl ContainerService {
                         &config.image,
                         why,
                         &pinned.taken,
-                        &v.config,
+                        v.config(),
                         config,
                         &chain,
                     )
                     .map_err(refuse)?;
-                    chain.link(|| format!("{} config -> settings", v.manifest.config.digest));
+                    chain.link(|| format!("{} config -> settings", v.config().digest()));
                 }
                 if verified.is_some() {
                     let spec = self.bundle_dir(&container.id).join("config.json");
@@ -1064,7 +1064,7 @@ impl ContainerService {
         typed: Option<&[Digest]>,
         recorded: Option<Digest>,
         ctx: &VerifyCtx<'_>,
-    ) -> velarx_types::ImageResult<(Chain, Option<(crate::services::Verified, Digest)>)> {
+    ) -> velarx_types::ImageResult<(Chain, Option<(velarx_types::Image, Digest)>)> {
         let VerifyCtx {
             reference,
             why,
@@ -1157,8 +1157,7 @@ impl ContainerService {
         root: Digest,
         ctx: &VerifyCtx<'_>,
         held: bool,
-    ) -> velarx_types::ImageResult<(Chain, velarx_types::ImageResult<crate::services::Verified>)>
-    {
+    ) -> velarx_types::ImageResult<(Chain, velarx_types::ImageResult<velarx_types::Image>)> {
         let VerifyCtx {
             reference,
             why,

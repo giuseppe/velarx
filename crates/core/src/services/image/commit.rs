@@ -20,7 +20,6 @@ use velarx_content::pull::net::Net;
 use velarx_content::pull::stored::stored_tocs;
 
 const MEDIA_TYPE_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
-const MEDIA_TYPE_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 
 /// An edit of the `config` object of an image configuration.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -746,7 +745,6 @@ impl ImageService {
             opts,
             new_diff_id.as_deref(),
         )?;
-        let config_bytes = serde_json::to_vec(&config)?;
         if layers.is_empty() && blob.is_none() {
             return Err(ImageError::Layer(
                 "nothing to commit without a parent image and a directory".into(),
@@ -763,37 +761,26 @@ impl ImageService {
             });
             made.push(Arc::new(b.made));
         }
-        let manifest = OciManifest {
+        let image = Image::made(alg, &config, |config| OciManifest {
             schema_version: 2,
             media_type: Some(MEDIA_TYPE_MANIFEST.into()),
-            config: OciDescriptor {
-                media_type: MEDIA_TYPE_CONFIG.into(),
-                digest: Digest::of(alg, &config_bytes),
-                size: config_bytes.len() as i64,
-                annotations: HashMap::new(),
-            },
+            config,
             layers,
             annotations: opts.annotations.clone(),
-        };
-        let manifest_bytes = serde_json::to_vec(&manifest)?;
-        let manifest_digest = Digest::of(alg, &manifest_bytes);
+        })?;
         // the id of the image is the digest of its configuration: it holds
         // the diff ids, whatever the compression of the layers is when they
         // are pushed
         let image_id = self
             .db
-            .image_id_for(&manifest_digest, &manifest.config.digest)
+            .image_id_for(&image.manifest().digest(), &image.config().digest())
             .await?;
         let tags = names
             .iter()
             .filter_map(|n| archive_tag(n, &image_id).map(|(_, t)| t))
             .collect();
         let incoming = Incoming {
-            config: serde_json::from_slice(&config_bytes)?,
-            manifest,
-            manifest_bytes: Bytes::from(manifest_bytes),
-            manifest_digest,
-            config_bytes: Bytes::from(config_bytes),
+            image,
             via: None,
             made,
             registry_ref: None,

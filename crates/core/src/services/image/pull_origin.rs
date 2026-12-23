@@ -400,14 +400,8 @@ impl ImageService {
             {
                 Some(done) => done,
                 None => {
-                    let (manifest, manifest_bytes) = manifest.into_parts();
-                    let (config, config_bytes) = config.into_parts();
                     let incoming = Incoming {
-                        manifest,
-                        manifest_bytes: manifest_bytes.bytes().clone(),
-                        manifest_digest,
-                        config,
-                        config_bytes: config_bytes.bytes().clone(),
+                        image: Image::new(manifest, config)?,
                         via: Some(via.clone()),
                         made: Vec::new(),
                         registry_ref: None,

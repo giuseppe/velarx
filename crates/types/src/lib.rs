@@ -11,7 +11,7 @@ pub mod oci;
 pub mod reference;
 pub mod transport;
 
-pub use checked::{Checked, Parsed};
+pub use checked::{Checked, Image, Parsed};
 pub use db::{DbError, DbResult};
 #[cfg(feature = "sqlite")]
 pub use db::{SqlError, SqlResult};

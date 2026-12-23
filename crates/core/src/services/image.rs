@@ -14,7 +14,7 @@ use velarx_proto::lazy::{LazyPolicy, Reason};
 use velarx_storage::{StorageLock, StoreHeld, Toc, TocEntryType};
 use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::{
-    printable, Checked, ImageError, ImageReference, ImageResult, OciConfig, OciDescriptor,
+    printable, Checked, Image, ImageError, ImageReference, ImageResult, OciConfig, OciDescriptor,
     OciManifest, Parsed,
 };
 
@@ -141,9 +141,7 @@ mod archive;
 mod artifact;
 mod artifact_registry;
 mod chain;
-pub use chain::{
-    check_spec, check_taken, index_links, links, links_of_tag, taken_of, verify, Verified,
-};
+pub use chain::{check_spec, check_taken, index_links, links, links_of_tag, taken_of, verify};
 mod changes;
 mod commit;
 mod completer;

@@ -30,12 +30,6 @@ const MAX_INDEXES: usize = 2;
 /// How many entries of an index are looked at for a nested index.
 const MAX_ENTRIES: usize = 1024;
 
-/// A stored image, hashed back to the digest of its reference.
-pub struct Verified {
-    pub manifest: OciManifest,
-    pub config: OciConfig,
-}
-
 /// The digests an index names, to look for the indexes among them.
 fn index_entries(index: &str) -> Vec<Digest> {
     serde_json::from_str::<serde_json::Value>(index)
@@ -264,7 +258,7 @@ impl ImageService {
         why: &str,
         image: &ImageRecord,
         layers: &[LayerRecord],
-    ) -> ImageResult<Verified> {
+    ) -> ImageResult<Image> {
         let indexes = self.pinned_indexes(root, image).await?;
         verify(reference, root, why, image, layers, &indexes, &Chain::off())
     }
@@ -327,7 +321,7 @@ pub fn verify(
     layers: &[LayerRecord],
     indexes: &HashMap<Digest, String>,
     chain: &Chain,
-) -> ImageResult<Verified> {
+) -> ImageResult<Image> {
     verify_links(reference, root, why, image, layers, indexes, chain)
         .inspect_err(|_| chain.broken(|| ("manifest".into(), root.to_string(), "error".into())))
 }
@@ -340,7 +334,7 @@ fn verify_links(
     layers: &[LayerRecord],
     indexes: &HashMap<Digest, String>,
     chain: &Chain,
-) -> ImageResult<Verified> {
+) -> ImageResult<Image> {
     let short = &image.id[..image.id.len().min(12)];
     let refuse = |detail: String| {
         ImageError::Invalid(format!("{reference}: image {short}: {detail} ({why})"))
@@ -364,7 +358,8 @@ fn verify_links(
         true => image.manifest_digest.alg(),
         false => root.alg(),
     };
-    let have = Digest::of(have_alg, image.manifest.as_bytes());
+    let manifest = Checked::hashed(have_alg, image.manifest.clone());
+    let have = manifest.digest();
     let platform: Option<Platform> = if have == *root {
         None
     } else {
@@ -408,11 +403,12 @@ fn verify_links(
             }
         }
     };
-    let manifest: OciManifest = serde_json::from_str(&image.manifest).map_err(|e| {
+    let manifest: Parsed<OciManifest> = Parsed::read(manifest).map_err(|e| {
         chain.broken(|| (format!("{have} manifest"), "json".into(), "invalid".into()));
         refuse(format!("the stored manifest is not valid: {e}"))
     })?;
-    let config_have = Digest::of(manifest.config.digest.alg(), image.config.as_bytes());
+    let config = Checked::hashed(manifest.config.digest.alg(), image.config.clone());
+    let config_have = config.digest();
     if config_have != manifest.config.digest || image.config.len() as i64 != manifest.config.size {
         chain.broken(|| match config_have == manifest.config.digest {
             true => (
@@ -433,7 +429,7 @@ fn verify_links(
             manifest.config.size
         )));
     }
-    let config: OciConfig = serde_json::from_str(&image.config).map_err(|e| {
+    let config: Parsed<OciConfig> = Parsed::read(config).map_err(|e| {
         chain.broken(|| {
             (
                 format!("{config_have} config"),
@@ -506,7 +502,7 @@ fn verify_links(
             _ => {}
         }
     }
-    Ok(Verified { manifest, config })
+    Image::new(manifest, config)
 }
 
 /// Whether the layers of the image, `layers`, are not those of `manifest`,
@@ -874,7 +870,7 @@ mod tests {
         f: &Fixture,
         root: impl std::fmt::Display,
         indexes: &HashMap<String, String>,
-    ) -> ImageResult<Verified> {
+    ) -> ImageResult<Image> {
         verify(
             "img@x",
             &root.to_string().parse().unwrap(),
@@ -1487,7 +1483,7 @@ mod tests {
         root: impl std::fmt::Display,
         indexes: &HashMap<String, String>,
         total: usize,
-    ) -> (ImageResult<Verified>, Vec<String>) {
+    ) -> (ImageResult<Image>, Vec<String>) {
         let mut result = None;
         let root: Digest = root.to_string().parse().unwrap();
         let lines = logged(|| {

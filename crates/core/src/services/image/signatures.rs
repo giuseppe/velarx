@@ -7,7 +7,7 @@
 use super::*;
 use velarx_content::fetcher::fetch::SignedRecord;
 use velarx_content::pull::net::Net;
-use velarx_signature::evaluate::{self, Image, Manifest, Mode, Pre, Why};
+use velarx_signature::evaluate::{self, Image as Judged, Manifest, Mode, Pre, Why};
 use velarx_signature::name;
 use velarx_signature::reference::DockerRef;
 use velarx_signature::registries_d::{self, RegistriesD};
@@ -43,16 +43,16 @@ async fn accepted_blocking(
     mode: Mode,
     requirements: Vec<PolicyRequirement>,
     reference: DockerRef,
-    manifest: Vec<u8>,
+    manifest: Checked,
     signatures: Vec<Signature>,
 ) -> ImageResult<Vec<usize>> {
     verify_on_thread(move || {
         evaluate::accepted(
             mode,
             &requirements,
-            &Image {
+            &Judged {
                 reference: &reference,
-                manifest: Manifest::Bytes(&manifest),
+                manifest: Manifest::Bytes(manifest.bytes()),
                 signatures: &signatures,
             },
             now(),
@@ -270,7 +270,7 @@ impl ImageService {
             Mode::Whole,
             requirements.to_vec(),
             reference,
-            manifest.bytes().to_vec(),
+            manifest.checked().clone(),
             signatures.clone(),
         )
         .await
@@ -381,7 +381,8 @@ impl ImageService {
         };
         // (the signatures are over the manifest of this digest: the bytes
         // judged must be those)
-        let have = Digest::of(image.manifest_digest.alg(), image.manifest.as_bytes());
+        let manifest = Checked::hashed(image.manifest_digest.alg(), image.manifest.clone());
+        let have = manifest.digest();
         if have != image.manifest_digest {
             return Err(ImageError::Invalid(format!(
                 "the stored manifest of image {} is not the one its id names ({have}): the store was modified; pull the image again",
@@ -456,7 +457,7 @@ impl ImageService {
                 mode,
                 requirements,
                 intended(&name)?,
-                image.manifest.as_bytes().to_vec(),
+                manifest.clone(),
                 signatures.clone().unwrap_or_default(),
             )
             .await?;
@@ -1012,7 +1013,7 @@ mod tests {
             Mode::Whole,
             requirements,
             intended(&image_ref)?,
-            b"{}".to_vec(),
+            Checked::hashed(Algorithm::Sha256, &b"{}"[..]),
             signatures.to_vec(),
         )
         .await

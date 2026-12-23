@@ -186,15 +186,11 @@ pub(super) struct EngineOptions {
     pub platform: Option<Platform>,
 }
 
-/// An image to install: its manifest and configuration as they were
-/// received, and where its layers are.
+/// An image to install, as it was received or made, and where its layers
+/// are.
 #[derive(Clone)]
 pub(super) struct Incoming {
-    pub manifest: OciManifest,
-    pub manifest_bytes: Bytes,
-    pub manifest_digest: Digest,
-    pub config: OciConfig,
-    pub config_bytes: Bytes,
+    pub image: Image,
     /// The origin that unpacks the layers of a pull of a path or a
     /// transport
     pub via: Option<super::pull_origin::Via>,
@@ -1352,14 +1348,8 @@ impl ImageService {
         if let Some(p) = platform {
             Self::check_platform(&config, p, &progress_tx);
         }
-        let (manifest, manifest_bytes) = manifest.into_parts();
-        let (config, config_bytes) = config.into_parts();
         let incoming = Incoming {
-            manifest,
-            manifest_bytes: manifest_bytes.bytes().clone(),
-            manifest_digest,
-            config,
-            config_bytes: config_bytes.bytes().clone(),
+            image: Image::new(manifest, config)?,
             via: None,
             made: Vec::new(),
             registry_ref: Some(image_ref.full_name()),
@@ -1434,11 +1424,7 @@ impl ImageService {
         count_on_store: bool,
     ) -> ImageResult<PullResult> {
         let Incoming {
-            mut manifest,
-            mut manifest_bytes,
-            mut manifest_digest,
-            config,
-            config_bytes,
+            image,
             via,
             made,
             registry_ref,
@@ -1455,6 +1441,8 @@ impl ImageService {
             access,
             recorded,
         } = incoming;
+        let (manifest, config) = (image.manifest(), image.config());
+        let manifest_digest = manifest.digest();
         let lazy = policy.is_lazy();
         let started_at = chrono::Utc::now().to_rfc3339();
         let inline = self.inline_threshold;
@@ -1473,8 +1461,8 @@ impl ImageService {
             .unwrap_or_else(|| manifest_digest.to_string());
         Self::check_image(
             &image_name,
-            &manifest,
-            &config,
+            manifest,
+            config,
             &self.pull_config,
             self.storage.mountable(lazy)?,
         )?;
@@ -1504,13 +1492,13 @@ impl ImageService {
         // (a merged EROFS digest the layers cannot check: refused before any
         // layer, a lazy pull too)
         seal::check_statable(
-            &manifest,
+            manifest,
             &expected
                 .iter()
                 .map(|k| k.digest().alg())
                 .collect::<Vec<_>>(),
         )?;
-        let stored_before = self.stored_layers(&expected, &config).await?;
+        let stored_before = self.stored_layers(&expected, config).await?;
         let missing: Vec<&OciDescriptor> = manifest
             .layers
             .iter()
@@ -1526,14 +1514,11 @@ impl ImageService {
             .await?;
         let store = self.lock_store().await?;
         self.keep_indexes(&indexes).await?;
-        let mut stored = self.stored_layers(&expected, &config).await?;
+        let mut stored = self.stored_layers(&expected, config).await?;
         if stored.iter().any(|ok| !ok) {
             if let Some(done) = self
                 .already_stored(
-                    &Parsed::read(velarx_types::Checked::of(
-                        &manifest_digest,
-                        manifest_bytes.clone(),
-                    )?)?,
+                    manifest,
                     PullNames {
                         tags: &tags,
                         digest_names: &digest_names,
@@ -1550,7 +1535,7 @@ impl ImageService {
                 }
                 return Ok(done);
             }
-            stored = self.stored_layers(&expected, &config).await?;
+            stored = self.stored_layers(&expected, config).await?;
         }
 
         let mut limits = Limits::from_config(&self.pull_config);
@@ -1589,7 +1574,7 @@ impl ImageService {
         // without one (unpacked whole) come from the fetchers.
         let staged = match (&registry_ref, &via) {
             (_, Some(via)) => Some(
-                self.staged_origin(via, sources.as_deref(), &manifest_bytes)
+                self.staged_origin(via, sources.as_deref(), manifest.bytes())
                     .await?,
             ),
             (Some(repository), _) => Some(
@@ -1597,7 +1582,7 @@ impl ImageService {
                     (repository, sources.as_deref()),
                     reach.tls_verify,
                     access.as_ref(),
-                    &manifest_bytes,
+                    manifest.bytes(),
                 )
                 .await?,
             ),
@@ -1620,7 +1605,7 @@ impl ImageService {
             super::lazy_fetch::PulledFrom {
                 repository: repository.clone(),
                 reach,
-                manifest: manifest_bytes.to_vec(),
+                manifest: manifest.bytes().to_vec(),
             }
         });
         let (accepted_tx, accepted_rx) = futures::channel::mpsc::unbounded();
@@ -1647,7 +1632,7 @@ impl ImageService {
                 let image = registry_ref.clone().unwrap_or_default();
                 self.accept_lazy(
                     staged,
-                    &manifest,
+                    manifest,
                     &stored,
                     (&image, limits.max_layer_bytes, inline),
                     &accepted_tx,
@@ -1705,7 +1690,7 @@ impl ImageService {
         let _let_go = LetGo(&feed);
 
         let check = self.settled(Settling {
-            manifest: &manifest,
+            manifest,
             manifest_digest: &manifest_digest,
             expected: &expected,
             seal,
@@ -1758,9 +1743,10 @@ impl ImageService {
             "Layers pulled and their images made after {:?}",
             start.elapsed()
         );
+        let mut stated = OciManifest::clone(manifest);
         let mut restated = false;
         if states {
-            for (l, k) in manifest.layers.iter_mut().zip(&layer_keys) {
+            for (l, k) in stated.layers.iter_mut().zip(&layer_keys) {
                 let erofs = made
                     .get(k)
                     .map(|m| m.image_digest.clone())
@@ -1779,18 +1765,19 @@ impl ImageService {
         if let (true, Some((alg, id))) = (seal, merged_id) {
             // the manifest states it, and is the image's id (and no other
             // statement of a merged EROFS, which nothing here made)
-            manifest
+            stated
                 .annotations
                 .retain(|k, _| !seal::is_merged_annotation(k));
-            manifest
-                .annotations
-                .insert(seal::merged_annotation(alg), id);
+            stated.annotations.insert(seal::merged_annotation(alg), id);
             restated = true;
         }
+        let image = match restated {
+            true => image.restated(&stated)?,
+            false => image,
+        };
+        let (manifest, config) = (image.manifest(), image.config());
+        let manifest_digest = manifest.digest();
         if restated {
-            let bytes = serde_json::to_vec(&manifest)?;
-            manifest_digest = Digest::of(manifest_digest.alg(), &bytes);
-            manifest_bytes = Bytes::from(bytes);
             image_id = self
                 .db
                 .image_id_for(&manifest_digest, &named_by(manifest_digest))
@@ -1820,13 +1807,13 @@ impl ImageService {
                 .collect::<ImageResult<Vec<velarx_db::LayerCommit>>>()?
         };
         debug!("Rows prepared after {:?}", start.elapsed());
-        let image = ImageRecord {
+        let record = ImageRecord {
             id: image_id.clone(),
             manifest_digest,
             config_digest: manifest.config.digest,
             // The bytes the digests are of: push sends them back as they are.
-            manifest: utf8(&manifest_bytes, "manifest")?,
-            config: utf8(&config_bytes, "configuration")?,
+            manifest: utf8(manifest.bytes(), "manifest")?,
+            config: utf8(config.bytes(), "configuration")?,
             created_at: chrono::Utc::now().to_rfc3339(),
             is_lazy: false,
         };
@@ -1835,7 +1822,7 @@ impl ImageService {
             // recorded now, the lazy ones wait in the staging area with the
             // image, which the store gets when its last layer is complete.
             self.db
-                .commit_layers(commits, blob_sources(&manifest, registry_ref.as_deref()))
+                .commit_layers(commits, blob_sources(manifest, registry_ref.as_deref()))
                 .await?;
             velarx_base::trace::point("pull rows committed");
             // (the files a start reads are planned while the barrier waits)
@@ -1883,10 +1870,10 @@ impl ImageService {
             lazy.sort_unstable_by_key(|(d, ..)| d.key.file_stem());
             let staged = velarx_content::pull::staged::StagedPull {
                 id: image_id.clone(),
-                manifest_digest: image.manifest_digest,
-                config_digest: image.config_digest,
-                manifest: image.manifest.clone(),
-                config: image.config.clone(),
+                manifest_digest: record.manifest_digest,
+                config_digest: record.config_digest,
+                manifest: record.manifest,
+                config: record.config,
                 layers: layer_keys.iter().map(|k| k.to_string()).collect(),
                 tags: tags
                     .iter()
@@ -1950,9 +1937,9 @@ impl ImageService {
             self.db
                 .commit_pull(PullCommit {
                     layers: commits,
-                    image,
+                    image: record,
                     image_layers: layer_keys.clone(),
-                    sources: blob_sources(&manifest, registry_ref.as_deref()),
+                    sources: blob_sources(manifest, registry_ref.as_deref()),
                     tags,
                     digest_names,
                     pulled,
