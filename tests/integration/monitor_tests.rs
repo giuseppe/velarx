@@ -751,7 +751,7 @@ fn finish_exec(session: Session) -> (String, String, i32, ExecReason) {
 }
 
 fn running_fixture() -> (Fixture, Started) {
-    let fx = Fixture::new("sleep 30");
+    let fx = Fixture::new("sleep 600");
     let m = fx.start_monitor();
     assert!(ctl(&fx.run_dir, &Ctl::Start { attach_wait_ms: 0 }).ok);
     (fx, m)
