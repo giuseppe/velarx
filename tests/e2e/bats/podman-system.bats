@@ -9,7 +9,8 @@
 # E2E_MODE=cli runs the suite in its local mode with velarx's own command
 # line as $PODMAN: velarx ARGS... with the private config, and a
 # velarx-api of the run on a private socket for what needs one; the suite's
-# prefetch pulls its images with velarx.
+# prefetch pulls its images with velarx.  The registry the suite tests with
+# runs in the local podman.
 #
 # PODMAN_SYSTEM_FILES selects .bats files by name or prefix ("030-run",
 # "040"); all of them by default.  The suite runs unchanged and read-only from
@@ -19,10 +20,12 @@
 #   podman-remote ARGS...
 #       runs podman-remote ARGS... (podman --remote without it; the suite
 #       adds the --url of its socket)
-#   podman system service unix://SOCK --time=0
-#       (the suite's start-suite-podman-system-service) runs velarx-api (which
-#       starts the engine on its own socket) serving the API on SOCK, with a
-#       private config, store and runtime dir; the suite kills it at its end
+#   podman system service [URI] [--time=SECS] [--tls-cert=...]...
+#       (the suite's start-suite-podman-system-service and the tests of the
+#       service; in both modes: velarx has no such command) runs velarx-api
+#       (which starts the engine on its own socket) serving the API on URI,
+#       with a private config, store and runtime dir; the suite kills it at its
+#       end
 #   podman ARGS...
 #       (the few local commands of the suite) runs the local podman, whose
 #       store is the private one of HOME
@@ -37,6 +40,8 @@
 # runs: mode, file, pass, fail, skip, rc, seconds, commit of the daemon's
 # checkout (E2E_COMMIT); the names of the failed tests go to PATH.failed
 # (mode, file, test).
+# As root it runs only in a mount and a network namespace of its own; the
+# units of the suite are started by the host's systemd, outside of them.
 # E2E_KEEP=1 keeps the work dir.  The one test passes when no file of the
 # suite had a failure.  Skipped when the suite, podman or bats is missing.
 
@@ -87,6 +92,14 @@ setup_file () {
     for tool in podman bats; do
         command -v $tool > /dev/null || skip "$tool is missing"
     done
+    # As root the suite writes in /etc and /run and uses the bridges and the
+    # firewall of the host: only in namespaces of its own.
+    if test "$(id -u)" = 0; then
+        for i in net mnt; do
+            test "$(readlink /proc/self/ns/$i)" != "$(readlink /proc/1/ns/$i)" ||
+                skip "as root this needs a mount and a network namespace of its own (unshare -mn)"
+        done
+    fi
     export REAL_PODMAN; REAL_PODMAN=$(command -v podman)
     # the remote client as podman ships it, else podman --remote
     export REMOTE_CLIENT
@@ -118,10 +131,22 @@ setup_file () {
     ln -s "/run/user/$(id -u)/systemd" "$XDG_RUNTIME_DIR/systemd"
     export CONFIG=$XDG_CONFIG_HOME/velarx/config.toml
     export ESOCK=$WORKDIR/engine.sock
+    # (root's podman does not look for its store in HOME)
+    if test "$(id -u)" = 0; then
+        export CONTAINERS_STORAGE_CONF=$WORKDIR/storage.conf
+        cat > "$WORKDIR/storage.conf" <<EOT
+[storage]
+driver = "overlay"
+graphroot = "$WORKDIR/podman-root"
+runroot = "$XDG_RUNTIME_DIR/podman-root"
+EOT
+    fi
     cat > "$CONFIG" <<EOT
 storage.root = "$XDG_DATA_HOME/velarx"
 [engine]
 socket = "$ESOCK"
+[api]
+allow_unauthenticated = true
 [server]
 state_dir = "$XDG_RUNTIME_DIR/velarx"
 root_dir = "$XDG_DATA_HOME/velarx"
@@ -133,10 +158,46 @@ allocation_size = 65536
 EOT
 
     local CLI_SOCK=$WORKDIR/cli.sock
+    # `podman system service ARGS...` as velarx-api, sourced by the shims.  A unit
+    # of the suite starts them with the environment of the user manager, not with
+    # that of the run.
+    cat > "$WORKDIR/bin/service.sh" <<EOT
+if test -z "\${WORKDIR:-}"; then
+    export HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+    export XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_DATA_HOME="$XDG_DATA_HOME"
+fi
+if test "\${1:-} \${2:-}" = "system service"; then
+    shift 2
+    args=(--config "$CONFIG") level=${E2E_LOG_LEVEL:-info} idle=0
+    while test \$# -gt 0; do
+        case "\$1" in
+        --time=*) idle=\${1#*=} ;;
+        --time | -t) idle=\$2; shift ;;
+        -t*) idle=\${1#-t} ;;
+        --log-level=*) level=\${1#*=} ;;
+        --log-level) level=\$2; shift ;;
+        --*=*) args+=("\${1%%=*}" "\${1#*=}") ;;
+        --*) args+=("\$1" "\$2"); shift ;;
+        # (podman takes one slash and none too)
+        unix://* | tcp://*) args+=(--listen "\$1") ;;
+        unix:* | tcp:*) args+=(--listen "\${1%%:*}://\${1#*:}") ;;
+        *) args+=(--listen "\$1") ;;
+        esac
+        shift
+    done
+    exec "$API" "\${args[@]}" --log-level "\$level" --idle-exit "\$idle" 2> >(exec tee -a "$WORKDIR/daemon.log" >&2)
+fi
+EOT
     cat > "$WORKDIR/bin/podman-cli" <<EOT
 #!/usr/bin/env bash
 # velarx's command line as the suite's podman (E2E_MODE=cli): see
 # $top_srcdir/tests/e2e/bats/podman-system.bats
+. "$WORKDIR/bin/service.sh"
+# (the registry of the suite is a container in a vfs store of its own, which
+# velarx does not have)
+case "\$*" in
+*"--root "*/podman-bats-registry/root\ * | unshare\ *podman-bats-registry/*) exec "$REAL_PODMAN" "\$@" ;;
+esac
 exec "$CLI" --config "$CONFIG" "\$@"
 EOT
     cat > "$WORKDIR/bin/podman-remote" <<EOT
@@ -147,20 +208,7 @@ EOT
     cat > "$WORKDIR/bin/podman" <<EOT
 #!/usr/bin/env bash
 # podman for podman's system tests: see $top_srcdir/tests/e2e/bats/podman-system.bats
-if test "\${1:-} \${2:-}" = "system service"; then
-    sock=
-    for a in "\${@:3}"; do
-        case "\$a" in
-        unix://*) sock=\${a#unix://} ;;
-        tcp://* | --tls*)
-            echo "podman shim: velarx serves the system tests on a unix socket" >&2
-            exit 125 ;;
-        esac
-    done
-    test -n "\$sock" || { echo "podman shim: no socket" >&2; exit 125; }
-    exec "$API" --config "$CONFIG" --log-level "${E2E_LOG_LEVEL:-info}" --idle-exit 0 \\
-        --listen "unix://\$sock" >> "$WORKDIR/daemon.log" 2>&1
-fi
+. "$WORKDIR/bin/service.sh"
 exec "$REAL_PODMAN" "\$@"
 EOT
     REAL_SKOPEO=$(command -v skopeo || echo skopeo)
@@ -169,6 +217,9 @@ EOT
 # skopeo for podman's system tests: see $top_srcdir/tests/e2e/bats/podman-system.bats
 # The suite loads its cached images into the local store, which a remote
 # podman shares; velarx's store is its own: the image is pulled there.
+case "\${4:-}" in
+*/podman-bats-registry/*) exec "$REAL_SKOPEO" "\$@" ;;
+esac
 if test "\${1:-} \${2:-}" = "copy --all" && test "\${4#containers-storage:}" != "\${4:-}"; then
     name=\${4#containers-storage:}
     # (the local mode names a store first: [driver@root+runroot]NAME)
@@ -180,7 +231,21 @@ if test "\${1:-} \${2:-}" = "copy --all" && test "\${4#containers-storage:}" != 
 fi
 exec "$REAL_SKOPEO" "\$@"
 EOT
-    chmod +x "$WORKDIR/bin/podman" "$WORKDIR/bin/podman-remote" "$WORKDIR/bin/podman-cli" "$WORKDIR/bin/skopeo"
+    REAL_SYSTEMCTL=$(command -v systemctl || echo systemctl)
+    cat > "$WORKDIR/bin/systemctl" <<EOT
+#!/usr/bin/env bash
+# systemctl for podman's system tests: see $top_srcdir/tests/e2e/bats/podman-system.bats
+# The %t of a socket unit is the runtime directory of the user manager; the
+# suite looks for the socket in that of the run.
+"$REAL_SYSTEMCTL" "\$@" || exit
+if test "\${1:-} \${2:-}" = "--user start" && test "\${3%.socket}" != "\${3:-}"; then
+    name=podman/\${3%.socket}.sock
+    mkdir -p "$XDG_RUNTIME_DIR/podman"
+    ln -sfn "/run/user/$(id -u)/\$name" "$XDG_RUNTIME_DIR/\$name"
+fi
+exit 0
+EOT
+    chmod +x "$WORKDIR"/bin/{podman,podman-remote,podman-cli,skopeo,systemctl}
     export PATH=$WORKDIR/bin:$PATH
 
     if test "$MODE" = cli; then

@@ -1549,7 +1549,7 @@ mod tests {
     ];
 
     /// The lines that may name them (file, text of the line, why).
-    const MAY_NAME_PODMAN_PLACES: [(&str, &str, &str); 7] = [
+    const MAY_NAME_PODMAN_PLACES: [(&str, &str, &str); 8] = [
         (
             "tests/e2e/bats/podman-apiv2.bats",
             "for f in \"\\${CONTAINERS_CONF:-}\"",
@@ -1574,6 +1574,11 @@ mod tests {
             "tests/e2e/bats/api/build.bats",
             "CONTAINERS_STORAGE_CONF=$compat",
             "the store of the podman that the test compares with",
+        ),
+        (
+            "tests/e2e/bats/podman-system.bats",
+            "export CONTAINERS_STORAGE_CONF=$WORKDIR/storage.conf",
+            "the store of the local podman of podman's own suite, as root",
         ),
         (
             "tests/e2e/bats/flags.bats",
