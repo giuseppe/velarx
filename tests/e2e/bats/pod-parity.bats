@@ -275,6 +275,35 @@ cdi_spec_dirs = [\"$WORKDIR/cdi\"]"
     sh_ volume rm pvol > /dev/null
 }
 
+@test "pod rm: the anonymous volumes of the members go, the named and the shared ones stay" {
+    local before anon shared
+    sh_ volume create pnamed > /dev/null
+    before=$(sh_ volume ls -q | sort)
+    sh_ pod create --network none --name pv > /dev/null
+    sh_ container create --pod pv --name pv-a -v /anon -v pnamed:/n "$IMAGE" true > /dev/null
+    sh_ container create --pod pv --name pv-b --volumes-from pv-a "$IMAGE" true > /dev/null
+    check "an anonymous volume was made" 1 "$(sh_ volume ls -q | sort | comm -13 <(echo "$before") - | wc -l)"
+    sh_ pod rm -t 0 -f pv > /dev/null
+    check "pod rm" 0 $?
+    check "it went with the pod, the named one stays" "$before" "$(sh_ volume ls -q | sort)"
+    # one that a container out of the pod uses too
+    sh_ pod create --network none --name pv > /dev/null
+    sh_ container create --pod pv --name pv-a -v /anon "$IMAGE" true > /dev/null
+    sh_ container create --name pv-out --volumes-from pv-a "$IMAGE" true > /dev/null
+    shared=$(sh_ volume ls -q | sort)
+    sh_ pod rm -t 0 -f pv > /dev/null
+    check "pod rm with a shared volume" 0 $?
+    check "the volume another container uses stays" "$shared" "$(sh_ volume ls -q | sort)"
+    sh_ container rm -v pv-out > /dev/null
+    check "and goes with that one" "$before" "$(sh_ volume ls -q | sort)"
+    # pod prune removes a pod as pod rm does
+    sh_ pod create --network none --name pv > /dev/null
+    sh_ container create --pod pv -v /anon "$IMAGE" true > /dev/null
+    sh_ pod prune -f > /dev/null
+    check "pod prune" "$before" "$(sh_ volume ls -q | sort)"
+    sh_ volume rm pnamed > /dev/null
+}
+
 @test "pod create --hosts-file, --no-hosts, --no-hostname, --label-file, --pod-id-file" {
     printf '10.9.8.7 base.test\n' > "$WORKDIR/hosts.base"
     sh_ pod create --network none --hosts-file "$WORKDIR/hosts.base" --name hf > /dev/null
