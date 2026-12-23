@@ -194,7 +194,8 @@ e2e_spawn_ready () {
     read -r -u "$rfd" line
     exec {rfd}<&-
     rm -f "$sock"
-    wait "$E2E_READY_PID" 2> /dev/null
+    # (bash unsets the pid of a coprocess that it has reaped)
+    wait "${E2E_READY_PID:-}" 2> /dev/null || :
     [ "$line" = ready ]
 }
 
