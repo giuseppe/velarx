@@ -120,6 +120,15 @@ impl StoreDir {
     ) -> Arc<dyn velarx_content::pull::session::Held> {
         velarx_graph::StoreHeld::new(driver, self.sync, inlined || self.additional)
     }
+
+    /// What the store `driver` has, for a pull that copies it and counts on
+    /// no file of the store.
+    pub fn copied(
+        &self,
+        driver: Arc<dyn LayerStore>,
+    ) -> Arc<dyn velarx_content::pull::session::Held> {
+        velarx_graph::StoreHeld::copied(driver, self.sync)
+    }
 }
 
 /// What a driver is made from.

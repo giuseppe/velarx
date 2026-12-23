@@ -42,7 +42,7 @@ pub const INTERFACE: &str = "org.velarx.Storage";
 /// The version of the interface: it changes only for a deliberate break, in
 /// the same commit as every store of the tree.  A change of the shape of a
 /// call, or of its meaning, is a break, and so is a field added to an answer.
-pub const PROTO: u32 = 2;
+pub const PROTO: u32 = 3;
 
 /// The most layers of a mount of a store over the wire: the descriptors of
 /// its layers (and of its data-only layers, its server and its lease) are in

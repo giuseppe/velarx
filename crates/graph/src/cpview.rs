@@ -17,6 +17,7 @@
 use crate::imagecopy::TreeSource;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{fstat, mkdirat, openat, readlinkat, FileType, Mode, OFlags, Stat};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -127,7 +128,7 @@ pub fn xattr_records(e: &velarx_storage::TocEntry) -> Vec<(String, Vec<u8>)> {
             continue;
         }
         if let Ok(v) = base64::engine::general_purpose::STANDARD.decode(value) {
-            records.push((format!("SCHILY.xattr.{name}"), v));
+            records.extend(cp::xattr_key(name.as_bytes()).map(|key| (key, v)));
         }
     }
     records.sort();
@@ -144,6 +145,38 @@ pub fn append_xattrs<W: Write>(
         return Ok(());
     }
     b.append_pax_extensions(records.iter().map(|(k, v)| (k.as_str(), v.as_slice())))
+}
+
+/// The first path in an archive of each file with more than one name, of the
+/// upper directory (its device and inode) and of the image (its layer and
+/// inode): the others are hard links to it.
+#[derive(Default)]
+struct Links {
+    upper: HashMap<(u64, u64), PathBuf>,
+    image: HashMap<(usize, u64), PathBuf>,
+}
+
+/// Whether the file `id` is in the archive already: `path` is written as a
+/// hard link to it.
+fn linked<K: std::hash::Hash + Eq, W: Write>(
+    links: &mut HashMap<K, PathBuf>,
+    id: K,
+    b: &mut tar::Builder<W>,
+    h: &mut tar::Header,
+    path: &Path,
+) -> io::Result<bool> {
+    use std::collections::hash_map::Entry;
+    match links.entry(id) {
+        Entry::Occupied(first) => {
+            h.set_entry_type(tar::EntryType::Link);
+            b.append_link(h, path, first.get())?;
+            Ok(true)
+        }
+        Entry::Vacant(v) => {
+            v.insert(path.to_path_buf());
+            Ok(false)
+        }
+    }
 }
 
 fn toc_kind(t: TocEntryType) -> FileType {
@@ -434,8 +467,9 @@ impl<'a> StoppedView<'a> {
         // names of a directory are listed, and each child is looked up when
         // the walk reaches it, so the descriptors do not grow with the width.
         let mut stack: Vec<(Entry, std::vec::IntoIter<OsString>, PathBuf)> = Vec::new();
+        let mut links = Links::default();
         let top_dir = top.clone();
-        if self.add(b, &e, &top, !contents, ids)? {
+        if self.add(b, &e, &top, !contents, ids, &mut links)? {
             let names = self.child_names(&e)?;
             stack.push((e, names.into_iter(), top));
         }
@@ -451,7 +485,7 @@ impl<'a> StoppedView<'a> {
                 continue;
             };
             let path = dir.join(&n);
-            if self.add(b, &child, &path, true, ids)? {
+            if self.add(b, &child, &path, true, ids, &mut links)? {
                 if stack.len() >= MAX_DEPTH {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -494,6 +528,7 @@ impl<'a> StoppedView<'a> {
         path: &Path,
         header: bool,
         ids: &IdMaps,
+        links: &mut Links,
     ) -> io::Result<bool> {
         let mut h = tar::Header::new_gnu();
         h.set_size(0);
@@ -506,12 +541,18 @@ impl<'a> StoppedView<'a> {
             match FileType::from_raw_mode(st.st_mode) {
                 FileType::Directory => {
                     if header {
+                        cp::append_node_xattrs(b, fd, Some(ids))?;
                         h.set_entry_type(tar::EntryType::Directory);
                         b.append_data(&mut h, path, io::empty())?;
                     }
                     return Ok(true);
                 }
                 FileType::RegularFile => {
+                    let id = (st.st_dev, st.st_ino);
+                    if st.st_nlink > 1 && linked(&mut links.upper, id, b, &mut h, path)? {
+                        return Ok(false);
+                    }
+                    cp::append_node_xattrs(b, fd, Some(ids))?;
                     // (the data of a metadata only file are the image's)
                     let below = e
                         .lower
@@ -556,7 +597,14 @@ impl<'a> StoppedView<'a> {
         h.set_gid(n.entry.gid.into());
         h.set_mtime(crate::imagecopy::mtime(&n.entry).tv_sec.max(0) as u64);
         let kind = toc_kind(n.entry.entry_type);
-        if kind != FileType::Symlink {
+        if kind == FileType::RegularFile
+            && n.nlink > 1
+            && linked(&mut links.image, n.key, b, &mut h, path)?
+        {
+            return Ok(false);
+        }
+        // (the records are of the next entry: none without one)
+        if kind != FileType::Symlink && (header || kind != FileType::Directory) {
             append_xattrs(b, &n.entry)?;
         }
         match kind {
@@ -714,6 +762,11 @@ mod tests {
     }
 
     fn fx() -> Fx {
+        fx_with(Vec::new())
+    }
+
+    /// The fixture, with the entries `more` in its image.
+    fn fx_with(more: Vec<velarx_storage::TocEntry>) -> Fx {
         let d = tempfile::tempdir().unwrap();
         let store = FileStore::new(d.path().join("files")).unwrap();
         let passwd = b"root:x:0:0::/root:/bin/sh\napp:x:1000:1001::/:/bin/sh\n";
@@ -740,7 +793,7 @@ mod tests {
             (e.dev_major, e.dev_minor) = (Some(major), Some(minor));
             e
         };
-        let toc = Toc {
+        let mut toc = Toc {
             version: 1,
             entries: vec![
                 entry("etc", TocEntryType::Dir),
@@ -759,6 +812,7 @@ mod tests {
             ],
             tar_split_digest: None,
         };
+        toc.entries.extend(more);
         let tree = ImageView::new(vec![velarx_fuse::erofs_tree::Layer::open(Box::new(
             velarx_fuse::layer_erofs::layer_image(&toc.entries)
                 .unwrap()
@@ -837,6 +891,92 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
             .collect()
+    }
+
+    /// The archive of a stopped container has the xattrs of its files, of
+    /// the upper directory and of the image, without the overlay's own; a
+    /// file with two names is in it once, the second name a hard link; and
+    /// the xattrs of a directory whose content alone is archived are given
+    /// to no other entry.
+    #[test]
+    fn the_xattrs_and_the_hard_links_are_in_the_archive() {
+        use base64::Engine;
+        let probe = tempfile::NamedTempFile::new().unwrap();
+        if rustix::fs::fsetxattr(&probe, "user.k", b"v", rustix::fs::XattrFlags::empty()).is_err() {
+            eprintln!("skipped: no user xattrs here");
+            return;
+        }
+        let xattr = |e: &mut velarx_storage::TocEntry, name: &str, v: &[u8]| {
+            let v = base64::engine::general_purpose::STANDARD.encode(v);
+            e.xattrs.insert(name.into(), v);
+        };
+        let mut dir = entry("x", TocEntryType::Dir);
+        xattr(&mut dir, "user.dir", b"1");
+        let mut first = entry("x/first", TocEntryType::Reg);
+        let key = velarx_storage::fsverity_digest_of(
+            velarx_types::digest::Algorithm::Sha256,
+            b"image file",
+        );
+        first.fsverity = velarx_storage::to_toc(&key);
+        first.size = 10;
+        xattr(&mut first, "user.image", b"i");
+        xattr(&mut first, "user.image=evil", b"x");
+        let mut second = entry("x/second", TocEntryType::Hardlink);
+        second.link_name = Some("x/first".into());
+        let f = fx_with(vec![dir, first, second]);
+        std::fs::create_dir(f.upper.join("up")).unwrap();
+        std::fs::write(f.upper.join("up/a"), "of the upper").unwrap();
+        std::fs::hard_link(f.upper.join("up/a"), f.upper.join("up/b")).unwrap();
+        for (name, value) in [
+            ("user.up", "u"),
+            ("user.up=evil", "x"),
+            ("user.overlay.origin", "o"),
+        ] {
+            rustix::fs::setxattr(
+                f.upper.join("up/a"),
+                name,
+                value.as_bytes(),
+                rustix::fs::XattrFlags::empty(),
+            )
+            .unwrap();
+        }
+        let list = |path: &str, contents: bool| -> Vec<String> {
+            let mut b = tar::Builder::new(Vec::new());
+            view(&f)
+                .archive(&mut b, path, Path::new("t"), contents, &IdMaps::default())
+                .unwrap();
+            let out = b.into_inner().unwrap();
+            let mut got = Vec::new();
+            for e in tar::Archive::new(&out[..]).entries().unwrap() {
+                let mut e = e.unwrap();
+                let mut line = e.path().unwrap().display().to_string();
+                if let Some(l) = e.link_name().unwrap() {
+                    line += &format!(" -> {}", l.display());
+                }
+                for x in e.pax_extensions().unwrap().into_iter().flatten() {
+                    let x = x.unwrap();
+                    line += &format!(" {}={}", x.key().unwrap(), x.value().unwrap());
+                }
+                got.push(line);
+            }
+            got
+        };
+        assert_eq!(
+            list("/x", false),
+            [
+                "t SCHILY.xattr.user.dir=1",
+                "t/first SCHILY.xattr.user.image=i",
+                "t/second -> t/first",
+            ]
+        );
+        assert_eq!(
+            list("/x", true),
+            ["first SCHILY.xattr.user.image=i", "second -> first"]
+        );
+        assert_eq!(
+            list("/up", false),
+            ["t", "t/a SCHILY.xattr.user.up=u", "t/b -> t/a"]
+        );
     }
 
     /// `cp` out of a stopped container reads the files of the store itself:

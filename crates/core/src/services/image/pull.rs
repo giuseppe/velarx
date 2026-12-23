@@ -199,6 +199,7 @@ pub(super) struct EngineOptions {
 
 /// An image to install: its manifest and configuration as they were
 /// received, and where its layers are.
+#[derive(Clone)]
 pub(super) struct Incoming {
     pub manifest: OciManifest,
     pub manifest_bytes: Bytes,
@@ -1417,14 +1418,39 @@ impl ImageService {
         Ok(result)
     }
 
-    /// Fetch the layers of an image from `incoming.source`, check them
-    /// against its configuration, and record the image.
+    /// [`Self::install_with`], once more when a file the store had is gone
+    /// from it before the pull named it (another engine that shares the
+    /// store collected it): the second pull counts on no file of the store,
+    /// so it cannot lose one.  The layers a build made have no origin to
+    /// come from again: their error is the caller's.
     pub(super) async fn install(
         &self,
         net: Net,
         incoming: Incoming,
         progress_tx: mpsc::Sender<TransferProgress>,
         start: std::time::Instant,
+    ) -> ImageResult<PullResult> {
+        let again = incoming.made.is_empty().then(|| incoming.clone());
+        let first = self.install_with(net.clone(), incoming, progress_tx.clone(), start, true);
+        match (Box::pin(first).await, again) {
+            (Err(ImageError::Vanished(why)), Some(incoming)) => {
+                info!("The store lost a file during the pull, which starts again: {why}");
+                Box::pin(self.install_with(net, incoming, progress_tx, start, false)).await
+            }
+            (done, _) => done,
+        }
+    }
+
+    /// Fetch the layers of an image from `incoming.source`, check them
+    /// against its configuration, and record the image.  `count_on_store`:
+    /// a file the store has is not staged.
+    async fn install_with(
+        &self,
+        net: Net,
+        incoming: Incoming,
+        progress_tx: mpsc::Sender<TransferProgress>,
+        start: std::time::Instant,
+        count_on_store: bool,
     ) -> ImageResult<PullResult> {
         let Incoming {
             mut manifest,
@@ -1710,9 +1736,12 @@ impl ImageService {
         let storage: Arc<dyn LayerStore> = self.storage.clone();
         let parts = Pull {
             staging_dir: self.staging_dir.clone(),
-            held: self
-                .store
-                .held(storage.clone(), self.db.has_inlined_files().await?),
+            held: if count_on_store {
+                self.store
+                    .held(storage.clone(), self.db.has_inlined_files().await?)
+            } else {
+                self.store.copied(storage.clone())
+            },
             store: storage,
             fsverity: self.fsverity,
             layers_root: self.store.root().to_path_buf(),

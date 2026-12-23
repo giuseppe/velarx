@@ -241,8 +241,12 @@ progress, a file of the pool) is removed only when no tenant retains it.  A
 tenant retains what its last collection kept (`Collect`), what its last sweep
 named (`Sweep`: the files its rows name) and what it put since, which the
 store notes before it links anything (`Put`: the files, the layers and every
-file their images name, those the store held already too).  `Collect`, `Sweep`
-and `RemoveFiles` are about the tenant that calls them: they replace what it
+file their images name, those the store held already too).  `HoldsObject`
+retains nothing: a `Put` whose layer names a file that it does not bring and
+that another tenant's collection took meanwhile fails `not_found`, notes and
+links nothing, and the engine pulls the image once more, this time with a
+copy of every file it takes from the store.  `Collect`, `Sweep` and
+`RemoveFiles` are about the tenant that calls them: they replace what it
 declared, end its journal, and remove what no tenant retains; the driver is
 given the union of the sets of all tenants, as it is given the one set of the
 one engine of a store of this process.  A dry run declares nothing.

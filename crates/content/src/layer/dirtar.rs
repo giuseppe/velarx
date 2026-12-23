@@ -661,16 +661,26 @@ impl Walker<'_> {
         Ok(h)
     }
 
-    fn pax(&mut self, xattrs: &[(Vec<u8>, Vec<u8>)]) -> io::Result<()> {
-        if xattrs.is_empty() {
-            return Ok(());
+    /// Give a capability read from the directory the root id that the
+    /// container sees, as the files get its ids.
+    fn map_capability(&self, attrs: &mut Attrs) -> io::Result<()> {
+        for (name, value) in &mut attrs.xattrs {
+            if name == b"security.capability" {
+                *value = velarx_wire::cp::container_capability(std::mem::take(value), |id| {
+                    map_id(id, &self.opts.uid_map, "root id of a capability")
+                })?;
+            }
         }
-        let mut records = Vec::with_capacity(xattrs.len());
-        for (k, v) in xattrs {
-            let k = std::str::from_utf8(k).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "an xattr name is not UTF-8")
-            })?;
-            records.push((format!("SCHILY.xattr.{k}"), v.as_slice()));
+        Ok(())
+    }
+
+    fn pax(&mut self, xattrs: &[(Vec<u8>, Vec<u8>)]) -> io::Result<()> {
+        let records: Vec<(String, &[u8])> = xattrs
+            .iter()
+            .filter_map(|(k, v)| Some((velarx_wire::cp::xattr_key(k)?, v.as_slice())))
+            .collect();
+        if records.is_empty() {
+            return Ok(());
         }
         self.out.pax(&records)
     }
@@ -755,7 +765,8 @@ impl Walker<'_> {
         if kind == FileType::Socket {
             return Ok(None);
         }
-        let attrs = read_xattrs(dir, name, &shown, self.opts.lower.is_some(), false)?;
+        let mut attrs = read_xattrs(dir, name, &shown, self.opts.lower.is_some(), false)?;
+        self.map_capability(&mut attrs)?;
         if attrs.whiteout && kind == FileType::RegularFile && st.st_size == 0 {
             if !renamed {
                 self.whiteout(prefix, &name_str)?;
@@ -2071,6 +2082,83 @@ mod tests {
             }
         }
         assert_eq!(names, ["f"]);
+    }
+
+    /// An xattr whose name has a `=` is left out of the layer: read back it
+    /// would be another one.  Without it the layer is the one of the same
+    /// file that never had it, byte for byte.
+    #[test]
+    fn test_an_xattr_no_record_can_name_is_left_out() {
+        let d = tempfile::tempdir().unwrap();
+        let (one, all) = (d.path().join("one"), d.path().join("all"));
+        for p in [&one, &all] {
+            std::fs::create_dir(p).unwrap();
+            for name in ["alone", "both"] {
+                std::fs::write(p.join(name), "x").unwrap();
+            }
+            if !set_xattr(&p.join("both"), "user.k", b"real") {
+                eprintln!("skipped: no user xattrs here");
+                return;
+            }
+        }
+        for name in ["alone", "both"] {
+            assert!(set_xattr(&all.join(name), "user.k=evil", b"x"));
+        }
+        let opts = Options {
+            mtime: Mtime::Fixed(1),
+            ..Default::default()
+        };
+        let tar = run(&all, &opts).unwrap();
+        let mut found = Vec::new();
+        for e in tar::Archive::new(&tar[..]).entries().unwrap() {
+            for x in e.unwrap().pax_extensions().unwrap().into_iter().flatten() {
+                let x = x.unwrap();
+                found.push((x.key().unwrap().to_string(), x.value_bytes().to_vec()));
+            }
+        }
+        assert_eq!(found, [("SCHILY.xattr.user.k".into(), b"real".to_vec())]);
+        assert!(
+            tar == run(&one, &opts).unwrap(),
+            "the layer has other bytes"
+        );
+    }
+
+    /// A capability set in the user namespace of the container is, in the
+    /// layer, the one of its root, with no id of the host.
+    #[test]
+    fn test_a_capability_has_the_root_id_of_the_container() {
+        let d = tempfile::tempdir().unwrap();
+        let uid = std::fs::metadata(d.path()).unwrap().uid();
+        std::fs::write(d.path().join("f"), "x").unwrap();
+        let mut cap = 0x0300_0001u32.to_le_bytes().to_vec();
+        cap.extend([0u8, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        cap.extend(100_000u32.to_le_bytes());
+        if !set_xattr(&d.path().join("f"), "security.capability", &cap) {
+            eprintln!("skipped: not the root of the host");
+            return;
+        }
+        // (the files are of the root of the host: another id of the container)
+        let ranges = |container, host| IdRange {
+            container,
+            host,
+            size: 1,
+        };
+        let mut opts = Options {
+            uid_map: vec![ranges(0, 100_000), ranges(1, uid)],
+            ..Default::default()
+        };
+        let value = |opts: &Options| {
+            let tar = run(d.path(), opts).unwrap();
+            let mut a = tar::Archive::new(&tar[..]);
+            let mut e = a.entries().unwrap().next().unwrap().unwrap();
+            let x = e.pax_extensions().unwrap().unwrap().next().unwrap();
+            x.unwrap().value_bytes().to_vec()
+        };
+        let mut v2 = cap[..20].to_vec();
+        v2[3] = 2;
+        assert_eq!(value(&opts), v2);
+        opts.uid_map.clear();
+        assert_eq!(value(&opts), cap);
     }
 
     #[test]

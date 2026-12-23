@@ -241,16 +241,22 @@ pub fn object_of(content: &[u8]) -> (String, u64) {
     (key, content.len() as u64)
 }
 
-/// The object `content` put by `driver` and made durable.
-pub fn try_put_object(driver: &Remote, content: &[u8]) -> DriverResult<(String, u64)> {
+/// The object `content` in `dir`, laid out for a put.
+fn lay_out(dir: &Path, content: &[u8]) -> (String, u64) {
     let object = object_of(content);
     let hex = object
         .0
         .strip_prefix("fsverity-sha256-12:")
         .expect("a sha256 name");
+    std::fs::create_dir(dir.join(&hex[..2])).unwrap();
+    std::fs::write(dir.join(&hex[..2]).join(&hex[2..]), content).unwrap();
+    object
+}
+
+/// The object `content` put by `driver` and made durable.
+pub fn try_put_object(driver: &Remote, content: &[u8]) -> DriverResult<(String, u64)> {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join(&hex[..2])).unwrap();
-    std::fs::write(dir.path().join(&hex[..2]).join(&hex[2..]), content).unwrap();
+    let object = lay_out(dir.path(), content);
     let put = std::fs::File::open(dir.path()).unwrap();
     driver.put(put.as_fd(), &[])?;
     driver.sync()?;
@@ -315,6 +321,25 @@ pub fn a_put_is_retained_until_its_tenant_declares(store: &Store) {
     assert!(!holds(&a, &x), "a file nobody names is kept");
 }
 
+/// A layer whose image names the file `x`.
+fn layer_naming(x: &(String, u64)) -> crate::NewLayer {
+    let digest = velarx_types::digest::Digest::parse_fsverity(&x.0).unwrap();
+    crate::NewLayer {
+        key: velarx_db::LayerKey::Toc(velarx_types::digest::Digest::of(
+            velarx_types::digest::Algorithm::Sha256,
+            b"a layer of b",
+        )),
+        image: crate::feed::MadeImage {
+            image: crate::feed::ImageBytes::Memory(b"an image".to_vec()),
+            index: velarx_fuse::erofs_tree::write_index(digest.alg(), [(digest, x.1, 0)]),
+        },
+        artifact: crate::LayerArtifact {
+            image_digest: String::new(),
+            owners: String::new(),
+        },
+    }
+}
+
 /// The files a layer of a put names are retained with it, those the store
 /// held already too (the engine did not put them again): `a` puts `x`, `b`
 /// puts a layer whose image names `x` and no file; `a`'s sweep that names
@@ -323,22 +348,7 @@ pub fn the_files_a_put_layer_names_are_retained(store: &Store) {
     several!("the_files_a_put_layer_names_are_retained", store);
     let (a, b) = (store.tenant("a").unwrap(), store.tenant("b").unwrap());
     let x = put_object(&a, b"named by a layer of b");
-    let digest = velarx_types::digest::Digest::parse_fsverity(&x.0).unwrap();
-    let image = velarx_fuse::erofs_tree::write_index(digest.alg(), [(digest, x.1, 0)]);
-    let layer = crate::NewLayer {
-        key: velarx_db::LayerKey::Toc(velarx_types::digest::Digest::of(
-            velarx_types::digest::Algorithm::Sha256,
-            b"a layer of b",
-        )),
-        image: crate::feed::MadeImage {
-            image: crate::feed::ImageBytes::Memory(b"an image".to_vec()),
-            index: image,
-        },
-        artifact: crate::LayerArtifact {
-            image_digest: String::new(),
-            owners: String::new(),
-        },
-    };
+    let layer = layer_naming(&x);
     let empty = tempfile::tempdir().unwrap();
     b.put(std::fs::File::open(empty.path()).unwrap().as_fd(), &[layer])
         .unwrap();
@@ -347,6 +357,32 @@ pub fn the_files_a_put_layer_names_are_retained(store: &Store) {
     assert!(holds(&a, &x), "a file a layer of b names was removed");
     sweep(&b, &[]);
     assert!(!holds(&b, &x), "a file nobody names is kept");
+}
+
+/// A file the store had when an engine asked for it and that another
+/// engine's collection took since: the put of a layer that names it is
+/// refused as `NotFound` and notes nothing, and the one that brings the
+/// file too is taken.
+pub fn a_put_that_names_a_file_the_store_lost_is_refused(store: &Store) {
+    several!("a_put_that_names_a_file_the_store_lost_is_refused", store);
+    let (a, b) = (store.tenant("a").unwrap(), store.tenant("b").unwrap());
+    let x = put_object(&a, b"taken before the put of b");
+    assert!(holds(&b, &x));
+    sweep(&a, &[]);
+    let before = generation(&b);
+    let empty = tempfile::tempdir().unwrap();
+    let put = std::fs::File::open(empty.path()).unwrap();
+    let e = b.put(put.as_fd(), &[layer_naming(&x)]).unwrap_err();
+    assert!(matches!(e.kind, DriverErrorKind::NotFound), "{e:?}");
+    assert!(e.message().contains(&x.0), "{e}");
+    assert_eq!(generation(&b), before, "a refused put was noted");
+    let brought = tempfile::tempdir().unwrap();
+    lay_out(brought.path(), b"taken before the put of b");
+    let put = std::fs::File::open(brought.path()).unwrap();
+    b.put(put.as_fd(), &[layer_naming(&x)]).unwrap();
+    b.sync().unwrap();
+    sweep(&a, &[]);
+    assert!(holds(&b, &x));
 }
 
 /// A dry run of a sweep changes nothing, not what is retained either.
@@ -514,6 +550,7 @@ macro_rules! tenant_conformance_suite_with {
             a_tenant_keeps_what_another_collects,
             a_put_is_retained_until_its_tenant_declares,
             the_files_a_put_layer_names_are_retained,
+            a_put_that_names_a_file_the_store_lost_is_refused,
             a_dry_run_declares_nothing,
             remove_files_spares_another_tenants_file,
             leftovers_are_about_the_tenant_that_asks,
