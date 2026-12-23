@@ -181,7 +181,9 @@ impl<'a> Build<'a> {
         index: usize,
         last: bool,
     ) -> (usize, BuildResult<String>, Left) {
-        let result = child.stage(index, last).await;
+        // (on the heap, as each RUN: their futures are large for the stack
+        // of a thread)
+        let result = Box::pin(child.stage(index, last)).await;
         let left = Left {
             base: std::mem::take(&mut child.stage_bases[index]),
             intermediates: std::mem::take(&mut child.intermediates),
@@ -205,7 +207,7 @@ impl<'a> Build<'a> {
                 .take(target + 1)
                 .filter(|(_, n)| **n)
             {
-                let id = self.stage(index, index == target).await?;
+                let id = Box::pin(self.stage(index, index == target)).await?;
                 self.stage_images[index] = Some(id);
             }
         }
