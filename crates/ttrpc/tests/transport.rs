@@ -9,8 +9,8 @@ use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use velarx_ttrpc::message::{Request, Response};
 use velarx_ttrpc::{
-    serve, Answer, BoxFuture, Call, CallError, Client, Code, Handler, Mux, MuxError, OpenError,
-    ServeError, Status, PLUGIN_CONN, RUNTIME_CONN,
+    serve, Answer, BoxFuture, Call, CallError, Client, Code, Handler, Incoming, Mux, MuxError,
+    OpenError, ServeError, Status, PLUGIN_CONN, RUNTIME_CONN,
 };
 use velarx_ttrpc_core as framing;
 
@@ -419,6 +419,24 @@ async fn frames_of_nobody_are_dropped() {
     raw.call(PLUGIN_CONN, 1, "Echo", b"ok").await;
     let (_, r) = raw.read_message(PLUGIN_CONN).await;
     assert_eq!(r.payload, b"ok");
+}
+
+/// A peer that writes at once: its call is in the socket before the mux is
+/// made, and another thread may read the trunk as soon as it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_that_is_in_the_socket_before_the_mux_is_not_lost() {
+    for round in 0..2000 {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let mut raw = Raw(a);
+        raw.call(RUNTIME_CONN, 1, "Echo", b"first").await;
+        let (_mux, [mut runtime, _plugin]) =
+            Mux::with_conns(b, [RUNTIME_CONN, PLUGIN_CONN]).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), runtime.reader.recv()).await;
+        assert!(
+            matches!(got, Ok(Ok(Incoming::Message { .. }))),
+            "{round}: {got:?}"
+        );
+    }
 }
 
 #[tokio::test]

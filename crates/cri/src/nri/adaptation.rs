@@ -53,8 +53,8 @@ use velarx_nri_core::{Update, Updates};
 use velarx_nri_proto as p;
 use velarx_nri_proto::services::{PLUGIN, RUNTIME};
 use velarx_ttrpc::{
-    serve, Answer, BoxFuture, Call, CallError, Client, Code, Handler, Mux, Status, PLUGIN_CONN,
-    RUNTIME_CONN,
+    serve, Answer, BoxFuture, Call, CallError, Client, Code, Conn, Handler, Mux, Status,
+    PLUGIN_CONN, RUNTIME_CONN,
 };
 
 use super::convert;
@@ -352,8 +352,11 @@ impl Adaptation {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
     {
-        let mux = Mux::new(stream);
-        match self.register(&mux, named).await {
+        // (a plugin registers as soon as it is connected: both connections
+        // are open before the socket is read)
+        let (mux, [runtime, calls]) = Mux::with_conns(stream, [RUNTIME_CONN, PLUGIN_CONN])
+            .map_err(|e| RegisterError::Closed(e.to_string()))?;
+        match self.register(&mux, runtime, calls, named).await {
             Ok(plugin) => Ok(plugin),
             Err(e) => {
                 mux.close();
@@ -365,6 +368,8 @@ impl Adaptation {
     async fn register(
         &self,
         mux: &Mux,
+        runtime: Conn,
+        calls: Conn,
         named: Option<Named>,
     ) -> Result<Arc<Plugin>, RegisterError> {
         let cfg = &self.inner.cfg;
@@ -373,13 +378,6 @@ impl Adaptation {
         // changes the state waits for)
         let deadline = tokio::time::Instant::now() + cfg.registration_timeout;
         let late = || RegisterError::Timeout(cfg.registration_timeout);
-        // (both connections are open before the plugin writes to them)
-        let runtime = mux
-            .open(RUNTIME_CONN)
-            .map_err(|e| RegisterError::Closed(e.to_string()))?;
-        let calls = mux
-            .open(PLUGIN_CONN)
-            .map_err(|e| RegisterError::Closed(e.to_string()))?;
         let (registered, registration) = oneshot::channel();
         let service = Arc::new(Runtime {
             adaptation: Arc::downgrade(&self.inner),
