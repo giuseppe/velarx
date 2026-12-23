@@ -1097,21 +1097,39 @@ async fn test_a_dead_subscriber_does_not_keep_the_service_busy() {
             "--exact",
             "store_service_tests::subscriber_process",
             "--nocapture",
+            "--test-threads=1",
         ])
         .env(SUBSCRIBE_TO, &socket)
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let out = client.stdout.take().unwrap();
-    let ready = tokio::task::spawn_blocking(move || {
-        std::io::BufReader::new(out)
-            .lines()
-            .map_while(Result::ok)
-            .any(|l| l == "subscribed")
-    })
-    .await
-    .unwrap();
-    assert!(ready, "the client subscribed");
+    // (the name of the test, which libtest writes first when it runs one
+    // test at a time, is on the line too)
+    let mut said = tokio::task::spawn_blocking(move || {
+        let mut said = Vec::new();
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            let subscribed = line.ends_with("subscribed");
+            said.push(line);
+            if subscribed {
+                return Ok(());
+            }
+        }
+        Err(said)
+    });
+    let ready = match tokio::time::timeout(Duration::from_secs(60), &mut said).await {
+        Ok(ready) => ready.unwrap(),
+        Err(_) => {
+            // (its output ends with it)
+            client.kill().unwrap();
+            said.await.unwrap()
+        }
+    };
+    if let Err(said) = ready {
+        let _ = client.kill();
+        client.wait().unwrap();
+        panic!("the client did not subscribe, it said {said:?}");
+    }
     // alive: the service stays, beyond its idle time (a window)
     tokio::time::sleep(idle * 2).await;
     assert!(socket.exists(), "a subscriber keeps the service");
