@@ -19,6 +19,7 @@
 use oci_spec::runtime::{Capability, LinuxCapabilities, LinuxCapabilitiesBuilder};
 use std::collections::HashSet;
 use velarx_caps_core::{Refusal, Request};
+use velarx_proto::caps::number as parse_capability;
 
 /// The names and numbers of the capabilities that the OCI spec knows.
 const CAPABILITIES: [(&str, u32, Capability); 41] = [
@@ -70,17 +71,6 @@ const CAPABILITIES: [(&str, u32, Capability); 41] = [
 /// SETFCAP (`names` checks the list).
 const DEFAULT_CAPABILITIES: u64 = 0x8004_05fb;
 
-/// The number of a capability name, with or without `CAP_`, in any case.
-fn parse_capability(name: &str) -> Result<u32, String> {
-    let upper = name.to_ascii_uppercase();
-    let short = upper.strip_prefix("CAP_").unwrap_or(&upper);
-    CAPABILITIES
-        .iter()
-        .find(|(n, _, _)| *n == short)
-        .map(|(_, n, _)| *n)
-        .ok_or_else(|| format!("unknown capability `{name}`"))
-}
-
 /// `CAP_NAME` of a capability.
 pub fn capability_name(cap: Capability) -> String {
     CAPABILITIES
@@ -128,16 +118,23 @@ fn is_all(name: &str) -> bool {
 /// added to the bounding set and to every set of the process, the ambient
 /// one included, for root too (the CRI's `add_ambient_capabilities`).  One
 /// that `cap_drop` names is dropped from all of them, as the CRI says of a
-/// dropped capability.
+/// dropped capability.  `defaults` takes the place of podman's default set
+/// (`[containers] default_capabilities`).
 pub fn build_capabilities_with_ambient(
+    defaults: Option<&[String]>,
     privileged: bool,
     cap_add: &[String],
     cap_drop: &[String],
     ambient: &[String],
     root_user: bool,
 ) -> Result<LinuxCapabilities, String> {
+    let defaults = match defaults {
+        Some(names) => parse_mask(names)?.0,
+        None => DEFAULT_CAPABILITIES,
+    };
     build_with(
         bounding_mask(),
+        defaults,
         privileged,
         cap_add,
         cap_drop,
@@ -180,9 +177,11 @@ fn listed(mask: u64) -> String {
     names.join(", ")
 }
 
-/// The capabilities of a process with `bounding` the bounding set of the engine, as a mask.
+/// The capabilities of a process with `bounding` the bounding set of the
+/// engine and `defaults` the default set, as masks.
 fn build_with(
     bounding: u64,
+    defaults: u64,
     privileged: bool,
     cap_add: &[String],
     cap_drop: &[String],
@@ -205,7 +204,7 @@ fn build_with(
     }
     let request = Request {
         bounding,
-        defaults: DEFAULT_CAPABILITIES,
+        defaults,
         privileged,
         root: root_user,
         add,
@@ -269,6 +268,7 @@ mod tests {
     ) -> Result<LinuxCapabilities, String> {
         build_with(
             mask_of(&all_capabilities()),
+            DEFAULT_CAPABILITIES,
             privileged,
             cap_add,
             cap_drop,
@@ -286,6 +286,7 @@ mod tests {
     ) -> Result<LinuxCapabilities, String> {
         build_with(
             mask_of(&all_capabilities()),
+            DEFAULT_CAPABILITIES,
             privileged,
             cap_add,
             cap_drop,
@@ -543,6 +544,7 @@ mod tests {
         for (privileged, root_user, add, drop, bounding, want) in rows {
             let c = build_with(
                 mask_of(&bounding),
+                DEFAULT_CAPABILITIES,
                 privileged,
                 &s(add),
                 &s(drop),
@@ -586,6 +588,7 @@ mod tests {
         // the numbers are those of the kernel, in order
         for (i, (_, n, _)) in CAPABILITIES.iter().enumerate() {
             assert_eq!(*n as usize, i);
+            assert_eq!(velarx_proto::caps::NAMES[i], CAPABILITIES[i].0);
         }
     }
 
@@ -625,6 +628,42 @@ mod tests {
             assert!(set(c.ambient()).is_empty(), "{root}");
             assert!(set(c.effective()).is_disjoint(&raw), "{root}");
         }
+    }
+
+    /// Another default set is what `--cap-add` and `--cap-drop` start from;
+    /// `--privileged` and the lists with `all` do not look at it.
+    #[test]
+    fn a_default_set_of_the_configuration() {
+        let defaults = parse_mask(&s(&["CHOWN", "cap_kill"])).unwrap().0;
+        let all = all_capabilities();
+        let bounding = |privileged: bool, add: &[&str], drop: &[&str], root: bool| {
+            let c = build_with(
+                mask_of(&all),
+                defaults,
+                privileged,
+                &s(add),
+                &s(drop),
+                &[],
+                root,
+            );
+            set(c.unwrap().bounding())
+        };
+        let named = |names: &[&str]| named(names);
+        assert_eq!(bounding(false, &[], &[], true), named(&["chown", "kill"]));
+        assert_eq!(bounding(false, &[], &[], false), named(&["chown", "kill"]));
+        assert_eq!(
+            bounding(false, &["net_raw"], &["kill"], true),
+            named(&["chown", "net_raw"])
+        );
+        assert_eq!(
+            bounding(false, &["sys_chroot"], &["all"], true),
+            named(&["sys_chroot"])
+        );
+        assert_eq!(bounding(false, &["all"], &[], true), all);
+        assert_eq!(bounding(true, &[], &[], true), all);
+        // an empty set is one: no capability
+        let none = build_with(mask_of(&all), 0, false, &[], &[], &[], true).unwrap();
+        assert!(set(none.bounding()).is_empty());
     }
 
     #[test]
@@ -704,12 +743,48 @@ mod tests {
     #[test]
     fn only_what_the_engine_has() {
         let some: HashSet<_> = [Capability::Chown, Capability::Kill].into_iter().collect();
-        assert!(build_with(mask_of(&some), false, &s(&["kill"]), &[], &[], true).is_ok());
-        let e = build_with(mask_of(&some), false, &s(&["sys_admin"]), &[], &[], true).unwrap_err();
+        assert!(build_with(
+            mask_of(&some),
+            DEFAULT_CAPABILITIES,
+            false,
+            &s(&["kill"]),
+            &[],
+            &[],
+            true
+        )
+        .is_ok());
+        let e = build_with(
+            mask_of(&some),
+            DEFAULT_CAPABILITIES,
+            false,
+            &s(&["sys_admin"]),
+            &[],
+            &[],
+            true,
+        )
+        .unwrap_err();
         assert!(e.contains("bounding set"), "{e}");
         // `all` and --privileged are what there is
-        let c = build_with(mask_of(&some), true, &[], &[], &[], true).unwrap();
-        let e = build_with(mask_of(&some), false, &[], &[], &s(&["sys_admin"]), true).unwrap_err();
+        let c = build_with(
+            mask_of(&some),
+            DEFAULT_CAPABILITIES,
+            true,
+            &[],
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        let e = build_with(
+            mask_of(&some),
+            DEFAULT_CAPABILITIES,
+            false,
+            &[],
+            &[],
+            &s(&["sys_admin"]),
+            true,
+        )
+        .unwrap_err();
         assert!(e.contains("CAP_SYS_ADMIN"), "{e}");
         assert_eq!(set(c.bounding()), some);
     }

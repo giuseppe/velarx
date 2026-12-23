@@ -9,6 +9,7 @@ pub use crate::modes::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 
 /// The `sha256:<hex>` and `sha512:<hex>` digests of the references in `texts`
 /// (`NAME@sha256:...`, `NAME:TAG@sha512:...`, or an option holding one,
@@ -498,6 +499,10 @@ pub struct CreateContainerRequest {
     /// it, else one is allocated
     #[serde(skip)]
     pub preferred_selinux_level: Option<String>,
+    /// Set by the engine, never by a client: the container is made from the
+    /// archive of a checkpoint and takes no default of this configuration
+    #[serde(skip)]
+    pub restored: bool,
     /// What the NRI plugins of the CRI frontend asked for, to apply to the
     /// spec the engine makes (it refuses what its policy does not allow, and
     /// a draft that is not the one the plugins saw)
@@ -1150,6 +1155,129 @@ impl Ulimit {
     }
 }
 
+const RLIMITS: [&str; 16] = [
+    "as",
+    "core",
+    "cpu",
+    "data",
+    "fsize",
+    "locks",
+    "memlock",
+    "msgqueue",
+    "nice",
+    "nofile",
+    "nproc",
+    "rss",
+    "rtprio",
+    "rttime",
+    "sigpending",
+    "stack",
+];
+
+/// The type of the limit NAME of `--ulimit`, as the OCI spec has it
+/// (`RLIMIT_NOFILE` of `nofile`).
+pub fn rlimit_type(name: &str) -> Result<String, String> {
+    let lower = name.to_ascii_lowercase();
+    let short = lower.strip_prefix("rlimit_").unwrap_or(&lower);
+    if !RLIMITS.contains(&short) {
+        return Err(format!("invalid ulimit type `{name}`"));
+    }
+    Ok(format!("RLIMIT_{}", short.to_ascii_uppercase()))
+}
+
+/// Whether `s` is a name server of `--dns`: an IP address, a link-local one
+/// with its interface (`fe80::1%eth0`).  It is written in a resolv.conf.
+pub fn is_dns_server(s: &str) -> bool {
+    let (address, zone) = match s.split_once('%') {
+        Some((address, zone)) => (address, Some(zone)),
+        None => (s, None),
+    };
+    let word =
+        |z: &str| !z.is_empty() && !z.contains(|c: char| c.is_whitespace() || c.is_control());
+    address.parse::<std::net::IpAddr>().is_ok() && zone.is_none_or(word)
+}
+
+/// The proxy variables, which `--http-proxy` passes to a container and to the
+/// RUN steps of a build.
+pub const PROXY_ENV: [&str; 8] = [
+    "http_proxy",
+    "HTTP_PROXY",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "ftp_proxy",
+    "FTP_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+];
+
+/// What the entry `e` of `--env` sets: `KEY=VALUE`, or `KEY` for the value
+/// it has in `vars`, the environment of the process (nothing when it has
+/// none), or `PREFIX*` for those of its variables whose names start with
+/// PREFIX (podman's: a `*` only at the end).  A variable that is not
+/// UTF-8 is not passed.
+pub fn env_entries(e: &str, vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<String> {
+    if e.contains('=') {
+        return vec![e.to_string()];
+    }
+    let mut found: Vec<String> = vars
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| match e.strip_suffix('*') {
+            Some(prefix) => k.starts_with(prefix),
+            None => k == e,
+        })
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Whether `tz` has the form of a zone of `--tz` (`Europe/Rome`; `local` is
+/// one): a relative path below the zone files.
+pub fn is_zone_name(tz: &str) -> bool {
+    tz.split('/')
+        .all(|c| !c.is_empty() && c != "." && c != "..")
+        && tz
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_+-.".contains(&b))
+}
+
+/// `--umask`: an octal mask up to 0777.
+pub fn parse_umask(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 4 {
+        return None;
+    }
+    u32::from_str_radix(s, 8).ok().filter(|m| *m <= 0o777)
+}
+
+/// The namespace that has a sysctl of a container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysctlNamespace {
+    Net,
+    Ipc,
+}
+
+/// The namespace of the sysctl `key`, with dots; none for one that is not
+/// namespaced, which no container can set (podman's list).
+pub fn sysctl_namespace(key: &str) -> Option<SysctlNamespace> {
+    const IPC: [&str; 8] = [
+        "kernel.msgmax",
+        "kernel.msgmnb",
+        "kernel.msgmni",
+        "kernel.sem",
+        "kernel.shmall",
+        "kernel.shmmax",
+        "kernel.shmmni",
+        "kernel.shm_rmid_forced",
+    ];
+    if key.starts_with("net.") {
+        Some(SysctlNamespace::Net)
+    } else if key.starts_with("fs.mqueue.") || IPC.contains(&key) {
+        Some(SysctlNamespace::Ipc)
+    } else {
+        None
+    }
+}
+
 impl DeviceMapping {
     /// `HOST[:CONTAINER][:PERMISSIONS]`, or a CDI device name, as podman's
     /// `ParseDevice` reads it: the permissions are some of `r`, `w` and `m`
@@ -1757,5 +1885,33 @@ mod device_tests {
         let d = DeviceMapping::parse("vendor.com/class=a:b").unwrap();
         assert_eq!(d.path_on_host, "vendor.com/class=a:b");
         assert_eq!(d.path_in_container, "");
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn a_name_without_a_value_or_with_a_star_takes_those_of_the_process() {
+        let vars = || {
+            let latin1 = OsString::from_vec(vec![0xe9]);
+            [
+                ("LC_TIME", "it".into()),
+                ("LC_ALL", "C".into()),
+                ("LC_BAD", latin1),
+                ("LCX", "no".into()),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), v))
+        };
+        assert_eq!(env_entries("LC_*", vars()), ["LC_ALL=C", "LC_TIME=it"]);
+        assert_eq!(env_entries("LC_*=x", vars()), ["LC_*=x"]);
+        assert_eq!(env_entries("LCX", vars()), ["LCX=no"]);
+        assert_eq!(env_entries("LCX=", vars()), ["LCX="]);
+        for none in ["LC_BAD", "NONE", "NONE*"] {
+            assert!(env_entries(none, vars()).is_empty(), "{none}");
+        }
     }
 }

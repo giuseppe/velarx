@@ -417,6 +417,7 @@ JSON
     cat > "$WORKDIR/hpod.json" <<JSON
 {"metadata": {"name": "hostnet", "namespace": "default", "uid": "u3", "attempt": 0},
  "log_directory": "$WORKDIR/logs",
+ "dns_config": {"servers": ["10.1.1.1"], "searches": ["x.test"], "options": ["ndots:3"]},
  "linux": {"security_context": {"namespace_options": {"network": 2}}}}
 JSON
     cat > "$WORKDIR/hsrv.json" <<JSON
@@ -428,6 +429,10 @@ JSON
     ctr=$(cc create "$pod" "$WORKDIR/hsrv.json" "$WORKDIR/hpod.json")
     cc start "$ctr" > /dev/null
     check "start" 0 $?
+    # (the kubelet's ClusterFirstWithHostNet)
+    check "the DNS settings of the pod" "search x.test
+nameserver 10.1.1.1
+options ndots:3" "$(cc exec -s "$ctr" cat /etc/resolv.conf)"
     check "the server is on the host's port" hostnet "$(wait_tcp "$hn" "$WORKDIR/logs/hsrv.log")"
     cc port-forward "$pod" "$lp:$hn" > "$WORKDIR/pf2.out" 2>&1 3>&- &
     pf=$!

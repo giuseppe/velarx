@@ -27,13 +27,14 @@ pub fn newer_in_registry(client: &EngineClient, image: &str, pull: &PullOptions<
 }
 
 /// How a failed pull or push is tried again (`--retry`, `--retry-delay`):
-/// the engine does it, 3 times by default as podman's.
+/// the engine does it, as it is set to (`[engine] retry`, `retry_delay`) for
+/// what is not given.
 pub fn retry_of(
     count: Option<u32>,
     delay: Option<&str>,
 ) -> Result<velarx_proto::retry::Retry, String> {
     Ok(velarx_proto::retry::Retry {
-        count: count.unwrap_or(3),
+        count,
         delay_ms: delay
             .map(parse_duration)
             .transpose()?
@@ -44,12 +45,8 @@ pub fn retry_of(
 /// A duration as podman takes it (Go's: `500ms`, `10s`, `1m30s`), or
 /// seconds.
 pub fn parse_duration(s: &str) -> Result<std::time::Duration, String> {
-    let s = s.trim();
-    match s.parse::<f64>() {
-        Ok(secs) => std::time::Duration::try_from_secs_f64(secs).ok(),
-        Err(_) => velarx_proto::duration::parse_go_duration(s),
-    }
-    .ok_or_else(|| format!("invalid duration `{s}`"))
+    velarx_proto::duration::parse_duration_or_seconds(s)
+        .ok_or_else(|| format!("invalid duration `{}`", s.trim()))
 }
 
 /// How a pull is shown to a user (the progress bars of a terminal).
@@ -225,8 +222,11 @@ mod tests {
             Duration::from_secs(1)
         );
         let r = retry_of(Some(1), Some("5s")).unwrap();
-        assert_eq!((r.count, r.delay_ms), (1, Some(5000)));
-        assert_eq!(retry_of(None, None).unwrap().count, 3);
+        assert_eq!((r.count, r.delay_ms), (Some(1), Some(5000)));
+        assert_eq!(
+            retry_of(None, None).unwrap(),
+            velarx_proto::retry::Retry::UNSET
+        );
         assert_eq!(retry_of(Some(0), None).unwrap(), Default::default());
     }
 

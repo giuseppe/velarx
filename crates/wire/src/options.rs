@@ -238,44 +238,17 @@ pub fn hugepage_limit(size: &str, limit: u64) -> Result<(String, u64), String> {
     Ok((name, limit))
 }
 
-const RLIMITS: [&str; 16] = [
-    "as",
-    "core",
-    "cpu",
-    "data",
-    "fsize",
-    "locks",
-    "memlock",
-    "msgqueue",
-    "nice",
-    "nofile",
-    "nproc",
-    "rss",
-    "rtprio",
-    "rttime",
-    "sigpending",
-    "stack",
-];
-
 pub use velarx_proto::request::{limit_value, parse_device_rule, DeviceRule};
 
 /// `--ulimit NAME=SOFT:HARD` (`u64::MAX` is no limit).
 pub fn rlimit(name: &str, soft: u64, hard: u64) -> Result<Rlimit, String> {
-    let lower = name.to_ascii_lowercase();
-    let short = lower.strip_prefix("rlimit_").unwrap_or(&lower);
-    if !RLIMITS.contains(&short) {
-        return Err(format!("invalid ulimit type `{name}`"));
-    }
+    let typ = velarx_proto::request::rlimit_type(name)?;
     if soft > hard {
         return Err(format!(
             "the soft ulimit of `{name}` is above its hard limit"
         ));
     }
-    Ok(Rlimit {
-        typ: format!("RLIMIT_{}", short.to_ascii_uppercase()),
-        soft,
-        hard,
-    })
+    Ok(Rlimit { typ, soft, hard })
 }
 
 /// The limits of every container: podman's, the hard limits of the daemon
@@ -942,6 +915,8 @@ fn set_var(env: &mut Vec<String>, kv: &str) {
 #[derive(Debug, Default)]
 pub struct EnvSources<'a> {
     pub image: &'a [String],
+    /// Those of the configuration (`[containers] env`), under the image's
+    pub defaults: &'a [String],
     /// `-e` (entries without `=` are ignored: the client resolves them)
     pub user: &'a [String],
     pub merge: &'a [String],
@@ -951,8 +926,9 @@ pub struct EnvSources<'a> {
     pub hostname: &'a str,
 }
 
-/// The environment: the defaults (PATH, TERM with a terminal, container,
-/// HOSTNAME) under the image under `--env-merge` under `-e`; `--unsetenv`
+/// The environment: the defaults (those of the configuration, then PATH, TERM
+/// with a terminal, container, HOSTNAME) under the image under `--env-merge`
+/// under `-e`; `--unsetenv`
 /// removes from the first three, `--unsetenv-all` drops them, HOSTNAME is
 /// always there.
 pub fn merge_env(s: &EnvSources<'_>) -> Vec<String> {
@@ -962,6 +938,11 @@ pub fn merge_env(s: &EnvSources<'_>) -> Vec<String> {
             set_var(&mut env, e);
         }
         let has = |env: &[String], k: &str| env.iter().any(|e| e.split('=').next() == Some(k));
+        for d in s.defaults {
+            if !has(&env, d.split('=').next().unwrap_or(d)) {
+                env.push(d.clone());
+            }
+        }
         if !has(&env, "PATH") {
             env.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
         }
@@ -997,6 +978,46 @@ pub fn merge_env(s: &EnvSources<'_>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_variables_of_the_configuration_are_under_those_of_the_image() {
+        let image = ["A=image".to_string()];
+        let defaults = ["A=conf", "B=conf", "C=conf", "PATH=/conf", "TERM=conf"].map(String::from);
+        let s = EnvSources {
+            image: &image,
+            defaults: &defaults,
+            user: &["B=user".to_string()],
+            merge: &["M=${C}".to_string()],
+            tty: true,
+            hostname: "h",
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_env(&s),
+            [
+                "A=image",
+                "B=user",
+                "C=conf",
+                "PATH=/conf",
+                "TERM=conf",
+                "container=podman",
+                "M=conf",
+                "HOSTNAME=h"
+            ]
+        );
+        let unset = ["C".to_string()];
+        let s = EnvSources {
+            unset: &unset,
+            merge: &[],
+            ..s
+        };
+        assert!(!merge_env(&s).iter().any(|e| e.starts_with("C=")));
+        let s = EnvSources {
+            unset_all: true,
+            ..s
+        };
+        assert_eq!(merge_env(&s), ["B=user", "HOSTNAME=h"]);
+    }
 
     #[test]
     fn environment() {

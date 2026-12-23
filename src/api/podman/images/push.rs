@@ -292,6 +292,11 @@ pub(crate) async fn push_prepare(
         sinks,
         path,
     } = args;
+    let retry = retry.or(state
+        .config
+        .engine
+        .retries()
+        .map_err(ApiError::bad_request)?);
     // a push is one image, list or artifact; a save (archive) takes several
     let archive_mode = path
         .as_ref()

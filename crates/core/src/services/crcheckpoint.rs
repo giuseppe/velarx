@@ -1424,6 +1424,7 @@ pub(crate) fn import_request(
         // engine: one made with cgroups is restored with them, limits and
         // all, one made without without)
         cgroups: a.cgroups.or_enabled(),
+        restored: true,
         cgroup_mode: a.cgroup_mode,
         // (podman's keeps the log driver; the file is the new container's)
         log_config: a.log_config.map(|mut l| {
@@ -1460,6 +1461,11 @@ pub(crate) fn import_request(
         r.networks.clear();
         r.network_aliases.clear();
         r.ports.clear();
+        // (nor DNS settings: those saved may be the defaults of the
+        // configuration where it was made)
+        r.dns.clear();
+        r.dns_search.clear();
+        r.dns_options.clear();
         r.ip_address = None;
         r.ip6_address = None;
         r.mac_address = None;
@@ -1704,9 +1710,13 @@ mod tests {
                 r.network_mode = NetworkMode::parse("container:infra");
                 r.ipc_mode = velarx_proto::modes::NsMode::Container("infra".into());
                 r.hostname = "old".into();
+                r.dns = vec!["192.0.2.1".into()];
+                r.dns_search = vec!["a.test".into()];
+                r.dns_options = vec!["ndots:3".into()];
             })
         };
         let r = import_request(member(), &opts).unwrap();
+        assert!(r.dns.is_empty() && r.dns_search.is_empty() && r.dns_options.is_empty());
         assert_eq!(r.pod.as_deref(), Some("p"));
         assert_eq!(r.network_mode, NetworkMode::Unset);
         assert!(!r.ipc_mode.is_joined());

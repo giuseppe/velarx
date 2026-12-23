@@ -196,7 +196,7 @@ async fn a_pull_that_fails_on_the_way_is_tried_again_by_the_engine() {
                     source: "registry.invalid/app:v1".into(),
                     tls_verify: false,
                     retry: Retry {
-                        count,
+                        count: Some(count),
                         delay_ms: Some(0),
                     },
                     ..Default::default()

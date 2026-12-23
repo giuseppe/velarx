@@ -117,6 +117,8 @@ async fn finish_create(
         ));
         req.ports.clear();
     }
+    // (what the inspect of the container shows has the defaults it is made with)
+    state.container_service.apply_defaults(&mut req)?;
     let id = match state.container_service.create(req.clone()).await {
         Ok(id) => id,
         Err(e) => {

@@ -27,6 +27,7 @@ pub use velarx_wire::wire::{ContainerStats, TopResult};
 pub(crate) mod bundle;
 mod commit;
 mod create;
+mod defaults;
 mod mounts;
 mod nri;
 mod options;
@@ -264,6 +265,8 @@ pub struct ContainerService {
     /// Bridge networks, pasta, CNI: the network of every container
     pub(crate) network: Arc<ContainerNetworks>,
     pub(crate) containers_config: velarx_config::ContainersConfig,
+    /// `[engine] stop_timeout`
+    default_stop_timeout: Option<u32>,
     /// `[containers] base_hosts_file`: the file whose entries the
     /// /etc/hosts of the containers starts with.
     base_hosts_file: Option<PathBuf>,
@@ -401,6 +404,7 @@ impl ContainerService {
             cgroup_manager,
             network,
             containers_config: Default::default(),
+            default_stop_timeout: None,
             base_hosts_file: None,
             monitor_env: None,
             caller_supervised: false,
@@ -443,6 +447,13 @@ impl ContainerService {
 
     pub fn with_containers_config(mut self, config: velarx_config::ContainersConfig) -> Self {
         self.containers_config = config;
+        self
+    }
+
+    /// The seconds a container that gives none has to end when it is stopped
+    /// (`[engine] stop_timeout`).
+    pub fn with_default_stop_timeout(mut self, secs: Option<u32>) -> Self {
+        self.default_stop_timeout = secs;
         self
     }
 
@@ -1414,6 +1425,38 @@ mod tests {
         assert_eq!(options::dns_conflict(&search), Some("container"));
         search.dns_search.clear();
         assert_eq!(options::dns_conflict(&search), None);
+    }
+
+    #[test]
+    fn a_dns_setting_is_never_another_line_of_the_resolv_conf() {
+        let with = |servers: &[&str], search: &[&str], options: &[&str]| {
+            let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+            options::check_dns(&CreateContainerRequest {
+                dns: list(servers),
+                dns_search: list(search),
+                dns_options: list(options),
+                ..Default::default()
+            })
+        };
+        with(&[], &[], &[]).unwrap();
+        with(
+            &["192.0.2.1", "2001:db8::1", "fe80::1%eth0"],
+            &["a.test", "."],
+            &["ndots:3 timeout:1"],
+        )
+        .unwrap();
+        for server in [
+            "",
+            "none",
+            "dns.test",
+            "fe80::1%",
+            "fe80::1%a b",
+            "fe80::1%x\nnameserver 192.0.2.9",
+        ] {
+            assert!(with(&[server], &[], &[]).is_err(), "{server:?}");
+        }
+        assert!(with(&[], &["a.test\nnameserver 192.0.2.9"], &[]).is_err());
+        assert!(with(&[], &[], &["ndots:3\nnameserver 192.0.2.9"]).is_err());
     }
 
     #[test]

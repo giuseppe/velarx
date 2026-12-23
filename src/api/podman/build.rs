@@ -56,6 +56,8 @@ fn request_of(
             .map(|a| velarx_proto::buildspec::BuildPair::parse(a))
             .collect();
     }
+    crate::api::ops::image::complete_build_flags(&state.config, &mut flags)
+        .map_err(ApiError::bad_request)?;
     flags.check().map_err(ApiError::bad_request)?;
     let options = BuildOptions {
         // (as given on libpod: the engine qualifies them, and the build

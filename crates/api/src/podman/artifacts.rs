@@ -108,7 +108,11 @@ async fn add_local(call: Call) -> ApiResult {
 async fn transfer(call: Call, push: bool, delay_key: &str) -> ApiResult {
     let tls_verify = call.q_bool("tlsVerify", true)?;
     let access = call.registry_access()?;
-    let count = call.q_i64("retry", 3)?.clamp(0, 100) as u32;
+    // (podman's: 3 when the query has none)
+    let count = match call.q("retry").filter(|r| !r.is_empty()) {
+        Some(_) => Some(call.q_i64("retry", 3)?.clamp(0, 100) as u32),
+        None => None,
+    };
     let name = if push {
         call.param(0).to_string()
     } else {

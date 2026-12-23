@@ -39,6 +39,7 @@ pub mod build;
 pub mod buildspec;
 #[cfg(feature = "proxy")]
 pub mod byte_stream;
+pub mod caps;
 #[cfg(feature = "service")]
 pub mod confine;
 #[cfg(feature = "service")]
@@ -72,6 +73,7 @@ pub mod interfaces;
 mod members;
 pub mod pod;
 pub mod podgen;
+pub mod pull;
 pub mod request;
 #[cfg(feature = "service")]
 pub mod request_line;

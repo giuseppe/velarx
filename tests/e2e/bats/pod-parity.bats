@@ -599,6 +599,22 @@ cdi_spec_dirs = [\"$WORKDIR/cdi\"]"
     check "it is back when it starts" "127.0.0.1" "$(sh_ container exec hm1 getent hosts hm2 | awk 'NR == 1 {print $1}')"
 }
 
+@test "the members of a pod on the host network have its DNS settings" {
+    sh_ pod create --name hostdns --network host --dns 10.1.2.3 --dns-search pod.test --dns-option ndots:3 > /dev/null
+    held_pod hostdnsheld '"networks": ["host"]' \
+        '"dns": {"servers": ["10.1.2.3"], "searches": ["pod.test"], "options": ["ndots:3"]}'
+    for p in hostdns hostdnsheld; do
+        sc pod start "$p" > /dev/null || e2e_die "pod start $p"
+        check "$p: those of the pod" "search pod.test
+nameserver 10.1.2.3
+options ndots:3" "$(sc container run --rm --pod "$p" "$IMAGE" cat /etc/resolv.conf 2>&1)"
+        check "$p: a list of the member replaces the pod's" "search pod.test
+nameserver 10.9.9.9
+options ndots:3" "$(sc container run --rm --pod "$p" --dns 10.9.9.9 "$IMAGE" cat /etc/resolv.conf 2>&1)"
+        sc pod rm -t 0 -f "$p" > /dev/null 2>&1
+    done
+}
+
 # With `keep-id`: its members run as the user of the host, as those of a
 # pod with an infra container.
 @test "a member of a pod with held namespaces and keep-id runs as the user of the host" {

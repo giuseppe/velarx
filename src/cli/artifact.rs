@@ -52,9 +52,11 @@ pub enum ArtifactCommands {
         #[command(flatten)]
         access: super::RegistryAccessArgs,
         /// How many times a failed pull is tried again
-        #[arg(long, default_value = "3")]
-        retry: u32,
-        /// The time between the tries (default 1s)
+        /// [default: [engine] retry of the configuration, else 3]
+        #[arg(long)]
+        retry: Option<u32>,
+        /// The time between the tries [default: [engine] retry_delay of the
+        /// configuration, else 1s]
         #[arg(long)]
         retry_delay: Option<String>,
         /// Refused: velarx pulls no encrypted artifact
@@ -77,9 +79,11 @@ pub enum ArtifactCommands {
         #[arg(long)]
         digestfile: Option<PathBuf>,
         /// How many times a failed push is tried again
-        #[arg(long, default_value = "3")]
-        retry: u32,
-        /// The time between the tries (default 1s)
+        /// [default: [engine] retry of the configuration, else 3]
+        #[arg(long)]
+        retry: Option<u32>,
+        /// The time between the tries [default: [engine] retry_delay of the
+        /// configuration, else 1s]
         #[arg(long)]
         retry_delay: Option<String>,
         #[command(flatten)]
@@ -205,7 +209,7 @@ pub fn run(cmd: ArtifactCommands, client: &EngineClient) -> anyhow::Result<()> {
                 name,
                 tls_verify,
                 retry: crate::client::policy::retry_of(
-                    Some(retry),
+                    retry,
                     retry_delay.as_deref().filter(|d| !d.is_empty()),
                 )
                 .map_err(|e| anyhow::anyhow!("--retry-delay: {e}"))?,
@@ -239,7 +243,7 @@ pub fn run(cmd: ArtifactCommands, client: &EngineClient) -> anyhow::Result<()> {
                 name: name.clone(),
                 tls_verify,
                 retry: crate::client::policy::retry_of(
-                    Some(retry),
+                    retry,
                     retry_delay.as_deref().filter(|d| !d.is_empty()),
                 )
                 .map_err(|e| anyhow::anyhow!("--retry-delay: {e}"))?,

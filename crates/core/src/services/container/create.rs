@@ -183,6 +183,7 @@ impl ContainerService {
         if req.cgroups.is_unset() && req.build_owner.is_none() {
             req.cgroups = self.default_cgroups;
         }
+        self.apply_defaults(req)?;
         self.resolve_cgroups(
             &mut req.cgroups,
             &mut req.cgroup_mode,
@@ -345,6 +346,9 @@ impl ContainerService {
             }
         }
 
+        // (before the network of the host is taken for that of a container
+        // that has it)
+        let joins = req.joins_network_of_container();
         self.resolve_joined_network(&mut req).await?;
         let network_mode = req.network_mode.clone();
 
@@ -579,8 +583,10 @@ impl ContainerService {
         } else {
             req.hostname.clone()
         };
+        let default_env = self.default_env(&req)?;
         let mut env = velarx_wire::options::merge_env(&velarx_wire::options::EnvSources {
             image: &image_config.config.env,
+            defaults: &default_env,
             user: &req.env,
             merge: &req.env_merge,
             unset: &req.unsetenv,
@@ -813,6 +819,7 @@ impl ContainerService {
         }
         let sysctls = validate_sysctls(&req.sysctls, &req)?;
         crate::container::caps::build_capabilities_with_ambient(
+            self.containers_config.default_capabilities.as_deref(),
             req.privileged,
             &req.cap_add,
             &req.cap_drop,
@@ -864,6 +871,9 @@ impl ContainerService {
             .network
             .plan(&net_request(&req, &container_id)?)
             .await?;
+        if !joins {
+            self.apply_default_dns(&net_plan.etc, &mut req);
+        }
         // A shareable namespace is made by the network setup before the
         // runtime creates the container, which joins it (the monitor writes
         // the path the runtime finds it at).
@@ -1086,6 +1096,8 @@ impl ContainerService {
             pinned_sources: Vec::new(),
             read_only_rootfs: req.read_only_rootfs,
             privileged: req.privileged,
+            // (of an import too: its archive is not asked what is the default)
+            default_caps: self.containers_config.default_capabilities.clone(),
             cap_add: req.cap_add.clone(),
             cap_drop: req.cap_drop.clone(),
             cap_ambient: req.cap_ambient.clone(),
@@ -1729,7 +1741,13 @@ impl ContainerService {
         }
         // what `restore --import` makes it again from: the secrets by
         // name, not their values
-        let kept = req.without_secret_values(&self.secrets_dir_of(&container_id));
+        let mut kept = req.without_secret_values(&self.secrets_dir_of(&container_id));
+        kept.env.extend(defaults::env_of_defaults(
+            &default_env,
+            &image_config.config.env,
+            &req.env,
+            &config.env,
+        ));
         if let Err(e) = super::super::crcheckpoint::save_create_request(
             &bundle_path,
             &kept,
@@ -2207,6 +2225,7 @@ fn check_request(req: &CreateContainerRequest) -> ContainerResult<()> {
             "the annotation {k} is the engine's"
         )));
     }
+    check_dns(req)?;
     if let Some(mode) = dns_conflict(req) {
         return Err(ContainerError::InvalidArgument(format!(
             "conflicting options: dns and the network mode: {mode}"

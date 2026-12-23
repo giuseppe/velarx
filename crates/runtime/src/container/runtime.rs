@@ -158,6 +158,10 @@ pub struct ContainerConfig {
     pub pinned_sources: Vec<crate::monitor::config::SubpathVolume>,
     pub read_only_rootfs: bool,
     pub privileged: bool,
+    /// The default capabilities the container was made with (`[containers]
+    /// default_capabilities`; none: podman's)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_caps: Option<Vec<String>>,
     pub cap_add: Vec<String>,
     pub cap_drop: Vec<String>,
     /// Capabilities in every set of the process, the ambient one too
@@ -928,6 +932,7 @@ impl OciRuntime {
             env.push(format!("HOME={}", user.home_or(cwd)));
         }
         let capabilities = super::caps::build_capabilities_with_ambient(
+            config.default_caps.as_deref(),
             config.privileged,
             &config.cap_add,
             &config.cap_drop,

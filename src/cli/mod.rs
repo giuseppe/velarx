@@ -368,16 +368,6 @@ pub enum Commands {
     },
 }
 
-/// When `container run` and `container create` pull the image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PullPolicy {
-    Always,
-    Missing,
-    Never,
-    /// Pull when the registry has another version
-    Newer,
-}
-
 /// A stream of `--attach`, in lower case.
 pub fn parse_attach_stream(s: &str) -> Result<String, String> {
     match s.to_lowercase().as_str() {
@@ -388,16 +378,7 @@ pub fn parse_attach_stream(s: &str) -> Result<String, String> {
     }
 }
 
-pub fn parse_pull_policy(s: &str) -> Result<PullPolicy, String> {
-    // (podman's words, in any case; `true` and `false` are Docker's)
-    match s.to_lowercase().as_str() {
-        "always" | "true" => Ok(PullPolicy::Always),
-        "missing" | "ifmissing" | "ifnotpresent" | "" => Ok(PullPolicy::Missing),
-        "never" | "false" => Ok(PullPolicy::Never),
-        "newer" | "ifnewer" => Ok(PullPolicy::Newer),
-        _ => Err(format!("unsupported pull policy \"{s}\"")),
-    }
-}
+pub use velarx_proto::pull::{parse_pull_policy, PullPolicy};
 
 /// Shell types for completion generation
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]

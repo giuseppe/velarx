@@ -1480,10 +1480,8 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
                 subgidname: userns_gid_map_group,
                 ..Default::default()
             };
-            // (podman's build waits 2s between the tries)
-            let retry =
-                client::policy::retry_of(retry, Some(retry_delay.as_deref().unwrap_or("2s")))
-                    .map_err(anyhow::Error::msg)?;
+            let retry = client::policy::retry_of(retry, retry_delay.as_deref())
+                .map_err(anyhow::Error::msg)?;
             let source_date_epoch = match source_date_epoch {
                 Some(t) => Some(t),
                 None => match std::env::var("SOURCE_DATE_EPOCH")

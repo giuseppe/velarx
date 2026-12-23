@@ -50,6 +50,17 @@ The engine service
 .RB ( "velarx varlink" ):
 its socket and how long it stays with no client connected
 .RB ( idle_exit ).
+Also the defaults of podman's section of this name: when
+.B run
+and
+.B create
+pull the image
+.RB ( pull_policy ),
+how a pull or a push that fails on the way is tried again
+.RB ( retry ", " retry_delay )
+and the seconds a container has to end when it is stopped
+.RB ( stop_timeout ,
+10).
 .TP
 .B kube
 What
@@ -294,6 +305,34 @@ of the containers, the keys that detach, and the pids limit of a container
 that gives none
 .RB ( pids_limit ,
 2048; 0 or less: none).
+The defaults of a new container, for what its command, its API request or
+the CRI does not say:
+the limits
+.RB ( default_ulimits ,
+one given replaces that of its name; one above the hard limit of a rootless
+engine fails every container),
+the sysctls
+.RB ( default_sysctls ,
+left out for a namespace the container shares), the size of
+.I /dev/shm
+.RB ( shm_size ),
+the variables
+.RB ( env ,
+under those of the image; a commit puts them into the image it makes;
+the RUN steps of a build have the proxy variables only), the time zone
+.RB ( tz ),
+the umask
+.RB ( umask ),
+the DNS settings
+.RB ( dns_servers ", " dns_searches ", " dns_options ;
+a network with a name server of its own keeps it, but not its search domain)
+and the capabilities
+.RB ( default_capabilities ,
+what
+.B \-\-cap\-add
+and
+.B \-\-cap\-drop
+start from).
 .TP
 .B userns
 The automatic user namespaces of the root: the ranges of the ids, the user

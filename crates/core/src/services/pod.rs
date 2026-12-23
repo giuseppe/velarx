@@ -414,6 +414,17 @@ fn apply_shares(
                 )))
             }
         }
+        // (it joins no container whose resolv.conf it would have: each list
+        // that it does not give itself is the pod's)
+        for (own, pods) in [
+            (&mut req.dns, &spec.dns.servers),
+            (&mut req.dns_search, &spec.dns.searches),
+            (&mut req.dns_options, &spec.dns.options),
+        ] {
+            if own.is_empty() {
+                own.clone_from(pods);
+            }
+        }
     } else if spec.share_net {
         let join = NetworkMode::Container(infra.to_string());
         match &req.network_mode {
@@ -2660,6 +2671,31 @@ mod tests {
             ..Default::default()
         };
         assert!(apply_shares(&mut req, &pod, "infra").is_err());
+    }
+
+    #[test]
+    fn the_members_of_a_host_network_pod_have_its_dns_settings() {
+        let mut pod = shared_net_pod(&["host"]);
+        pod.dns.servers = vec!["10.1.2.3".into()];
+        pod.dns.searches = vec!["pod.test".into()];
+        let mut req = crate::services::CreateContainerRequest::default();
+        apply_shares(&mut req, &pod, "infra").unwrap();
+        assert_eq!(req.dns, ["10.1.2.3"]);
+        assert_eq!(req.dns_search, ["pod.test"]);
+        assert!(req.dns_options.is_empty());
+        // a list of its own is not the pod's
+        let mut req = crate::services::CreateContainerRequest {
+            dns: vec!["10.9.9.9".into()],
+            ..Default::default()
+        };
+        apply_shares(&mut req, &pod, "infra").unwrap();
+        assert_eq!(req.dns, ["10.9.9.9"]);
+        assert_eq!(req.dns_search, ["pod.test"]);
+        // the members of another pod have the file of its infra container
+        pod.networks.clear();
+        let mut req = crate::services::CreateContainerRequest::default();
+        apply_shares(&mut req, &pod, "infra").unwrap();
+        assert!(req.dns.is_empty() && req.dns_search.is_empty());
     }
 
     #[test]

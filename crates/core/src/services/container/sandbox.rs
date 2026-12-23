@@ -161,6 +161,19 @@ fn unshared_ipc_sysctl(req: &CreateContainerRequest) -> Option<&str> {
         .map(String::as_str)
 }
 
+/// Take the default sysctls of the configuration that are of an IPC namespace
+/// out of `req`, the request of a sandbox, when the members share none.  Those
+/// that were `asked` for stay: they are refused.
+fn drop_unshared_ipc_defaults(
+    req: &mut CreateContainerRequest,
+    asked: &std::collections::BTreeMap<String, String>,
+) {
+    if req.ipc_mode != NsMode::Shareable {
+        req.sysctls
+            .retain(|k, _| asked.contains_key(k) || !crate::services::sandbox::of_ipc(k));
+    }
+}
+
 impl ContainerService {
     /// What a sandbox made of `req` has: its configuration and its files,
     /// owned by the pod `pod`.  Nothing of it is a container.
@@ -169,7 +182,9 @@ impl ContainerService {
         pod: &str,
         mut req: CreateContainerRequest,
     ) -> ContainerResult<ContainerConfig> {
+        let asked = req.sysctls.clone();
         self.prepared(&mut req)?;
+        drop_unshared_ipc_defaults(&mut req, &asked);
         let _store = self.lock_store().await?;
         create::retry_on_level_taken(|| async {
             let made = Box::pin(self.sandbox_make_files(pod, req.clone())).await;
@@ -184,8 +199,9 @@ impl ContainerService {
     async fn sandbox_make_files(
         &self,
         pod: &str,
-        req: CreateContainerRequest,
+        mut req: CreateContainerRequest,
     ) -> ContainerResult<ContainerConfig> {
+        options::check_dns(&req)?;
         if let Some(mode) = options::dns_conflict(&req) {
             return Err(ContainerError::InvalidArgument(format!(
                 "conflicting options: dns and the network mode: {mode}"
@@ -290,6 +306,7 @@ impl ContainerService {
         };
 
         let net = self.network.plan(&create::net_request(&req, pod)?).await?;
+        self.apply_default_dns(&net.etc, &mut req);
         let dir = self.make_bundle_dir(pod)?;
         self.db.net_add_sandbox(pod).await?;
         // (the drivers that are processes of their own make the interfaces,
@@ -856,6 +873,35 @@ mod tests {
             "restarting": restarting,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_default_sysctl_never_stands_for_the_one_a_pod_asks_for() {
+        let made = |mode: NsMode, asked: &[&str]| {
+            let sysctls = |l: &[&str]| -> std::collections::BTreeMap<_, _> {
+                l.iter().map(|k| (k.to_string(), "1".to_string())).collect()
+            };
+            let asked = sysctls(asked);
+            let mut req = CreateContainerRequest {
+                ipc_mode: mode,
+                sysctls: sysctls(&["kernel.msgmax", "net.ipv4.ip_default_ttl"]),
+                ..Default::default()
+            };
+            req.sysctls.extend(asked.clone());
+            drop_unshared_ipc_defaults(&mut req, &asked);
+            let refused = unshared_ipc_sysctl(&req).map(str::to_string);
+            (req.sysctls.into_keys().collect::<Vec<_>>(), refused)
+        };
+        let ttl = "net.ipv4.ip_default_ttl".to_string();
+        assert_eq!(made(NsMode::Default, &[]), (vec![ttl.clone()], None));
+        // (msgmax sorts before it)
+        let shmmax = "kernel.shmmax".to_string();
+        assert_eq!(
+            made(NsMode::Default, &["kernel.shmmax"]),
+            (vec![shmmax.clone(), ttl.clone()], Some(shmmax))
+        );
+        let (all, refused) = made(NsMode::Shareable, &[]);
+        assert_eq!((all.len(), refused), (2, None));
     }
 
     /// The name server a driver gives at a start replaces those of the

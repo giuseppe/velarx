@@ -502,7 +502,7 @@ pub struct RunContainerArgs {
     pub replace: bool,
     pub no_hosts: bool,
     pub lazy: velarx_proto::lazy::LazyPolicy,
-    pub pull: PullPolicy,
+    pub pull: Option<PullPolicy>,
     /// `OS/ARCH[/VARIANT]` of `--platform`, `--os`, `--arch`, `--variant`
     /// (or podman's error for them)
     pub platform: Result<Option<String>, String>,
@@ -617,26 +617,9 @@ pub fn parse_ulimit(s: &str) -> anyhow::Result<velarx_wire::request::Ulimit> {
     velarx_wire::request::Ulimit::parse(s).map_err(anyhow::Error::msg)
 }
 
-/// `-e KEY=VALUE`, or `-e KEY` for the value the caller has (nothing when
-/// it has none), or `-e PREFIX*` for those of the caller's variables whose
-/// names start with PREFIX (podman's: a `*` only at the end).
+/// The variables of `-e E`, those of the caller for a name without a value.
 fn inherit_env(e: &str) -> Vec<String> {
-    if e.contains('=') {
-        return vec![e.to_string()];
-    }
-    if let Some(prefix) = e.strip_suffix('*') {
-        let mut vars: Vec<String> = std::env::vars()
-            .filter(|(k, _)| k.starts_with(prefix))
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        vars.sort();
-        return vars;
-    }
-    std::env::var(e)
-        .ok()
-        .map(|v| format!("{e}={v}"))
-        .into_iter()
-        .collect()
+    velarx_wire::request::env_entries(e, std::env::vars_os())
 }
 
 /// `--blkio-weight-device DEVICE:WEIGHT`.
@@ -739,22 +722,12 @@ pub fn host_env(
     vars: impl Iterator<Item = (String, String)>,
     given: &[String],
 ) -> Vec<String> {
-    const PROXY: [&str; 8] = [
-        "http_proxy",
-        "HTTP_PROXY",
-        "https_proxy",
-        "HTTPS_PROXY",
-        "ftp_proxy",
-        "FTP_PROXY",
-        "no_proxy",
-        "NO_PROXY",
-    ];
     let set = |k: &str| {
         given
             .iter()
             .any(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n) == k)
     };
-    vars.filter(|(k, _)| all || (proxy && PROXY.contains(&k.as_str())))
+    vars.filter(|(k, _)| all || (proxy && velarx_wire::request::PROXY_ENV.contains(&k.as_str())))
         .filter(|(k, _)| !set(k))
         .map(|(k, v)| format!("{k}={v}"))
         .collect()
@@ -886,13 +859,20 @@ pub fn run_container(
     // the progress bars of a pull on a terminal, its warnings
     let shown: Option<Box<client::policy::ShowPull>> =
         Some(Box::new(super::commands::pull_showing_progress));
-    // `--pull=missing` (the default): the image is asked for by the create,
+    // `missing` (`--pull`, else the configuration): the image is asked for by the create,
     // and pulled only when the server does not have it (a round trip less)
+    let policy = match args.pull {
+        Some(p) => p,
+        None => super::config()?
+            .engine
+            .default_pull_policy()
+            .map_err(anyhow::Error::msg)?,
+    };
     let pull_when_missing =
-        !args.rootfs && args.pull == crate::cli::PullPolicy::Missing && platform.is_none();
+        !args.rootfs && policy == crate::cli::PullPolicy::Missing && platform.is_none();
     let ask = client::policy::EnsureImage {
         image: &args.image,
-        policy: args.pull,
+        policy,
         pull: client::PullOptions {
             tls_verify: args.tls_verify,
             platform: platform.as_deref(),
@@ -3110,14 +3090,14 @@ mod tests {
         let run_args =
             |a: &[&str]| RunContainerArgs::from_command(cmd(a)).unwrap_or_else(|_| panic!("{a:?}"));
         for (words, policy) in [
-            (&["run", "--pull", "never", "img"][..], Never),
-            (&["run", "--pull=never", "img"], Never),
-            (&["run", "--pull", "always", "img"], Always),
-            (&["run", "--pull", "newer", "img"], Newer),
-            (&["run", "--pull", "MISSING", "img"], Missing),
-            (&["run", "--pull", "false", "img"], Never),
-            (&["run", "--pull=", "img"], Missing),
-            (&["run", "img"], Missing),
+            (&["run", "--pull", "never", "img"][..], Some(Never)),
+            (&["run", "--pull=never", "img"], Some(Never)),
+            (&["run", "--pull", "always", "img"], Some(Always)),
+            (&["run", "--pull", "newer", "img"], Some(Newer)),
+            (&["run", "--pull", "MISSING", "img"], Some(Missing)),
+            (&["run", "--pull", "false", "img"], Some(Never)),
+            (&["run", "--pull=", "img"], Some(Missing)),
+            (&["run", "img"], None),
         ] {
             let a = run_args(words);
             assert_eq!((a.pull, a.image.as_str()), (policy, "img"), "{words:?}");

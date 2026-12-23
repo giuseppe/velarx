@@ -103,6 +103,21 @@ shutdown_timeout_secs = 30
 # follows them again; 0 keeps it.  One that was started by hand stays until it
 # is stopped (`varlink --time SECONDS` makes it leave too)
 # idle_exit = 30
+# When `run` and `create` pull the image, if they have no --pull: "missing",
+# "always", "never" or "newer" (when the registry has another).  The command
+# reads it, so it is that of the configuration of the client.  `pull` (always)
+# and kube play (the imagePullPolicy of the container) do not take it
+# pull_policy = "missing"
+# How many times a pull or a push that fails on the way is tried again, if the
+# command has no --retry, the API request no `retry`.  The pulls of the CRI, of
+# kube play and of auto-update are not tried again by the engine
+# retry = 3
+# The time between those tries (--retry-delay): "500ms", "2s", "1m30s".  Empty:
+# 1 s, 2 s for the pulls of a build
+# retry_delay = "2s"
+# The seconds a container has to end when it is stopped, before it is killed, if
+# it was made without --stop-timeout.  A container keeps what it was made with
+# stop_timeout = 10
 
 [kube]
 # `velarx-kube`: what it reads of its own besides the engine's socket above.
@@ -756,6 +771,59 @@ log_follow_window_ms = 100
 # The pids limit of a container that gives none (--pids-limit): a fork bomb in a container stops there.  0 or less: no limit.
 # A container with no cgroup of its own (--cgroups=disabled) has none.
 # pids_limit = 2048
+# The keys from here to the end of the section are the defaults of every new
+# container (run, create, the REST API, kube play, the CRI), for what its
+# request does not say: an option of the command, a field of the API or of the
+# CRI wins.  A container keeps what it was made with; its clone is a new
+# container, which takes the defaults of today where the first was given
+# nothing.  One restored from the archive of a checkpoint takes none but
+# default_capabilities.  A value that cannot be read is an error when the
+# configuration is loaded.
+# The limits (--ulimit): NAME=SOFT[:HARD].  A limit given for a container
+# replaces the one of its name only (--ulimit host gives none, so these stay).
+# A limit above the hard limit of a rootless engine fails every container that
+# it is given to.  The RUN steps of a build have them too
+# default_ulimits = ["nofile=1024:2048"]
+# The sysctls (--sysctl): NAME=VALUE.  One is left out, without an error, for a
+# container that shares the network or the IPC namespace it is of with the
+# host or another container: the sandbox of a pod sets it for its members.
+# The RUN steps of a build have them too
+# default_sysctls = ["net.ipv4.ping_group_range=0 1000"]
+# The size of /dev/shm (--shm-size), in powers of 1024.  Not for a container
+# with the IPC namespace of the host or of another container, or with none.
+# The RUN steps of a build have it too.  Empty: 64m
+# shm_size = "64m"
+# The capabilities a container has before --cap-add and --cap-drop change them
+# (names with or without CAP_; an empty list: none).  A privileged container
+# has all, whatever this says.  The RUN steps of a build have them too, and so
+# does a container restored from the archive of a checkpoint
+# default_capabilities = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"]
+# Variables (--env): NAME=VALUE, or NAME for the value the engine has when the
+# container is made, or PREFIX* for all of its variables that start so.  Those
+# of the image win over them, those given for the container over both;
+# --unsetenv and --unsetenv-all take them away.  A commit puts them into the
+# image, like every variable of the container.  The RUN steps of a build have
+# only the proxy variables (http_proxy, https_proxy, ftp_proxy, no_proxy and
+# their capitals) given here with a value, and the image that is built has none
+# env = ["LANG=C.UTF-8"]
+# The time zone (--tz): a zone of /usr/share/zoneinfo of the host, or "local" for
+# the one of the host; a container is not made when it is not there.  Empty:
+# that of the image.  Not for the RUN steps of a build
+# tz = "local"
+# The umask (--umask), octal.  Empty: 0022.  Not for the RUN steps of a build
+# umask = "0022"
+# The name servers, the search domains and the options of /etc/resolv.conf
+# (--dns, --dns-search, --dns-option).  Each list is for itself: --dns replaces
+# dns_servers alone.  A container on a network that has a name server of its own
+# (the networks of `network create`) keeps that server, which knows the names of
+# the containers and forwards the rest to the --dns of the network, else to the
+# host's; dns_searches takes the place of the search domain of such a network,
+# as --dns-search does.  Not for a container with no network, or with that of
+# another container; the members of a pod have those of the pod.  The RUN steps
+# of a build have them too
+# dns_servers = ["192.0.2.53"]
+# dns_searches = ["example.com"]
+# dns_options = ["ndots:2"]
 
 [userns]
 # Ranges (START-END) that --userns=auto and private take their ids from when

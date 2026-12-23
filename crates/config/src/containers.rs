@@ -2,7 +2,9 @@
 //! The `[containers]` section: defaults for the life of the containers.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
+use velarx_proto::request::Ulimit;
 
 /// A size of the log: `--log-opt max-size` and `global-size-max`, the
 /// `[containers]` defaults of both and `[server] events_logfile_max_size`.
@@ -106,6 +108,34 @@ pub struct ContainersConfig {
     /// `pids_limit`, 2048); 0 or less: no limit.  Not applied to a
     /// container that has no cgroup of its own (`--cgroups=disabled`)
     pub pids_limit: i64,
+    /// The limits of a container for the names it gives none of
+    /// (`NAME=SOFT[:HARD]`, as `--ulimit` has them)
+    pub default_ulimits: Vec<String>,
+    /// The sysctls (`NAME=VALUE`) of a container that does not set them, when
+    /// it has the namespace of them for itself
+    pub default_sysctls: Vec<String>,
+    /// The size of /dev/shm of a container that gives none, as `--shm-size`
+    /// has it (empty: 64m)
+    pub shm_size: String,
+    /// The name servers, the search domains and the options of the
+    /// /etc/resolv.conf of a container that gives none, each list for
+    /// itself.  A container on a network with a name server of its own keeps
+    /// that server
+    pub dns_servers: Vec<String>,
+    pub dns_searches: Vec<String>,
+    pub dns_options: Vec<String>,
+    /// Variables of a container (`NAME=VALUE`, or `NAME` for the value the
+    /// engine has, or `PREFIX*`), under those of its image and of its request
+    pub env: Vec<String>,
+    /// The time zone of a container that gives none, as `--tz` has it: a
+    /// zone or `local` (empty: that of the image)
+    pub tz: String,
+    /// The umask of a container that gives none (empty: 0022)
+    pub umask: String,
+    /// The capabilities of a container before `--cap-add` and `--cap-drop`
+    /// (none: podman's default set; an empty list: no capability).  Not of a
+    /// privileged container, which has all
+    pub default_capabilities: Option<Vec<String>>,
 }
 
 /// The values of `[containers] cgroups` (podman's `--cgroups`, and `scope`:
@@ -147,6 +177,126 @@ impl ContainersConfig {
             d => d,
         }
     }
+
+    /// `default_ulimits`, read.
+    pub fn ulimits(&self) -> Result<Vec<Ulimit>, String> {
+        self.default_ulimits
+            .iter()
+            .map(|u| {
+                let limit = Ulimit::parse(u)?;
+                velarx_proto::request::rlimit_type(&limit.name)?;
+                Ok(limit)
+            })
+            .collect::<Result<_, String>>()
+            .map_err(|e| format!("[containers] default_ulimits: {e}"))
+    }
+
+    /// `default_sysctls`, read: the names have dots.
+    pub fn sysctls(&self) -> Result<BTreeMap<String, String>, String> {
+        let bad = |s: &str, why: &str| format!("[containers] default_sysctls: `{s}` {why}");
+        self.default_sysctls
+            .iter()
+            .map(|s| {
+                let (key, value) = s
+                    .split_once('=')
+                    .ok_or_else(|| bad(s, "is not NAME=VALUE"))?;
+                let key = key.trim().replace('/', ".");
+                if velarx_proto::request::sysctl_namespace(&key).is_none() {
+                    return Err(bad(&key, "is not namespaced"));
+                }
+                Ok((key, value.trim().to_string()))
+            })
+            .collect()
+    }
+
+    /// `env`, with the values the engine has for the names without one and
+    /// for `PREFIX*`; the last of a name counts, as with `--env`.
+    pub fn env_vars(&self) -> Result<Vec<String>, String> {
+        let mut vars: Vec<String> = Vec::new();
+        for e in &self.env {
+            if e.is_empty() || e.starts_with('=') {
+                return Err(format!(
+                    "[containers] env: `{e}` is not NAME=VALUE, NAME or PREFIX*"
+                ));
+            }
+            for var in velarx_proto::request::env_entries(e, std::env::vars_os()) {
+                let name = var.split('=').next();
+                vars.retain(|v| v.split('=').next() != name);
+                vars.push(var);
+            }
+        }
+        Ok(vars)
+    }
+
+    /// The proxy variables that `env` gives a value: those of the RUN steps of
+    /// a build, which get no other, so that a build does not depend on the
+    /// host (buildah's rule).
+    pub fn proxy_vars(&self) -> Vec<(String, String)> {
+        let mut vars: Vec<(String, String)> = Vec::new();
+        for (name, value) in self.env.iter().filter_map(|e| e.split_once('=')) {
+            if velarx_proto::request::PROXY_ENV.contains(&name) {
+                vars.retain(|(n, _)| n != name);
+                vars.push((name.into(), value.into()));
+            }
+        }
+        vars
+    }
+
+    /// `shm_size`, read; none when it is not set.
+    pub fn shm_bytes(&self) -> Result<Option<u64>, String> {
+        let size = self.shm_size.trim();
+        if size.is_empty() {
+            return Ok(None);
+        }
+        let bad = |why: &str| format!("[containers] shm_size = {size:?}: {why}");
+        match velarx_proto::size::ram_in_bytes(size).map_err(|e| bad(&e))? {
+            n if n > 0 => Ok(Some(n as u64)),
+            _ => Err(bad("the size of /dev/shm must be positive")),
+        }
+    }
+
+    /// Refuse the defaults of the containers that cannot be read.
+    pub(crate) fn validate_defaults(&self) -> Result<(), String> {
+        for cap in self.default_capabilities.iter().flatten() {
+            velarx_proto::caps::number(cap)
+                .map_err(|e| format!("[containers] default_capabilities: {e}"))?;
+        }
+        self.ulimits()?;
+        self.sysctls()?;
+        self.shm_bytes()?;
+        self.env_vars()?;
+        // (the form alone: a zone that is not on the host fails a create, not
+        // the engine, which has containers to stop)
+        let tz = &self.tz;
+        if !tz.is_empty() && !velarx_proto::request::is_zone_name(tz) {
+            return Err(format!("[containers] tz = {tz:?}: not a zone name"));
+        }
+        for server in &self.dns_servers {
+            if !velarx_proto::request::is_dns_server(server) {
+                return Err(format!(
+                    "[containers] dns_servers: `{server}` is not an IP address"
+                ));
+            }
+        }
+        for (key, list) in [
+            ("dns_searches", &self.dns_searches),
+            ("dns_options", &self.dns_options),
+        ] {
+            if let Some(word) = list
+                .iter()
+                .find(|w| w.is_empty() || w.contains(|c: char| c.is_whitespace() || c.is_control()))
+            {
+                return Err(format!("[containers] {key}: `{word}` is not one word"));
+            }
+        }
+        let umask = &self.umask;
+        if !umask.is_empty() && velarx_proto::request::parse_umask(umask).is_none() {
+            return Err(format!(
+                "[containers] umask = {umask:?}: an octal value up to 0777 is expected"
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for ContainersConfig {
@@ -174,6 +324,16 @@ impl Default for ContainersConfig {
             device_ownership_from_security_context: false,
             keyring: true,
             pids_limit: 2048,
+            default_ulimits: Vec::new(),
+            default_sysctls: Vec::new(),
+            shm_size: String::new(),
+            dns_servers: Vec::new(),
+            dns_searches: Vec::new(),
+            dns_options: Vec::new(),
+            env: Vec::new(),
+            tz: String::new(),
+            umask: String::new(),
+            default_capabilities: None,
         }
     }
 }
@@ -242,5 +402,130 @@ mod tests {
         assert_eq!(ContainersConfig::default().pids_limit, 2048);
         let c: ContainersConfig = toml::from_str("pids_limit = 0").unwrap();
         assert_eq!(c.pids_limit, 0);
+    }
+
+    fn conf(text: &str) -> ContainersConfig {
+        toml::from_str(text).unwrap()
+    }
+
+    /// The error of the defaults of `text`, which names its key.
+    fn refused(text: &str) -> String {
+        let e = conf(text).validate_defaults().unwrap_err();
+        let key = text.split(' ').next().unwrap();
+        assert!(e.starts_with(&format!("[containers] {key}")), "{text}: {e}");
+        e
+    }
+
+    #[test]
+    fn no_default_is_set_unless_the_file_has_it() {
+        let c = ContainersConfig::default();
+        c.validate_defaults().unwrap();
+        assert!(c.ulimits().unwrap().is_empty());
+        assert!(c.sysctls().unwrap().is_empty());
+        assert_eq!(c.shm_bytes().unwrap(), None);
+    }
+
+    #[test]
+    fn the_default_capabilities_are_unset_or_a_list() {
+        assert_eq!(ContainersConfig::default().default_capabilities, None);
+        let c = conf("default_capabilities = []");
+        assert_eq!(c.default_capabilities, Some(Vec::new()));
+        c.validate_defaults().unwrap();
+        conf("default_capabilities = [\"CHOWN\", \"cap_net_raw\"]")
+            .validate_defaults()
+            .unwrap();
+    }
+
+    #[test]
+    fn the_default_variables_zone_and_umask_are_read() {
+        // (a variable every test process has, and one none has)
+        let c = conf(
+            "env = [\"A=0\", \"A=1=2\", \"B=\", \"PATH\", \"VELARX_NO_SUCH_VARIABLE\"]\numask = \"027\"",
+        );
+        c.validate_defaults().unwrap();
+        let path = format!("PATH={}", std::env::var("PATH").unwrap());
+        assert_eq!(c.env_vars().unwrap(), ["A=1=2", "B=", path.as_str()]);
+        // (a star stands for the variables of the process, which cargo gives)
+        let c = conf("env = [\"CARGO_PKG_*\", \"CARGO_PKG_NAME=mine\", \"VELARX_NO_SUCH_*\"]");
+        let vars = c.env_vars().unwrap();
+        let version = format!("CARGO_PKG_VERSION={}", env!("CARGO_PKG_VERSION"));
+        assert!(vars.contains(&version), "{vars:?}");
+        let names = vars.iter().filter(|v| v.starts_with("CARGO_PKG_NAME="));
+        assert_eq!(names.collect::<Vec<_>>(), ["CARGO_PKG_NAME=mine"]);
+        assert!(!vars.iter().any(|v| v.contains('*')), "{vars:?}");
+        let c = conf(
+            "env = [\"http_proxy=a\", \"A=1\", \"NO_PROXY=x\", \"http_proxy=b\", \"ftp_proxy\"]",
+        );
+        let proxy = [("NO_PROXY", "x"), ("http_proxy", "b")];
+        assert_eq!(c.proxy_vars(), proxy.map(|(n, v)| (n.into(), v.into())));
+        // (whatever zones the host has)
+        for tz in ["UTC", "local", "Europe/Rome", "Etc/GMT+1", "No/Such_Zone"] {
+            conf(&format!("tz = \"{tz}\"")).validate_defaults().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_default_dns_settings_are_read() {
+        conf(
+            "dns_servers = [\"192.0.2.1\", \"2001:db8::1\", \"fe80::1%eth0\"]\n\
+             dns_searches = [\"a.test\", \".\"]\ndns_options = [\"ndots:3\"]",
+        )
+        .validate_defaults()
+        .unwrap();
+    }
+
+    #[test]
+    fn the_default_limits_and_sysctls_are_read_as_the_flags() {
+        let c = conf(
+            "default_ulimits = [\"nofile=1024:2048\", \"core=-1\"]\n\
+             default_sysctls = [\"net.ipv4.ping_group_range=0 1000\", \"kernel/msgmax=9000\"]\n\
+             shm_size = \"1m\"",
+        );
+        c.validate_defaults().unwrap();
+        let limits: Vec<_> = (c.ulimits().unwrap().into_iter())
+            .map(|u| (u.name, u.soft, u.hard))
+            .collect();
+        assert_eq!(
+            limits,
+            [
+                ("nofile".into(), 1024, 2048),
+                ("core".into(), u64::MAX, u64::MAX)
+            ]
+        );
+        let sysctls: Vec<_> = c.sysctls().unwrap().into_iter().collect();
+        assert_eq!(
+            sysctls,
+            [
+                ("kernel.msgmax".into(), "9000".into()),
+                ("net.ipv4.ping_group_range".into(), "0 1000".into())
+            ]
+        );
+        assert_eq!(c.shm_bytes().unwrap(), Some(1 << 20));
+        for bad in [
+            "default_ulimits = [\"nofile\"]",
+            "default_ulimits = [\"nofile=2:1\"]",
+            "default_ulimits = [\"files=1\"]",
+            "default_sysctls = [\"net.x\"]",
+            "default_sysctls = [\"kernel.hostname=x\"]",
+            "default_capabilities = [\"NOPE\"]",
+            "default_capabilities = [\"ALL\"]",
+            "env = [\"=x\"]",
+            "env = [\"\"]",
+            "tz = \"../passwd\"",
+            "tz = \"/etc/localtime\"",
+            "umask = \"999\"",
+            "umask = \"01777\"",
+            "dns_servers = [\"dns.test\"]",
+            "dns_servers = [\"none\"]",
+            "dns_servers = [\"fe80::1%\"]",
+            "dns_servers = [\"fe80::1%eth 0\"]",
+            "dns_servers = [\"fe80::1%eth0\\nnameserver 192.0.2.1\"]",
+            "dns_searches = [\"a.test\\nnameserver 192.0.2.1\"]",
+            "dns_options = [\"\"]",
+            "shm_size = \"big\"",
+            "shm_size = \"0\"",
+        ] {
+            refused(bad);
+        }
     }
 }

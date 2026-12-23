@@ -4812,6 +4812,7 @@ dependencies = [
  "toml",
  "velarx-base",
  "velarx-limit-core",
+ "velarx-proto",
  "velarx-storage",
  "velarx-types",
 ]
