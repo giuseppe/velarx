@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The multiplexed socket of NRI: one stream socket (the trunk) carries the
 //! byte streams of several connections, each frame prefixed by the mux head
-//! of [`velarx_ttrpc_core`].  [`Mux::new`] starts the two tasks that read
-//! and write the trunk; [`Mux::open`] gives the [`Conn`] of an id.
+//! of [`velarx_ttrpc_core`].  [`Mux::with_conns`] opens the connections the
+//! other end may write to at once and starts the two tasks that read and
+//! write the trunk; [`Mux::open`] gives the [`Conn`] of another id.
 //!
 //! A connection reads and writes ttrpc messages, not bytes: what the mux
 //! hands to a connection is cut anywhere, and [`ConnReader::recv`] puts the
@@ -133,7 +134,40 @@ pub struct Mux {
 
 impl Mux {
     /// Serve the trunk `stream` from two tasks of the current tokio runtime.
+    /// The trunk is read from now on, and a frame of a connection that is
+    /// not open is dropped: only for a peer that does not write first
+    /// ([`Mux::with_conns`]).
     pub fn new<S>(stream: S) -> Mux
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let (mux, start) = Mux::stopped(stream);
+        start();
+        mux
+    }
+
+    /// [`Mux::new`] with the connections `ids` open before the trunk is
+    /// read, so that no frame of theirs is lost, not even one that is in the
+    /// socket already.
+    pub fn with_conns<S, const N: usize>(
+        stream: S,
+        ids: [u32; N],
+    ) -> Result<(Mux, [Conn; N]), OpenError>
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let (mux, start) = Mux::stopped(stream);
+        let conns = ids
+            .into_iter()
+            .map(|id| mux.open(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        start();
+        let conns = conns.try_into().ok().expect("a connection for each id");
+        Ok((mux, conns))
+    }
+
+    /// The mux of `stream`, and what starts its two tasks.
+    fn stopped<S>(stream: S) -> (Mux, impl FnOnce())
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
@@ -144,13 +178,17 @@ impl Mux {
             ended,
         });
         let (out, queue) = mpsc::channel(WRITE_QUEUE);
-        tokio::spawn(read_trunk(read, shared.clone()));
-        tokio::spawn(write_trunk(write, queue, shared.clone()));
-        Mux { shared, out }
+        let tasks = shared.clone();
+        let start = move || {
+            tokio::spawn(read_trunk(read, tasks.clone()));
+            tokio::spawn(write_trunk(write, queue, tasks));
+        };
+        (Mux { shared, out }, start)
     }
 
-    /// The connection `id`.  Its frames are kept from now on: open it
-    /// before the other end can write to it.
+    /// The connection `id`.  Its frames are kept from now on, those that
+    /// came before are lost: [`Mux::with_conns`] opens the ones the other
+    /// end may write to first.
     pub fn open(&self, id: u32) -> Result<Conn, OpenError> {
         if id == framing::RESERVED_CONN {
             return Err(OpenError::Reserved);

@@ -11,9 +11,10 @@
 //!
 //! ```ignore
 //! // the runtime's side of a socket accepted from a plugin
-//! let mux = Mux::new(socket);
-//! let plugin = Client::new(mux.open(PLUGIN_CONN)?);        // calls on the plugin
-//! tokio::spawn(serve(mux.open(RUNTIME_CONN)?, handler));    // the plugin's calls
+//! // (both open before the socket is read: the plugin calls at once)
+//! let (mux, [runtime, plugin]) = Mux::with_conns(socket, [RUNTIME_CONN, PLUGIN_CONN])?;
+//! let plugin = Client::new(plugin);            // calls on the plugin
+//! tokio::spawn(serve(runtime, handler));       // the plugin's calls
 //! let reply: ConfigureResponse =
 //!     plugin.call("nri.pkg.api.v1alpha1.Plugin", "Configure", &request, Some(timeout)).await?;
 //! ```
