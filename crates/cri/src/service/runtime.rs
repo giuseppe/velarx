@@ -1320,10 +1320,24 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         }
         let lin = r.linux.clone().unwrap_or_default();
         let resources = resources_of(&lin)?;
-        if resources.hugepage_limits.iter().any(|h| h.limit != 0) {
-            return Err(Status::unimplemented(
-                "velarx: hugepage limits cannot be changed in a running container",
-            ));
+        // (the kubelet sends the hugepage limits the container has with every
+        // update: only a change is refused)
+        if !resources.hugepage_limits.is_empty() {
+            let bytes = velarx_wire::options::parse_size;
+            let have = self.cri_container(&r.container_id).await?.resources;
+            let changed = resources.hugepage_limits.iter().any(|h| {
+                let size = bytes(&h.page_size);
+                let of = have
+                    .hugepage_limits
+                    .iter()
+                    .find(|w| bytes(&w.page_size) == size);
+                h.limit != of.map_or(0, |w| w.limit)
+            });
+            if changed {
+                return Err(Status::unimplemented(
+                    "velarx: hugepage limits cannot be changed in a running container",
+                ));
+            }
         }
         // (the kubelet sends the score of the container's QoS class with every
         // update, and another one when the memory request is resized: as
