@@ -564,7 +564,7 @@ fn owner_ids(
 /// from the directory before it, so no symlink of the archive (or one that
 /// is in the volume) is followed, and `..` and absolute names are refused.
 pub(crate) fn extract_tar(dest: &Path, reader: impl Read) -> io::Result<()> {
-    use rustix::fs::{fchmod, openat, symlinkat, Mode, OFlags};
+    use rustix::fs::{fchmod, openat, symlinkat, AtFlags, FileType, Mode, OFlags, ResolveFlags};
     use tar::EntryType;
 
     let root = rustix::fs::open(
@@ -627,6 +627,50 @@ pub(crate) fn extract_tar(dest: &Path, reader: impl Read) -> io::Result<()> {
                 clear_leaf(&dir, leaf)?;
                 symlinkat(&target, &dir, leaf)?;
                 give_link(&dir, leaf, owner);
+            }
+            // (a file with several names, as `volume export` writes it: the
+            // name before it, looked up with no link in the way; a symbolic
+            // link has several names too, and is linked itself)
+            EntryType::Link => {
+                let target = e
+                    .link_name()?
+                    .ok_or_else(|| invalid("a hard link without a target"))?
+                    .into_owned();
+                let file = rustix::fs::openat2(
+                    &root,
+                    &target,
+                    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH
+                        | ResolveFlags::NO_SYMLINKS
+                        | ResolveFlags::NO_MAGICLINKS
+                        | ResolveFlags::NO_XDEV,
+                )
+                .map_err(|e| {
+                    invalid(format!(
+                        "the hard link {path:?} of the archive to {target:?}: {e}"
+                    ))
+                })?;
+                // (the name is one of the file already, as the second entry
+                // of `tar cf v.tar f f`: removing it could remove the last)
+                let st = rustix::fs::fstat(&file)?;
+                if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+                    return Err(invalid(format!(
+                        "the hard link {path:?} of the archive to {target:?}: a directory"
+                    )));
+                }
+                let there = rustix::fs::statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW);
+                if there.is_ok_and(|t| (t.st_dev, t.st_ino) == (st.st_dev, st.st_ino)) {
+                    continue;
+                }
+                clear_leaf(&dir, leaf)?;
+                rustix::fs::linkat(
+                    rustix::fs::CWD,
+                    velarx_sys::fd::proc_path(&file),
+                    &dir,
+                    leaf,
+                    AtFlags::SYMLINK_FOLLOW,
+                )?;
             }
             EntryType::XGlobalHeader | EntryType::XHeader => {}
             t => {
@@ -1010,5 +1054,86 @@ mod tests {
         ];
         // the content of the host file is nowhere: a link is a link
         assert_eq!(listing(&out), want);
+    }
+
+    /// A file with two names comes back from its export with both, and a
+    /// hard link of an archive names nothing outside the volume.
+    #[test]
+    fn the_hard_links_of_an_export_are_imported() {
+        use std::os::unix::fs::MetadataExt;
+        let from = tempfile::tempdir().unwrap();
+        std::fs::create_dir(from.path().join("sub")).unwrap();
+        std::fs::write(from.path().join("a"), "data").unwrap();
+        std::fs::hard_link(from.path().join("a"), from.path().join("sub/b")).unwrap();
+        let mut tar = Vec::new();
+        write_volume_tar(from.path(), &mut tar).unwrap();
+        let to = tempfile::tempdir().unwrap();
+        extract_tar(to.path(), &tar[..]).unwrap();
+        let ino = |n: &str| std::fs::metadata(to.path().join(n)).unwrap().ino();
+        assert_eq!(std::fs::read(to.path().join("sub/b")).unwrap(), b"data");
+        assert_eq!(ino("a"), ino("sub/b"));
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "host").unwrap();
+        std::os::unix::fs::symlink(outside.path(), to.path().join("out")).unwrap();
+        for target in [secret.as_path(), Path::new("out/secret")] {
+            let t = tar_with(|b| {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Link);
+                h.set_size(0);
+                b.append_link(&mut h, "got", target).unwrap();
+            });
+            extract_tar(to.path(), &t[..]).expect_err("a link to a file of the host");
+            assert!(!to.path().join("got").exists());
+        }
+    }
+
+    /// The second name of a symbolic link, as GNU tar and podman write it,
+    /// is another name of the link, wherever it leads; an entry that links
+    /// a file to itself (`tar cf v.tar f f`) leaves the file there.
+    #[test]
+    fn a_hard_link_to_a_symlink_or_to_itself_is_imported() {
+        use std::os::unix::fs::MetadataExt;
+        let to = tempfile::tempdir().unwrap();
+        let t = tar_with(|b| {
+            let link = |b: &mut tar::Builder<_>, kind, name: &str, target: &str| {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(kind);
+                h.set_size(0);
+                b.append_link(&mut h, name, target).unwrap();
+            };
+            file(b, "f", b"data");
+            link(b, tar::EntryType::Link, "f", "f");
+            link(b, tar::EntryType::Symlink, "s", "/etc/passwd");
+            link(b, tar::EntryType::Link, "s2", "s");
+            file(b, "last", b"x");
+        });
+        extract_tar(to.path(), &t[..]).unwrap();
+        let at = |n: &str| to.path().join(n);
+        assert_eq!(std::fs::read(at("f")).unwrap(), b"data");
+        let ino = |n: &str| std::fs::symlink_metadata(at(n)).unwrap().ino();
+        assert_eq!(ino("s"), ino("s2"));
+        assert_eq!(
+            std::fs::read_link(at("s2")).unwrap(),
+            Path::new("/etc/passwd")
+        );
+        assert!(at("last").exists());
+        // a link to a directory, or to nothing: an error that names both,
+        // and the file of that name stays
+        std::fs::create_dir(at("dir")).unwrap();
+        for target in ["dir", "nothing"] {
+            let t = tar_with(|b| {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Link);
+                h.set_size(0);
+                b.append_link(&mut h, "f", target).unwrap();
+            });
+            let e = extract_tar(to.path(), &t[..]).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+            let e = e.to_string();
+            assert!(e.contains("\"f\"") && e.contains(target), "{e}");
+            assert_eq!(std::fs::read(at("f")).unwrap(), b"data", "{target}");
+        }
     }
 }
