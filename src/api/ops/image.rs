@@ -253,6 +253,8 @@ pub(crate) async fn prepare_build(
         }
     }
     let contexts = named_contexts(state, req.contexts, &dir, &mut work).await?;
+    let mut flags = req.flags;
+    complete_build_flags(&state.config, &mut flags).map_err(bad)?;
     let options = velarx_core::services::BuildOptions {
         tags: req.tags,
         build_args: req.build_args,
@@ -284,7 +286,7 @@ pub(crate) async fn prepare_build(
         secrets,
         agents: None,
         stdin: None,
-        flags: req.flags,
+        flags,
     };
     Ok(Build {
         work,
@@ -294,6 +296,23 @@ pub(crate) async fn prepare_build(
         ssh: req.ssh,
         stdin: req.stdin,
     })
+}
+
+/// What the configuration gives a build for what its flags do not say: the
+/// builds of the command line and of the API both take it from here.
+pub(crate) fn complete_build_flags(
+    config: &velarx_config::Config,
+    flags: &mut velarx_wire::buildopts::BuildFlags,
+) -> std::result::Result<(), String> {
+    // (the proxy variables of `[containers] env`, for the RUN steps too)
+    for (name, value) in config.containers.proxy_vars() {
+        if !flags.proxy_env.iter().any(|p| p.name == name) {
+            flags
+                .proxy_env
+                .push(velarx_proto::buildspec::BuildPair { name, value });
+        }
+    }
+    Ok(())
 }
 
 /// The named contexts of a request: the directories the client put at the

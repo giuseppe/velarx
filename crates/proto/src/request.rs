@@ -9,6 +9,7 @@ pub use crate::modes::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 
 /// The `sha256:<hex>` and `sha512:<hex>` digests of the references in `texts`
 /// (`NAME@sha256:...`, `NAME:TAG@sha512:...`, or an option holding one,
@@ -1182,6 +1183,58 @@ pub fn rlimit_type(name: &str) -> Result<String, String> {
     Ok(format!("RLIMIT_{}", short.to_ascii_uppercase()))
 }
 
+/// The proxy variables, which `--http-proxy` passes to a container and to the
+/// RUN steps of a build.
+pub const PROXY_ENV: [&str; 8] = [
+    "http_proxy",
+    "HTTP_PROXY",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "ftp_proxy",
+    "FTP_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+];
+
+/// What the entry `e` of `--env` sets: `KEY=VALUE`, or `KEY` for the value
+/// it has in `vars`, the environment of the process (nothing when it has
+/// none), or `PREFIX*` for those of its variables whose names start with
+/// PREFIX (podman's: a `*` only at the end).  A variable that is not
+/// UTF-8 is not passed.
+pub fn env_entries(e: &str, vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<String> {
+    if e.contains('=') {
+        return vec![e.to_string()];
+    }
+    let mut found: Vec<String> = vars
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| match e.strip_suffix('*') {
+            Some(prefix) => k.starts_with(prefix),
+            None => k == e,
+        })
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Whether `tz` has the form of a zone of `--tz` (`Europe/Rome`; `local` is
+/// one): a relative path below the zone files.
+pub fn is_zone_name(tz: &str) -> bool {
+    tz.split('/')
+        .all(|c| !c.is_empty() && c != "." && c != "..")
+        && tz
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_+-.".contains(&b))
+}
+
+/// `--umask`: an octal mask up to 0777.
+pub fn parse_umask(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 4 {
+        return None;
+    }
+    u32::from_str_radix(s, 8).ok().filter(|m| *m <= 0o777)
+}
+
 /// The namespace that has a sysctl of a container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SysctlNamespace {
@@ -1818,5 +1871,33 @@ mod device_tests {
         let d = DeviceMapping::parse("vendor.com/class=a:b").unwrap();
         assert_eq!(d.path_on_host, "vendor.com/class=a:b");
         assert_eq!(d.path_in_container, "");
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn a_name_without_a_value_or_with_a_star_takes_those_of_the_process() {
+        let vars = || {
+            let latin1 = OsString::from_vec(vec![0xe9]);
+            [
+                ("LC_TIME", "it".into()),
+                ("LC_ALL", "C".into()),
+                ("LC_BAD", latin1),
+                ("LCX", "no".into()),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), v))
+        };
+        assert_eq!(env_entries("LC_*", vars()), ["LC_ALL=C", "LC_TIME=it"]);
+        assert_eq!(env_entries("LC_*=x", vars()), ["LC_*=x"]);
+        assert_eq!(env_entries("LCX", vars()), ["LCX=no"]);
+        assert_eq!(env_entries("LCX=", vars()), ["LCX="]);
+        for none in ["LC_BAD", "NONE", "NONE*"] {
+            assert!(env_entries(none, vars()).is_empty(), "{none}");
+        }
     }
 }

@@ -117,6 +117,14 @@ pub struct ContainersConfig {
     /// The size of /dev/shm of a container that gives none, as `--shm-size`
     /// has it (empty: 64m)
     pub shm_size: String,
+    /// Variables of a container (`NAME=VALUE`, or `NAME` for the value the
+    /// engine has, or `PREFIX*`), under those of its image and of its request
+    pub env: Vec<String>,
+    /// The time zone of a container that gives none, as `--tz` has it: a
+    /// zone or `local` (empty: that of the image)
+    pub tz: String,
+    /// The umask of a container that gives none (empty: 0022)
+    pub umask: String,
     /// The capabilities of a container before `--cap-add` and `--cap-drop`
     /// (none: podman's default set; an empty list: no capability).  Not of a
     /// privileged container, which has all
@@ -194,6 +202,39 @@ impl ContainersConfig {
             .collect()
     }
 
+    /// `env`, with the values the engine has for the names without one and
+    /// for `PREFIX*`; the last of a name counts, as with `--env`.
+    pub fn env_vars(&self) -> Result<Vec<String>, String> {
+        let mut vars: Vec<String> = Vec::new();
+        for e in &self.env {
+            if e.is_empty() || e.starts_with('=') {
+                return Err(format!(
+                    "[containers] env: `{e}` is not NAME=VALUE, NAME or PREFIX*"
+                ));
+            }
+            for var in velarx_proto::request::env_entries(e, std::env::vars_os()) {
+                let name = var.split('=').next();
+                vars.retain(|v| v.split('=').next() != name);
+                vars.push(var);
+            }
+        }
+        Ok(vars)
+    }
+
+    /// The proxy variables that `env` gives a value: those of the RUN steps of
+    /// a build, which get no other, so that a build does not depend on the
+    /// host (buildah's rule).
+    pub fn proxy_vars(&self) -> Vec<(String, String)> {
+        let mut vars: Vec<(String, String)> = Vec::new();
+        for (name, value) in self.env.iter().filter_map(|e| e.split_once('=')) {
+            if velarx_proto::request::PROXY_ENV.contains(&name) {
+                vars.retain(|(n, _)| n != name);
+                vars.push((name.into(), value.into()));
+            }
+        }
+        vars
+    }
+
     /// `shm_size`, read; none when it is not set.
     pub fn shm_bytes(&self) -> Result<Option<u64>, String> {
         let size = self.shm_size.trim();
@@ -216,6 +257,19 @@ impl ContainersConfig {
         self.ulimits()?;
         self.sysctls()?;
         self.shm_bytes()?;
+        self.env_vars()?;
+        // (the form alone: a zone that is not on the host fails a create, not
+        // the engine, which has containers to stop)
+        let tz = &self.tz;
+        if !tz.is_empty() && !velarx_proto::request::is_zone_name(tz) {
+            return Err(format!("[containers] tz = {tz:?}: not a zone name"));
+        }
+        let umask = &self.umask;
+        if !umask.is_empty() && velarx_proto::request::parse_umask(umask).is_none() {
+            return Err(format!(
+                "[containers] umask = {umask:?}: an octal value up to 0777 is expected"
+            ));
+        }
         Ok(())
     }
 }
@@ -248,6 +302,9 @@ impl Default for ContainersConfig {
             default_ulimits: Vec::new(),
             default_sysctls: Vec::new(),
             shm_size: String::new(),
+            env: Vec::new(),
+            tz: String::new(),
+            umask: String::new(),
             default_capabilities: None,
         }
     }
@@ -352,6 +409,34 @@ mod tests {
     }
 
     #[test]
+    fn the_default_variables_zone_and_umask_are_read() {
+        // (a variable every test process has, and one none has)
+        let c = conf(
+            "env = [\"A=0\", \"A=1=2\", \"B=\", \"PATH\", \"VELARX_NO_SUCH_VARIABLE\"]\numask = \"027\"",
+        );
+        c.validate_defaults().unwrap();
+        let path = format!("PATH={}", std::env::var("PATH").unwrap());
+        assert_eq!(c.env_vars().unwrap(), ["A=1=2", "B=", path.as_str()]);
+        // (a star stands for the variables of the process, which cargo gives)
+        let c = conf("env = [\"CARGO_PKG_*\", \"CARGO_PKG_NAME=mine\", \"VELARX_NO_SUCH_*\"]");
+        let vars = c.env_vars().unwrap();
+        let version = format!("CARGO_PKG_VERSION={}", env!("CARGO_PKG_VERSION"));
+        assert!(vars.contains(&version), "{vars:?}");
+        let names = vars.iter().filter(|v| v.starts_with("CARGO_PKG_NAME="));
+        assert_eq!(names.collect::<Vec<_>>(), ["CARGO_PKG_NAME=mine"]);
+        assert!(!vars.iter().any(|v| v.contains('*')), "{vars:?}");
+        let c = conf(
+            "env = [\"http_proxy=a\", \"A=1\", \"NO_PROXY=x\", \"http_proxy=b\", \"ftp_proxy\"]",
+        );
+        let proxy = [("NO_PROXY", "x"), ("http_proxy", "b")];
+        assert_eq!(c.proxy_vars(), proxy.map(|(n, v)| (n.into(), v.into())));
+        // (whatever zones the host has)
+        for tz in ["UTC", "local", "Europe/Rome", "Etc/GMT+1", "No/Such_Zone"] {
+            conf(&format!("tz = \"{tz}\"")).validate_defaults().unwrap();
+        }
+    }
+
+    #[test]
     fn the_default_limits_and_sysctls_are_read_as_the_flags() {
         let c = conf(
             "default_ulimits = [\"nofile=1024:2048\", \"core=-1\"]\n\
@@ -386,6 +471,12 @@ mod tests {
             "default_sysctls = [\"kernel.hostname=x\"]",
             "default_capabilities = [\"NOPE\"]",
             "default_capabilities = [\"ALL\"]",
+            "env = [\"=x\"]",
+            "env = [\"\"]",
+            "tz = \"../passwd\"",
+            "tz = \"/etc/localtime\"",
+            "umask = \"999\"",
+            "umask = \"01777\"",
             "shm_size = \"big\"",
             "shm_size = \"0\"",
         ] {

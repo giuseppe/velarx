@@ -14,6 +14,37 @@ impl ContainerService {
     pub fn apply_defaults(&self, req: &mut CreateContainerRequest) -> ContainerResult<()> {
         apply(&self.containers_config, req).map_err(ContainerError::InvalidArgument)
     }
+
+    /// The variables of the configuration for the container of `req`: under
+    /// those of its image, so not a part of the request.  The RUN steps of a
+    /// build have the proxy variables alone, which the build gives them.
+    pub(super) fn default_env(&self, req: &CreateContainerRequest) -> ContainerResult<Vec<String>> {
+        if req.restored || req.build_owner.is_some() || req.unsetenv_all {
+            return Ok(Vec::new());
+        }
+        self.containers_config
+            .env_vars()
+            .map_err(ContainerError::InvalidArgument)
+    }
+}
+
+/// The variables of `env`, the environment of a container, that it has from
+/// `defaults`, those of the configuration, and neither its image nor its
+/// request sets: what a container made again from its request has to be
+/// given, where the configuration may say something else.
+pub(super) fn env_of_defaults(
+    defaults: &[String],
+    image: &[String],
+    user: &[String],
+    env: &[String],
+) -> Vec<String> {
+    let name = |e: &String| e.split('=').next().unwrap_or_default().to_string();
+    let has = |list: &[String], n: &str| list.iter().any(|e| e.contains('=') && name(e) == n);
+    let ours = |e: &&String| {
+        let n = name(e);
+        has(defaults, &n) && !has(image, &n) && !has(user, &n)
+    };
+    env.iter().filter(ours).cloned().collect()
 }
 
 fn apply(conf: &ContainersConfig, req: &mut CreateContainerRequest) -> Result<(), String> {
@@ -45,6 +76,12 @@ fn apply(conf: &ContainersConfig, req: &mut CreateContainerRequest) -> Result<()
     if own_shm && !given {
         req.shm_size = conf.shm_bytes()?;
     }
+    // (buildah's RUN steps have the umask 0022 and the zone of the image)
+    if req.build_owner.is_none() {
+        let set = |s: &String| Some(s.clone()).filter(|s| !s.is_empty());
+        req.timezone = req.timezone.take().or_else(|| set(&conf.tz));
+        req.umask = req.umask.take().or_else(|| set(&conf.umask));
+    }
     Ok(())
 }
 
@@ -60,6 +97,8 @@ mod tests {
                 "kernel.msgmax=9000".into(),
             ],
             shm_size: "1m".into(),
+            tz: "UTC".into(),
+            umask: "0077".into(),
             ..Default::default()
         }
     }
@@ -96,6 +135,35 @@ mod tests {
     fn a_container_made_from_a_checkpoint_takes_no_default() {
         let req = made(|r| r.restored = true);
         assert!(req.ulimits.is_empty() && req.sysctls.is_empty() && req.shm_size.is_none());
+    }
+
+    #[test]
+    fn the_kept_request_has_the_default_variables_the_container_got() {
+        let list = |l: &[&str]| l.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        let defaults = list(&["I=conf", "U=conf", "C=conf", "GONE=conf"]);
+        let kept = env_of_defaults(
+            &defaults,
+            &list(&["I=image", "PATH=/bin"]),
+            &list(&["U=user"]),
+            // (GONE: --unsetenv)
+            &list(&["I=image", "PATH=/bin", "C=conf", "U=user", "HOSTNAME=h"]),
+        );
+        assert_eq!(kept, ["C=conf"]);
+        assert!(env_of_defaults(&[], &[], &[], &defaults).is_empty());
+    }
+
+    #[test]
+    fn the_zone_and_the_umask_are_those_of_the_request_if_it_has_them() {
+        let of = |r: &CreateContainerRequest| (r.timezone.clone(), r.umask.clone());
+        let pair = |tz: &str, umask: &str| (Some(tz.to_string()), Some(umask.to_string()));
+        assert_eq!(of(&made(|_| {})), pair("UTC", "0077"));
+        let r = made(|r| r.timezone = Some("local".into()));
+        assert_eq!(of(&r), pair("local", "0077"));
+        let r = made(|r| r.umask = Some("0".into()));
+        assert_eq!(of(&r), pair("UTC", "0"));
+        let step = made(|r| r.build_owner = Some(1));
+        assert_eq!(of(&step), (None, None));
+        assert_eq!(step.shm_size, Some(1 << 20));
     }
 
     #[test]

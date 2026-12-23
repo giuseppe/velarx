@@ -21,6 +21,9 @@ DEFAULTS = (
     "default_sysctls",
     "shm_size",
     "default_capabilities",
+    "env",
+    "tz",
+    "umask",
 )
 
 

@@ -698,15 +698,7 @@ pub(super) fn read_zoneinfo(tz: &str) -> ContainerResult<Vec<u8>> {
     let (dir, name) = if tz == "local" {
         ("/etc", "localtime")
     } else {
-        let valid = !tz.is_empty()
-            && !tz.starts_with('/')
-            && tz
-                .split('/')
-                .all(|c| !c.is_empty() && c != "." && c != "..")
-            && tz
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"/_+-.".contains(&b));
-        if !valid {
+        if !velarx_proto::request::is_zone_name(tz) {
             return Err(bad("not a zone name"));
         }
         (ZONEINFO, tz)

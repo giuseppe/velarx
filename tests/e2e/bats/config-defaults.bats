@@ -87,3 +87,60 @@ default_capabilities = ["CHOWN", "CAP_KILL"]'
     check "a container keeps the set it was made with" 0000000000000021 "$(sh_ container start -a kept 2>&1)"
     sh_ container rm -f kept > /dev/null
 }
+
+@test "the variables, the time zone and the umask" {
+    [ -e /usr/share/zoneinfo/Asia/Tokyo ] || skip "no zone files"
+    printf 'FROM %s\nENV FROM_IMAGE=image\n' "$IMAGE" > "$WORKDIR/Containerfile.env"
+    sh_ image build -t localhost/defenv -f "$WORKDIR/Containerfile.env" "$WORKDIR" > "$WORKDIR/build.log" 2>&1
+    events_daemon '[containers]
+env = ["FROM_IMAGE=conf", "FROM_FLAG=conf", "FROM_CONF=conf", "http_proxy=http://conf.invalid", "XDG_DATA_H*"]
+tz = "Asia/Tokyo"
+umask = "0027"'
+    show='echo $FROM_IMAGE $FROM_FLAG $FROM_CONF; date +%z; umask'
+    check "under the image and the options" "image flag conf +0900 0027" \
+        "$(run_ -e FROM_FLAG=flag localhost/defenv sh -c "$show" | xargs)"
+    check "--tz and --umask win" "image conf conf +0000 0022" \
+        "$(run_ --tz UTC --umask 0022 localhost/defenv sh -c "$show" | xargs)"
+    check "--unsetenv-all" "+0900 0027" "$(run_ --unsetenv-all localhost/defenv /bin/sh -c "PATH=/bin; $show" | xargs)"
+    check "a name with a star: the variables of the engine" "$XDG_DATA_HOME" \
+        "$(run_ localhost/defenv sh -c 'echo $XDG_DATA_HOME')"
+    printf 'FROM localhost/defenv\nRUN echo "got: $FROM_IMAGE conf=$FROM_CONF $http_proxy $(date +%%z) $(umask)"\n' \
+        > "$WORKDIR/Containerfile.run"
+    build_ () {
+        sh_ image build --no-cache -t localhost/defrun -f "$WORKDIR/Containerfile.run" "$@" "$WORKDIR" 2>&1 |
+            sed -n 's/^got: //p'
+    }
+    check "a RUN step of a build has the proxy alone" "image conf= http://conf.invalid +0000 0022" \
+        "$(build_ --http-proxy=false)"
+    check "that of the command wins" "image conf= http://cli.invalid +0000 0022" \
+        "$(http_proxy=http://cli.invalid build_)"
+    check "and it is not in the image" 0 "$(sh_ image inspect localhost/defrun | grep -c invalid)"
+    sh_ image rm -f localhost/defrun > /dev/null
+    events_daemon '[containers]
+tz = "No/Such_Zone"'
+    check_match "a zone that is not there fails the create, not the engine" "invalid timezone .No/Such_Zone" \
+        "$(run_ "$IMAGE" true)"
+    events_daemon ""
+    sh_ image rm -f localhost/defenv > /dev/null
+}
+
+@test "a container from a checkpoint has the variables it was made with, not those of today" {
+    skip_unless_root
+    command -v criu > /dev/null || skip "no criu"
+    events_daemon '[containers]
+env = ["OLD=made", "BOTH=made"]'
+    # (a loop: the sleep that runs may end early in the restored container)
+    sh_ container run -d --name ck --network none "$IMAGE" sh -c 'while :; do sleep 1; done' > /dev/null
+    sh_ container checkpoint --export "$WORKDIR/ck.tar" ck > /dev/null
+    check "checkpoint --export" exited "$(state_of ck)"
+    events_daemon '[containers]
+env = ["NEW=today", "BOTH=today"]'
+    sh_ container restore --import "$WORKDIR/ck.tar" --name cki > /dev/null
+    check "restore --import" running "$(state_of cki)"
+    show='echo "$OLD $BOTH new=$NEW"'
+    check "exec" "made made new=" "$(sh_ container exec cki sh -c "$show" 2>&1)"
+    sh_ container restart -t 0 cki > /dev/null
+    check "and after a start" "made made new=" "$(sh_ container exec cki sh -c "$show" 2>&1)"
+    sh_ container rm -f -t 0 ck cki > /dev/null
+    events_daemon ""
+}

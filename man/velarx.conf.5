@@ -304,7 +304,14 @@ the sysctls
 .RB ( default_sysctls ,
 left out for a namespace the container shares), the size of
 .I /dev/shm
-.RB ( shm_size )
+.RB ( shm_size ),
+the variables
+.RB ( env ,
+under those of the image; a commit puts them into the image it makes;
+the RUN steps of a build have the proxy variables only), the time zone
+.RB ( tz ),
+the umask
+.RB ( umask )
 and the capabilities
 .RB ( default_capabilities ,
 what

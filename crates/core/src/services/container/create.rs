@@ -580,8 +580,10 @@ impl ContainerService {
         } else {
             req.hostname.clone()
         };
+        let default_env = self.default_env(&req)?;
         let mut env = velarx_wire::options::merge_env(&velarx_wire::options::EnvSources {
             image: &image_config.config.env,
+            defaults: &default_env,
             user: &req.env,
             merge: &req.env_merge,
             unset: &req.unsetenv,
@@ -1730,7 +1732,13 @@ impl ContainerService {
         }
         // what `restore --import` makes it again from: the secrets by
         // name, not their values
-        let kept = req.without_secret_values(&self.secrets_dir_of(&container_id));
+        let mut kept = req.without_secret_values(&self.secrets_dir_of(&container_id));
+        kept.env.extend(defaults::env_of_defaults(
+            &default_env,
+            &image_config.config.env,
+            &req.env,
+            &config.env,
+        ));
         if let Err(e) = super::super::crcheckpoint::save_create_request(
             &bundle_path,
             &kept,

@@ -617,26 +617,9 @@ pub fn parse_ulimit(s: &str) -> anyhow::Result<velarx_wire::request::Ulimit> {
     velarx_wire::request::Ulimit::parse(s).map_err(anyhow::Error::msg)
 }
 
-/// `-e KEY=VALUE`, or `-e KEY` for the value the caller has (nothing when
-/// it has none), or `-e PREFIX*` for those of the caller's variables whose
-/// names start with PREFIX (podman's: a `*` only at the end).
+/// The variables of `-e E`, those of the caller for a name without a value.
 fn inherit_env(e: &str) -> Vec<String> {
-    if e.contains('=') {
-        return vec![e.to_string()];
-    }
-    if let Some(prefix) = e.strip_suffix('*') {
-        let mut vars: Vec<String> = std::env::vars()
-            .filter(|(k, _)| k.starts_with(prefix))
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        vars.sort();
-        return vars;
-    }
-    std::env::var(e)
-        .ok()
-        .map(|v| format!("{e}={v}"))
-        .into_iter()
-        .collect()
+    velarx_wire::request::env_entries(e, std::env::vars_os())
 }
 
 /// `--blkio-weight-device DEVICE:WEIGHT`.
@@ -739,22 +722,12 @@ pub fn host_env(
     vars: impl Iterator<Item = (String, String)>,
     given: &[String],
 ) -> Vec<String> {
-    const PROXY: [&str; 8] = [
-        "http_proxy",
-        "HTTP_PROXY",
-        "https_proxy",
-        "HTTPS_PROXY",
-        "ftp_proxy",
-        "FTP_PROXY",
-        "no_proxy",
-        "NO_PROXY",
-    ];
     let set = |k: &str| {
         given
             .iter()
             .any(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n) == k)
     };
-    vars.filter(|(k, _)| all || (proxy && PROXY.contains(&k.as_str())))
+    vars.filter(|(k, _)| all || (proxy && velarx_wire::request::PROXY_ENV.contains(&k.as_str())))
         .filter(|(k, _)| !set(k))
         .map(|(k, v)| format!("{k}={v}"))
         .collect()

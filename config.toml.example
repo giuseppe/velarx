@@ -783,6 +783,20 @@ log_follow_window_ms = 100
 # has all, whatever this says.  The RUN steps of a build have them too, and so
 # does a container restored from the archive of a checkpoint
 # default_capabilities = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"]
+# Variables (--env): NAME=VALUE, or NAME for the value the engine has when the
+# container is made, or PREFIX* for all of its variables that start so.  Those
+# of the image win over them, those given for the container over both;
+# --unsetenv and --unsetenv-all take them away.  A commit puts them into the
+# image, like every variable of the container.  The RUN steps of a build have
+# only the proxy variables (http_proxy, https_proxy, ftp_proxy, no_proxy and
+# their capitals) given here with a value, and the image that is built has none
+# env = ["LANG=C.UTF-8"]
+# The time zone (--tz): a zone of /usr/share/zoneinfo of the host, or "local" for
+# the one of the host; a container is not made when it is not there.  Empty:
+# that of the image.  Not for the RUN steps of a build
+# tz = "local"
+# The umask (--umask), octal.  Empty: 0022.  Not for the RUN steps of a build
+# umask = "0022"
 
 [userns]
 # Ranges (START-END) that --userns=auto and private take their ids from when

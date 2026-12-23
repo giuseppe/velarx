@@ -136,14 +136,7 @@ pub fn resolve_user_groups(
 
 /// `--umask`: an octal mode up to 0777.
 pub fn parse_umask(s: &str) -> Result<u32, UserError> {
-    let bad = || UserError::Umask(s.to_string());
-    if s.is_empty() || s.len() > 4 {
-        return Err(bad());
-    }
-    u32::from_str_radix(s, 8)
-        .ok()
-        .filter(|m| *m <= 0o777)
-        .ok_or_else(bad)
+    velarx_proto::request::parse_umask(s).ok_or_else(|| UserError::Umask(s.to_string()))
 }
 
 /// The entries added for a user that the image does not know.
