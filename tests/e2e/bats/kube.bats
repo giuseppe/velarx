@@ -45,7 +45,7 @@ setup_file () {
 teardown () {
     set +e
     [ ! -f "$WORKDIR/addr.yaml" ] || kc down "$WORKDIR/addr.yaml" > /dev/null 2>&1
-    sc pod rm -t 0 -f -i kaddr1 kaddr2 kdflt1 kdflt2 > /dev/null 2>&1
+    sc pod rm -t 0 -f -i kaddr1 kaddr2 kdflt1 kdflt2 kval krep-pod krep-pod-0 krep-pod-1 > /dev/null 2>&1
     sc network rm -t 0 -f kaddrnet podman-default-kube-network > /dev/null 2>&1
     return 0
 }
@@ -585,9 +585,138 @@ YAML
 @test "validate" {
     printf 'kind: Pod\nmetadata:\n  name: kval\nspec:\n  containers:\n  - name: c\n    image: %s\n    command: [sh, -c, \x27trap \"exit 0\" TERM; sleep 1000 & wait\x27]\n    bogusfield: nope\n' "$IMAGE" > "$WORKDIR/val.yaml"
     out=$(kc play --tls-verify=false "$WORKDIR/val.yaml" 2>&1)
-    check "an unknown field is refused" 125 $?
-    check_match "naming it" "bogusfield" "$out"
-    check "and makes nothing" 404 "$(exists pods kval)"
+    check "an unknown field is skipped" 0 $?
+    check "without a word" 0 "$(echo "$out" | grep -ci "warning\|bogus")"
+    check "and the pod runs" running "$(status_of kval-c)"
+    out=$(kc play --replace --validate strict "$WORKDIR/val.yaml" 2>&1)
+    check "strict refuses it" 125 $?
+    check_match "naming it" 'spec.containers\[0\].bogusfield' "$out"
+    check "and leaves the pod there" running "$(status_of kval-c)"
+    kc play --replace --start=false "$WORKDIR/val.yaml" > /dev/null
+    check "--replace skips it too" "0 created" "$? $(status_of kval-c)"
+    kc down "$WORKDIR/val.yaml" > /dev/null
+    check "and kube down" "0 404" "$? $(exists pods kval)"
+    # a known field of a wrong type, and what would confine less
+    v() { printf 'kind: Pod\nmetadata: {name: kval}\nspec:\n  %s\n  containers:\n  - {name: c, image: %s, securityContext: {%s}}\n' "$1" "$IMAGE" "$2" > "$WORKDIR/val3.yaml"; }
+    v "priority: 1" "readOnlyRootFilesystem: yes"
+    out=$(kc play "$WORKDIR/val3.yaml" 2>&1)
+    check "a value of a wrong type is an error" 125 $?
+    check_match "naming the field" "readOnlyRootFilesystem is not true or false" "$out"
+    v "runtimeClassName: gvisor" ""
+    out=$(kc play --validate strict "$WORKDIR/val3.yaml" 2>&1)
+    check "strict refuses another runtime, that a play does not give" 125 $?
+    check_match "naming it" "runtimeClassName" "$out"
+    v "dnsPolicy: None" "readonlyRootFilesystem: true"
+    out=$(kc play --validate warn --start=false "$WORKDIR/val3.yaml" 2>&1)
+    check "a field without an effect is skipped" 0 $?
+    check_match "warn tells it" 'the field "spec.dnsPolicy" has no effect' "$out"
+    check "the case of a name does not matter" true \
+        "$(lp http://d/v5.0.0/libpod/containers/kval-c/json | jq .HostConfig.ReadonlyRootfs)"
+    kc down "$WORKDIR/val3.yaml" > /dev/null
+}
+
+@test "kube play: a List, a document without a kind, the files of --configmap" {
+    printf 'metadata: {name: x}\n---\nkind: List\nitems:\n- kind: Service\n- kind: Pod\n  metadata: {name: kval}\n  spec:\n    containers:\n    - name: c\n      image: %s\n      env: [{name: A, valueFrom: {configMapKeyRef: {name: kcm, key: a}}}]\n' "$IMAGE" > "$WORKDIR/list.yaml"
+    printf 'kind: ConfigMap\nmetadata: {name: kcm}\ndata: {a: from-file}\nbogus: 1\n' > "$WORKDIR/cm.yaml"
+    kc play --start=false --configmap "$WORKDIR/cm.yaml" "$WORKDIR/list.yaml" > /dev/null
+    check "the items of a List are played" 0 $?
+    check_match "with the ConfigMap of the file" "A=from-file" \
+        "$(lp http://d/v5.0.0/libpod/containers/kval-c/json | jq -c .Config.Env)"
+    out=$(kc play --replace --validate=strict --configmap "$WORKDIR/cm.yaml" "$WORKDIR/list.yaml" 2>&1)
+    check "strict reads the file too" 125 $?
+    check_match "and says all" 'kind "" is.*kind "Service" is.*ConfigMap: unknown field "bogus"' "$out"
+    kc down "$WORKDIR/list.yaml" > /dev/null
+    check "kube down takes the items down" "0 404" "$? $(exists pods kval)"
+    kc play --configmap "$WORKDIR/list.yaml" "$WORKDIR/list.yaml" > /dev/null 2>&1
+    check "a file of another kind is refused" 125 $?
+    { cat "$WORKDIR/cm.yaml"; echo ---; cat "$WORKDIR/list.yaml"; } > "$WORKDIR/both.yaml"
+    kc play --configmap "$WORKDIR/cm.yaml" "$WORKDIR/both.yaml" > /dev/null 2>&1
+    check "a ConfigMap of both is refused" 125 $?
+}
+
+@test "kube play --validate, --label, --down and --force" {
+    printf 'kind: Service\nmetadata: {name: ksvc}\n---\nkind: PersistentVolumeClaim\nmetadata: {name: kvalvol}\n---\nkind: Secret\nmetadata: {name: kvalsec, labels: {app: yaml, own: y}}\nstringData: {a: b}\n---\nkind: Pod\nmetadata:\n  name: kval\n  labels: {app: yaml, own: y}\nspec:\n  containers:\n  - {name: c, image: %s, bogusfield: nope}\n' "$IMAGE" > "$WORKDIR/val2.yaml"
+    out=$(kc play --validate strict --start=false "$WORKDIR/val2.yaml" 2>&1)
+    check "strict refuses" 125 $?
+    check_match "the kind and the field" 'kube kind "Service" is not supported.*bogusfield' "$out"
+    check "and makes nothing" "404 404" "$(exists pods kval) $(exists volumes kvalvol)"
+    kc play --validate=nope "$WORKDIR/val2.yaml" > /dev/null 2>&1
+    check "another mode is refused" 1 "$(( $? != 0 ))"
+    out=$(kc play --validate warn --start=false --label app=mine -l team=x "$WORKDIR/val2.yaml" 2>&1)
+    check "warn plays" 0 $?
+    check_match "and warns of both" 'Warning: .*"Service" is not supported.*Warning: .*bogusfield' "$(echo $out)"
+    check "the labels of the pod" '{"app":"mine","own":"y","team":"x"}' \
+        "$(lp http://d/v5.0.0/libpod/pods/kval/json | jq -cS .Labels)"
+    check "of its container" "mine x" "$(lp http://d/v5.0.0/libpod/containers/kval-c/json | jq -r '.Config.Labels | "\(.app) \(.team)"')"
+    check "of the volume" '{"app":"mine","team":"x"}' "$(lp http://d/v5.0.0/libpod/volumes/kvalvol/json | jq -cS .Labels)"
+    check "of the secret" '{"app":"mine","own":"y","team":"x"}' "$(lp http://d/v5.0.0/libpod/secrets/kvalsec/json | jq -cS .Spec.Labels)"
+    out=$(kc play --replace --validate=ignore --start=false "$WORKDIR/val2.yaml" 2>&1)
+    check "ignore plays" 0 $?
+    check "and says nothing" 0 "$(echo "$out" | grep -c Warning)"
+    check "the secret keeps the labels of the YAML" '{"app":"yaml","own":"y"}' \
+        "$(lp http://d/v5.0.0/libpod/secrets/kvalsec/json | jq -cS .Spec.Labels)"
+    out=$(kc play --label 'a b=c' "$WORKDIR/val2.yaml" 2>&1)
+    check "a label Kubernetes refuses" 125 $?
+    out=$(kc play --force "$WORKDIR/val2.yaml" 2>&1)
+    check "--force alone is refused" 125 $?
+    check_match "as podman does" "\-\-force may be specified only with \-\-down" "$out"
+    kc play --down "$WORKDIR/val2.yaml" > /dev/null
+    check "--down keeps the volume" "404 204" "$(exists pods kval) $(exists volumes kvalvol)"
+    kc play --down --force "$WORKDIR/val2.yaml" > /dev/null
+    check "with --force it goes" 404 "$(exists volumes kvalvol)"
+}
+
+@test "kube play --multiple-pods: a pod for each replica" {
+    Q1=$(free_port); Q2=$(free_port)
+    while [ "$Q2" = "$Q1" ]; do Q2=$(free_port); done
+    cat > "$WORKDIR/rep.yaml" <<YAML
+kind: ConfigMap
+metadata: {name: krepcfg}
+data: {f: from-map}
+---
+kind: Deployment
+metadata: {name: krep}
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+      - name: c
+        image: $IMAGE
+        command: [sh, -c, 'trap "exit 0" TERM; sleep 1000 & wait']
+        ports: [{containerPort: 80, hostPort: $Q1}]
+        volumeMounts: [{name: m, mountPath: /m}]
+      volumes: [{name: m, configMap: {name: krepcfg}}]
+YAML
+    pods () { lp http://d/v5.0.0/libpod/pods/json | jq -r '[.[].Name | select(startswith("krep"))] | sort | join(" ")'; }
+    out=$(kc play --multiple-pods "$WORKDIR/rep.yaml" 2>&1)
+    check "one hostPort for two replicas is refused" 125 $?
+    check_match "with the port" "$Q1/tcp.*--publish" "$out"
+    kc play --multiple-pods --publish "$Q1:80" "$WORKDIR/rep.yaml" > /dev/null 2>&1
+    check "and one --publish for two" 125 $?
+    out=$(kc play --multiple-pods --start=false --annotation io.podman.annotations.infra.name=krepinf "$WORKDIR/rep.yaml" 2>&1)
+    check "and one name for two infra containers" 125 $?
+    check_match "with the name" "two containers named krepinf" "$out"
+    check "nothing was made" "" "$(pods)"
+    out=$(kc play --multiple-pods --publish "$Q1:80,$Q2:80" "$WORKDIR/rep.yaml" 2>&1)
+    check "a port each: they are played" 0 $?
+    check "without the warning" 0 "$(echo "$out" | grep -c Warning)"
+    check "the names of podman" "krep-pod-0 krep-pod-1" "$(pods)"
+    for n in 0 1; do
+        check "replica $n runs, with the ConfigMap" "krep-pod-$n from-map" \
+            "$(sc container exec "krep-pod-$n-c" sh -c 'echo "$(hostname) $(cat /m/f)"' 2>&1)"
+    done
+    kc play --multiple-pods --publish "$Q1:80,$Q2:80" "$WORKDIR/rep.yaml" > /dev/null 2>&1
+    check "playing it again fails" 125 $?
+    kc play --replace --multiple-pods --publish "$Q1:80,$Q2:80" "$WORKDIR/rep.yaml" > /dev/null
+    check "--replace makes them again" "0 krep-pod-0 krep-pod-1" "$? $(pods)"
+    out=$(kc play --replace "$WORKDIR/rep.yaml" 2>&1)
+    check "without --multiple-pods one replaces them" "0 krep-pod" "$? $(pods)"
+    check_match "with a warning" "Warning: .*replica count" "$out"
+    kc play --replace --multiple-pods --start=false "$WORKDIR/rep.yaml" > /dev/null
+    check "and back; not started, they may have one port" "0 krep-pod-0 krep-pod-1" "$? $(pods)"
+    kc down --force "$WORKDIR/rep.yaml" > /dev/null
+    check "kube down removes them, and the volume of the ConfigMap" "0  404" "$? $(pods) $(exists volumes krep-pod-m)"
 }
 
 @test "kube play: probes, stopSignal, --publish-all, --no-pod-prefix, --no-hosts, --no-hostname" {
@@ -639,10 +768,8 @@ YAML
     check_match "and says why" "runAsNonRoot" "$out"
     check "and makes no pod" 404 "$(exists pods knonroot)"
     printf 'kind: Pod\nmetadata:\n  name: kgrpc\nspec:\n  containers:\n  - {name: c, image: %s, livenessProbe: {grpc: {port: 9}}}\n' "$IMAGE" > "$WORKDIR/grpc.yaml"
-    check_match "a gRPC probe is refused by name" "gRPC livenessProbe of c is not supported" \
-        "$(kc play "$WORKDIR/grpc.yaml" 2>&1)"
-    out=$(kc play --force "$WORKDIR/grpc.yaml" 2>&1)
-    check "--force is an option of down" 2 $?
+    check_match "a gRPC probe is refused by name when it is asked" 'unknown field "spec.containers\[0\].livenessProbe.grpc"' \
+        "$(kc play --validate=strict "$WORKDIR/grpc.yaml" 2>&1)"
     out=$(kc play --context-dir "$WORKDIR" "$WORKDIR/grpc.yaml" 2>&1)
     check "--context-dir without --build" "125 Error: --build must be specified when using --context-dir option" "$? $out"
     kc play --authfile "$WORKDIR/nosuch.json" "$WORKDIR/grpc.yaml" > /dev/null 2>&1

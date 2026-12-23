@@ -160,6 +160,25 @@ pub enum Command {
         /// /var/lib/kubelet/seccomp)
         #[arg(long, value_name = "DIR")]
         seccomp_profile_root: Option<String>,
+        /// Make as many pods of a Deployment as it has replicas (by default
+        /// one); --publish then gives each of them one port
+        #[arg(long)]
+        multiple_pods: bool,
+        /// Labels of the pods, volumes and secrets the play makes
+        /// (key=value), over those of the YAML
+        #[arg(long, short)]
+        label: Vec<String>,
+        /// What to do with the fields that are unknown or have no effect and
+        /// the kinds that are not played: ignore them, warn or fail (strict)
+        #[arg(long, value_name = "MODE", default_value = "ignore",
+              value_parser = ["ignore", "warn", "strict"])]
+        validate: String,
+        /// Take the YAML down instead, as the command down does
+        #[arg(long, hide = true)]
+        down: bool,
+        /// With --down: remove the volumes of the YAML too
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         access: RegistryAccess,
         /// The YAML files or http(s) addresses, or - for the standard input

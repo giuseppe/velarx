@@ -57,8 +57,9 @@ Create the pods, containers, volumes and secrets the YAML files describe, and
 start the pods.  The files, or the \fBhttp://\fR and \fBhttps://\fR addresses, are read in order (\fB\-\fR is the standard input),
 the documents of the ConfigMap files of
 .B \-\-configmap
-last.  The documents of a kind that is not played (a Service, a StatefulSet...)
-are skipped.  The report lists the volumes and secrets made, then each pod and its
+last.  The items of a \fIList\fR are documents of their own.  The documents of a
+kind that is not played (a Service, a StatefulSet...) are skipped (see
+.BR \-\-validate ).  The report lists the volumes and secrets made, then each pod and its
 containers.
 .TP
 .B down
@@ -179,13 +180,14 @@ The user namespace of the pods.
 Annotations of the containers.
 .TP
 .BI "\-\-publish " [[IP:]HOSTPORT:]CONTAINERPORT[/PROTO]
-Publish a port of the pods, over the YAML's.
+Publish a port of the pods, over the YAML's (comma separated or repeated).
 .TP
 .B \-\-publish\-all
 Publish every containerPort of the YAML on the same port of the host.
 .TP
 .BI "\-\-configmap " FILE
-YAML files of ConfigMaps the pods use (comma separated or repeated).
+YAML files of ConfigMaps the pods use (comma separated or repeated).  A file
+with a document of another kind, or a ConfigMap the YAML has too, is an error.
 .TP
 .BI "\-\-ip " ADDRESS ", \-\-mac\-address " ADDRESS
 Static addresses of the pods, the n\-th to the n\-th pod (comma separated or
@@ -235,6 +237,38 @@ Name a container NAME, not POD\-NAME.
 .BI "\-\-seccomp\-profile\-root " DIR
 The directory of the \fBLocalhost\fR seccomp profiles (default
 /var/lib/kubelet/seccomp).
+.TP
+.B \-\-multiple\-pods
+Make a pod of each replica of a Deployment, \fINAME\fB\-pod\-0\fR,
+\fINAME\fB\-pod\-1\fR and so on (by default one replica is played, as
+\fINAME\fB\-pod\fR, with a warning).  \fB\-\-publish\fR is then given one port
+for each replica
+(\fB\-\-publish 8080:80,8081:80,8082:80\fR): a \fBhostPort\fR of the YAML, which
+is the same for all of them, is refused unless \fB\-\-start=false\fR.  Take the
+YAML down before its \fBreplicas\fR are lowered:
+.B down
+and
+.B \-\-replace
+remove as many as the YAML has.
+.TP
+.BI "\-l, \-\-label " KEY=VALUE
+A label of the pods and their containers, of the volumes of the claims and of
+the secrets the play makes, over the one of the YAML (repeated).
+.TP
+.BI "\-\-validate " ignore|warn|strict
+What is done with the fields of the YAML that are not known or have no effect
+in a play, and with the documents of a kind that is not played: they are
+skipped (\fBignore\fR, the default, as in podman), skipped with a warning
+(\fBwarn\fR), or nothing is made and the play fails (\fBstrict\fR).  The fields
+without an effect that are told are those such as \fIruntimeClassName\fR,
+\fIsubPathExpr\fR, \fIdnsPolicy\fR, \fIfsGroup\fR, \fIpreStop\fR and most of a Job's;
+not those that only steer a cluster (\fInodeSelector\fR, \fIreadinessProbe\fR), nor
+a value without an effect, such as the \fIsizeLimit\fR of a volume that is not in
+memory.  A value of a wrong type in a known field is always an error.
+.TP
+.BR \-\-down " [" \-\-force ]
+Take the YAML down, as the command
+.BR down .
 .TP
 .BI "\-\-creds " USER[:PASSWORD] ", \-\-authfile " FILE ", \-\-cert\-dir " DIR
 How the pulls and the builds authenticate to the registry.

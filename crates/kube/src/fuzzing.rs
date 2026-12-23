@@ -22,9 +22,6 @@ pub fn yaml(data: &[u8]) {
     };
     if let Ok(docs) = crate::yaml::parse_documents(s) {
         let _ = crate::yaml::parse_documents(&crate::yaml::emit_documents(&docs));
-        for d in &docs {
-            let _ = crate::validate::unknown_fields(d);
-        }
     }
 }
 
@@ -33,7 +30,8 @@ pub fn kube_play(data: &[u8]) {
     let Ok(s) = std::str::from_utf8(data) else {
         return;
     };
-    if let Ok(docs) = crate::yaml::parse_documents(s) {
+    if let Ok(docs) = crate::validate::documents(s) {
+        let _ = crate::validate::check(&docs, crate::validate::Mode::Warn);
         let _ = crate::play::plan(&docs, &Default::default(), &Default::default());
         let _ = crate::play::pod_names(&docs);
     }

@@ -23,7 +23,8 @@ use confine::Needs;
 use std::path::{Path, PathBuf};
 use velarx_kube::commands::{self, Access, PlayArgs};
 use velarx_kube::engine::Engine;
-use velarx_kube::{apply, certificate, describe, generate, peers, play, yaml};
+use velarx_kube::validate::Mode;
+use velarx_kube::{apply, certificate, describe, generate, peers, play, validate, yaml};
 
 fn main() -> std::process::ExitCode {
     let startup = velarx_sys::fd::Startup::take().expect("main is the first to take it");
@@ -180,7 +181,7 @@ async fn read_yaml(file: &str) -> anyhow::Result<Vec<u8>> {
 
 fn documents(data: &[u8]) -> anyhow::Result<Vec<serde_json::Value>> {
     let text = std::str::from_utf8(data).map_err(|_| anyhow::anyhow!("the YAML is not UTF-8"))?;
-    yaml::parse_documents(text).map_err(|e| anyhow::anyhow!("{e}"))
+    validate::documents(text).map_err(|e| anyhow::anyhow!(e))
 }
 
 /// `--creds`, `--authfile` and `--cert-dir`, read.
@@ -350,22 +351,38 @@ async fn run(
             no_hostname,
             no_pod_prefix,
             seccomp_profile_root,
+            multiple_pods,
+            label,
+            validate: mode,
+            down,
+            force,
             access: access_args,
             files,
         } => {
+            if force && !down {
+                bail!("--force may be specified only with --down");
+            }
             if context_dir.is_some() && build != Some(true) {
                 bail!("--build must be specified when using --context-dir option");
             }
             let mut data = read_yamls(&files).await?;
             // what --wait takes down: the YAML of the files
-            let files_docs = documents(&data)?;
-            // the ConfigMaps, as more documents of the YAML (as podman's
-            // client sends them)
-            for f in split(&configmap) {
-                data.extend_from_slice(b"\n---\n");
-                data.extend(read_yaml(&f).await?);
+            let files_docs = documents(&std::mem::take(&mut data))?;
+            if down {
+                confine::enter(&needs)?;
+                print!(
+                    "{}",
+                    text::down(&commands::down(&engine, &files_docs, force).await?)
+                );
+                return Ok(0);
             }
-            let docs = documents(&data)?;
+            // the ConfigMaps, as more documents of the YAML
+            let mut docs = files_docs.clone();
+            for f in split(&configmap) {
+                let more = documents(&read_yaml(&f).await?).with_context(|| f.clone())?;
+                play::add_configmaps(&mut docs, files_docs.len(), &f, more)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            }
             for o in &log_opt {
                 if !o.contains('=') {
                     bail!("invalid --log-opt `{o}`: KEY=VALUE");
@@ -391,13 +408,18 @@ async fn run(
                 tls_verify,
                 static_ips: split(&ip),
                 static_macs: split(&mac),
+                validate: match mode.as_str() {
+                    "warn" => Mode::Warn,
+                    "strict" => Mode::Strict,
+                    _ => Mode::Ignore,
+                },
                 options: play::Options {
                     networks: split(&network),
                     userns,
                     log_driver,
                     annotations: kv(&annotation),
                     log_options: kv(&log_opt),
-                    publish,
+                    publish: split(&publish),
                     publish_all,
                     no_hosts,
                     no_hostname,
@@ -406,6 +428,8 @@ async fn run(
                     systemd_unit: std::env::var("PODMAN_SYSTEMD_UNIT")
                         .ok()
                         .filter(|u| !u.is_empty()),
+                    labels: kv(&label),
+                    multiple_pods,
                 },
             };
             let access = access(&access_args)?;

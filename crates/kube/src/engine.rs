@@ -3,6 +3,7 @@
 //! engine service (`org.velarx.Engine`), one connection for each call.  It
 //! links the interface and nothing of the engine.
 
+use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use velarx_proto::connect::{self, filled_pipe, Conn};
@@ -129,6 +130,19 @@ impl Engine {
 
     pub async fn pod(&self, name: &str) -> Result<Option<PodRecord>> {
         found(call!(self, pod_inspect(name)).map(|r| r.pod))
+    }
+
+    /// The names of the pods there are.
+    pub async fn pod_names(&self) -> Result<Vec<String>> {
+        use zlink::futures_util::StreamExt;
+        let mut conn = self.conn().await?;
+        let replies = conn.pod_list(Vec::new()).await?;
+        let mut replies = std::pin::pin!(replies);
+        let mut names = Vec::new();
+        while let Some(reply) = replies.next().await {
+            names.extend(reply?.map_err(Error::from)?.pod.map(|p| p.name));
+        }
+        Ok(names)
     }
 
     /// The network NAME with DNS (a bridge on the next free subnet) when it
@@ -331,7 +345,13 @@ impl Engine {
         found(reply.map_err(Error::from).map(|r| r.secret))
     }
 
-    pub async fn secret_create(&self, name: &str, data: Vec<u8>, replace: bool) -> Result<String> {
+    pub async fn secret_create(
+        &self,
+        name: &str,
+        data: Vec<u8>,
+        labels: &BTreeMap<String, String>,
+        replace: bool,
+    ) -> Result<String> {
         let data = velarx_base::sealed::sealed_memory(&data)?;
         call!(
             self,
@@ -339,7 +359,7 @@ impl Engine {
                 name,
                 None,
                 Default::default(),
-                Default::default(),
+                labels.clone(),
                 replace,
                 false,
                 0,
