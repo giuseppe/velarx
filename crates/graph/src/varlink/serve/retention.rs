@@ -131,6 +131,9 @@ impl Shared {
     /// and every file their images name: the engine's rows name those the
     /// store held already too (it did not fetch them again), which another
     /// engine's collection must not take before this one declares them.
+    /// One that such a collection took already, after the engine asked for
+    /// it (`HoldsObject`), is `NotFound`: nothing is put, and the engine
+    /// fetches it.  (No collection runs between the look and the journal.)
     pub(super) fn put(
         &self,
         tenant: &str,
@@ -139,12 +142,21 @@ impl Shared {
     ) -> DriverResult<()> {
         let _adding = self.lock_adding()?;
         let mut keys = put_files(dir).map_err(|e| self.io(e))?;
+        let given: HashSet<Key> = keys.iter().cloned().collect();
         for l in layers {
             keys.push(key(LAYER, &l.key.to_string()).map_err(|e| self.bad(e))?);
             let index = velarx_fuse::erofs_tree::Index::from_bytes(Box::new(l.image.index.clone()))
                 .map_err(|e| self.bad(format!("the index of the layer {}: {e}", l.key)))?;
-            for (name, _) in index.files() {
-                keys.push(key(FILE, &name).map_err(|e| self.bad(e))?);
+            for (name, size) in index.files() {
+                let file = key(FILE, &name).map_err(|e| self.bad(e))?;
+                if !given.contains(&file) && !self.driver.holds_object(&name, size)? {
+                    return Err(DriverError::of(
+                        self.driver.name(),
+                        DriverErrorKind::NotFound,
+                        format!("{name}, a file of the layer {}, is not in the store", l.key),
+                    ));
+                }
+                keys.push(file);
             }
         }
         self.tenants

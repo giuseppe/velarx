@@ -872,6 +872,7 @@ fn class_of(e: &ImageError) -> Class {
         | E::Unreachable(_)
         | E::Database(_)
         | E::Storage(_)
+        | E::Vanished(_)
         | E::Json(_)
         | E::Ids(_) => Class::Transient,
     }

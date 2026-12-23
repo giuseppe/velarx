@@ -55,6 +55,11 @@ pub enum ImageError {
     Contradicted(String),
     #[error("not found: {}", printable(.0))]
     NotFound(String),
+    /// A file that a pull, a build or a commit did not bring, for the store
+    /// had it, is gone from the store: another engine that shares the store
+    /// collected it meanwhile.  Made again, it brings the file.
+    #[error("the store lost a file that the image needs: {}: try again", printable(.0))]
+    Vanished(String),
     /// The image is being pulled: it is not an image of the store until its
     /// layers are all in it.
     #[error("{}", printable(.0))]

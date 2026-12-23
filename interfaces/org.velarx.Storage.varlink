@@ -44,7 +44,11 @@
 # tenant retains it.  What a tenant retains is what its last Collect kept
 # (`keep`), what its last Sweep named (`live`), and what it Put since: the
 # store notes a Put (its files, its layers and every file their images
-# name) before it links anything.  Collect, Sweep and
+# name) before it links anything.  HoldsObject retains nothing: a file
+# that a layer of a Put names, that the Put does not bring and that the
+# store has no more (another tenant ended it since) fails the Put with
+# `not_found`, nothing of it is noted or linked, and the engine brings
+# the file with the next one.  Collect, Sweep and
 # RemoveFiles are about the tenant of the connection: they replace what it
 # declared, end what it put since, and remove what no tenant retains
 # (a dry run declares nothing).  Leftovers finds the files the caller

@@ -140,3 +140,71 @@ fn a_put_that_dies_leaves_a_journal_and_the_store_in_order() {
         assert!(tenants::holds(&a, &kept) && tenants::holds(&b, &other));
     }
 }
+
+/// The store as one engine reaches it, where another engine collects between
+/// the last question of the first pull and its `put`.
+struct Losing {
+    inner: Arc<dyn velarx_graph::StorageDriver>,
+    other: Arc<velarx_graph::varlink::Remote>,
+    puts: std::sync::atomic::AtomicUsize,
+}
+
+velarx_graph::forward_storage_driver! {
+    impl LayerStore for Losing {
+        inner: inner;
+        forward: [name graph_name capabilities status sync holds_object has_layers repair remake_staged verify_staged commit_staged open_object remove_image image_files image_view leftovers open_file open_additional holds profile check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep check collect destroy lock_unused_layers usage];
+        fn put(&self, put: BorrowedFd<'_>, layers: &[velarx_graph::NewLayer]) -> velarx_graph::DriverResult<()> {
+            if self.puts.fetch_add(1, Ordering::Relaxed) == 0 {
+                tenants::sweep(&self.other, &[]);
+            }
+            self.inner.put(put, layers)
+        }
+    }
+}
+
+velarx_graph::forward_storage_driver! {
+    impl ContainerRoots for Losing {
+        inner: inner;
+        forward: [graph_data image_volume_create roots writable_create writable_paths writable_root writable_size writable_remove writable_exists];
+    }
+}
+
+/// A file that the store had when the pull asked, and that another engine's
+/// collection took before the pull named it, is fetched: the pull ends well
+/// and the store has every file of the image.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_fetches_a_file_that_another_engine_collected_meanwhile() {
+    use crate::common::{build_chunked, env, sample, Item, ZSTD};
+    let contents: Vec<Vec<u8>> = sample()
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::File { data, .. } if !data.is_empty() => Some(data),
+            _ => None,
+        })
+        .collect();
+    let shared = contents.iter().max_by_key(|c| c.len()).unwrap().clone();
+    let e = env().await;
+    e.publish(&[&build_chunked(&sample())], &[ZSTD]);
+    let state = tempfile::tempdir().unwrap();
+    let store = Store::in_process(e.service.storage().clone(), state.path(), 8, ());
+    let (other, mine) = (store.tenant("a").unwrap(), store.tenant("b").unwrap());
+    let lost = tenants::put_object(&other, &shared);
+    let losing = Arc::new(Losing {
+        inner: mine.clone(),
+        other,
+        puts: Default::default(),
+    });
+    let service =
+        std::mem::ManuallyDrop::new((*e.service).clone().with_storage_driver(losing.clone()));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    service
+        .pull_with_client(&e.client(), &format!("{}/test:latest", e.host), tx)
+        .await
+        .unwrap();
+    assert_eq!(losing.puts.load(Ordering::Relaxed), 2, "the pull ran again");
+    assert!(tenants::holds(&mine, &lost), "the file is not in the store");
+    for c in &contents {
+        assert!(tenants::holds(&mine, &tenants::object_of(c)));
+    }
+}
