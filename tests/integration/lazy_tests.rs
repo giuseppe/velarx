@@ -1630,3 +1630,194 @@ async fn test_a_bad_file_does_not_fail_the_file_fetched_with_it() {
         .await
         .is_err());
 }
+
+/// A daemon of its own store (`velarx varlink`), whose service manager is
+/// the socket `manager` (`NOTIFY_SOCKET`), started as the manager starts it
+/// with the descriptors it keeps, `stored` (by name: `LISTEN_FDS`,
+/// `LISTEN_FDNAMES`, from 3); ready when this returns.
+fn start_daemon(
+    base: &std::path::Path,
+    manager: &(std::path::PathBuf, std::os::unix::net::UnixDatagram),
+    stored: Option<&(String, std::os::fd::OwnedFd)>,
+) -> std::process::Child {
+    use std::os::fd::AsRawFd;
+    use std::process::{Command, Stdio};
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(base.join("daemon.log"))
+        .unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c");
+    match stored {
+        Some((name, fd)) => {
+            cmd.arg(format!(
+                "LISTEN_PID=$$ LISTEN_FDS=1 LISTEN_FDNAMES={name} exec \"$0\" \"$@\""
+            ));
+            velarx_sys::spawn::pass_as_fd3(&mut cmd, fd.as_raw_fd());
+        }
+        None => {
+            cmd.arg("exec \"$0\" \"$@\"");
+        }
+    }
+    let daemon = cmd
+        .arg(worker())
+        .arg("--config")
+        .arg(base.join("config.toml"))
+        .args(["--log-level", "info", "varlink"])
+        .env("HOME", base.join("home"))
+        .env("XDG_RUNTIME_DIR", base.join("run"))
+        .env("NOTIFY_SOCKET", &manager.0)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    assert!(
+        crate::daemon_tests::wait_ready(&daemon, &manager.1, Duration::from_secs(60)),
+        "the daemon did not start: {}",
+        std::fs::read_to_string(base.join("daemon.log")).unwrap_or_default()
+    );
+    daemon
+}
+
+/// Stop the daemon `daemon` (SIGTERM) and wait for it.
+fn stop_daemon(mut daemon: std::process::Child) {
+    crate::monitor_common::kill(daemon.id() as i32, libc::SIGTERM);
+    assert!(daemon.wait().unwrap().success());
+}
+
+/// A command of the command line on the store of `base`: its status and
+/// output.
+fn velarx_command(base: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let out = std::process::Command::new(worker())
+        .arg("--config")
+        .arg(base.join("config.toml"))
+        .args(args)
+        .env("HOME", base.join("home"))
+        .env("XDG_RUNTIME_DIR", base.join("run"))
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    (out.status.success(), text)
+}
+
+/// The descriptors a service manager keeps for the daemon (`FDSTORE=1`,
+/// `FDSTOREREMOVE=1`) after what it was sent on `manager` so far.
+fn fd_store(
+    manager: &std::os::unix::net::UnixDatagram,
+    store: &mut Vec<(String, std::os::fd::OwnedFd)>,
+) {
+    manager.set_nonblocking(true).unwrap();
+    loop {
+        let (state, fds) = match velarx_wire::sdnotify::receive_with_fds(manager) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("the notification socket: {e}"),
+        };
+        let name = state
+            .lines()
+            .find_map(|l| l.strip_prefix("FDNAME="))
+            .map(str::to_string);
+        let lines: Vec<&str> = state.lines().collect();
+        if lines.contains(&"FDSTORE=1") {
+            store.extend(fds.into_iter().map(|fd| (name.clone().unwrap(), fd)));
+        } else if lines.contains(&"FDSTOREREMOVE=1") {
+            store.retain(|(n, _)| Some(n) != name.as_ref());
+        }
+    }
+    manager.set_nonblocking(false).unwrap();
+}
+
+/// The credentials a lazy pull was made with outlive the engine in the file
+/// descriptor store of its service manager (issue: on-demand pulls lose
+/// their credentials when the engine restarts).  The manager is faked: it
+/// keeps what the engine hands it and passes it to the next engine as
+/// systemd does.  An engine started without it has no credentials, one
+/// started with it fetches the files with them, and the secret is in no file
+/// nor log.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_the_credentials_of_a_lazy_pull_outlive_the_engine_in_the_fd_store() {
+    let (e, _, _) = lazy_env().await;
+    let secret = "s3cr3t-of-the-fd-store";
+    let creds = format!("alice:{secret}");
+    let (front, sent) = password_front(&e.host, &[("test", &creds)]).await;
+    let reference = format!("{front}/test:latest");
+    let work = tempfile::Builder::new()
+        .prefix("fdstore-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let ended = tokio::task::spawn_blocking({
+        let base = work.path().to_path_buf();
+        let (sent, creds) = (sent.clone(), creds.clone());
+        move || {
+            use std::os::unix::fs::PermissionsExt;
+            let (home, run) = (base.join("home"), base.join("run"));
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&run).unwrap();
+            std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(
+                base.join("config.toml"),
+                format!(
+                    "[engine]\nsocket = \"{}\"\n[server]\nstate_dir = \"{}\"\nroot_dir = \"{}\"\n\
+                     [storage]\nroot = \"{}\"\n[pull]\nlazy_completers = 0\n",
+                    run.join("engine.sock").display(),
+                    base.join("state").display(),
+                    base.join("root").display(),
+                    base.join("storage").display(),
+                ),
+            )
+            .unwrap();
+            let manager = crate::daemon_tests::notify_socket(&base);
+            let mut store = Vec::new();
+
+            let daemon = start_daemon(&base, &manager, None);
+            let (ok, out) = velarx_command(
+                &base,
+                &[
+                    "image",
+                    "pull",
+                    "--lazy=on-demand",
+                    "--tls-verify=false",
+                    "--creds",
+                    &creds,
+                    &reference,
+                ],
+            );
+            assert!(ok, "the lazy pull: {out}");
+            fd_store(&manager.1, &mut store);
+            stop_daemon(daemon);
+            assert_eq!(store.len(), 1, "what the engine keeps");
+            assert!(store[0].0.starts_with("velarx-lazy-access."));
+
+            // (an engine the manager does not pass it to has none)
+            let daemon = start_daemon(&base, &manager, None);
+            let (ok, out) = velarx_command(&base, &["image", "complete", &reference]);
+            assert!(!ok && out.contains("credentials"), "{out}");
+            stop_daemon(daemon);
+            fd_store(&manager.1, &mut store);
+
+            let asked = sent.lock().unwrap().len();
+            let daemon = start_daemon(&base, &manager, store.first());
+            let (ok, out) = velarx_command(&base, &["image", "complete", &reference]);
+            assert!(ok, "the completion with the credentials kept: {out}");
+            stop_daemon(daemon);
+            assert!(
+                sent.lock().unwrap().len() > asked,
+                "the files were fetched with the credentials"
+            );
+            let log = std::fs::read_to_string(base.join("daemon.log")).unwrap();
+            assert!(log.contains("are back"), "{log}");
+            assert!(!log.contains(secret), "the secret is in the log");
+            fd_store(&manager.1, &mut store);
+            assert!(store.is_empty(), "the access goes with the last pull");
+        }
+    })
+    .await;
+    if let Err(e) = ended {
+        let log = std::fs::read_to_string(work.path().join("daemon.log")).unwrap_or_default();
+        panic!("{e}\n{log}");
+    }
+    assert_sent(&sent, "test", &creds);
+}

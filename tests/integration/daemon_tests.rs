@@ -15,7 +15,7 @@ fn wait_for(child: &mut Child, limit: Duration) -> Option<std::process::ExitStat
 }
 
 /// A notification socket for a daemon (`NOTIFY_SOCKET`) in `dir`.
-fn notify_socket(dir: &Path) -> (std::path::PathBuf, UnixDatagram) {
+pub(crate) fn notify_socket(dir: &Path) -> (std::path::PathBuf, UnixDatagram) {
     let path = dir.join("notify.sock");
     let socket = UnixDatagram::bind(&path).unwrap();
     (path, socket)
@@ -23,7 +23,7 @@ fn notify_socket(dir: &Path) -> (std::path::PathBuf, UnixDatagram) {
 
 /// Wait at most `limit` for `daemon` to say READY=1 on `notify`; false
 /// when it exited or the time is up.
-fn wait_ready(daemon: &Child, notify: &UnixDatagram, limit: Duration) -> bool {
+pub(crate) fn wait_ready(daemon: &Child, notify: &UnixDatagram, limit: Duration) -> bool {
     let pid = rustix::process::Pid::from_raw(daemon.id() as i32).unwrap();
     let Ok(pidfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) else {
         return false;
