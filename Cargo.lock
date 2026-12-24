@@ -4938,6 +4938,7 @@ dependencies = [
  "velarx-volspec-core",
  "velarx-wire",
  "xattr",
+ "zeroize",
  "zlink",
  "zstd",
 ]

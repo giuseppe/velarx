@@ -61,6 +61,7 @@ velarx-fuse = { path = "../fuse" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "process", "net", "signal", "fs", "io-util", "io-std"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
+zeroize.workspace = true
 toml.workspace = true
 rusqlite.workspace = true
 tokio-rusqlite.workspace = true
