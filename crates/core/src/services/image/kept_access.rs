@@ -131,7 +131,7 @@ impl AccessStore {
 
     /// Keep `access` in place of what was kept: a new file, the old one taken
     /// out of the store; nothing when it is empty.
-    pub(super) fn keep(&self, access: &BTreeMap<&str, &RegistryAccess>) -> io::Result<()> {
+    pub fn keep(&self, access: &BTreeMap<&str, &RegistryAccess>) -> io::Result<()> {
         let mut last = self.last.locked();
         let before = last.1.take().map(|_| name_of(last.0));
         let stored = if access.is_empty() {

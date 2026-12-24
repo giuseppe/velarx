@@ -412,20 +412,21 @@ impl ImageService {
     /// Keep the access of the lazy fetches in `store` from now on, starting
     /// with what it holds (what the engine before this one kept): the
     /// number of the repositories it has access for.  Call it once, before
-    /// the engine serves.
+    /// the engine serves.  What the store holds may be lost (an error), it
+    /// keeps what comes all the same.
     pub fn keep_lazy_access_in(
         &self,
         store: super::kept_access::AccessStore,
     ) -> ImageResult<usize> {
-        let restored = store.restored()?;
+        let restored = store.restored();
         let mut kept = self.funnel.access.locked();
-        for (repository, access) in restored {
-            kept.insert(repository, KeptAccess { access });
-        }
         if self.funnel.store.set(store).is_err() {
             return Err(ImageError::Invalid(
                 "the access of the lazy pulls is kept already".into(),
             ));
+        }
+        for (repository, access) in restored? {
+            kept.insert(repository, KeptAccess { access });
         }
         drop(kept);
         // (what no pull needs any more goes)
@@ -1016,6 +1017,16 @@ impl ImageService {
         for key in &report.staged_layers {
             self.forget_lazy(key).await;
         }
+        self.forget_unused_lazy_access().await;
+    }
+
+    /// The pulls or layers of the staging went: the access no other needs
+    /// goes ([`ImageService::prune_lazy_access`]).
+    pub(crate) async fn forget_unused_lazy_access(&self) {
+        let this = self.clone();
+        if let Err(e) = blocking(move || this.prune_lazy_access()).await {
+            warn!("Cannot drop the credentials of the lazy pulls that are gone: {e}");
+        }
     }
 
     /// The staging of the layer `key` went: the fetchers of its list forget
@@ -1024,10 +1035,6 @@ impl ImageService {
         self.funnel.windows.locked().remove(key);
         let ctx = self.funnel.layers.locked().remove(key);
         self.prune_lease(key);
-        let this = self.clone();
-        if let Err(e) = blocking(move || this.prune_lazy_access()).await {
-            warn!("Cannot drop the credentials of the lazy pulls that are gone: {e}");
-        }
         let Some(ctx) = ctx else { return };
         let walker = self
             .funnel
@@ -2068,9 +2075,7 @@ mod tests {
 
         // (the pull went: nothing is kept for its repository)
         area.remove_pull(&id).unwrap();
-        again
-            .forget_lazy(&LayerKey::Toc(Digest::of(Algorithm::Sha256, b"x")))
-            .await;
+        again.forget_unused_lazy_access().await;
         assert!(again.funnel.access.locked().is_empty());
         let (state, _) = receive_with_fds(&manager).unwrap();
         assert_eq!(state, "FDSTOREREMOVE=1\nFDNAME=velarx-lazy-access.1");
