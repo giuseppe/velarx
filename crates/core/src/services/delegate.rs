@@ -16,7 +16,8 @@
 //! a cgroup it does not own and no manager that makes one is an error that
 //! names the cause.  Either way the daemon then moves into `engine/` and
 //! [`CgroupManager`] puts the containers next to it, `<id>/runtime` and
-//! `<id>/container`, a pod a level above its members.
+//! `<id>/container`, and those of a pod in it, `<pod>/<id>`, with their monitors
+//! in `<pod>/runtime`.
 //!
 //! [`CgroupManager`]: super::cgroup::CgroupManager
 

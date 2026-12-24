@@ -444,6 +444,9 @@ pub fn pod_spec(s: &PodCreate) -> Result<PodSpec> {
         share_pid: s.share_pid,
         host_ipc: s.host_ipc,
         cgroup_parent: Some(parent.to_string()).filter(|c| !c.is_empty()),
+        // (the cgroup parent of a sandbox is the cgroup its client made for
+        // the pod, with the pod's limits: the kubelet's)
+        cgroup_parent_is_pod: !s.cgroup_parent.is_empty(),
         // (the kubelet manages the cgroups of a pod: `[containers] cgroups`
         // of the configuration is not the CRI's.  With the kubelet's systemd
         // driver, a slice, every container is a scope of its own below the
@@ -1266,6 +1269,7 @@ mod tests {
         // the systemd driver's slice: scopes below it
         create.cgroup_parent = "kubepods-burstable-pod1.slice".into();
         assert_eq!(pod_spec(&create).unwrap().cgroups, CgroupsMode::Scope);
+        assert!(pod_spec(&create).unwrap().cgroup_parent_is_pod);
         // and the same slice expanded to its cgroup, as the kubelet gives it
         create.cgroup_parent =
             "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1.slice".into();
@@ -1289,6 +1293,7 @@ mod tests {
         assert_eq!(pod_spec(&create).unwrap().cgroups, CgroupsMode::Enabled);
         create.cgroup_parent = String::new();
         assert_eq!(pod_spec(&create).unwrap().cgroups, CgroupsMode::Enabled);
+        assert!(!pod_spec(&create).unwrap().cgroup_parent_is_pod);
         // the engine takes it
         let bytes = serde_json::to_vec(&pod_spec(&create).unwrap()).unwrap();
         PodSpec::from_document(&bytes).unwrap();

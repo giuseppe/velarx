@@ -716,9 +716,10 @@ JSON
     # (the engine writes the weight of the pod: 512 shares are 59 in the quadratic conversion
     # of limit-core's weight_of_shares, crun's convert_shares_to_weight, where 1024 is 100)
     check "cpu.weight of the cgroup of the pod" 59 "$(cat "$pcg/cpu.weight")"
-    # (the directory of a member is <id> in the engine's tree, velarx-<id>.scope in the slice;
-    # the pod shares no PID namespace: it has no infra container)
-    check "the container, alone, is below the cgroup of the pod" 1 "$(find "$pcg" -mindepth 2 -maxdepth 2 -name container | grep -c .)"
+    # (the directory of a member is <id> in the engine's tree, next to the `runtime` of the
+    # monitors of the pod, and velarx-<id>.scope in the slice; the pod shares no PID
+    # namespace: it has no infra container)
+    check "the container, alone, is below the cgroup of the pod" 1 "$(find "$pcg" -mindepth 1 -maxdepth 1 -type d ! -name runtime | grep -c .)"
     # the update of the sandbox replaces the limits of the cgroup of the pod
     varlinkctl call "unix:$ESOCK" org.velarx.Engine.PodUpdate \
         "{\"name\": \"$pod\", \"resources\": {\"memory\": 201326592, \"cpu_quota\": 25000, \"cpu_period\": 100000}}" > /dev/null
@@ -852,6 +853,117 @@ JSON
     cc stopp "$pod" > /dev/null
     cc rmp "$pod" > /dev/null
     check "the cgroup of the pod is removed with it" 0 "$(test -e "$pcg" && echo 1 || echo 0)"
+}
+
+# The kubelet's cgroupfs driver makes a cgroup for each pod, with its limits, and gives its path as
+# the cgroup parent: the containers and their monitors are in it, and it stays theirs to remove.
+@test "the cgroup parent of the kubelet's cgroupfs driver is the cgroup of the pod" {
+    local kcg=/sys/fs/cgroup/velarx-e2e-kubepods/pod-u6
+    mkdir -p "$kcg"
+    echo "+memory +pids" > /sys/fs/cgroup/velarx-e2e-kubepods/cgroup.subtree_control
+    echo 134217728 > "$kcg/memory.max"
+    cat > "$WORKDIR/kpod.json" <<JSON
+{"metadata": {"name": "kubelet-cgroup", "namespace": "default", "uid": "u6", "attempt": 0},
+ "log_directory": "$WORKDIR/logs",
+ "linux": {"cgroup_parent": "/velarx-e2e-kubepods/pod-u6",
+           "resources": {"memory_limit_in_bytes": 268435456}}}
+JSON
+    cat > "$WORKDIR/kctr.json" <<JSON
+{"metadata": {"name": "k"}, "image": {"image": "$IMAGE"}, "log_path": "k.log", "command": ["sleep", "300"],
+ "linux": {"resources": {"memory_limit_in_bytes": 67108864}}}
+JSON
+    pod=$(cc runp "$WORKDIR/kpod.json")
+    check "a sandbox in the kubelet's cgroup of the pod" 0 $?
+    ctr=$(cc create "$pod" "$WORKDIR/kctr.json" "$WORKDIR/kpod.json")
+    cc start "$ctr" > /dev/null
+    check "start" 0 $?
+    check "the container is in the cgroup of the pod" 1 "$(test -d "$kcg/velarx-$ctr" && echo 1)"
+    check "its processes are in it" 1 "$(grep -c . "$kcg/velarx-$ctr/cgroup.procs")"
+    # (the kubelet's cgroup of the pod has no controller enabled for its children)
+    check "its limit is on it" 67108864 "$(cat "$kcg/velarx-$ctr/memory.max")"
+    check "its monitor is in the pod's runtime" 1 "$(grep -c . "$kcg/runtime/cgroup.procs")"
+    check "no cgroup of the pod below the kubelet's" 0 "$(test -d "$kcg/$pod" && echo 1 || echo 0)"
+    check "the limits of the cgroup are the kubelet's" 134217728 "$(cat "$kcg/memory.max")"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    check "the container's cgroup goes with the pod" 0 "$(test -e "$kcg/velarx-$ctr" && echo 1 || echo 0)"
+    check "and the one of the monitors" 0 "$(test -e "$kcg/runtime" && echo 1 || echo 0)"
+    check "the kubelet's cgroup stays" 1 "$(test -d "$kcg" && echo 1)"
+    find /sys/fs/cgroup/velarx-e2e-kubepods -depth -type d -delete
+}
+
+# (hand-written sandboxes: the kubelet gives each pod a cgroup of its own, which it made)
+@test "a cgroup parent of two sandboxes, and one that is not there" {
+    local top=/sys/fs/cgroup/velarx-e2e-kubepods
+    mkdir -p "$top/shared"
+    kpod () {
+        cat > "$WORKDIR/kpod-$1.json" <<JSON
+{"metadata": {"name": "kubelet-$1", "namespace": "default", "uid": "u7-$1", "attempt": 0},
+ "log_directory": "$WORKDIR/logs", "linux": {"cgroup_parent": "/velarx-e2e-kubepods/$2"}}
+JSON
+        cc runp "$WORKDIR/kpod-$1.json"
+    }
+    kctr () {
+        echo "{\"metadata\": {\"name\": \"k\"}, \"image\": {\"image\": \"$IMAGE\"}, \"log_path\": \"k-$2.log\", \"command\": [\"sleep\", \"300\"]}" > "$WORKDIR/kctr-$2.json"
+        local ctr
+        ctr=$(cc create "$1" "$WORKDIR/kctr-$2.json" "$WORKDIR/kpod-$2.json") && cc start "$ctr" > /dev/null && echo "$ctr"
+    }
+    one=$(kpod one shared)
+    two=$(kpod two shared)
+    c1=$(kctr "$one" one)
+    c2=$(kctr "$two" two)
+    check "the containers of both are in the parent" 2 "$(find "$top/shared" -mindepth 1 -maxdepth 1 -type d -name 'velarx-*' | grep -c .)"
+    cc stopp "$one" > /dev/null
+    local start=$SECONDS
+    cc rmp "$one" > /dev/null
+    check "the removal of one does not wait for the containers of the other" 1 "$((SECONDS - start < 8 ? 1 : 0))"
+    check "its container's cgroup is gone" 0 "$(test -e "$top/shared/velarx-$c1" && echo 1 || echo 0)"
+    check "the container of the other runs" 1 "$(grep -c . "$top/shared/velarx-$c2/cgroup.procs")"
+    check "its monitor keeps the cgroup of the monitors" 1 "$(grep -c . "$top/shared/runtime/cgroup.procs")"
+    cc stopp "$two" > /dev/null
+    cc rmp "$two" > /dev/null
+    check "the cgroup of the monitors goes with the last" 0 "$(test -e "$top/shared/runtime" && echo 1 || echo 0)"
+
+    absent=$(kpod absent absent)
+    c3=$(kctr "$absent" absent)
+    check "a parent that is not there has a cgroup of the pod below it" 1 "$(grep -c . "$top/absent/$absent/$c3/cgroup.procs")"
+    cc stopp "$absent" > /dev/null
+    cc rmp "$absent" > /dev/null
+    check "which goes with the pod" 0 "$(test -e "$top/absent/$absent" && echo 1 || echo 0)"
+
+    mkdir "$top/gone"
+    gone=$(kpod gone gone)
+    rmdir "$top/gone"
+    check "no container starts in a parent that is gone" "" "$(kctr "$gone" gone)"
+    check "which is not made again" 0 "$(test -e "$top/gone" && echo 1 || echo 0)"
+    cc stopp "$gone" > /dev/null
+    cc rmp "$gone" > /dev/null
+    find "$top" -depth -type d -delete
+}
+
+@test "the stats of a sandbox with an infra container in the kubelet's cgroup of the pod" {
+    local kcg=/sys/fs/cgroup/velarx-e2e-kubepods/pod-u8
+    mkdir -p "$kcg"
+    echo "+memory +pids" > /sys/fs/cgroup/velarx-e2e-kubepods/cgroup.subtree_control
+    echo 134217728 > "$kcg/memory.max"
+    cat > "$WORKDIR/ipod.json" <<JSON
+{"metadata": {"name": "kubelet-infra", "namespace": "default", "uid": "u8", "attempt": 0},
+ "log_directory": "$WORKDIR/logs",
+ "linux": {"cgroup_parent": "/velarx-e2e-kubepods/pod-u8",
+           "security_context": {"namespace_options": {"pid": 0}}}}
+JSON
+    echo "{\"metadata\": {\"name\": \"k\"}, \"image\": {\"image\": \"$IMAGE\"}, \"log_path\": \"i.log\", \"command\": [\"sleep\", \"300\"]}" > "$WORKDIR/ictr.json"
+    pod=$(cc runp "$WORKDIR/ipod.json")
+    ctr=$(cc create "$pod" "$WORKDIR/ictr.json" "$WORKDIR/ipod.json")
+    cc start "$ctr" > /dev/null
+    check "start" 0 $?
+    check "the infra container is in the cgroup of the pod too" 2 "$(find "$kcg" -mindepth 1 -maxdepth 1 -type d -name 'velarx-*' | grep -c .)"
+    check_match "the available memory of the pod is below the limit of its cgroup" "^[1-9][0-9]*$" \
+        "$(cc statsp -o json --id "$pod" | jq_of 'd["stats"][0]["linux"]["memory"]["availableBytes"]["value"]')"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    check "nothing of the engine is left in it" 0 "$(find "$kcg" -mindepth 1 -type d | grep -c .)"
+    find /sys/fs/cgroup/velarx-e2e-kubepods -depth -type d -delete
 }
 
 @test "the security context and the OOM score of a sandbox are its infra container's" {

@@ -579,6 +579,12 @@ pub struct PodSpec {
     /// `--cgroup-parent`: of the infra and of the members that set none
     #[serde(default)]
     pub cgroup_parent: Option<String>,
+    /// The cgroup parent is the cgroup of the pod itself, made and limited by
+    /// another (the kubelet): the containers and their
+    /// monitors are made in it, with no cgroup of the pod below it; kept for a
+    /// cgroup of the hierarchy that is there, not its root and not a slice
+    #[serde(default)]
+    pub cgroup_parent_is_pod: bool,
     /// `--cgroups`: the mode of the infra container ("" the default,
     /// `enabled`, `scope`, `split`: the default of the engine service); in a pod made `disabled` the members are too
     #[serde(default, skip_serializing_if = "CgroupsMode::is_unset")]

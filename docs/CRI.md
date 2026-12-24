@@ -34,9 +34,14 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
 The socket is `0600` and only root and the user of `velarx-cri` are served
 (`SO_PEERCRED`), whatever the permissions of the socket become.
 
-The cgroup driver is the engine's (`[engine] cgroup_manager`, shown by
-`crictl runtime-config`; the kubelet's `cgroupDriver` must match).  The
-runtime handlers are the default one and the runtimes of the engine's
+The cgroup driver is the engine's (`[server] cgroup_manager`, shown by
+`crictl runtime-config`; the kubelet's `cgroupDriver` must match).  With the
+cgroupfs driver the cgroup parent of a sandbox is the cgroup the kubelet made
+for the pod: the containers are `velarx-<id>` in it, their monitors in
+`runtime` next to them, and its limits stay the kubelet's (the resources of
+the sandbox, and those of an update, are not written there).  A parent that is
+not there, the root of the hierarchy or a cgroup of the engine gets a cgroup of
+the pod below it, with those limits.  The runtime handlers are the default one and the runtimes of the engine's
 `[runtimes]`, which is what a Kubernetes RuntimeClass names.
 
 On a host with SELinux enforcing, label `velarx`
@@ -976,8 +981,10 @@ written).  A file whose value the kernel will not take back is logged and the
 others are still restored.  Writing back a lower `memory.max` can OOM-kill the
 processes that grew meanwhile (inherent).
 
-`UpdatePodSandboxResources` replaces the limits of the cgroup of the pod,
-`memory.max` and the CPU files among them, and takes the memory files the
+`UpdatePodSandboxResources` replaces the limits of the cgroup of the pod (when
+the kubelet made that cgroup it writes them itself: the update is checked and
+recorded, and nothing is written), `memory.max` and the CPU files among them,
+and takes the memory files the
 kubelet sets for a pod (pod-level resources, memory QoS and the tiered memory
 reservation): `memory.high`, `memory.min` and `memory.low`, in bytes or `max`.
 The same files are accepted when the pod is made.  A file that an update does

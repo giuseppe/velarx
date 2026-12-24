@@ -346,7 +346,8 @@ pub enum CgroupsMode {
     NoConmon,
     /// The cgroup is split: a command in a systemd unit splits the unit's
     /// cgroup; the engine service splits its own at its start, and its
-    /// containers are `[<pod>/]<id>/container` next to its `engine`
+    /// containers are `<id>/container`, those of a pod `<pod>/<id>`, next to
+    /// its `engine`
     Split,
     /// `enabled`, in a systemd scope of the manager
     Scope,

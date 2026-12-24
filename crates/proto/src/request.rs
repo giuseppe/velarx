@@ -432,6 +432,10 @@ pub struct CreateContainerRequest {
     /// Cgroup parent
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cgroup_parent: Option<String>,
+    /// The cgroup parent is the cgroup of the pod itself (the pod's
+    /// `cgroup_parent_is_pod`), set by the engine, never by a client
+    #[serde(skip)]
+    pub cgroup_parent_is_pod: bool,
     /// Timezone
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,

@@ -10,7 +10,7 @@
 //! |---|---|---|---|
 //! | none given, `enabled` | yes, no limits | `velarx-<id>.scope`, made by the command before it creates the container (see [`super::scope`]); the container is `container` below it; a scope that cannot be made fails the start (no cgroup is made by hand); without the manager's private socket, or a session outside the user's manager, as the next line | in that scope (`monitor`) |
 //! | none given, `enabled` | a command, resource limits or `--cgroup-parent` | `velarx-<id>.scope` made by the runtime through the manager (`--systemd-cgroup`), which applies the limits | `velarx-monitor-<id>.scope` |
-//! | none given, `enabled`, `split` | the server with a delegated cgroup (the default), `cgroup_manager = "cgroupfs"` or `"systemd"`, limits or not | `<root>/[<pod>/]<id>/container`, `<root>` the cgroup the server splits at its start (`CgroupManager`, the limits written there by the runtime, which makes the init of the container in it with `clone3(CLONE_INTO_CGROUP)`; the server itself is in `<root>/engine`, next to the pods and containers); "systemd" and an explicit `split` need a server cgroup it owns (below) and refuse to start without one, the default goes on without cgroups | `<root>/[<pod>/]<id>/runtime`, started into it with `clone3` |
+//! | none given, `enabled`, `split` | the server with a delegated cgroup (the default), `cgroup_manager = "cgroupfs"` or `"systemd"`, limits or not | `<root>/<id>/container` (a member of a pod `<root>/<pod>/<id>`), `<root>` the cgroup the server splits at its start (`CgroupManager`, the limits written there by the runtime, which makes the init of the container in it with `clone3(CLONE_INTO_CGROUP)`; the server itself is in `<root>/engine`, next to the pods and containers); "systemd" and an explicit `split` need a server cgroup it owns (below) and refuse to start without one, the default goes on without cgroups | `<root>/<id>/runtime` (of a member `<root>/<pod>/runtime`, with those of the other members), started into it with `clone3` |
 //! | none given, `enabled` | the server, `[containers] cgroups = "scope"`, `--cgroups=scope`, or a slice as `--cgroup-parent`, or no delegated cgroup | as a command's, the two lines above: `velarx-<id>.scope` outside the server's unit (no limits: made by the server; limits, a slice: by the runtime); a pod's members are scopes in its slice (`--cgroup-parent`, by default `machine.slice` or `user.slice`; a pod with limits has `<parent stem>-velarx_pod_<id>.slice`) | in the scope, or `velarx-monitor-<id>.scope` |
 //! | none given, `enabled` | the server, `cgroup_manager = "systemd"`, `--cgroup-parent=X.slice` | `velarx-<id>.scope` in that slice, made by the runtime through the manager (the only way to be in a slice) | the server's `engine` |
 //! | none given, `enabled` | a command with no manager | with no cgroup to put it below, the cgroup of its monitor (limits are refused) | where it is started |
@@ -54,8 +54,9 @@
 //! <root>/pulls/<id>/              the workers of a pull
 //! <root>/<id>/container/          a container outside a pod (<id> the full id)
 //! <root>/<id>/runtime/            its monitor
-//! <root>/<pod>/<id>/container/    a member of a pod, the infra container too
-//! <root>/<pod>/<id>/runtime/      (the limits of a pod are those of <root>/<pod>)
+//! <root>/<pod>/<id>/              a member of a pod, the infra container too
+//! <root>/<pod>/runtime/           the monitors of its members (the limits of a
+//!                                 pod are those of <root>/<pod>)
 //! ```
 //!
 //! A cgroup with controllers enabled for its children holds no process (cgroup
@@ -541,6 +542,7 @@ impl ContainerService {
                     (Some(cm), parent) => Ok(Some(cm.container_cgroup_path(
                         parent,
                         req.pod.as_deref(),
+                        req.cgroup_parent_is_pod,
                         id,
                     ))),
                     (None, None) => Ok(None),

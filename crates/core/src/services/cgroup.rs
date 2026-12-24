@@ -32,6 +32,10 @@ pub type CgroupResult<T> = Result<T, CgroupError>;
 /// runtime makes it); its monitor is in [`RUNTIME_CGROUP`] next to it.
 pub const CONTAINER_CGROUP: &str = "container";
 
+/// The name of the cgroup of a container in a cgroup of its pod the engine
+/// did not make: `velarx-<id>`.
+const MEMBER_PREFIX: &str = "velarx-";
+
 /// The leaf of a container cgroup with the processes of its monitor (the
 /// runtime side of it, as the `runtime` of a command's split cgroup).
 pub const RUNTIME_CGROUP: &str = velarx_base::cgroup::RUNTIME_LEAF;
@@ -50,10 +54,20 @@ pub const RUNTIME_CGROUP: &str = velarx_base::cgroup::RUNTIME_LEAF;
 /// │   ├── runtime/             # its velarx-monitor
 /// │   └── container/           # its processes, where the runtime applies the limits
 /// └── $POD_ID/                 # a pod
-///     └── $CTR_ID/             # a container of the pod (infra container too)
-///         ├── runtime/
-///         └── container/
+///     ├── runtime/             # the velarx-monitor of each of its containers
+///     └── $CTR_ID/             # a container of the pod (infra container too):
+///                              # its processes, where the runtime applies the limits
 /// ```
+///
+/// A pod whose cgroup parent is its own cgroup (the kubelet's, with the
+/// limits of the pod) has its containers in it, as `velarx-$CTR_ID`, next to
+/// `runtime`: the engine makes no cgroup of the pod and never removes the
+/// parent.
+///
+/// The containers of a pod are accounted together, at `$POD_ID`, and so are
+/// their monitors: one cgroup for them all, and one for each container.  A
+/// cgroup costs the kernel memory on every CPU, and a node has a pod for
+/// each sandbox.
 ///
 /// A cgroup whose controllers are enabled for its children has no process of
 /// its own (cgroup v2, "no internal processes"): that is why the daemon
@@ -363,21 +377,28 @@ impl CgroupManager {
     }
 
     /// The cgroup path of a container for the OCI spec (`linux.cgroupsPath`),
-    /// relative to /sys/fs/cgroup: `<parent>/[<pod>/]<id>/container`.  The
-    /// parent is the cgroup of the daemon, or the `--cgroup-parent` (an
-    /// absolute path, checked by the caller).
+    /// relative to /sys/fs/cgroup: `<parent>/<id>/container`, and
+    /// `<parent>/<pod>/<id>` for a container of a pod, whose monitor is in the
+    /// `runtime` of its pod, or `<parent>/velarx-<id>` when the parent is the
+    /// cgroup of the pod (`parent_is_pod`).  The parent is the cgroup of the
+    /// daemon, or the `--cgroup-parent` (an absolute path, checked by the
+    /// caller).
     pub fn container_cgroup_path(
         &self,
         parent: Option<&str>,
         pod: Option<&str>,
+        parent_is_pod: bool,
         container_id: &str,
     ) -> String {
+        let pod = pod.filter(|p| valid_container_id(p));
+        let at_parent = parent_is_pod && pod.is_some() && parent.is_some();
         let parent = parent.unwrap_or(&self.parent_cgroup_relative);
         let mut path = parent.trim_end_matches('/').to_string();
-        if let Some(pod) = pod.filter(|p| valid_container_id(p)) {
-            path = format!("{path}/{pod}");
-        }
-        path = format!("{path}/{container_id}/{CONTAINER_CGROUP}");
+        path = match pod {
+            Some(_) if at_parent => format!("{path}/{MEMBER_PREFIX}{container_id}"),
+            Some(pod) => format!("{path}/{pod}/{container_id}"),
+            None => format!("{path}/{container_id}/{CONTAINER_CGROUP}"),
+        };
         debug!("container_cgroup_path of {container_id}: {path}");
         path
     }
@@ -385,22 +406,56 @@ impl CgroupManager {
     /// Make the cgroups a container needs before its monitor starts: the
     /// directories of `cgroups_path` (a path of [`Self::container_cgroup_path`])
     /// with the controllers enabled for their children while they are
-    /// empty, and `runtime` next to the `container` the runtime makes.
+    /// empty, and `runtime` next to the `container` the runtime makes; for
+    /// a container of a pod the directories of its pod, and the `runtime`
+    /// of the pod next to the cgroup the runtime makes for the container.
     /// The directory of the monitor.
     pub fn prepare_container(&self, cgroups_path: &str) -> io::Result<PathBuf> {
         let dir = Self::container_dir(cgroups_path)
             .ok_or_else(|| io::Error::other(format!("not a container cgroup: {cgroups_path}")))?;
         let _starts = self.starts.locked();
-        let cur = self.make_dirs(dir)?;
-        // the cgroup of a pod made again keeps the limits of the pod
-        if let Some(pod) = Path::new(dir)
+        // (the cgroup of a container of a pod has its processes: the
+        // runtime makes it, a leaf of the pod's)
+        let member = dir == cgroups_path;
+        let pod = Path::new(dir)
             .parent()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .filter(|n| valid_container_id(n))
-        {
+            .filter(|n| member && valid_container_id(n));
+        let cur = match (member, Path::new(dir).parent().and_then(Path::to_str)) {
+            (true, Some(pod_dir)) => {
+                // (one another made is not made again: it would have none of
+                // its limits)
+                let pod_dir = match Self::foreign_pod_of(cgroups_path) {
+                    Some(pod) => self.base_path.join(pod.trim_start_matches('/')),
+                    None => self.make_dirs(pod_dir)?,
+                };
+                // (a cgroup of the pod that another made, the kubelet, has
+                // none enabled for its children until a runtime asks)
+                super::cgroups_mode::enable_controllers(&pod_dir);
+                // (made here, empty and with no controller for children, so
+                // that the pod has a member from now: its monitors' cgroup
+                // is not taken away before the monitor starts in it)
+                let own = self.base_path.join(dir.trim_start_matches('/'));
+                match fs::create_dir(&own) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("the cgroup {}: {e}", own.display()),
+                        ))
+                    }
+                }
+                pod_dir
+            }
+            _ => self.make_dirs(dir)?,
+        };
+        // the cgroup of a pod made again keeps the limits of the pod
+        if let Some(pod) = pod {
             let pods = self.pods.locked();
-            if let (Some(limits), Some(pod_dir)) = (pods.get(pod), cur.parent()) {
+            if let Some(limits) = pods.get(pod) {
+                let pod_dir = cur.as_path();
                 // (a member does not start outside the limits of its pod)
                 write_pod_limits(pod_dir, limits).map_err(|e| {
                     io::Error::new(e.kind(), format!("the limits of the pod {pod}: {e}"))
@@ -447,15 +502,43 @@ impl CgroupManager {
 
     /// The cgroup of the pod `pod` for the OCI spec's path rules, relative to
     /// /sys/fs/cgroup: `<parent>/<pod>`, the parent of the cgroups of all its
-    /// containers ([`Self::container_cgroup_path`]).  The parent is the
+    /// containers ([`Self::container_cgroup_path`]), or the parent itself
+    /// when it is the cgroup of the pod (`parent_is_pod`).  The parent is the
     /// cgroup of the daemon, or the pod's `--cgroup-parent` (an absolute
     /// path).
-    pub fn pod_cgroup_path(&self, parent: Option<&str>, pod: &str) -> io::Result<String> {
+    pub fn pod_cgroup_path(
+        &self,
+        parent: Option<&str>,
+        pod: &str,
+        parent_is_pod: bool,
+    ) -> io::Result<String> {
         if !valid_container_id(pod) {
             return Err(io::Error::other(format!("not a pod id: {pod}")));
         }
-        let parent = parent.unwrap_or(&self.parent_cgroup_relative);
-        Ok(format!("{}/{pod}", parent.trim_end_matches('/')))
+        match parent {
+            Some(parent) if parent_is_pod => Ok(parent.trim_end_matches('/').to_string()),
+            parent => {
+                let parent = parent.unwrap_or(&self.parent_cgroup_relative);
+                Ok(format!("{}/{pod}", parent.trim_end_matches('/')))
+            }
+        }
+    }
+
+    /// Whether `parent` can be the cgroup of a pod itself: a cgroup of the
+    /// hierarchy that another made (it is there, and is none of the engine's:
+    /// not its own, not named as a pod's), not the root, which is
+    /// never written to, and not a slice, which is the manager's.
+    pub fn made_for_a_pod(&self, parent: &str) -> bool {
+        let rel = parent.trim_matches('/');
+        let own = self.parent_cgroup_relative.trim_matches('/');
+        parent.starts_with('/')
+            && !rel.is_empty()
+            && !rel.ends_with(".slice")
+            && !rel.split('/').any(|c| c == "." || c == "..")
+            && !rel.rsplit('/').next().is_some_and(valid_container_id)
+            && rel != own
+            && !Path::new(rel).starts_with(Path::new(own).join(DAEMON_CGROUP))
+            && self.base_path.join(rel).is_dir()
     }
 
     /// Make the cgroup of the pod `pod` with `limits` (the pod is made, or
@@ -466,9 +549,15 @@ impl CgroupManager {
         &self,
         parent: Option<&str>,
         pod: &str,
+        parent_is_pod: bool,
         limits: &PodResources,
     ) -> io::Result<()> {
-        let path = self.pod_cgroup_path(parent, pod)?;
+        if parent_is_pod && parent.is_some() {
+            // (the cgroup of the pod is its maker's, the kubelet's, with
+            // the limits it gave the pod)
+            return Ok(());
+        }
+        let path = self.pod_cgroup_path(parent, pod, false)?;
         let valid = path.starts_with('/') && path.split('/').all(|c| c != "." && c != "..");
         if !valid {
             return Err(io::Error::other(format!("invalid cgroup path {path}")));
@@ -497,20 +586,27 @@ impl CgroupManager {
 
     /// Forget the limits of the pod `pod` and remove its cgroup, which is
     /// empty when its containers are gone (one that is not stays).
-    pub fn remove_pod(&self, parent: Option<&str>, pod: &str) {
+    pub fn remove_pod(&self, parent: Option<&str>, pod: &str, parent_is_pod: bool) {
         // (a start that is making the cgroups of its container below the
         // one of the pod holds this: the removal waits for it)
         let _starts = self.starts.locked();
         self.pods.locked().remove(pod);
-        if let Some(dir) = self.pod_cgroup_dir(parent, pod) {
-            let _ = fs::remove_dir(dir);
+        if let Some(dir) = self.pod_cgroup_dir(parent, pod, parent_is_pod) {
+            // (the cgroup of the monitors goes when no container is left: a
+            // parent two pods were given has those of the other)
+            remove_monitors_of_empty_pod(&dir, !parent_is_pod);
         }
     }
 
     /// Where the cgroup of the pod is, when the pod is in the tree of this
     /// manager.
-    fn pod_cgroup_dir(&self, parent: Option<&str>, pod: &str) -> Option<std::path::PathBuf> {
-        let path = self.pod_cgroup_path(parent, pod).ok()?;
+    fn pod_cgroup_dir(
+        &self,
+        parent: Option<&str>,
+        pod: &str,
+        parent_is_pod: bool,
+    ) -> Option<std::path::PathBuf> {
+        let path = self.pod_cgroup_path(parent, pod, parent_is_pod).ok()?;
         (!path.contains("/../")).then(|| self.base_path.join(path.trim_start_matches('/')))
     }
 
@@ -518,16 +614,24 @@ impl CgroupManager {
     /// its containers' cgroups goes when its monitor ends, and then the
     /// monitor's cleanup removes the cgroup of the pod; the removal of the pod
     /// returns after that.  The directory that is still there after
-    /// `limit` (a process of the pod that does not end), if any.
+    /// `limit` (a process of the pod that does not end), if any.  When the
+    /// parent is the cgroup of the pod (`parent_is_pod`), what goes is the
+    /// cgroups of its containers `members`, and that of the monitors once
+    /// no container is left in the parent.
     pub fn wait_pod_removed(
         &self,
         parent: Option<&str>,
         pod: &str,
+        parent_is_pod: bool,
+        members: &[String],
         limit: std::time::Duration,
     ) -> std::io::Result<Option<std::path::PathBuf>> {
-        let Some(dir) = self.pod_cgroup_dir(parent, pod) else {
+        let Some(dir) = self.pod_cgroup_dir(parent, pod, parent_is_pod) else {
             return Ok(None);
         };
+        if parent_is_pod {
+            return self.wait_members_removed(&dir, members, limit);
+        }
         // (removed here once the cgroups of its containers are: a pod whose
         // sandbox the engine holds has no member that removes it)
         let start = std::time::Instant::now();
@@ -540,6 +644,9 @@ impl CgroupManager {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 r => r?,
             }
+            watch_monitors(&watch, &dir)?;
+            // (the pod goes: no member of it starts any more)
+            let _ = fs::remove_dir(dir.join(RUNTIME_CGROUP));
             match fs::remove_dir(&dir) {
                 Ok(()) => return Ok(None),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -551,6 +658,48 @@ impl CgroupManager {
             };
             if !watch.wait(left)? {
                 return Ok(dir.exists().then_some(dir));
+            }
+        }
+    }
+
+    /// [`Self::wait_pod_removed`] of a pod whose cgroup `dir` the engine did
+    /// not make: the cgroups of its containers `members` go, then the one of
+    /// the monitors is removed, unless a container of another pod is in
+    /// `dir` (a parent two pods were given); the parent stays.
+    fn wait_members_removed(
+        &self,
+        dir: &Path,
+        members: &[String],
+        limit: std::time::Duration,
+    ) -> std::io::Result<Option<std::path::PathBuf>> {
+        let start = std::time::Instant::now();
+        let watch = velarx_sys::watch::Watch::new()?;
+        let runtime = dir.join(RUNTIME_CGROUP);
+        let left = || {
+            members
+                .iter()
+                .map(|id| dir.join(format!("{MEMBER_PREFIX}{id}")))
+                .find(|member| member.exists())
+                .or_else(|| (!has_member(dir, false) && runtime.exists()).then(|| runtime.clone()))
+        };
+        loop {
+            match watch.add(dir, rustix::fs::inotify::WatchFlags::DELETE) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                r => r?,
+            }
+            watch_monitors(&watch, dir)?;
+            {
+                let _starts = self.starts.locked();
+                remove_monitors_of_empty_pod(dir, false);
+            }
+            let Some(there) = left() else {
+                return Ok(None);
+            };
+            let Some(time) = limit.checked_sub(start.elapsed()) else {
+                return Ok(Some(there));
+            };
+            if !watch.wait(time)? {
+                return Ok(left());
             }
         }
     }
@@ -604,17 +753,43 @@ impl CgroupManager {
         if let Some(plan) = self.plan_of(cgroups_path) {
             let pod_dir = plan.pod_dir.as_deref().filter(|_| !keep_pod);
             velarx_runtime::settle::cgroup::remove_dirs(&plan.dir, pod_dir);
+            // (under the lock of the starts, which make the cgroup of their
+            // container first: a pod with no member left has no monitor)
+            if let Some(pod) = pod_dir {
+                remove_monitors_of_empty_pod(pod, true);
+            } else if let Some(pod) = Self::foreign_pod_of(cgroups_path) {
+                remove_monitors_of_empty_pod(
+                    &self.base_path.join(pod.trim_start_matches('/')),
+                    false,
+                );
+            }
         }
     }
 
-    /// `<dir>/container` of a container's path: `<dir>`.
+    /// The cgroup of a container, from its path: `<dir>` of
+    /// `<dir>/container`, and the path itself of a container of a pod
+    /// (`<pod>/<id>`, `<parent>/velarx-<id>`).
     fn container_dir(cgroups_path: &str) -> Option<&str> {
-        let dir = cgroups_path
-            .strip_suffix(CONTAINER_CGROUP)?
-            .strip_suffix('/')?;
-        let id = dir.rsplit('/').next()?;
-        (cgroups_path.starts_with('/') && valid_container_id(id) && !cgroups_path.contains("/../"))
-            .then_some(dir)
+        let split = cgroups_path
+            .strip_suffix(CONTAINER_CGROUP)
+            .and_then(|dir| dir.strip_suffix('/'));
+        let dir = split.unwrap_or(cgroups_path);
+        let mut names = dir.rsplit('/');
+        let name = names.next()?;
+        let of_pod = names.next().is_some_and(valid_container_id);
+        let ours = match name.strip_prefix(MEMBER_PREFIX) {
+            Some(id) => split.is_none() && valid_container_id(id),
+            None => valid_container_id(name) && (split.is_some() || of_pod),
+        };
+        (cgroups_path.starts_with('/') && ours && !cgroups_path.contains("/../")).then_some(dir)
+    }
+
+    /// The cgroup of the pod of the container with `cgroups_path`, when the
+    /// engine did not make it (`<parent>` of `<parent>/velarx-<id>`).
+    pub(crate) fn foreign_pod_of(cgroups_path: &str) -> Option<&str> {
+        let dir = Self::container_dir(cgroups_path)?;
+        let (parent, name) = dir.rsplit_once('/')?;
+        name.starts_with(MEMBER_PREFIX).then_some(parent)
     }
 
     /// Remove the empty cgroups of containers and pods that are gone (the
@@ -757,6 +932,53 @@ pub fn container_dir(cgroups_path: &str, pid: i32) -> CgroupResult<PathBuf> {
         .ok_or_else(not_found)?;
     let scope: Vec<&str> = rel.split('/').take(end + 1).collect();
     Ok(velarx_base::cgroup::dir(&scope.join("/")))
+}
+
+/// Wake `watch` when the last monitor of the pod `pod_dir` has left their
+/// cgroup too: the cgroup of its container can be gone before, and no other
+/// goes then.
+fn watch_monitors(watch: &velarx_sys::watch::Watch, pod_dir: &Path) -> io::Result<()> {
+    match watch.changes_of(&pod_dir.join(RUNTIME_CGROUP).join("cgroup.events")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+/// Whether a container has its cgroup in the pod's, `pod_dir`: any cgroup
+/// but the monitors' in one the engine made (`ours`), a `velarx-<id>` in one
+/// it did not make (what else is there is its maker's).
+fn has_member(pod_dir: &Path, ours: bool) -> bool {
+    let Ok(entries) = fs::read_dir(pod_dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let name = e.file_name();
+        e.file_type().is_ok_and(|t| t.is_dir())
+            && match ours {
+                true => name != RUNTIME_CGROUP,
+                false => name.to_str().is_some_and(|n| n.starts_with(MEMBER_PREFIX)),
+            }
+    })
+}
+
+/// Remove the cgroup of the monitors of the pod `pod_dir`, and the pod's when
+/// the engine made it (`ours`), when the pod has no member.  A cgroup with a
+/// process stays.
+fn remove_monitors_of_empty_pod(pod_dir: &Path, ours: bool) {
+    if has_member(pod_dir, ours) {
+        return;
+    }
+    // (gone already: what is left is tried again)
+    match fs::remove_dir(pod_dir.join(RUNTIME_CGROUP)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    if ours {
+        let _ = fs::remove_dir(pod_dir);
+    } else {
+        let _ = fs::remove_dir(pod_dir.join(velarx_runtime::settle::cgroup::EXITING));
+    }
 }
 
 /// The processes of the cgroup `dir` and of the cgroups below it.
@@ -1169,20 +1391,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cm = manager(dir.path(), "/u/velarx.service");
         assert_eq!(
-            cm.container_cgroup_path(None, None, A),
+            cm.container_cgroup_path(None, None, false, A),
             format!("/u/velarx.service/{A}/container")
         );
         assert_eq!(
-            cm.container_cgroup_path(None, Some(P), A),
-            format!("/u/velarx.service/{P}/{A}/container")
+            cm.container_cgroup_path(None, Some(P), false, A),
+            format!("/u/velarx.service/{P}/{A}")
         );
         assert_eq!(
-            cm.container_cgroup_path(Some("/x/y/"), None, A),
+            cm.container_cgroup_path(Some("/x/y/"), None, false, A),
             format!("/x/y/{A}/container")
         );
         let root = manager(dir.path(), "/");
         assert_eq!(
-            root.container_cgroup_path(None, None, A),
+            root.container_cgroup_path(None, None, false, A),
             format!("/{A}/container")
         );
     }
@@ -1191,20 +1413,30 @@ mod tests {
     fn a_container_gets_a_monitor_and_is_removed_with_its_pod() {
         let dir = tempfile::tempdir().unwrap();
         let cm = manager(dir.path(), "/u/s.service");
-        let a = cm.container_cgroup_path(None, Some(P), A);
-        let b = cm.container_cgroup_path(None, Some(P), B);
+        let a = cm.container_cgroup_path(None, Some(P), false, A);
+        let b = cm.container_cgroup_path(None, Some(P), false, B);
         let root = dir.path().join("u/s.service");
+        // (the monitors of the containers of a pod are in one cgroup)
         assert_eq!(
             cm.prepare_container(&a).unwrap(),
-            root.join(P).join(A).join("runtime")
+            root.join(P).join("runtime")
         );
-        cm.prepare_container(&b).unwrap();
+        assert_eq!(
+            cm.prepare_container(&b).unwrap(),
+            root.join(P).join("runtime")
+        );
         // preparing twice, as a restart does
         cm.prepare_container(&a).unwrap();
+        // (the cgroup of each container is made with it, empty, for the
+        // runtime)
+        for id in [A, B] {
+            assert!(root.join(P).join(id).is_dir());
+        }
 
         cm.remove_container(&a, false);
         assert!(!root.join(P).join(A).exists());
-        assert!(root.join(P).join(B).join("runtime").exists());
+        assert!(root.join(P).join(B).exists());
+        assert!(root.join(P).join("runtime").exists());
         assert!(root.join(P).exists(), "the pod has another container");
         cm.remove_container(&b, false);
         assert!(!root.join(P).exists());
@@ -1219,7 +1451,7 @@ mod tests {
     fn the_cgroup_of_a_held_pod_stays_until_the_pod_goes() {
         let dir = tempfile::tempdir().unwrap();
         let cm = manager(dir.path(), "/u/s.service");
-        let a = cm.container_cgroup_path(None, Some(P), A);
+        let a = cm.container_cgroup_path(None, Some(P), false, A);
         let root = dir.path().join("u/s.service");
         cm.prepare_container(&a).unwrap();
         assert_eq!(cm.pod_of(&a).as_deref(), Some(P));
@@ -1229,9 +1461,175 @@ mod tests {
             root.join(P).exists(),
             "the pod's cgroup stays with its sandbox"
         );
-        cm.remove_pod(None, P);
+        cm.remove_pod(None, P, false);
         assert!(!root.join(P).exists());
-        assert_eq!(cm.pod_of(&cm.container_cgroup_path(None, None, A)), None);
+        assert_eq!(
+            cm.pod_of(&cm.container_cgroup_path(None, None, false, A)),
+            None
+        );
+    }
+
+    /// A pod whose cgroup parent is its own cgroup (the kubelet's): its
+    /// containers and their monitors are in the parent, which stays when the
+    /// last of them goes and is never given limits.
+    #[test]
+    fn a_pod_in_a_cgroup_of_its_own_has_its_members_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cm = manager(dir.path(), "/u/s.service");
+        let kubelet = dir.path().join("kubepods/pod1");
+        fs::create_dir_all(&kubelet).unwrap();
+        let a = cm.container_cgroup_path(Some("/kubepods/pod1"), Some(P), true, A);
+        let b = cm.container_cgroup_path(Some("/kubepods/pod1"), Some(P), true, B);
+        assert_eq!(a, format!("/kubepods/pod1/velarx-{A}"));
+        assert_eq!(
+            cm.pod_cgroup_path(Some("/kubepods/pod1"), P, true).unwrap(),
+            "/kubepods/pod1"
+        );
+        let l = PodResources {
+            memory: Some(1 << 30),
+            ..Default::default()
+        };
+        cm.set_pod_limits(Some("/kubepods/pod1"), P, true, &l)
+            .unwrap();
+        assert!(
+            !kubelet.join("memory.max").exists(),
+            "the limits are the kubelet's"
+        );
+        assert_eq!(cm.prepare_container(&a).unwrap(), kubelet.join("runtime"));
+        assert_eq!(cm.prepare_container(&b).unwrap(), kubelet.join("runtime"));
+        assert!(kubelet.join(format!("velarx-{A}")).is_dir());
+        assert_eq!(cm.pod_of(&a), None, "the engine made no cgroup of the pod");
+        let plan = cm.plan_of(&a).unwrap();
+        assert_eq!(plan.dir, kubelet.join(format!("velarx-{A}")));
+        assert_eq!(plan.pod_dir, None);
+        assert_eq!(
+            plan.parent, kubelet,
+            "a monitor leaves for the pod's `exiting`"
+        );
+
+        cm.remove_container(&a, false);
+        assert!(!kubelet.join(format!("velarx-{A}")).exists());
+        assert!(
+            kubelet.join("runtime").exists(),
+            "the pod has another container"
+        );
+        fs::create_dir(kubelet.join("exiting")).unwrap();
+        cm.remove_container(&b, false);
+        assert!(!kubelet.join("runtime").exists());
+        assert!(!kubelet.join("exiting").exists());
+        assert!(kubelet.exists(), "the kubelet's cgroup stays");
+        cm.remove_pod(Some("/kubepods/pod1"), P, true);
+        assert_eq!(
+            cm.wait_pod_removed(
+                Some("/kubepods/pod1"),
+                P,
+                true,
+                &[A.to_string(), B.to_string()],
+                std::time::Duration::from_secs(1)
+            )
+            .unwrap(),
+            None
+        );
+        assert!(kubelet.exists());
+        // (its maker removed it: it is not made again, with no limits)
+        fs::remove_dir(&kubelet).unwrap();
+        let e = cm.prepare_container(&a).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(!kubelet.exists());
+        // (a path of that shape only with the prefix)
+        assert!(cm
+            .prepare_container(&format!("/kubepods/pod1/{A}"))
+            .is_err());
+    }
+
+    /// The cgroup parent that is the pod's own is one another made: the
+    /// root, a slice and a cgroup that is not there are parents as any other.
+    #[test]
+    fn a_cgroup_made_for_a_pod_is_there_and_is_not_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let cm = manager(dir.path(), "/u/s.service");
+        fs::create_dir_all(dir.path().join("kubepods/pod1")).unwrap();
+        fs::create_dir_all(dir.path().join("kubepods.slice/pod1.slice")).unwrap();
+        assert!(cm.made_for_a_pod("/kubepods/pod1"));
+        assert!(cm.made_for_a_pod("/kubepods/pod1/"));
+        assert!(!cm.made_for_a_pod("/"));
+        assert!(!cm.made_for_a_pod("/kubepods/pod2"));
+        assert!(!cm.made_for_a_pod("/kubepods.slice/pod1.slice"));
+        assert!(!cm.made_for_a_pod("pod1.slice"));
+        assert!(!cm.made_for_a_pod("/kubepods/../kubepods/pod1"));
+        assert!(!cm.made_for_a_pod("/kubepods/./pod1"));
+        fs::create_dir_all(dir.path().join("u/s.service").join(P)).unwrap();
+        assert!(!cm.made_for_a_pod("/u/s.service"));
+        fs::create_dir_all(dir.path().join("u/s.service/engine/below")).unwrap();
+        assert!(!cm.made_for_a_pod("/u/s.service/engine"));
+        assert!(!cm.made_for_a_pod("/u/s.service/engine/below"));
+        assert!(!cm.made_for_a_pod(&format!("/u/s.service/{P}")));
+    }
+
+    /// Two pods that were given one cgroup parent: the removal of one waits
+    /// for its own containers, not for those of the other, whose monitors
+    /// keep their cgroup; a cgroup of the parent's maker is no container.
+    #[test]
+    fn a_pod_does_not_wait_for_the_containers_of_another_in_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cm = manager(dir.path(), "/u/s.service");
+        let shared = dir.path().join("kubepods/shared");
+        fs::create_dir_all(shared.join("other")).unwrap();
+        let a = cm.container_cgroup_path(Some("/kubepods/shared"), Some(P), true, A);
+        let b = cm.container_cgroup_path(Some("/kubepods/shared"), Some(B), true, B);
+        cm.prepare_container(&a).unwrap();
+        cm.prepare_container(&b).unwrap();
+        // (the pod that goes leaves the monitors of the other their cgroup)
+        cm.remove_pod(Some("/kubepods/shared"), P, true);
+        assert!(shared.join("runtime").exists());
+        let wait = |members: &[String]| {
+            cm.wait_pod_removed(
+                Some("/kubepods/shared"),
+                P,
+                true,
+                members,
+                std::time::Duration::from_millis(200),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            wait(&[A.to_string()]),
+            Some(shared.join(format!("velarx-{A}")))
+        );
+        cm.remove_container(&a, false);
+        assert_eq!(wait(&[A.to_string()]), None);
+        assert!(shared.join("runtime").exists(), "the other pod's monitor");
+        assert!(shared.join(format!("velarx-{B}")).exists());
+        cm.remove_container(&b, false);
+        assert!(!shared.join("runtime").exists());
+        assert!(shared.join("other").exists());
+    }
+
+    /// The monitor leaves after the cgroup of its container is gone: the
+    /// removal of the pod sees it, though no cgroup goes then.
+    #[test]
+    fn the_removal_of_a_pod_sees_its_last_monitor_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let cm = manager(dir.path(), "/u/s.service");
+        let runtime = dir.path().join("u/s.service").join(P).join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        // (a file keeps a directory as a process keeps a cgroup)
+        let events = runtime.join("cgroup.events");
+        fs::write(&events, "populated 1\n").unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                fs::remove_file(&events).unwrap();
+            });
+            let start = std::time::Instant::now();
+            let limit = std::time::Duration::from_secs(20);
+            assert_eq!(
+                cm.wait_pod_removed(None, P, false, &[], limit).unwrap(),
+                None
+            );
+            assert!(start.elapsed() < limit / 2);
+        });
+        assert!(!runtime.exists());
     }
 
     #[test]
@@ -1420,21 +1818,21 @@ mod tests {
             memory: Some(1 << 30),
             ..Default::default()
         };
-        assert!(cm.pod_cgroup_path(None, "not-an-id").is_err());
+        assert!(cm.pod_cgroup_path(None, "not-an-id", false).is_err());
         assert_eq!(
-            cm.pod_cgroup_path(None, P).unwrap(),
+            cm.pod_cgroup_path(None, P, false).unwrap(),
             format!("/u/s.service/{P}")
         );
         // (the files the kernel makes in a new cgroup)
         let made = root.join(P);
         fs::create_dir_all(&made).unwrap();
         controller_files(&made);
-        cm.set_pod_limits(None, P, &l).unwrap();
+        cm.set_pod_limits(None, P, false, &l).unwrap();
         assert_eq!(read(&made, "memory.max"), (1u64 << 30).to_string());
         // the cgroup went with its last container; a member makes it again
         // with the limits
         fs::remove_dir_all(&made).unwrap();
-        let a = cm.container_cgroup_path(None, Some(P), A);
+        let a = cm.container_cgroup_path(None, Some(P), false, A);
         // (no kernel here: the file the limits would be in is not there, and
         // the start is refused rather than made without them)
         let e = cm.prepare_container(&a).unwrap_err();
@@ -1447,21 +1845,21 @@ mod tests {
             memory: Some(2 << 30),
             ..Default::default()
         };
-        cm.set_pod_limits(None, P, &l2).unwrap();
+        cm.set_pod_limits(None, P, false, &l2).unwrap();
         assert_eq!(read(&made, "memory.max"), (2u64 << 30).to_string());
-        cm.set_pod_limits(None, P, &PodResources::default())
+        cm.set_pod_limits(None, P, false, &PodResources::default())
             .unwrap();
         assert_eq!(read(&made, "memory.max"), "max");
         fs::remove_dir_all(made.join(A)).unwrap();
         // gone with the pod: a member no longer gets limits
-        cm.set_pod_limits(None, P, &l).unwrap();
-        cm.remove_pod(None, P);
+        cm.set_pod_limits(None, P, false, &l).unwrap();
+        cm.remove_pod(None, P, false);
         fs::write(made.join("memory.max"), "max").unwrap();
         cm.prepare_container(&a).unwrap();
         assert_eq!(read(&made, "memory.max"), "max");
         // a path that leaves the hierarchy is refused
-        assert!(cm.set_pod_limits(Some("/a/../b"), P, &l).is_err());
-        assert!(cm.set_pod_limits(Some("rel"), P, &l).is_err());
+        assert!(cm.set_pod_limits(Some("/a/../b"), P, false, &l).is_err());
+        assert!(cm.set_pod_limits(Some("rel"), P, false, &l).is_err());
     }
 
     #[test]
@@ -1475,16 +1873,16 @@ mod tests {
             memory: Some(1 << 30),
             ..Default::default()
         };
-        cm.set_pod_limits(None, P, &l).unwrap();
+        cm.set_pod_limits(None, P, false, &l).unwrap();
         // (a file the kernel refuses to write: the limits stay, the pod too)
         fs::remove_file(made.join("cpuset.mems")).unwrap();
         fs::create_dir(made.join("cpuset.mems")).unwrap();
-        cm.set_pod_limits(None, P, &PodResources::default())
+        cm.set_pod_limits(None, P, false, &PodResources::default())
             .unwrap_err();
         assert_eq!(read(&made, "memory.max"), (1u64 << 30).to_string());
         fs::remove_dir(made.join("cpuset.mems")).unwrap();
         fs::write(made.join("cpuset.mems"), "").unwrap();
-        cm.set_pod_limits(None, P, &PodResources::default())
+        cm.set_pod_limits(None, P, false, &PodResources::default())
             .unwrap();
         assert_eq!(read(&made, "memory.max"), "max");
     }
