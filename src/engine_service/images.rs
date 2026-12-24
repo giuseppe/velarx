@@ -167,10 +167,12 @@ pub(super) async fn build(
                 }
                 let run = engine
                     .api(ErrorKind::Image, |state| async move {
-                        podman::build::local_build_of(&state, spec, access).await
+                        front::local_build_of(&state.build, spec, access)
+                            .await
+                            .map_err(Into::into)
                     })
                     .await?;
-                return engine.open_stream(false, move |w| run.run(JsonLines::new(w)));
+                return engine.build_stream(run);
             }
             // A directory the client opened: the engine reads what
             // the descriptor is, no path.
@@ -189,34 +191,41 @@ pub(super) async fn build(
                     }
                     let run = engine
                         .api(ErrorKind::Image, |state| async move {
-                            podman::build::dir_build_of(&state, spec, access, fd).await
+                            front::dir_build_of(&state.build, spec, access, fd)
+                                .await
+                                .map_err(Into::into)
                         })
                         .await?;
-                    return engine.open_stream(false, move |w| run.run(JsonLines::new(w)));
+                    return engine.build_stream(run);
                 }
                 other => other,
             };
             let source = match context {
                 Some(fd) => match tokio::net::unix::pipe::Receiver::from_owned_fd(fd) {
-                    Ok(r) => podman::build::PipeSource(Some(r)),
+                    Ok(r) => front::PipeSource(Some(r)),
                     Err(e) => {
                         return Err(EngineError::failed(format!("the build context: {e}")));
                     }
                 },
-                None => podman::build::PipeSource(None),
+                None => front::PipeSource(None),
             };
             if spec.client == velarx_proto::buildspec::BuildClient::Cli {
                 return Box::pin(engine.cli_build(spec, access, source, broker, stdin)).await;
             }
             let run = engine
                 .api(ErrorKind::Image, |state| async move {
-                    Box::pin(podman::build::build_of(
-                        &state, spec, access, source, sections,
+                    Box::pin(front::build_of(
+                        &state.build,
+                        spec,
+                        access,
+                        source,
+                        sections,
                     ))
                     .await
+                    .map_err(Into::into)
                 })
                 .await?;
-            engine.open_stream(false, move |w| run.run(JsonLines::new(w)))
+            engine.build_stream(run)
         }
         .await,
     )
@@ -263,7 +272,7 @@ pub(super) async fn build_answer(
     let answer = serde_json::from_slice(&bytes).map_err(|_| {
         EngineError::invalid("the answer is not the credentials by registry".into())
     })?;
-    if engine.state.build_asks.answer(&ask, answer) {
+    if engine.state.build.asks.answer(&ask, answer) {
         Ok(Ack {})
     } else {
         Err(EngineError::NoSuchObject {
@@ -276,7 +285,9 @@ pub(super) async fn build_answer(
 pub(super) async fn build_prune(engine: &Engine) -> Result<BuildPruned, EngineError> {
     engine
         .api(ErrorKind::None, |state| async move {
-            podman::build::build_prune_of(&state).await
+            front::build_prune(&state.build, &BuildHost(state.clone()))
+                .await
+                .map_err(Into::into)
         })
         .await
 }
@@ -414,7 +425,7 @@ pub(super) async fn pull(
     let progress = futures::stream::unfold(rx, |mut rx| async move {
         let p = rx.recv().await?;
         let reply = Pulled {
-            progress: Some(podman::images::pull::progress_record(p)),
+            progress: Some(velarx_core::services::meter::progress_record(p)),
             id: None,
             images: None,
             stats: None,
@@ -715,7 +726,7 @@ pub(super) async fn push(
         let p = rx.recv().await?;
         let reply = Pushed {
             destination: None,
-            progress: Some(podman::images::pull::progress_record(p)),
+            progress: Some(velarx_core::services::meter::progress_record(p)),
             pushed: None,
         };
         Some((

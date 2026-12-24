@@ -151,6 +151,8 @@ mod lazy;
 mod lazy_fetch;
 mod manifest;
 pub mod meter;
+mod names;
+pub use names::{image_id, qualify_name, Unresolved};
 mod pause;
 pub use pause::{infra_image_name, pause_image_name};
 mod pull;

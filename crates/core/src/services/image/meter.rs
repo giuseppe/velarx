@@ -16,6 +16,29 @@ const PERIOD: Duration = Duration::from_millis(100);
 /// What the status of a warning starts with.
 pub const WARNING: &str = "warning: ";
 
+/// The record of a progress of a pull (or of a push, a commit, a build):
+/// what a blob does, as the interface has it.
+pub fn progress_record(p: TransferProgress) -> velarx_proto::workload::TransferProgress {
+    use velarx_proto::workload::TransferStatus;
+    let (status, message) = match p.status.as_str() {
+        "downloading" => (TransferStatus::Downloading, String::new()),
+        "exists" => (TransferStatus::Exists, String::new()),
+        "complete" => (TransferStatus::Complete, String::new()),
+        s => match s.strip_prefix(WARNING) {
+            Some(text) => (TransferStatus::Warning, text.to_string()),
+            None => (TransferStatus::Phase, p.status.clone()),
+        },
+    };
+    velarx_proto::workload::TransferProgress {
+        layer: p.subject.to_string(),
+        status,
+        message,
+        current_bytes: p.current_bytes,
+        total_bytes: p.total_bytes,
+        complete: p.complete,
+    }
+}
+
 /// What a report of progress is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Subject {

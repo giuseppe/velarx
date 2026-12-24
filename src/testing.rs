@@ -1815,16 +1815,21 @@ mod tests {
         assert!(found[0].starts_with("a.rs:13:"), "{found:?}");
     }
 
-    /// The handlers of the engine run on async threads: a call of `std::fs`
-    /// in an `async fn` blocks the thread (and the other tasks on it).  Use
-    /// `api::off_thread` (one turn of the blocking pool for the file work of
-    /// a request) or, for code that cannot await, `api::blocking`.  (The
-    /// files name `std::fs` in full, which is what the test reads.)
+    /// The handlers of the engine (and the front of its builds) run on async
+    /// threads: a call of `std::fs` in an `async fn` blocks the thread (and
+    /// the other tasks on it).  Use `api::off_thread` (one turn of the
+    /// blocking pool for the file work of a request) or, for code that
+    /// cannot await, `api::blocking`.  (The files name `std::fs` in full,
+    /// which is what the test reads.)
     #[test]
     fn the_async_handlers_of_the_engine_make_no_blocking_file_calls() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
         sources(&root.join("src/api"), &mut files);
+        sources(
+            &root.join("crates/core/src/services/build/front"),
+            &mut files,
+        );
         let short: Vec<_> = files
             .iter()
             .filter(|f| {

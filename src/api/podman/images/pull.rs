@@ -32,32 +32,6 @@ pub(crate) fn platform_of(
     Some(p)
 }
 
-/// The record of a progress of a pull (or of a push, a commit, a build):
-/// what a blob does, as the interface has it.
-pub(crate) fn progress_record(
-    p: velarx_core::services::TransferProgress,
-) -> velarx_proto::workload::TransferProgress {
-    use velarx_core::services::meter::WARNING;
-    use velarx_proto::workload::TransferStatus;
-    let (status, message) = match p.status.as_str() {
-        "downloading" => (TransferStatus::Downloading, String::new()),
-        "exists" => (TransferStatus::Exists, String::new()),
-        "complete" => (TransferStatus::Complete, String::new()),
-        s => match s.strip_prefix(WARNING) {
-            Some(text) => (TransferStatus::Warning, text.to_string()),
-            None => (TransferStatus::Phase, p.status.clone()),
-        },
-    };
-    velarx_proto::workload::TransferProgress {
-        layer: p.subject.to_string(),
-        status,
-        message,
-        current_bytes: p.current_bytes,
-        total_bytes: p.total_bytes,
-        complete: p.complete,
-    }
-}
-
 /// Where the credentials of the completion of the lazily pulled image
 /// `name` go.
 pub(crate) async fn credential_scopes_of(state: &AppState, name: &str) -> ApiResult<Vec<String>> {

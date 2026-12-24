@@ -3,15 +3,15 @@
 //! REST routes it serves for the frontend that forwards them
 //! (`podman`), and the state they share.  The HTTP is the frontend's
 //! (`velarx-api`); the engine is served over varlink (`engine_service`).
-pub mod build_credentials;
 pub mod ops;
 pub mod podman;
 pub mod status;
 
 use std::sync::Arc;
 use velarx_config::Config;
+use velarx_core::services::build::front::Front;
 use velarx_core::services::{
-    BuildService, ContainerService, ImageService, PodService, ServerService, VolumeService,
+    ContainerService, ImageService, PodService, ServerService, VolumeService,
 };
 use velarx_db::Database;
 use velarx_runtime::network::NetworkService;
@@ -34,10 +34,10 @@ pub struct AppState {
     pub userns_manager: Arc<UserNamespaceManager>,
     pub server_service: Arc<ServerService>,
     pub volume_service: Arc<VolumeService>,
-    pub build_service: Arc<BuildService>,
+    /// The builds: the build service, and the requests of the clients
+    pub build: Arc<Front>,
     pub pod_service: Arc<PodService>,
     pub podman: podman::PodmanState,
-    pub build_asks: Arc<build_credentials::Asks>,
 }
 
 #[cfg(test)]

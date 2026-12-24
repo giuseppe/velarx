@@ -70,7 +70,10 @@ impl<'a> StepId<'a> {
     /// A new step, known to `svc` from now on.
     pub(super) fn new(svc: &'a BuildService) -> Self {
         let id = crate::services::new_id();
-        svc.steps().insert(id.clone());
+        svc.container_service
+            .build_steps
+            .locked()
+            .insert(id.clone());
         Self(svc, id)
     }
 
@@ -81,7 +84,11 @@ impl<'a> StepId<'a> {
 
 impl Drop for StepId<'_> {
     fn drop(&mut self) {
-        self.0.steps().remove(&self.1);
+        self.0
+            .container_service
+            .build_steps
+            .locked()
+            .remove(&self.1);
     }
 }
 

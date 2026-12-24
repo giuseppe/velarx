@@ -99,6 +99,16 @@ impl<W: Sink> JsonLines<W> {
     }
 }
 
+impl<W: Sink + Sync> velarx_core::services::build::front::EventOut for JsonLines<W> {
+    async fn send(&mut self, event: &velarx_proto::buildspec::BuildEvent) -> bool {
+        JsonLines::send(self, event).await
+    }
+
+    async fn while_there<T: Send>(&self, f: impl Future<Output = T> + Send) -> Option<T> {
+        JsonLines::while_there(self, f).await
+    }
+}
+
 /// Docker's stream types.
 pub const STDOUT: u8 = 1;
 pub const STDERR: u8 = 2;

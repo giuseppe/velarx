@@ -1002,10 +1002,10 @@ async fn prune_unused(
     // their state)
     if build {
         out.containers = state
-            .build_service
-            .prune_containers()
+            .container_service
+            .prune_build_containers()
             .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+            .map_err(|e| ApiError::internal(format!("container error: {e}")))?;
     }
     let (containers, written) = super::containers::prune_of(state, filters).await?;
     out.containers.extend(containers);

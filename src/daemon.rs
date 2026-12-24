@@ -923,7 +923,7 @@ async fn run_daemon(
     // The builds end as builds asked to stop do: their RUN containers are
     // the builds' own, nothing would end them after this process.
     let limit = std::time::Duration::from_secs(state.config.server.shutdown_timeout_secs);
-    let left = state.build_service.stop_all(limit).await;
+    let left = state.build.builds.stop_all(limit).await;
     if left > 0 {
         warn!(
             "{left} builds did not stop in {}s: `system prune --build` removes their containers",
@@ -1471,10 +1471,12 @@ fn build_rest(core: Core) -> anyhow::Result<Arc<AppState>> {
         userns_manager,
         server_service,
         volume_service,
-        build_service,
+        build: Arc::new(services::build::front::Front::new(
+            build_service,
+            config.clone(),
+        )),
         pod_service,
         podman: Default::default(),
-        build_asks: Default::default(),
     });
     // Where the events are kept beyond this process.
     state.podman.events.set_log(event_log(&config));

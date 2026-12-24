@@ -1214,6 +1214,26 @@ pub const PROXY_ENV: [&str; 8] = [
     "NO_PROXY",
 ];
 
+/// The variables of the caller's environment `vars` that go to the
+/// container: all of them with `--env-host`, else the proxy variables with
+/// `--http-proxy`; none that `given` (-e, --env-file) sets.
+pub fn host_env(
+    all: bool,
+    proxy: bool,
+    vars: impl Iterator<Item = (String, String)>,
+    given: &[String],
+) -> Vec<String> {
+    let set = |k: &str| {
+        given
+            .iter()
+            .any(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n) == k)
+    };
+    vars.filter(|(k, _)| all || (proxy && PROXY_ENV.contains(&k.as_str())))
+        .filter(|(k, _)| !set(k))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect()
+}
+
 /// What the entry `e` of `--env` sets: `KEY=VALUE`, or `KEY` for the value
 /// it has in `vars`, the environment of the process (nothing when it has
 /// none), or `PREFIX*` for those of its variables whose names start with
@@ -1918,5 +1938,38 @@ mod env_tests {
         for none in ["LC_BAD", "NONE", "NONE*"] {
             assert!(env_entries(none, vars()).is_empty(), "{none}");
         }
+    }
+}
+
+#[cfg(test)]
+mod host_env_tests {
+    use super::host_env;
+
+    #[test]
+    fn the_environment_of_the_caller() {
+        let vars = || {
+            [
+                ("PATH", "/bin"),
+                ("https_proxy", "http://p:3128"),
+                ("NO_PROXY", "x"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+        };
+        assert_eq!(
+            host_env(false, true, vars(), &[]),
+            ["https_proxy=http://p:3128", "NO_PROXY=x"]
+        );
+        assert_eq!(host_env(false, false, vars(), &[]), Vec::<String>::new());
+        // what -e sets is not taken from the caller
+        assert_eq!(
+            host_env(
+                true,
+                true,
+                vars(),
+                &["PATH=/usr/bin".into(), "NO_PROXY".into()]
+            ),
+            ["https_proxy=http://p:3128"]
+        );
     }
 }

@@ -6,7 +6,6 @@
 
 pub(crate) mod archive;
 pub(crate) mod artifacts;
-pub(crate) mod build;
 pub(crate) mod call;
 pub(crate) mod cinfo;
 pub(crate) mod connect;

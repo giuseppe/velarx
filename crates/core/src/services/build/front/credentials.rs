@@ -6,11 +6,11 @@
 //! the endpoints); the client answers it with a call of its own
 //! (`ImageBuildAnswer`).
 
+use crate::services::build::CredentialSource;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use velarx_base::sync::Locked;
-use velarx_core::services::build::CredentialSource;
 use velarx_registry::Credentials;
 
 type Answer = BTreeMap<String, Credentials>;
@@ -67,11 +67,11 @@ impl StreamAsker {
 #[async_trait::async_trait]
 impl CredentialSource for StreamAsker {
     async fn credentials(&self, scopes: &[String]) -> Result<Answer, String> {
-        let ask = velarx_core::services::new_id();
+        let ask = crate::services::new_id();
         let (tx, rx) = oneshot::channel();
         self.asks.pending.locked().insert(ask.clone(), tx);
         let _forget = Forget(&self.asks, &ask);
-        let event = super::podman::build::event_line(&velarx_proto::buildspec::BuildEvent {
+        let event = super::spec::event_line(&velarx_proto::buildspec::BuildEvent {
             kind: velarx_proto::buildspec::BuildEventKind::Credentials,
             ask: ask.clone(),
             scopes: scopes.to_vec(),

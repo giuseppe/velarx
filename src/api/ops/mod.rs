@@ -6,8 +6,6 @@
 //! serves from its own process.
 
 use crate::api::status::StatusCode;
-use bytes::Bytes;
-use std::pin::Pin;
 
 pub mod container;
 pub mod image;
@@ -88,12 +86,18 @@ impl Error {
     }
 }
 
+/// An error of the build front, with the status the API gives it.
+impl From<velarx_core::services::build::front::FrontError> for Error {
+    fn from(e: velarx_core::services::build::front::FrontError) -> Self {
+        let e = super::podman::error::ApiError::from(e);
+        Self::new(e.status, e.message)
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-/// The bytes an operation reads (an archive, a context) or writes, as they
-/// come.
-pub type ByteStream = Pin<Box<dyn futures::Stream<Item = std::io::Result<Bytes>> + Send>>;
+pub use velarx_core::services::ByteStream;

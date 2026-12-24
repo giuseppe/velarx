@@ -573,8 +573,8 @@ pub(crate) async fn remove_many_of(
 /// Remove the directories of RUN --mount=type=cache no step uses: the
 /// bytes they took.
 pub(crate) async fn prune_build_cache_of(state: &Arc<AppState>) -> ApiResult<u64> {
-    let svc = state.build_service.clone();
-    tokio::task::spawn_blocking(move || svc.prune_cache_mounts())
+    let dir = velarx_core::services::build::cache_mounts_dir(&state.config.paths().build());
+    tokio::task::spawn_blocking(move || velarx_core::services::build::prune_cache_mounts(&dir))
         .await?
         .map_err(|e| ApiError::internal(e.to_string()))
 }

@@ -713,26 +713,6 @@ pub fn parse_duration_ns(s: &str) -> anyhow::Result<u64> {
     ns.ok_or_else(|| anyhow::anyhow!("invalid duration `{s}`"))
 }
 
-/// The variables of the caller's environment `vars` that go to the
-/// container: all of them with `--env-host`, else the proxy variables with
-/// `--http-proxy`; none that `given` (-e, --env-file) sets.
-pub fn host_env(
-    all: bool,
-    proxy: bool,
-    vars: impl Iterator<Item = (String, String)>,
-    given: &[String],
-) -> Vec<String> {
-    let set = |k: &str| {
-        given
-            .iter()
-            .any(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n) == k)
-    };
-    vars.filter(|(k, _)| all || (proxy && velarx_wire::request::PROXY_ENV.contains(&k.as_str())))
-        .filter(|(k, _)| !set(k))
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect()
-}
-
 /// The mode `text` of the option `flag`.
 fn mode_of<T: std::str::FromStr<Err = velarx_wire::request::ModeError>>(
     flag: &str,
@@ -909,7 +889,8 @@ pub fn run_container(
     for env_file in &args.env_file {
         given.extend(read_env_file(env_file)?.iter().flat_map(|e| inherit_env(e)));
     }
-    let mut env = host_env(args.env_host, args.http_proxy, std::env::vars(), &given);
+    let mut env =
+        velarx_wire::request::host_env(args.env_host, args.http_proxy, std::env::vars(), &given);
     env.extend(given);
     let sdnotify = args.sdnotify.clone().unwrap_or_else(|| {
         // The engine took it from its environment already.
@@ -3563,32 +3544,9 @@ mod tests {
         assert_eq!(route(&rm, true, true, false, false), Ok(Route::Engine));
     }
 
+    /// `--env-host` and `--http-proxy` are read as the flags say.
     #[test]
-    fn the_environment_of_the_caller() {
-        let vars = || {
-            [
-                ("PATH", "/bin"),
-                ("https_proxy", "http://p:3128"),
-                ("NO_PROXY", "x"),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-        };
-        assert_eq!(
-            host_env(false, true, vars(), &[]),
-            ["https_proxy=http://p:3128", "NO_PROXY=x"]
-        );
-        assert_eq!(host_env(false, false, vars(), &[]), Vec::<String>::new());
-        // what -e sets is not taken from the caller
-        assert_eq!(
-            host_env(
-                true,
-                true,
-                vars(),
-                &["PATH=/usr/bin".into(), "NO_PROXY".into()]
-            ),
-            ["https_proxy=http://p:3128"]
-        );
+    fn env_host_and_http_proxy_are_read() {
         let args = crate::cli::parse_for_test([
             "velarx",
             "container",
