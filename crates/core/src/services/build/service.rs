@@ -21,12 +21,8 @@ pub struct BuildService {
     /// The downloads of ADD.
     pub(super) fetcher: velarx_content::pull::net::origin::OriginUrls,
     /// The directories of RUN --mount=type=cache, which stay between
-    /// builds: next to `work_dir`.
+    /// builds: next to `work_dir` ([`cache_mounts_dir`]).
     pub(super) cache_dir: PathBuf,
-    /// The containers of the RUN steps that run (their ids are chosen
-    /// before they are made): [`BuildService::prune_containers`] leaves
-    /// them.
-    pub(super) steps: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Asks every build to stop: the engine ends ([`BuildService::stop_all`]).
     pub(super) stopping: tokio::sync::watch::Sender<bool>,
     /// The builds that run (or wait for their turn).
@@ -95,7 +91,7 @@ impl BuildService {
                 warn!("Cannot remove {}: {e}", path.display());
             }
         }
-        let cache_dir = work_dir.with_file_name("build-cache");
+        let cache_dir = cache_mounts_dir(&work_dir);
         let work_dir = work_dir.join(format!("p{mine}"));
         private_dir(&work_dir)?;
         // (the downloads of the builds are the registry fetcher's)
@@ -104,7 +100,6 @@ impl BuildService {
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         Ok(Self {
             cache_dir,
-            steps: Default::default(),
             image_service,
             container_service,
             work_dir,
@@ -216,51 +211,6 @@ impl BuildService {
         .await
         .map_err(|e| BuildError::StepFailed(e.to_string()))?;
         remote::subdir(dir, &source.subdir)
-    }
-
-    /// Remove the directories of RUN --mount=type=cache no step uses: the
-    /// bytes they took.
-    pub fn prune_cache_mounts(&self) -> std::io::Result<u64> {
-        prune_cache_mounts(&self.cache_dir)
-    }
-
-    /// Remove the containers of builds that are gone (`system prune
-    /// --build`): those of a process that ended (a build killed with its
-    /// engine or its command), and this process's own that no step runs.
-    pub async fn prune_containers(&self) -> BuildResult<Vec<String>> {
-        let me = std::process::id() as i32;
-        let mut removed = Vec::new();
-        for c in self.container_service.list(true).await? {
-            let Ok(cfg) = serde_json::from_str::<crate::container::ContainerConfig>(&c.config)
-            else {
-                continue;
-            };
-            let Some(owner) = cfg.build_owner else {
-                continue;
-            };
-            let pid = i32::try_from(owner).unwrap_or(0);
-            let used = if pid == me {
-                self.step_running(&c.id)
-            } else {
-                process_alive(pid)
-            };
-            if used {
-                continue;
-            }
-            match self.container_service.delete(&c.id, true).await {
-                Ok(()) => removed.push(c.id),
-                Err(e) => warn!("Cannot remove the build container {}: {e}", c.id),
-            }
-        }
-        Ok(removed)
-    }
-
-    pub(super) fn steps(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
-        self.steps.locked()
-    }
-
-    fn step_running(&self, id: &str) -> bool {
-        self.steps().contains(id)
     }
 
     /// A directory for a context a client sends (this user's only).

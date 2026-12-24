@@ -1001,8 +1001,10 @@ pub async fn build_prune_of(
 ) -> ApiResult<velarx_proto::workload::BuildPruned> {
     let (deleted, mut space) = state.image_service.prune_build_cache().await?;
     // (and the directories of RUN --mount=type=cache nothing uses)
-    let svc = state.build_service.clone();
-    space += tokio::task::spawn_blocking(move || svc.prune_cache_mounts()).await??;
+    let dir = velarx_core::services::build::cache_mounts_dir(&state.config.paths().build());
+    space +=
+        tokio::task::spawn_blocking(move || velarx_core::services::build::prune_cache_mounts(&dir))
+            .await??;
     for id in &deleted {
         state.podman.events.emit(super::events::Event::new(
             EventKind::Image,

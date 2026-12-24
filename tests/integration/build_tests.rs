@@ -578,10 +578,25 @@ fn build_service_with(
     dir: &std::path::Path,
     settings: velarx_core::services::build::BuildSettings,
 ) -> velarx_core::services::build::BuildService {
+    let image_service = std::sync::Arc::new((*e.service).clone());
+    velarx_core::services::build::BuildService::new(
+        image_service.clone(),
+        container_service(e, dir, image_service),
+        dir.join("build"),
+        Some(common::worker().into()),
+        settings,
+    )
+    .unwrap()
+}
+
+/// The container service of the builds of `build_service_with`.
+fn container_service(
+    e: &common::Env,
+    dir: &std::path::Path,
+    image_service: std::sync::Arc<velarx_core::services::ImageService>,
+) -> std::sync::Arc<velarx_core::services::ContainerService> {
     use std::sync::Arc;
-    use velarx_core::services::build::BuildService;
     use velarx_core::services::{ContainerService, VolumeService};
-    let image_service = Arc::new((*e.service).clone());
     let volumes = Arc::new(VolumeService::new(e.db.clone(), dir.join("volumes")).unwrap());
     let userns = Arc::new(velarx_runtime::userns::UserNamespaceManager::new(
         e.db.clone(),
@@ -602,10 +617,10 @@ fn build_service_with(
         )
         .unwrap(),
     );
-    let containers = Arc::new(
+    Arc::new(
         ContainerService::new(velarx_core::services::ContainerParts {
             db: e.db.clone(),
-            image_service: image_service.clone(),
+            image_service,
             userns_manager: userns,
             root_dir: dir.join("root"),
             state_dir: dir.join("state"),
@@ -614,15 +629,7 @@ fn build_service_with(
             volume_service: volumes,
         })
         .unwrap(),
-    );
-    BuildService::new(
-        image_service,
-        containers,
-        dir.join("build"),
-        Some(common::worker().into()),
-        settings,
     )
-    .unwrap()
 }
 
 /// An image's labels are copied onto the containers made from it, and an
@@ -631,11 +638,10 @@ fn build_service_with(
 /// leaves what a user made from it.
 #[tokio::test]
 async fn test_prune_build_leaves_a_container_of_an_image_with_the_marker_label() {
-    use velarx_core::services::build::BuildSettings;
     use velarx_runtime::container::ContainerConfig;
     let e = common::env().await;
     let tmp = tempfile::tempdir().unwrap();
-    let svc = build_service_with(&e, tmp.path(), BuildSettings::default());
+    let containers = container_service(&e, tmp.path(), std::sync::Arc::new((*e.service).clone()));
     let dead = i32::MAX - 1;
     let user = ContainerConfig {
         id: "user".into(),
@@ -666,7 +672,10 @@ async fn test_prune_build_leaves_a_container_of_an_image_with_the_marker_label()
         .unwrap();
     }
     // (the container of a build whose process is gone is the control)
-    assert_eq!(svc.prune_containers().await.unwrap(), ["build"]);
+    assert_eq!(
+        containers.prune_build_containers().await.unwrap(),
+        ["build"]
+    );
     e.db.get_container("user").await.unwrap();
 }
 
