@@ -20,7 +20,20 @@ limit, not a guarantee.
   controls the containers, and as root can run anything on the host (a
   container with `--privileged` or a host bind mount is the host).
 * **Secrets in transit and at rest**: registry credentials, `secret`
-  values, the swarm key of the peer-to-peer network.
+  values, the swarm key of the peer-to-peer network.  The credentials and
+  certificates a command gives for a lazy pull (`--creds`, `--authfile`,
+  `--cert-dir`, an `imagePullSecret` of the CRI) are on no disk: the engine
+  service holds them in memory, and for its next start in one sealed
+  memory file (`velarx-lazy-access.N`) in the file descriptor store of its
+  service manager, which a reload hands on itself.  Who reads the store
+  reads them: root, and the user of a rootless engine's user manager (who
+  has them anyway: they are what the user gave); `systemd-analyze
+  fdstore velarx-engine` lists it and `systemctl clean --what=fdstore
+  velarx-engine` drops it.  It holds the access of the repositories that
+  have a lazy pull staged, and goes with the last of them; it is kept
+  while the unit is stopped (`FileDescriptorStorePreserve=yes`).  A core
+  dump of the engine or of the manager has them, as the memory of the
+  engine always had.
 * **What the user pulls and runs** (privacy toward the sources; toward the
   members of the swarm a digest is the capability, see "The peer-to-peer
   swarm").

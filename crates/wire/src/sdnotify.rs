@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The little of systemd that the daemon needs, without libsystemd: the
-//! notification socket (`NOTIFY_SOCKET`), the watchdog and socket activation
-//! (`LISTEN_FDS`).
+//! notification socket (`NOTIFY_SOCKET`), the watchdog, socket activation
+//! (`LISTEN_FDS`) and the file descriptor store (`FDSTORE=1`).
 
-use std::os::fd::OwnedFd;
+use std::io::IoSlice;
+use std::mem::MaybeUninit;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixDatagram;
 use std::sync::OnceLock;
@@ -18,6 +20,56 @@ pub fn notify_to(path: &[u8], state: &str) -> std::io::Result<()> {
     let sock = UnixDatagram::unbound()?;
     sock.send_to_addr(state.as_bytes(), &addr)?;
     Ok(())
+}
+
+/// Hand `fd` to the file descriptor store of the service manager of the
+/// socket `path`, named `name` ([`fdname_is_valid`]): it comes back at the
+/// next start of the service in `LISTEN_FDS`, named in `LISTEN_FDNAMES`.
+/// The manager does not watch it (`FDPOLL=0`: a file, not a socket).  A unit
+/// without a store (`FileDescriptorStoreMax=0`) or a full one drops it, which
+/// the manager logs: the sender is not told.
+pub fn store_fd_to(path: &[u8], name: &str, fd: BorrowedFd<'_>) -> std::io::Result<()> {
+    use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+    if !fdname_is_valid(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name:?} is not a name of a stored descriptor"),
+        ));
+    }
+    let sock = UnixDatagram::unbound()?;
+    sock.connect_addr(&velarx_base::sdnotify::address(path)?)?;
+    let state = format!("FDSTORE=1\nFDNAME={name}\nFDPOLL=0");
+    let fds = [fd];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    control.push(SendAncillaryMessage::ScmRights(&fds));
+    let iov = [IoSlice::new(state.as_bytes())];
+    loop {
+        match sendmsg(&sock, &iov, &mut control, SendFlags::NOSIGNAL) {
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Take the descriptors named `name` out of the file descriptor store of the
+/// service manager of the socket `path` (`FDSTOREREMOVE=1`).
+pub fn remove_stored_to(path: &[u8], name: &str) -> std::io::Result<()> {
+    if !fdname_is_valid(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name:?} is not a name of a stored descriptor"),
+        ));
+    }
+    notify_to(path, &format!("FDSTOREREMOVE=1\nFDNAME={name}"))
+}
+
+/// Whether the service manager takes `name` for a descriptor (systemd's
+/// `fdname_is_valid`): 1 to 255 printable ASCII characters but `:`, which
+/// separates the names in `LISTEN_FDNAMES`.
+pub fn fdname_is_valid(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
 }
 
 /// What the service manager told this process through the environment.
@@ -172,6 +224,31 @@ pub fn take_listen_fds(startup: &velarx_sys::fd::Startup) -> Vec<ActivatedFd> {
         .collect()
 }
 
+/// A datagram of a notification socket and the descriptors it carried: what a
+/// service manager receives (for the tests that stand in for one).
+#[cfg(any(test, feature = "test-support"))]
+pub fn receive_with_fds(socket: &UnixDatagram) -> std::io::Result<(String, Vec<OwnedFd>)> {
+    use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
+    let mut buf = vec![0u8; 4096];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(16))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let n = loop {
+        let mut iov = [std::io::IoSliceMut::new(&mut buf)];
+        match recvmsg(socket, &mut iov, &mut control, RecvFlags::CMSG_CLOEXEC) {
+            Ok(r) => break r.bytes,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let mut fds = Vec::new();
+    for m in control.drain() {
+        if let RecvAncillaryMessage::ScmRights(received) = m {
+            fds.extend(received);
+        }
+    }
+    Ok((String::from_utf8_lossy(&buf[..n]).into_owned(), fds))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +297,44 @@ mod tests {
         assert_eq!(watchdog_interval(Some("0"), None), None);
         assert_eq!(watchdog_interval(Some("x"), None), None);
         assert_eq!(watchdog_interval(None, None), None);
+    }
+
+    /// What the manager is sent: the descriptor with its name, unwatched,
+    /// and the removal by name.
+    #[test]
+    fn a_descriptor_goes_to_the_store_by_name_and_is_taken_out() {
+        use std::os::fd::AsFd;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify");
+        let rx = UnixDatagram::bind(&path).unwrap();
+        let path = path.as_os_str().as_bytes();
+        let memfd = velarx_base::sealed::sealed_memory(b"kept").unwrap();
+        store_fd_to(path, "kept.1", memfd.as_fd()).unwrap();
+        let (state, fds) = receive_with_fds(&rx).unwrap();
+        assert_eq!(state, "FDSTORE=1\nFDNAME=kept.1\nFDPOLL=0");
+        assert_eq!(fds.len(), 1);
+        let file = std::fs::File::from(fds.into_iter().next().unwrap());
+        assert_eq!(
+            velarx_base::sealed::read_sealed_whole(&file, 16).unwrap(),
+            b"kept"
+        );
+        remove_stored_to(path, "kept.1").unwrap();
+        let (state, fds) = receive_with_fds(&rx).unwrap();
+        assert_eq!(state, "FDSTOREREMOVE=1\nFDNAME=kept.1");
+        assert!(fds.is_empty());
+    }
+
+    #[test]
+    fn the_names_of_stored_descriptors_are_checked() {
+        assert!(fdname_is_valid("velarx-lazy-access.12"));
+        for bad in ["", "a:b", "a b", "a\nb", &"x".repeat(256), "é"] {
+            assert!(!fdname_is_valid(bad), "{bad:?}");
+        }
+        assert!(fdname_is_valid(&"x".repeat(255)));
+        let memfd = velarx_base::sealed::sealed_memory(b"x").unwrap();
+        let e = store_fd_to(b"/nonexistent", "a:b", std::os::fd::AsFd::as_fd(&memfd));
+        assert_eq!(e.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert!(remove_stored_to(b"/nonexistent", "a\nFDSTORE=1").is_err());
     }
 
     #[test]

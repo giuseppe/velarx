@@ -142,6 +142,7 @@ pub fn run(cli: DaemonCli, startup: &velarx_sys::fd::Startup) -> anyhow::Result<
             // (no thread is running yet and nothing has opened a descriptor
             // above 2: the ones systemd passed are ours)
             let activated = sdnotify::take_listen_fds(startup);
+            let (activated, kept_access) = take_kept_access(activated, startup);
             let held = engine_service::take_hold_fds(startup);
             let listen_file = take_listen_file();
             // (the sockets systemd passed, or those of a restart of this
@@ -176,7 +177,10 @@ pub fn run(cli: DaemonCli, startup: &velarx_sys::fd::Startup) -> anyhow::Result<
                 time,
                 listen,
                 lifeline,
-                held,
+                HandedOn {
+                    holds: held,
+                    access: kept_access,
+                },
                 listen_file,
             ));
             // A blocking call that still waits (the answer of a monitor to a
@@ -186,12 +190,12 @@ pub fn run(cli: DaemonCli, startup: &velarx_sys::fd::Startup) -> anyhow::Result<
             match ended {
                 // (the runtime is gone; a thread of a cut blocking call does not
                 // outlive the exec of the restart)
-                Ok(Ended::Restart(listener, own, file, lifeline, holds, upgrade)) => Err(restart(
+                Ok(Ended::Restart(listener, own, file, lifeline, handed, upgrade)) => Err(restart(
                     listener,
                     own,
                     file,
                     lifeline,
-                    holds,
+                    handed,
                     upgrade,
                     started.as_deref(),
                 )),
@@ -407,17 +411,70 @@ enum Ended {
     Stop,
     /// It starts again with this listening socket of the engine (its file
     /// the daemon's, which it names, or systemd's).
-    /// The lifeline of the frontend that started the engine, and the holds
-    /// of the others, go on in the new process.
+    /// The lifeline of the frontend that started the engine, the holds
+    /// of the others and the access of the lazy pulls go on in the new
+    /// process.
     /// With `true` last: from the binary installed (an upgrade).
     Restart(
         std::os::fd::OwnedFd,
         bool,
         Option<(u64, u64)>,
         Option<std::os::fd::OwnedFd>,
-        Vec<std::os::fd::OwnedFd>,
+        HandedOn,
         bool,
     ),
+}
+
+/// The descriptors a restart hands on at their own numbers: the holds of
+/// the other frontends ([`engine_service::HOLD_FDS_ENV`]) and the file of
+/// the access of the lazy pulls ([`KEPT_ACCESS_ENV`]).
+struct HandedOn {
+    holds: Vec<std::os::fd::OwnedFd>,
+    access: Option<services::StoredAccess>,
+}
+
+/// The variable that names the file of the access of the lazy pulls a
+/// restart hands on: `FD:NAME`.
+const KEPT_ACCESS_ENV: &str = "VELARX_KEPT_ACCESS_FD";
+
+/// The file of the access of the lazy pulls this process was passed (by the
+/// service manager, among the descriptors of `activated`, or by the engine
+/// that executed it, [`KEPT_ACCESS_ENV`]), and the other descriptors of
+/// `activated`.  The older files of the store go from it.  Call it before
+/// any thread is started.
+fn take_kept_access(
+    activated: Vec<sdnotify::ActivatedFd>,
+    startup: &velarx_sys::fd::Startup,
+) -> (Vec<sdnotify::ActivatedFd>, Option<services::StoredAccess>) {
+    let (files, others): (Vec<_>, Vec<_>) = activated.into_iter().partition(|a| {
+        a.name
+            .as_deref()
+            .and_then(services::StoredAccess::number_of)
+            .is_some()
+    });
+    let mut files: Vec<(String, std::os::fd::OwnedFd)> = files
+        .into_iter()
+        .map(|a| (a.name.unwrap_or_default(), a.fd))
+        .collect();
+    let named = std::env::var(KEPT_ACCESS_ENV).ok();
+    std::env::remove_var(KEPT_ACCESS_ENV);
+    let handed = named.as_deref().and_then(|v| {
+        let (fd, name) = v.split_once(':')?;
+        let fd = startup.adopt(fd.parse().ok().filter(|fd| *fd > 2)?)?;
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC).ok()?;
+        Some((name.to_string(), fd))
+    });
+    files.extend(handed);
+    let (last, older) = services::StoredAccess::last_of(files);
+    if let Some(notify) = sdnotify::notify_socket() {
+        use std::os::unix::ffi::OsStrExt;
+        for name in older {
+            if let Err(e) = sdnotify::remove_stored_to(notify.as_bytes(), &name) {
+                warn!("Cannot take {name} out of the store of the service manager: {e}");
+            }
+        }
+    }
+    (others, last)
 }
 
 /// Execute this daemon again, its arguments and environment, with the
@@ -433,7 +490,7 @@ fn restart(
     owns_socket: bool,
     socket_file: Option<(u64, u64)>,
     lifeline: Option<std::os::fd::OwnedFd>,
-    holds: Vec<std::os::fd::OwnedFd>,
+    handed: HandedOn,
     upgrade: bool,
     started: Option<&str>,
 ) -> anyhow::Error {
@@ -448,7 +505,7 @@ fn restart(
         owns_socket.then_some(socket_file).flatten(),
         owns_socket,
         lifeline.as_ref(),
-        &holds,
+        &handed,
         started,
     );
     let mut cmd = match restarted {
@@ -463,8 +520,9 @@ fn restart(
 /// environment of this process, the listener at 3 (its socket file named,
 /// `socket_file`, when it is the daemon's), the lifeline at 4, the cgroup
 /// the daemon started in named ([`STARTED_CGROUP_ENV`]).
-/// The holds of the other frontends stay at the numbers of their copies,
-/// which this process owns, named in [`engine_service::HOLD_FDS_ENV`]: a
+/// The holds of the other frontends and the file of the access of the lazy
+/// pulls stay at the numbers of their copies, which this process owns,
+/// named in [`engine_service::HOLD_FDS_ENV`] and [`KEPT_ACCESS_ENV`]: a
 /// fixed number may be the descriptor of something another thread still
 /// drops (the epoll of the runtime that is gone, kept by a handle), whose
 /// close after the placing would take the hold away.
@@ -474,7 +532,7 @@ fn restart_command(
     socket_file: Option<(u64, u64)>,
     owns_socket: bool,
     lifeline: Option<&std::os::fd::OwnedFd>,
-    holds: &[std::os::fd::OwnedFd],
+    handed: &HandedOn,
     started: Option<&str>,
 ) -> std::io::Result<std::process::Command> {
     use std::os::fd::AsRawFd;
@@ -501,11 +559,20 @@ fn restart_command(
     if let Some(started) = started {
         cmd.env(STARTED_CGROUP_ENV, started);
     }
-    for hold in holds {
+    for hold in &handed.holds {
         rustix::io::fcntl_setfd(hold, rustix::io::FdFlags::empty())?;
     }
-    let held: Vec<String> = holds.iter().map(|h| h.as_raw_fd().to_string()).collect();
+    let held: Vec<String> = (handed.holds.iter())
+        .map(|h| h.as_raw_fd().to_string())
+        .collect();
     cmd.env(engine_service::HOLD_FDS_ENV, held.join(","));
+    if let Some(access) = &handed.access {
+        rustix::io::fcntl_setfd(&access.fd, rustix::io::FdFlags::empty())?;
+        cmd.env(
+            KEPT_ACCESS_ENV,
+            format!("{}:{}", access.fd.as_raw_fd(), access.name()),
+        );
+    }
     cmd.envs(userns::rootless::marker_env());
     // The lifeline of the frontend that started the engine goes on as
     // descriptor 4 (the arguments say `--lifeline-fd 4`).
@@ -521,7 +588,7 @@ async fn run_daemon(
     idle_time: Option<u64>,
     listen: Option<std::os::unix::net::UnixListener>,
     lifeline: Option<std::os::fd::OwnedFd>,
-    held: Vec<std::os::fd::OwnedFd>,
+    handed: HandedOn,
     listen_file: Option<(u64, u64)>,
 ) -> anyhow::Result<Ended> {
     let mut config = Config::load_or_default(config_path)?;
@@ -605,6 +672,14 @@ async fn run_daemon(
 
     let state = build_services(config.clone(), config_path, &Role::Server).await?;
     let container_service = state.container_service.clone();
+    // The credentials of the lazy pulls the last engine kept, before a file
+    // of theirs is fetched; kept for the next one from now on
+    let access = services::AccessStore::new(sdnotify::notify_socket(), handed.access);
+    match state.image_service.keep_lazy_access_in(access) {
+        Ok(0) => {}
+        Ok(n) => info!("The credentials of the lazy pulls of {n} repositories are back"),
+        Err(e) => warn!("The credentials of the lazy pulls the last engine kept are lost: {e}"),
+    }
     // the checkpoint archives a daemon that ended had in transit
     velarx_core::services::sweep_checkpoint_staging(&config.server.root_dir);
     // what interrupted shares of checkpoints left, and the modes of the rest
@@ -759,7 +834,7 @@ async fn run_daemon(
         proxy.keep(engine_server.activity.clone());
     }
     // (after the service: a hold keeps it busy)
-    for fd in held {
+    for fd in handed.holds {
         holds.adopt(fd);
     }
     rearm.rearm_pause_leases().await;
@@ -970,7 +1045,10 @@ async fn run_daemon(
             own_socket.is_some(),
             socket_file,
             lifeline_keep,
-            holds.fds()?,
+            HandedOn {
+                holds: holds.fds()?,
+                access: state.image_service.lazy_access_passed_on()?,
+            },
             state.server_service.upgrading(),
         ));
     }
@@ -1577,9 +1655,9 @@ mod tests {
     }
 
     /// A restart names the socket file of the daemon, and the holds of the
-    /// other frontends by the numbers of their copies, which this process
-    /// owns, left open across the exec: it moves only the listener and the
-    /// lifeline, to 3 and 4.
+    /// other frontends and the file of the access of the lazy pulls by the
+    /// numbers of their copies, which this process owns, left open across
+    /// the exec: it moves only the listener and the lifeline, to 3 and 4.
     #[test]
     fn a_restart_passes_the_holds_at_their_own_numbers() {
         use std::os::fd::{AsRawFd, OwnedFd};
@@ -1590,13 +1668,22 @@ mod tests {
         let listener: OwnedFd = std::os::unix::net::UnixListener::bind(dir.path().join("s"))
             .unwrap()
             .into();
+        let access = services::AccessStore::new(None, None);
+        let a = velarx_registry::auth::RegistryAccess::default();
+        access
+            .keep(&std::collections::BTreeMap::from([("example.com/a", &a)]))
+            .unwrap();
+        let handed = HandedOn {
+            holds,
+            access: access.passed_on().unwrap(),
+        };
         let cmd = restart_command(
             Path::new("/bin/true"),
             &listener,
             Some((7, 9)),
             true,
             None,
-            &holds,
+            &handed,
             None,
         )
         .unwrap();
@@ -1607,10 +1694,17 @@ mod tests {
                 .map(|v| v.to_str().unwrap().to_string())
         };
         assert_eq!(env(LISTEN_FILE_ENV).as_deref(), Some("7:9"));
-        let numbers: Vec<String> = holds.iter().map(|h| h.as_raw_fd().to_string()).collect();
+        let numbers: Vec<String> = (handed.holds.iter())
+            .map(|h| h.as_raw_fd().to_string())
+            .collect();
         assert_eq!(env(engine_service::HOLD_FDS_ENV), Some(numbers.join(",")));
-        for hold in &holds {
-            let flags = rustix::io::fcntl_getfd(hold).unwrap();
+        let file = handed.access.as_ref().unwrap();
+        assert_eq!(
+            env(KEPT_ACCESS_ENV),
+            Some(format!("{}:velarx-lazy-access.1", file.fd.as_raw_fd()))
+        );
+        for fd in handed.holds.iter().chain([&file.fd]) {
+            let flags = rustix::io::fcntl_getfd(fd).unwrap();
             assert!(!flags.contains(rustix::io::FdFlags::CLOEXEC));
         }
     }

@@ -70,11 +70,23 @@ on-demand pull stays on-demand and a progressive one is still completed in
 the background.  A command that completes an on-demand pull (`full`, `image
 complete`) opens it: if that command dies the service goes on completing it
 as a progressive pull.  The credentials of a pull from a private registry
-(`--creds`, `--cert-dir`) are kept in the memory of the engine service, for
-the reads of its containers as for a completion; when the service restarts
-they are lost, and an on-demand image of such a registry reads no more file
+(`--creds`, `--cert-dir`, an auth file) are kept in the memory of the engine
+service, for the reads of its containers as for a completion, and never
+written to a disk.  For a restart they are kept, all of them in one sealed
+memory file, in the file descriptor store of the service manager (systemd's
+`FDSTORE=1`, named `velarx-lazy-access.N`; the units have
+`FileDescriptorStoreMax` and `FileDescriptorStorePreserve=yes`, so that a
+stop or an idle exit keeps them too, until `systemctl clean
+--what=fdstore velarx-engine`), which hands it to the next engine, and a
+reload (`SIGHUP`) passes it on itself; they go from it with the last lazy
+pull of their repository.  An engine with no service manager (no
+`NOTIFY_SOCKET`, one a command started) or a unit without a store loses them
+when it stops, and an on-demand image of such a registry reads no more file
 it lacks until a lazy pull of it (`image pull --lazy=on-demand --creds ...`)
-brings them again.  The service keeps them by repository and `--creds` and
+or `image complete --creds` brings them again.  What is kept is what was
+given: a user and password get a new token whenever the registry asks, a
+bearer token (`registrytoken`) that expired is refused, and a refresh token
+(`identitytoken`) lasts as long as the registry honours it.  The service keeps them by repository and `--creds` and
 `--cert-dir` are used only for the repository the command names, never for
 another, the same registry's included: a layer that two pulls share is fetched
 from the repository of the last one, so a command about the other may be

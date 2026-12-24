@@ -147,6 +147,8 @@ mod commit;
 mod completer;
 pub use completer::PullHandOff;
 mod diff;
+mod kept_access;
+pub use kept_access::{AccessStore, StoredAccess};
 mod lazy;
 mod lazy_fetch;
 mod manifest;

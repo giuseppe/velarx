@@ -225,8 +225,30 @@ pub(crate) struct LazyFunnel {
     /// What a fetch of each staged layer needs, read once
     layers: StdMutex<HashMap<LayerKey, Arc<LayerCtx>>>,
     /// The credentials and certificates of the commands, by the repository
-    /// (`registry/repository`) they are for: in memory only
+    /// (`registry/repository`) they are for: in memory, and in the store
+    /// of the service manager for the next engine when there is one
     access: StdMutex<HashMap<String, KeptAccess>>,
+    /// Where `access` is kept across a restart of the engine (none: it is
+    /// not)
+    store: std::sync::OnceLock<super::kept_access::AccessStore>,
+}
+
+impl LazyFunnel {
+    /// Keep `kept` (`access`, locked: the changes are kept in their order)
+    /// for the next engine.
+    fn keep(&self, kept: &HashMap<String, KeptAccess>) {
+        let Some(store) = self.store.get() else {
+            return;
+        };
+        let access = kept.iter().map(|(r, k)| (r.as_str(), &k.access)).collect();
+        if let Err(e) = store.keep(&access) {
+            warn!(
+                "The credentials of the lazy pulls of {} repositories are not kept for the \
+                 next engine: {e}",
+                access.len()
+            );
+        }
+    }
 }
 
 /// The repositories the pull `pull` is known under.
@@ -378,10 +400,78 @@ impl ImageService {
             }
             kept.insert(repository, KeptAccess { access: own });
         }
+        self.funnel.keep(&kept);
+        drop(kept);
         // (the lists opened without them are opened again)
         self.funnel
             .access_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Keep the access of the lazy fetches in `store` from now on, starting
+    /// with what it holds (what the engine before this one kept): the
+    /// number of the repositories it has access for.  Call it once, before
+    /// the engine serves.  What the store holds may be lost (an error), it
+    /// keeps what comes all the same.
+    pub fn keep_lazy_access_in(
+        &self,
+        store: super::kept_access::AccessStore,
+    ) -> ImageResult<usize> {
+        let restored = store.restored();
+        let mut kept = self.funnel.access.locked();
+        if self.funnel.store.set(store).is_err() {
+            return Err(ImageError::Invalid(
+                "the access of the lazy pulls is kept already".into(),
+            ));
+        }
+        for (repository, access) in restored? {
+            kept.insert(repository, KeptAccess { access });
+        }
+        drop(kept);
+        // (what no pull needs any more goes)
+        self.prune_lazy_access()?;
+        self.funnel
+            .access_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.funnel.access.locked().len())
+    }
+
+    /// The file of the access of the lazy fetches, for the engine this one
+    /// executes (a reload).
+    pub fn lazy_access_passed_on(
+        &self,
+    ) -> std::io::Result<Option<super::kept_access::StoredAccess>> {
+        match self.funnel.store.get() {
+            Some(store) => store.passed_on(),
+            None => Ok(None),
+        }
+    }
+
+    /// The access kept for repositories no staged pull or layer comes from
+    /// any more goes (from the store of the service manager too).
+    fn prune_lazy_access(&self) -> ImageResult<()> {
+        let area = self.staging_area();
+        // (locked while the pulls are read: a pull whose access comes in
+        // meanwhile was read)
+        let mut kept = self.funnel.access.locked();
+        if kept.is_empty() {
+            return Ok(());
+        }
+        let mut wanted = BTreeSet::new();
+        for pull in area.pull_records() {
+            wanted.extend(repositories_of(&pull)?);
+            for key in pull.layers.iter().filter_map(|k| LayerKey::parse(k)) {
+                if let Some(from) = area.layer(&key)?.and_then(|l| l.meta.registry_ref.clone()) {
+                    wanted.insert(ImageReference::parse(&from)?.name());
+                }
+            }
+        }
+        let before = kept.len();
+        kept.retain(|repository, _| wanted.contains(repository));
+        if kept.len() != before {
+            self.funnel.keep(&kept);
+        }
         Ok(())
     }
 
@@ -926,6 +1016,16 @@ impl ImageService {
     pub async fn forget_collected(&self, report: &super::super::GcReport) {
         for key in &report.staged_layers {
             self.forget_lazy(key).await;
+        }
+        self.forget_unused_lazy_access().await;
+    }
+
+    /// The pulls or layers of the staging went: the access no other needs
+    /// goes ([`ImageService::prune_lazy_access`]).
+    pub(crate) async fn forget_unused_lazy_access(&self) {
+        let this = self.clone();
+        if let Err(e) = blocking(move || this.prune_lazy_access()).await {
+            warn!("Cannot drop the credentials of the lazy pulls that are gone: {e}");
         }
     }
 
@@ -1932,5 +2032,79 @@ mod tests {
         let own = &kept["example.com/a"].access;
         assert_eq!(own.auths["example.com/a"].password, "new");
         assert_eq!(own.creds.as_ref().unwrap().username, "alice");
+    }
+
+    /// What a command gives is kept in the store of the service manager, a
+    /// service of the next engine has it from there, and it goes with the
+    /// last pull of its repository.
+    #[tokio::test]
+    async fn the_access_outlives_the_engine_in_the_store_and_goes_with_the_pulls() {
+        use std::os::unix::net::UnixDatagram;
+        use velarx_wire::sdnotify::receive_with_fds;
+        let tmp = tempfile::tempdir().unwrap();
+        let notify = tmp.path().join("notify");
+        let manager = UnixDatagram::bind(&notify).unwrap();
+        let first = service(tmp.path()).await;
+        let area = first.staging_area();
+        let id = published(&area, &[("example.com/a", "t")]);
+        first
+            .keep_lazy_access_in(super::super::AccessStore::new(
+                Some(notify.clone().into()),
+                None,
+            ))
+            .unwrap();
+        first
+            .set_lazy_access(&id, "example.com/a:t", &creds("alice:s3cr3t"))
+            .unwrap();
+        let (state, mut fds) = receive_with_fds(&manager).unwrap();
+        assert_eq!(state, "FDSTORE=1\nFDNAME=velarx-lazy-access.1\nFDPOLL=0");
+
+        // (the next engine, passed what the manager kept)
+        let next = super::super::AccessStore::new(
+            Some(notify.into()),
+            Some(super::super::StoredAccess {
+                number: 1,
+                fd: fds.pop().unwrap(),
+            }),
+        );
+        let again = service(tmp.path()).await;
+        assert_eq!(again.keep_lazy_access_in(next).unwrap(), 1);
+        let kept = again.funnel.access.locked()["example.com/a"].access.clone();
+        assert_eq!(kept.creds.unwrap().password, "s3cr3t");
+        assert_eq!(again.lazy_access_passed_on().unwrap().unwrap().number, 1);
+
+        // (the pull went: nothing is kept for its repository)
+        area.remove_pull(&id).unwrap();
+        again.forget_unused_lazy_access().await;
+        assert!(again.funnel.access.locked().is_empty());
+        let (state, _) = receive_with_fds(&manager).unwrap();
+        assert_eq!(state, "FDSTOREREMOVE=1\nFDNAME=velarx-lazy-access.1");
+        assert!(again.lazy_access_passed_on().unwrap().is_none());
+    }
+
+    /// The access of the repositories no staged pull comes from is not
+    /// taken back at a start.
+    #[tokio::test]
+    async fn a_start_takes_back_only_the_access_of_pulls_still_staged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service(tmp.path()).await;
+        let area = service.staging_area();
+        published(&area, &[("example.com/a", "t")]);
+        let (a, gone) = (creds("alice:of-a"), creds("bob:of-gone"));
+        let store = super::super::AccessStore::new(None, None);
+        store
+            .keep(&std::collections::BTreeMap::from([
+                ("example.com/a", &a),
+                ("example.com/gone", &gone),
+            ]))
+            .unwrap();
+        let next = super::super::AccessStore::new(None, store.passed_on().unwrap());
+        assert_eq!(service.keep_lazy_access_in(next).unwrap(), 1);
+        let kept = service.funnel.access.locked();
+        assert_eq!(Vec::from_iter(kept.keys()), ["example.com/a"]);
+        drop(kept);
+        assert!(service
+            .keep_lazy_access_in(super::super::AccessStore::new(None, None))
+            .is_err());
     }
 }
