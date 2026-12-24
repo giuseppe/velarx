@@ -1141,7 +1141,7 @@ fn other_fields(spec: &Value, req: &mut CreateContainerRequest) -> ApiResult<()>
     // the server's environment, as podman's server does
     let (all, proxy) = (b(spec, "env_host"), b(spec, "httpproxy"));
     if all || proxy {
-        let host = crate::cli::run::host_env(all, proxy, std::env::vars(), &req.env);
+        let host = velarx_wire::request::host_env(all, proxy, std::env::vars(), &req.env);
         req.env.splice(0..0, host);
     }
     if let Some(a) = field(spec, "health_check_on_failure_action").and_then(Value::as_i64) {

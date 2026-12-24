@@ -1580,7 +1580,7 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
                     image_output: sbom_image_output,
                     image_purl_output: sbom_image_purl_output,
                 },
-                proxy_env: cli::run::host_env(
+                proxy_env: velarx_wire::request::host_env(
                     false,
                     http_proxy.unwrap_or(true),
                     std::env::vars(),

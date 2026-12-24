@@ -28,11 +28,7 @@ pub(crate) use remove::*;
 use velarx_proto::engine::Condition;
 use velarx_proto::workload::EventKind;
 
-/// The id podman shows for an image: the digest of its config, without the
-/// algorithm (64 hex digits for a sha256, 128 for a sha512).
-pub(super) fn image_id(rec: &ImageRecord) -> String {
-    rec.config_digest.hex()
-}
+pub(super) use velarx_core::services::image_id;
 
 pub(super) fn display_name(tag: &ImageTag) -> String {
     velarx_wire::events::display_name(&tag.repository, &tag.tag)
@@ -65,26 +61,15 @@ pub(super) async fn image_display_names(
 /// The image `name` designates: a name, an id or id prefix (config or
 /// manifest digest, with or without `sha256:`).
 pub(super) async fn resolve_image(state: &AppState, name: &str) -> ApiResult<ImageRecord> {
-    use velarx_types::ImageError;
-    match state.image_service.get(name).await {
-        Ok(rec) => Ok(rec),
-        // (podman refuses these before it looks, with the cause of the parse)
-        Err(ImageError::Invalid(m)) => {
-            let cause = m
-                .strip_prefix("parsing reference")
-                .and_then(|_| m.rsplit(": ").next())
-                .unwrap_or(&m)
-                .to_string();
-            Err(ApiError::no_such(Kind::Image, m)
+    state.image_service.resolve_image(name).await.map_err(|u| {
+        let e = ApiError::no_such(Kind::Image, u.message);
+        match u.invalid {
+            Some(cause) => e
                 .with_cause(cause)
-                .with_condition(Condition::InvalidReference))
+                .with_condition(Condition::InvalidReference),
+            None => e,
         }
-        Err(ImageError::Pulling(m)) => Err(ApiError::no_such(Kind::Image, m)),
-        Err(_) => Err(ApiError::no_such(
-            Kind::Image,
-            format!("{name}: image not known"),
-        )),
-    }
+    })
 }
 
 /// Everything the shapes are made of.
@@ -729,36 +714,9 @@ pub(crate) async fn found(state: &AppState, name: &str) -> ApiResult<()> {
     }
 }
 
-/// `name` with the registry a new name gets: its own, else Docker Hub for
-/// the Docker API when the configuration asks, else `localhost`.
+/// `name` with the registry a new name gets (`velarx_core::services::qualify_name`).
 pub(crate) fn qualify_name(state: &AppState, libpod: bool, name: &str) -> String {
-    let qualified = name
-        .split_once('/')
-        .is_some_and(|(first, _)| velarx_base::reference::is_registry_domain(first));
-    if qualified {
-        docker_hub_name(name)
-    } else if !libpod && state.config.api.compat_api_enforce_docker_hub {
-        if name.contains('/') {
-            format!("docker.io/{name}")
-        } else {
-            format!("docker.io/library/{name}")
-        }
-    } else {
-        format!("localhost/{name}")
-    }
-}
-
-/// A name of Docker Hub as podman normalises it: `docker.io/foo` is
-/// `docker.io/library/foo` (and `index.docker.io` is `docker.io`).
-fn docker_hub_name(name: &str) -> String {
-    let rest = name
-        .strip_prefix("docker.io/")
-        .or_else(|| name.strip_prefix("index.docker.io/"));
-    match rest {
-        Some(r) if !r.contains('/') => format!("docker.io/library/{r}"),
-        Some(r) => format!("docker.io/{r}"),
-        None => name.to_string(),
-    }
+    velarx_core::services::qualify_name(&state.config, libpod, name)
 }
 
 /// The steps of the history of an image, the newest first, with the size
@@ -1350,20 +1308,6 @@ mod tests {
         assert_eq!(p.0.id, "base");
         assert!(parent_of(&images, (&images[0].1, "2026-01-01T00:00:00Z"), "base").is_none());
         assert!(parent_of(&images, (&l(&[]), "2026-01-05T00:00:00Z"), "empty").is_none());
-    }
-
-    #[test]
-    fn docker_hub_names_are_normalised() {
-        assert_eq!(
-            docker_hub_name("docker.io/foo:1"),
-            "docker.io/library/foo:1"
-        );
-        assert_eq!(
-            docker_hub_name("index.docker.io/foo"),
-            "docker.io/library/foo"
-        );
-        assert_eq!(docker_hub_name("docker.io/a/foo:1"), "docker.io/a/foo:1");
-        assert_eq!(docker_hub_name("quay.io/foo:1"), "quay.io/foo:1");
     }
 
     fn image_filters(args: &[&str]) -> Filters {

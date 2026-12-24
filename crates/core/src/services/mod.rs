@@ -39,6 +39,11 @@ mod volcheck;
 pub mod volcopy;
 mod volume;
 
+/// The bytes an operation reads (an archive, a context) or writes, as they
+/// come.
+pub type ByteStream =
+    std::pin::Pin<Box<dyn futures::Stream<Item = std::io::Result<bytes::Bytes>> + Send>>;
+
 pub use build::*;
 pub use cancel::Cancel;
 pub use cgroup::*;

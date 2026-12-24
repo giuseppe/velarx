@@ -58,7 +58,7 @@ impl Local {
     /// own, and nothing would end them after this process.
     pub fn stop_builds(&self) {
         let limit = std::time::Duration::from_secs(self.state.config.server.shutdown_timeout_secs);
-        let left = self.rt.block_on(self.state.build_service.stop_all(limit));
+        let left = self.rt.block_on(self.state.build.builds.stop_all(limit));
         if left > 0 {
             tracing::warn!(
                 "{left} builds did not stop in {}s: `system prune --build` removes their containers",

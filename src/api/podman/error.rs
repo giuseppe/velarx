@@ -263,6 +263,24 @@ impl From<std::io::Error> for ApiError {
     }
 }
 
+impl From<velarx_core::services::build::front::FrontError> for ApiError {
+    fn from(e: velarx_core::services::build::front::FrontError) -> Self {
+        use velarx_core::services::build::front::FrontError as E;
+        let status = match e {
+            E::Io(e) => return e.into(),
+            E::Image(e) => return e.into(),
+            E::Invalid(_) => 400,
+            E::NotFound(_) => 404,
+            E::Stalled(_) => 408,
+            E::TooLarge(_) => 413,
+            E::Busy(_) => 429,
+            E::NoRoom(_) => 507,
+            E::Failed(_) => 500,
+        };
+        Self::new(status, e.to_string())
+    }
+}
+
 impl From<velarx_base::ids::IdsError> for ApiError {
     fn from(e: velarx_base::ids::IdsError) -> Self {
         Self::internal(e.to_string())

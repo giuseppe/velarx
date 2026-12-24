@@ -25,6 +25,7 @@ mod context;
 pub mod copy;
 mod copystep;
 pub mod entitlement;
+pub mod front;
 pub mod git;
 mod helper;
 mod imagetree;

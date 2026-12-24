@@ -987,7 +987,7 @@ pub(super) async fn commit(
     let progress = futures::stream::unfold(rx, |mut rx| async move {
         let p = rx.recv().await?;
         let reply = Committed {
-            progress: Some(podman::images::pull::progress_record(p)),
+            progress: Some(velarx_core::services::meter::progress_record(p)),
             id: None,
         };
         Some((
