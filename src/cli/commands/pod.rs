@@ -1077,6 +1077,8 @@ fn clone_pod(
 ) -> anyhow::Result<String> {
     let record = client.inspect_pod(pod)?;
     let mut spec = record.spec;
+    // (the cgroup the kubelet made is the original's, not the copy's)
+    spec.cgroup_parent_is_pod = false;
     // (the scope the pod was made with is asked again by its
     // `--cgroups`: `cgroup_mode` is what the engine resolved, not an option;
     // a `no-conmon` pod takes the engine's default)
