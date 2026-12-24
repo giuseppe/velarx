@@ -72,6 +72,12 @@ pub fn cgroup_path(name: &str) -> Result<String, velarx_base::ids::IdsError> {
     Ok(path)
 }
 
+/// Whether the slice `name` is there and is not the root one.
+pub fn exists(name: &str) -> Result<bool, velarx_base::ids::IdsError> {
+    Ok(name != "-.slice"
+        && std::path::Path::new(&format!("/sys/fs/cgroup{}", cgroup_path(name)?)).is_dir())
+}
+
 /// Whether a process is in the slice `name` (`populated 1` of its
 /// `cgroup.events`; a slice that is not there has none).
 pub fn populated(name: &str) -> Result<bool, velarx_base::ids::IdsError> {
@@ -227,24 +233,43 @@ pub fn stop(name: &str) -> io::Result<()> {
 /// which the manager would make without limits when the slice is gone (the
 /// manager restarted, or the last container of the pod ended).
 #[derive(Default)]
-pub struct Slices(std::sync::Mutex<std::collections::HashMap<String, (String, PodResources)>>);
+pub struct Slices {
+    made: std::sync::Mutex<std::collections::HashMap<String, (String, PodResources)>>,
+    /// The slices another made, the kubelet, each with a pod that is in it:
+    /// the sandboxes of a pod share one.  They are not made again.
+    foreign: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+}
 
 impl Slices {
     pub fn remember(&self, name: &str, pod: &str, limits: &PodResources) {
-        self.0
+        self.made
             .locked()
             .insert(name.to_string(), (pod.to_string(), limits.clone()));
     }
 
+    /// The slice `name` is the pod's and another made it.
+    pub fn remember_foreign(&self, name: &str, pod: &str) {
+        self.foreign
+            .locked()
+            .insert((name.to_string(), pod.to_string()));
+    }
+
+    /// The pod is no longer in the slice `name` another made.
+    pub fn forget_foreign(&self, name: &str, pod: &str) {
+        self.foreign
+            .locked()
+            .remove(&(name.to_string(), pod.to_string()));
+    }
+
     pub fn forget(&self, name: &str) {
-        self.0.locked().remove(name);
+        self.made.locked().remove(name);
     }
 
     /// The slice, its pod and its limits for the systemd cgroup path of a
     /// container (`slice:prefix:name`), when it is the slice of a pod.
     fn of_path(&self, cgroups_path: &str) -> Option<(String, String, PodResources)> {
         let slice = cgroups_path.split(':').next()?;
-        let map = self.0.locked();
+        let map = self.made.locked();
         let (pod, limits) = map.get(slice)?;
         Some((slice.to_string(), pod.clone(), limits.clone()))
     }
@@ -252,6 +277,13 @@ impl Slices {
     /// Before the scope of a container of a pod is asked for: the slice of
     /// the pod is there with its limits.
     pub fn ensure(&self, cgroups_path: &str) -> Result<(), String> {
+        let slice = cgroups_path.split(':').next().unwrap_or_default();
+        if self.foreign.locked().iter().any(|(name, _)| name == slice) {
+            return match exists(slice).map_err(|e| e.to_string())? {
+                true => Ok(()),
+                false => Err(format!("the slice {slice} of the pod is gone")),
+            };
+        }
         let Some((name, pod, limits)) = self.of_path(cgroups_path) else {
             return Ok(());
         };
@@ -286,6 +318,21 @@ mod tests {
             assert!(slice_name(bad, P).is_err(), "{bad}");
         }
         assert!(slice_name("a.slice", "../x").is_err());
+    }
+
+    /// The slice another made for a pod is not made again, with no limits.
+    #[test]
+    fn a_foreign_slice_that_is_gone_is_an_error() {
+        let slices = Slices::default();
+        let (name, path) = ("velarxgone-p1.slice", "velarxgone-p1.slice:velarx:c1");
+        assert!(!exists(name).unwrap());
+        assert!(!exists("-.slice").unwrap());
+        slices.remember_foreign(name, "p1");
+        slices.remember_foreign(name, "p2");
+        slices.forget_foreign(name, "p1");
+        assert!(slices.ensure(path).unwrap_err().contains("is gone"));
+        slices.forget_foreign(name, "p2");
+        slices.ensure(path).unwrap();
     }
 
     #[test]
