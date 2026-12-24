@@ -35,11 +35,12 @@ The socket is `0600` and only root and the user of `velarx-cri` are served
 (`SO_PEERCRED`), whatever the permissions of the socket become.
 
 The cgroup driver is the engine's (`[server] cgroup_manager`, shown by
-`crictl runtime-config`; the kubelet's `cgroupDriver` must match).  With the
-cgroupfs driver the cgroup parent of a sandbox is the cgroup the kubelet made
-for the pod: the containers are `velarx-<id>` in it, their monitors in
-`runtime` next to them, and its limits stay the kubelet's (the resources of
-the sandbox, and those of an update, are not written there).  A parent that is
+`crictl runtime-config`; the kubelet's `cgroupDriver` must match).  The cgroup
+parent of a sandbox is the cgroup the kubelet made for the pod: the containers
+are in it, and its limits stay the kubelet's (the resources of
+the sandbox, and those of an update, are not written there).  With the
+cgroupfs driver they are `velarx-<id>`, with their monitors in `runtime` next to
+them; with the systemd driver, the scopes `velarx-<id>.scope`.  A parent that is
 not there, the root of the hierarchy or a cgroup of the engine gets a cgroup of
 the pod below it, with those limits.  The runtime handlers are the default one and the runtimes of the engine's
 `[runtimes]`, which is what a Kubernetes RuntimeClass names.

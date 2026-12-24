@@ -188,6 +188,8 @@ teardown_file () {
     "${SH[@]}" container rm -t 0 -f -i c1 c2 c3 c4 c6 nolimit > /dev/null 2>&1
     "${SH[@]}" pod rm -t 0 -f -i cpod lpod clipod iopod > /dev/null 2>&1
     [ ! -s "$WORKDIR/loop" ] || losetup -d "$(cat "$WORKDIR/loop")"
+    # (with the slices below it, those of the test of the kubelet's)
+    [ "$(id -u)" != 0 ] || systemctl stop velarxe2e.slice 2> /dev/null
     kill "$DAEMON" 2> /dev/null
     # what a failed test left: the units of the daemons, the daemons and the monitors
     for d in "$WORKDIR"/u-*; do
@@ -546,6 +548,72 @@ unit_gone () {
     "${SH[@]}" pod create --name npod --cgroup-parent velarx-test.slice --network none > /dev/null
     check "a pod without limits has no slice" 400 "$(api POST pods/npod/update '{"memory":{"limit":134217728}}')"
     "${SH[@]}" pod rm -t 0 -f npod > /dev/null
+}
+
+# The kubelet's systemd driver makes a slice for each pod: the scopes of the containers are in it, and its
+# limits stay the kubelet's.
+@test "the slice of the kubelet's systemd driver is the cgroup of the pod" {
+    [ "$(id -u)" = 0 ] || skip "the CRI is tested as root"
+    e2e_need_cri
+    command -v crictl > /dev/null || skip "crictl is not installed"
+    main_env
+    local sock=$WORKDIR/cri.sock engine=$WORKDIR/engine.sock frontend
+    mkdir -p "$WORKDIR/logs"
+    "$BIN/velarx-cri" --socket "$sock" --engine-socket "$engine" --pod-network= --no-nri > "$WORKDIR/cri.log" 2>&1 3>&- &
+    frontend=$!
+    echo "$frontend" > "$WORKDIR/cri.pid"
+    e2e_wait_path_of "$sock" "$frontend" 60
+    cc () { crictl --timeout 120s -r "unix://$sock" -i "unix://$sock" "$@" 2> "$WORKDIR/crictl.err"; }
+    cc pull "$IMAGE" > /dev/null
+    check "pull" 0 $?
+    local slice=velarxe2e-podu9.slice top=/sys/fs/cgroup/velarxe2e.slice
+    local kcg=$top/$slice
+    systemctl start "$slice" && systemctl set-property --runtime "$slice" MemoryMax=128M || exit 1
+    cat > "$WORKDIR/slpod.json" <<JSON
+{"metadata": {"name": "kubelet-slice", "namespace": "default", "uid": "u9", "attempt": 0},
+ "log_directory": "$WORKDIR/logs",
+ "linux": {"cgroup_parent": "/velarxe2e.slice/$slice", "resources": {"memory_limit_in_bytes": 67108864}}}
+JSON
+    echo "{\"metadata\": {\"name\": \"k\"}, \"image\": {\"image\": \"$IMAGE\"}, \"log_path\": \"sl.log\", \"command\": [\"sleep\", \"300\"]}" > "$WORKDIR/slctr.json"
+    pod=$(cc runp "$WORKDIR/slpod.json")
+    check "a sandbox in the kubelet's slice of the pod" 0 $?
+    ctr=$(cc create "$pod" "$WORKDIR/slctr.json" "$WORKDIR/slpod.json")
+    cc start "$ctr" > /dev/null
+    check "start" 0 $?
+    check "the scope of the container is in the slice" 1 "$(test -d "$kcg/velarx-$ctr.scope" && echo 1)"
+    check "no slice of the engine below it" 0 "$(find "$kcg" -name '*velarx_pod*' | grep -c .)"
+    check "the limits of the slice are the kubelet's" 134217728 "$(cat "$kcg/memory.max")"
+    varlinkctl call "unix:$engine" org.velarx.Engine.PodUpdate "{\"name\": \"$pod\", \"resources\": {\"memory\": 33554432}}" > /dev/null
+    check "an update of the pod" 0 $?
+    check "leaves them too" 134217728 "$(cat "$kcg/memory.max")"
+    check_match "the stats of the sandbox are those of the slice" "^[1-9][0-9]*$" \
+        "$(cc statsp -o json --id "$pod" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["stats"][0]["linux"]["memory"]["availableBytes"]["value"])')"
+    cc stopp "$pod" > /dev/null
+    check "the slice stays when the pod stops" 1 "$(test -d "$kcg" && echo 1)"
+    cc rmp "$pod" > /dev/null
+    check "and when it is removed, empty" 0 "$(find "$kcg" -mindepth 1 -type d | grep -c .)"
+
+    # a slice that is gone is not made again, with no limits: also when another sandbox of the pod
+    # was removed
+    local old
+    old=$(cc runp "$WORKDIR/slpod.json")
+    sed -i 's/"attempt": 0/"attempt": 1/' "$WORKDIR/slpod.json"
+    pod=$(cc runp "$WORKDIR/slpod.json")
+    check "a second sandbox of the pod" 0 $?
+    cc stopp "$old" > /dev/null
+    cc rmp "$old" > /dev/null
+    ctr=$(cc create "$pod" "$WORKDIR/slctr.json" "$WORKDIR/slpod.json")
+    systemctl kill -s KILL "$slice"
+    systemctl stop "$slice"
+    cc start "$ctr" > /dev/null
+    check "no container starts in a slice that is gone" 1 "$?"
+    check_match "and it says so" "the slice $slice of the pod is gone" "$(cat "$WORKDIR/crictl.err")"
+    check "the slice is not made again" 0 "$(test -e "$kcg" && echo 1 || echo 0)"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    systemctl stop velarxe2e.slice
+    kill -INT "$frontend"
+    e2e_wait_exit "$frontend"
 }
 
 @test "a path is not a slice" {

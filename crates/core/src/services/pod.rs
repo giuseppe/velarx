@@ -510,9 +510,10 @@ pub fn generated_pod_name() -> String {
 }
 
 /// The containers of a pod a log follow reads, as the pod has them each time.
-/// The slice that is the cgroup of the pod `pod_id`, when its containers
+/// The slice the engine makes for the pod `pod_id`, when its containers
 /// are scopes in a slice and the pod was made with limits (a pod without
-/// has no cgroup of its own: its containers are in the parent).
+/// has no cgroup of its own: its containers are in the parent, as those of a
+/// pod whose parent is its cgroup).
 pub(crate) fn slice_of(
     container_service: &ContainerService,
     pod_id: &str,
@@ -522,6 +523,7 @@ pub(crate) fn slice_of(
         return Ok(None);
     };
     if spec.resources.is_none()
+        || spec.cgroup_parent_is_pod
         || !matches!(
             container_service.pod_cgroup(Some(parent), scope_mode(spec))?,
             PodCgroup::Slice
@@ -532,6 +534,14 @@ pub(crate) fn slice_of(
     podslice::slice_name(parent, pod_id)
         .map(Some)
         .map_err(PodError::InvalidConfig)
+}
+
+/// The slice that is the cgroup of the pod of `spec` and that another made,
+/// the kubelet.
+fn foreign_slice(spec: &PodSpec) -> Option<&str> {
+    spec.cgroup_parent
+        .as_deref()
+        .filter(|p| spec.cgroup_parent_is_pod && p.ends_with(".slice") && !p.starts_with('/'))
 }
 
 /// What the monitor of a member of `pod` applies its exit policy with.
@@ -635,6 +645,11 @@ impl PodService {
     /// Tell the container service the slice of the pod and its limits (for
     /// a member that starts alone).
     fn remember_slice(&self, pod_id: &str, spec: &PodSpec) {
+        if let Some(name) = foreign_slice(spec) {
+            self.container_service
+                .pod_slices
+                .remember_foreign(name, pod_id);
+        }
         if let (Ok(Some(name)), Some(limits)) = (self.slice_of(pod_id, spec), &spec.resources) {
             self.container_service
                 .pod_slices
@@ -657,6 +672,8 @@ impl PodService {
             PodCgroup::Tree(cm) => cm
                 .set_pod_limits(parent, pod_id, spec.cgroup_parent_is_pod, limits)
                 .map_err(|e| PodError::InvalidConfig(format!("the cgroup of the pod: {e}"))),
+            // (the limits are those its maker gave it)
+            PodCgroup::Slice if spec.cgroup_parent_is_pod => Ok(()),
             PodCgroup::Slice => {
                 let name = self.slice_of(pod_id, spec)?.ok_or_else(|| {
                     PodError::InvalidConfig("the pod has no cgroup parent for its slice".into())
@@ -695,7 +712,10 @@ impl PodService {
                     .pod_cgroup_path(parent, &pod.id, spec.cgroup_parent_is_pod)
                     .map(|p| format!("/{}", p.trim_start_matches('/')))
                     .unwrap_or_default(),
-                PodCgroup::Slice => match self.slice_of(&pod.id, spec) {
+                PodCgroup::Slice => match foreign_slice(spec)
+                    .map(|name| Ok(Some(name.to_string())))
+                    .unwrap_or_else(|| self.slice_of(&pod.id, spec))
+                {
                     Ok(Some(name)) => podslice::cgroup_path(&name)?,
                     Err(PodError::Ids(e)) => return Err(e.into()),
                     Ok(None) | Err(_) => String::new(),
@@ -717,6 +737,11 @@ impl PodService {
                 pod_id,
                 spec.cgroup_parent_is_pod,
             );
+        }
+        if let Some(name) = foreign_slice(spec) {
+            self.container_service
+                .pod_slices
+                .forget_foreign(name, pod_id);
         }
         match self.slice_of(pod_id, spec) {
             Ok(Some(name)) => {
@@ -755,6 +780,7 @@ impl PodService {
             PodCgroup::Tree(cm) => cm
                 .set_pod_limits(parent, &pod.id, pod.spec.cgroup_parent_is_pod, &resources)
                 .map_err(|e| PodError::InvalidConfig(format!("the cgroup of the pod: {e}")))?,
+            PodCgroup::Slice if pod.spec.cgroup_parent_is_pod => {}
             PodCgroup::Slice => match self.slice_of(&pod.id, &pod.spec)? {
                 Some(name) => {
                     podslice::update(&name, &resources).map_err(PodError::InvalidConfig)?
@@ -847,7 +873,7 @@ impl PodService {
                 .map_err(PodError::InvalidConfig)?;
         }
         // (a cgroup parent is the pod's own where another made it for the
-        // pod, in the tree: the engine makes one below any other)
+        // pod: the engine makes one below any other)
         if spec.cgroup_parent_is_pod {
             let parent = spec.cgroup_parent.as_deref();
             spec.cgroup_parent_is_pod = match self
@@ -855,7 +881,11 @@ impl PodService {
                 .pod_cgroup(parent, scope_mode(&spec))?
             {
                 PodCgroup::Tree(cm) => parent.is_some_and(|p| cm.made_for_a_pod(p)),
-                PodCgroup::Slice | PodCgroup::None => false,
+                PodCgroup::Slice => match parent {
+                    Some(p) => p != default_slice && podslice::exists(p)?,
+                    None => false,
+                },
+                PodCgroup::None => false,
             };
         }
         // (the server's pod of `--cgroups=scope`: its containers are
@@ -900,6 +930,11 @@ impl PodService {
             false => None,
         };
         self.make_cgroup(&pod_id, &spec)?;
+        if let Some(name) = foreign_slice(&spec) {
+            self.container_service
+                .pod_slices
+                .remember_foreign(name, &pod_id);
+        }
         let made = async {
             Ok::<_, PodError>(if spec.no_infra {
                 (None, None)

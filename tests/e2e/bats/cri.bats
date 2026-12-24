@@ -884,6 +884,11 @@ JSON
     check "its monitor is in the pod's runtime" 1 "$(grep -c . "$kcg/runtime/cgroup.procs")"
     check "no cgroup of the pod below the kubelet's" 0 "$(test -d "$kcg/$pod" && echo 1 || echo 0)"
     check "the limits of the cgroup are the kubelet's" 134217728 "$(cat "$kcg/memory.max")"
+    # (the cgroup is the original's: a copy has one of its own, with its limits)
+    copy=$("$SH" --socket "$ESOCK" pod clone --memory 32m "$pod" kubelet-copy)
+    check "a clone of the pod" 0 $?
+    check "has a cgroup of its own with its limits" 33554432 "$(cat "$kcg/$copy/memory.max")"
+    "$SH" --socket "$ESOCK" pod rm -f "$copy" > /dev/null
     cc stopp "$pod" > /dev/null
     cc rmp "$pod" > /dev/null
     check "the container's cgroup goes with the pod" 0 "$(test -e "$kcg/velarx-$ctr" && echo 1 || echo 0)"

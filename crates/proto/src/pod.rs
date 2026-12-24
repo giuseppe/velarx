@@ -580,9 +580,9 @@ pub struct PodSpec {
     #[serde(default)]
     pub cgroup_parent: Option<String>,
     /// The cgroup parent is the cgroup of the pod itself, made and limited by
-    /// another (the kubelet): the containers and their
-    /// monitors are made in it, with no cgroup of the pod below it; kept for a
-    /// cgroup of the hierarchy that is there, not its root and not a slice
+    /// another (the kubelet): the containers are made in it, with no cgroup
+    /// of the pod below it; kept for a cgroup or a slice that is there and is
+    /// not the root
     #[serde(default)]
     pub cgroup_parent_is_pod: bool,
     /// `--cgroups`: the mode of the infra container ("" the default,
