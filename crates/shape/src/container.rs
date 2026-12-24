@@ -702,25 +702,99 @@ pub fn libpod_v4_inspect(c: &ContainerRecord) -> Value {
     d
 }
 
-/// Docker's ContainerJSON.
+/// The keys of Docker's ContainerJSON.
+const DOCKER_KEYS: &str = "
+    Id Created Path Args State Image ResolvConfPath HostnamePath HostsPath
+    LogPath Name RestartCount Driver Platform MountLabel ProcessLabel
+    AppArmorProfile ExecIDs HostConfig GraphDriver SizeRw SizeRootFs Mounts
+    Config NetworkSettings";
+
+/// The keys of Docker's ContainerState.
+const DOCKER_STATE_KEYS: &str = "
+    Status Running Paused Restarting OOMKilled Dead Pid ExitCode Error
+    StartedAt FinishedAt Health";
+
+/// The keys of Docker's container Config.
+const DOCKER_CONFIG_KEYS: &str = "
+    Hostname Domainname User AttachStdin AttachStdout AttachStderr
+    ExposedPorts Tty OpenStdin StdinOnce Env Cmd Healthcheck ArgsEscaped Image
+    Volumes WorkingDir Entrypoint NetworkDisabled MacAddress OnBuild Labels
+    StopSignal StopTimeout Shell";
+
+/// The keys of Docker's HostConfig.
+const DOCKER_HOST_CONFIG_KEYS: &str = "
+    Binds ContainerIDFile LogConfig NetworkMode PortBindings RestartPolicy
+    AutoRemove VolumeDriver VolumesFrom ConsoleSize Annotations CapAdd CapDrop
+    CgroupnsMode Dns DnsOptions DnsSearch ExtraHosts GroupAdd IpcMode Cgroup
+    Links OomScoreAdj PidMode Privileged PublishAllPorts ReadonlyRootfs
+    SecurityOpt StorageOpt Tmpfs UTSMode UsernsMode ShmSize Sysctls Runtime
+    Isolation CpuShares Memory NanoCpus CgroupParent BlkioWeight
+    BlkioWeightDevice BlkioDeviceReadBps BlkioDeviceWriteBps
+    BlkioDeviceReadIOps BlkioDeviceWriteIOps CpuPeriod CpuQuota
+    CpuRealtimePeriod CpuRealtimeRuntime CpusetCpus CpusetMems Devices
+    DeviceCgroupRules DeviceRequests MemoryReservation MemorySwap
+    MemorySwappiness OomKillDisable PidsLimit Ulimits CpuCount CpuPercent
+    IOMaximumIOps IOMaximumBandwidth MaskedPaths ReadonlyPaths Init";
+
+/// The keys of Docker's MountPoint.
+const DOCKER_MOUNT_KEYS: &str = "Type Name Source Destination Driver Mode RW Propagation";
+
+/// Only the keys of `list` stay in the object `v`.
+fn keep_keys(v: &mut Value, list: &str) {
+    if let Some(o) = v.as_object_mut() {
+        o.retain(|k, _| list.split_whitespace().any(|l| l == k));
+    }
+}
+
+/// Docker's ContainerJSON: the libpod document with the keys Docker has,
+/// and the ones a Docker client reads that libpod's does not give.  Its
+/// `Config` and `HostConfig` can be the body of a create (clients make a
+/// container again from them).
 pub fn docker_inspect(c: &ContainerRecord) -> Value {
     let mut d = libpod_inspect(c);
     d["Name"] = json!(format!("/{}", c.name));
-    if let Some(cfg) = d["Config"].as_object_mut() {
-        for k in [
-            "Umask",
-            "HealthLogDestination",
-            "HealthcheckMaxLogCount",
-            "HealthcheckMaxLogSize",
-        ] {
-            cfg.remove(k);
-        }
-    }
     d["State"]["Status"] = json!(docker_state_word(c.state));
     // Docker's image ids start with the algorithm
     if !c.image_id.is_empty() && crate::without_algorithm(&c.image_id) == c.image_id {
         d["Image"] = json!(crate::id_with_algorithm(&c.image_id));
     }
+    // The log file is in the format of the CRI (`TIME stdout F text`), not
+    // the JSON lines of Docker's json-file driver that the readers of this
+    // path parse: Docker says "" for the drivers that keep no such file.
+    d["LogPath"] = json!("");
+    d["Platform"] = json!("linux");
+    let h = &mut d["HostConfig"];
+    // (podman's: the name of the driver that a Docker client knows)
+    if h["LogConfig"]["Type"] == "k8s-file" {
+        h["LogConfig"]["Type"] = json!("json-file");
+    }
+    keep_keys(&mut h["LogConfig"], "Type Config");
+    // the name of a runtime, that a create takes
+    h["Runtime"] = json!(c.oci_runtime);
+    // (libpod's word for the paths of a privileged container)
+    if let Some(o) = h["SecurityOpt"].as_array_mut() {
+        o.retain(|o| o != "unmask=all");
+    }
+    // Null is not the same as []: a create with [] masks nothing.  That a
+    // privileged container masks nothing is said by Privileged alone: made
+    // again without it, the container has the default lists.
+    let paths = |list: &Option<Vec<String>>| {
+        json!(list.as_ref().filter(|l| !(c.privileged && l.is_empty())))
+    };
+    h["MaskedPaths"] = paths(&c.host.masked_paths);
+    h["ReadonlyPaths"] = paths(&c.host.readonly_paths);
+    h["MemorySwappiness"] = Value::Null;
+    h["DeviceRequests"] = Value::Null;
+    h["DeviceCgroupRules"] = null_if_empty(&c.host.device_cgroup_rules);
+    keep_keys(h, DOCKER_HOST_CONFIG_KEYS);
+    keep_keys(&mut d["Config"], DOCKER_CONFIG_KEYS);
+    keep_keys(&mut d["State"], DOCKER_STATE_KEYS);
+    if let Some(mounts) = d["Mounts"].as_array_mut() {
+        for m in mounts {
+            keep_keys(m, DOCKER_MOUNT_KEYS);
+        }
+    }
+    keep_keys(&mut d, DOCKER_KEYS);
     d
 }
 
@@ -1072,6 +1146,51 @@ mod tests {
         assert_eq!(d["State"]["Status"], "running");
         assert_eq!(d["Image"], "sha256:123");
         assert!(d["Config"].get("Umask").is_none());
+        // the keys of Docker's documents and no others
+        let only = |v: &Value, list: &str| {
+            for k in v.as_object().unwrap().keys() {
+                assert!(list.split_whitespace().any(|l| l == k), "{k}");
+            }
+        };
+        only(&d, DOCKER_KEYS);
+        only(&d["State"], DOCKER_STATE_KEYS);
+        only(&d["Config"], DOCKER_CONFIG_KEYS);
+        only(&d["HostConfig"], DOCKER_HOST_CONFIG_KEYS);
+        only(&d["Mounts"][0], DOCKER_MOUNT_KEYS);
+        assert_eq!(d["LogPath"], "");
+        assert_eq!(d["Platform"], "linux");
+        assert_eq!((&d["SizeRw"], &d["SizeRootFs"]), (&json!(5), &json!(7)));
+        let h = &d["HostConfig"];
+        assert_eq!(h["LogConfig"], json!({"Type": "json-file", "Config": null}));
+        // unknown is null, not the [] of a container that masks nothing
+        assert_eq!(h["MaskedPaths"], Value::Null);
+        assert_eq!(h["ReadonlyPaths"], Value::Null);
+        assert_eq!(h["DeviceRequests"], Value::Null);
+        assert_eq!(h["DeviceCgroupRules"], Value::Null);
+        assert_eq!(h["MemorySwappiness"], Value::Null);
+        let mut c = c.clone();
+        c.size_rw = None;
+        c.privileged = true;
+        c.oci_runtime = "crun".into();
+        c.host.masked_paths = Some(vec!["/proc/kcore".into()]);
+        c.host.readonly_paths = Some(Vec::new());
+        c.host.device_cgroup_rules = vec!["c 1:3 r".into()];
+        let d = docker_inspect(&c);
+        assert!(d.get("SizeRw").is_none() && d.get("SizeRootFs").is_none());
+        let h = &d["HostConfig"];
+        assert_eq!(h["MaskedPaths"], json!(["/proc/kcore"]));
+        assert_eq!(h["ReadonlyPaths"], Value::Null);
+        assert_eq!(h["DeviceCgroupRules"], json!(["c 1:3 r"]));
+        assert_eq!(h["SecurityOpt"], json!([]));
+        assert_eq!(h["Runtime"], "crun");
+        // not privileged: that nothing is masked was asked for
+        c.privileged = false;
+        c.host.masked_paths = Some(Vec::new());
+        let h = &docker_inspect(&c)["HostConfig"];
+        assert_eq!(
+            (&h["MaskedPaths"], &h["ReadonlyPaths"]),
+            (&json!([]), &json!([]))
+        );
     }
 
     #[test]

@@ -1020,7 +1020,13 @@ type HostSettings (
 	mount_label: string,
 	process_apparmor: string,
 	effective_caps: []string,
-	bounding_caps: []string
+	bounding_caps: []string,
+	# The paths the OCI configuration of the container masks and makes
+	# read-only (an inspect fills them; none without a configuration yet)
+	masked_paths: ?[]string,
+	readonly_paths: ?[]string,
+	# The device rules asked for (`c 1:3 rwm`)
+	device_cgroup_rules: []string
 )
 
 # A limit (a rate, a weight) of a block device of a container.
@@ -1915,7 +1921,10 @@ type VolumeSpec (
 	labels: [string]string,
 	# The options of the driver (`type`, `device`, `o`, `copy`, `uid`,
 	# `gid`...)
-	options: [string]string
+	options: [string]string,
+	# It goes with the last container that uses it, as the volumes made for
+	# a container do
+	anonymous: bool
 )
 
 # A volume.

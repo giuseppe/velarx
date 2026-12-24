@@ -145,7 +145,7 @@ compat POST /containers/create HostConfig.IpcMode implemented
 compat POST /containers/create HostConfig.Isolation implemented only default is accepted, stricter than podman, which reads none of it
 compat POST /containers/create HostConfig.KernelMemory noop no cgroup v2 file, podman does not read it
 compat POST /containers/create HostConfig.KernelMemoryTCP noop no cgroup v2 file, podman does not read it
-compat POST /containers/create HostConfig.Links refused
+compat POST /containers/create HostConfig.Links refused podman refuses it too, with the same 400
 compat POST /containers/create HostConfig.LogConfig implemented
 compat POST /containers/create HostConfig.LogConfig.Config implemented
 compat POST /containers/create HostConfig.LogConfig.Type implemented
@@ -153,7 +153,7 @@ compat POST /containers/create HostConfig.MaskedPaths implemented
 compat POST /containers/create HostConfig.Memory implemented
 compat POST /containers/create HostConfig.MemoryReservation implemented
 compat POST /containers/create HostConfig.MemorySwap implemented
-compat POST /containers/create HostConfig.MemorySwappiness refused
+compat POST /containers/create HostConfig.MemorySwappiness refused no cgroup v2 file: podman makes a container that does not start
 compat POST /containers/create HostConfig.Mounts implemented
 compat POST /containers/create HostConfig.Mounts.BindOptions implemented
 compat POST /containers/create HostConfig.Mounts.BindOptions.CreateMountpoint noop podman reads none of it and always makes a missing source, so do we (Docker only when set)
@@ -199,7 +199,7 @@ compat POST /containers/create HostConfig.RestartPolicy.Name implemented
 compat POST /containers/create HostConfig.Runtime implemented
 compat POST /containers/create HostConfig.SecurityOpt implemented
 compat POST /containers/create HostConfig.ShmSize implemented
-compat POST /containers/create HostConfig.StorageOpt refused
+compat POST /containers/create HostConfig.StorageOpt refused no quotas: podman refuses it too where its storage has none
 compat POST /containers/create HostConfig.Sysctls implemented
 compat POST /containers/create HostConfig.Tmpfs implemented
 compat POST /containers/create HostConfig.UTSMode implemented

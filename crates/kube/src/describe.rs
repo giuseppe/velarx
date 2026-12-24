@@ -192,6 +192,27 @@ async fn image_config(engine: &Engine, c: &ContainerRecord) -> Result<ImageConfi
         .unwrap_or_default())
 }
 
+/// The container as the documents show it: a volume that goes with its
+/// containers is an emptyDir, not a claim.
+async fn described(
+    engine: &Engine,
+    c: &ContainerRecord,
+    podman_only: bool,
+) -> Result<gen::Container> {
+    let mut made = container(c, &image_config(engine, c).await?, podman_only);
+    for m in &mut made.mounts {
+        if let gen::Source::Volume(name) = &m.source {
+            if let Some(v) = engine.volume(name).await?.filter(|v| v.anonymous) {
+                m.source = gen::Source::Empty {
+                    volume: v.name,
+                    memory: v.options.get("type").is_some_and(|t| t == "tmpfs"),
+                };
+            }
+        }
+    }
+    Ok(made)
+}
+
 /// A pod of a container of its own.
 async fn container_pod(
     engine: &Engine,
@@ -200,7 +221,7 @@ async fn container_pod(
 ) -> Result<gen::Pod> {
     let mut containers = Vec::new();
     for c in records {
-        containers.push(container(c, &image_config(engine, c).await?, podman_only));
+        containers.push(described(engine, c, podman_only).await?);
     }
     let first = &records[0];
     let short = &first.id[..first.id.len().min(12)];
@@ -231,7 +252,7 @@ async fn engine_pod(engine: &Engine, pod: &PodRecord, podman_only: bool) -> Resu
     }
     let mut containers = Vec::new();
     for c in &records {
-        let mut made = container(c, &image_config(engine, c).await?, podman_only);
+        let mut made = described(engine, c, podman_only).await?;
         // play names a container POD-NAME: the name in the pod is NAME
         if let Some(short) = made
             .name

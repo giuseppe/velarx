@@ -68,6 +68,7 @@ async fn create(mut call: Call) -> ApiResult {
         driver: body.driver,
         labels: labels.into_iter().collect(),
         options: options.into_iter().collect(),
+        ..Default::default()
     };
     let volume = engine_call!(
         call.engine,

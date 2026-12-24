@@ -146,6 +146,13 @@ on the Docker routes (lists and prunes) selects what has the label
 with the empty value, as Docker does; podman's compatibility handlers,
 and the libpod routes, take any value of
 .IR KEY .
+.PP
+The inspect of a container of the Docker routes has an empty
+.IR LogPath :
+the log file is in the format of the CRI, not the JSON lines of Docker's
+\fBjson\-file\fR driver that the readers of that path expect; podman gives the
+path of its own.  \fIMaskedPaths\fR and \fIReadonlyPaths\fR are the lists of the
+container, and a create applies the lists it is given, which podman ignores.
 .SH ENVIRONMENT
 .TP
 .I LISTEN_FDS

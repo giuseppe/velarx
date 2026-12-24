@@ -84,6 +84,8 @@ pub fn cpu_millis(q: &str) -> Result<i64, String> {
 pub struct VolumePlan {
     pub name: String,
     pub labels: BTreeMap<String, String>,
+    pub driver: String,
+    pub options: BTreeMap<String, String>,
     /// The files of a ConfigMap or Secret volume: (path, content, mode),
     /// written into it at each play
     pub files: Option<Vec<(String, Vec<u8>, u32)>>,
@@ -198,6 +200,9 @@ pub struct PodPlan {
     pub containers: Vec<ContainerPlan>,
     /// The host paths the containers mount, checked or made first
     pub host_paths: Vec<HostPath>,
+    /// The volumes of its emptyDirs, `POD-VOLUME`: made with it, they go
+    /// with its containers
+    pub empty_dirs: Vec<VolumePlan>,
 }
 
 impl PodPlan {
@@ -210,9 +215,9 @@ impl PodPlan {
 #[derive(Default, Clone, PartialEq)]
 pub struct Plan {
     pub volumes: Vec<VolumePlan>,
-    /// Secret documents: the name and the data of the secret to store (a
-    /// JSON object of the decoded keys)
-    pub secrets: Vec<(String, Vec<u8>)>,
+    /// Secret documents: the name, the data of the secret to store (a
+    /// JSON object of the decoded keys) and its labels
+    pub secrets: Vec<(String, Vec<u8>, BTreeMap<String, String>)>,
     pub pods: Vec<PodPlan>,
     /// What the play does otherwise than a cluster would (more replicas
     /// asked than the one played), for the caller to warn about
@@ -224,7 +229,7 @@ impl std::fmt::Debug for Plan {
         let secrets: Vec<(&str, usize)> = self
             .secrets
             .iter()
-            .map(|(name, data)| (name.as_str(), data.len()))
+            .map(|(name, data, _)| (name.as_str(), data.len()))
             .collect();
         f.debug_struct("Plan")
             .field("volumes", &self.volumes)
@@ -270,6 +275,46 @@ pub struct Options {
     /// The systemd unit that runs the play (`PODMAN_SYSTEMD_UNIT` of its
     /// environment): a label of every container, which `auto-update` restarts
     pub systemd_unit: Option<String>,
+    /// `labels`: of the pods, their containers, the volume claims and the
+    /// secrets, over those of the YAML
+    pub labels: BTreeMap<String, String>,
+    /// `multiplePods`: a Deployment is as many pods as its replicas
+    /// (`NAME-pod-0`...), each with one of the `publish` ports
+    pub multiple_pods: bool,
+}
+
+/// A label as Kubernetes takes it: its key is a name of at most 63 letters,
+/// digits, `-`, `_` and `.` after an optional `DOMAIN/`, its value is empty
+/// or such a name.
+fn check_label(key: &str, value: &str) -> Result<(), String> {
+    let edge = |b: Option<u8>| b.is_some_and(|b| b.is_ascii_alphanumeric());
+    let ends = |s: &str| edge(s.bytes().next()) && edge(s.bytes().last());
+    let name = |s: &str| {
+        s.len() <= 63
+            && ends(s)
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let domain = |s: &str| {
+        s.len() <= 253
+            && s.split('.').all(|part| {
+                ends(part)
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+    };
+    let valid_key = match key.split_once('/') {
+        Some((prefix, n)) => domain(prefix) && name(n),
+        None => name(key),
+    };
+    if !valid_key {
+        return Err(format!("invalid label key `{key}`"));
+    }
+    if !value.is_empty() && !name(value) {
+        return Err(format!("invalid label value `{value}` of the key `{key}`"));
+    }
+    Ok(())
 }
 
 /// The labels of a container that `auto-update` reads, set by annotations
@@ -384,6 +429,105 @@ pub fn pod_names(docs: &[Value]) -> Vec<String> {
             .filter(|n| !n.is_empty())
         })
         .collect()
+}
+
+/// The replicas of a document: 1 for what has none.
+fn replicas_of(kind: &str, doc: &Value) -> Result<u64, String> {
+    match text(&doc["spec"], "replicas") {
+        v if !v.is_empty() && matches!(kind, "Deployment" | "ReplicaSet") => {
+            v.parse().map_err(|_| {
+                format!(
+                    "invalid replicas `{v}` of the {kind} {}",
+                    text(&doc["metadata"], "name")
+                )
+            })
+        }
+        _ => Ok(1),
+    }
+}
+
+/// Whether a play with `multiplePods` makes several pods of a document.
+pub fn has_replicas(docs: &[Value]) -> bool {
+    docs.iter()
+        .any(|d| replicas_of(text(d, "kind"), d).is_ok_and(|n| n > 1))
+}
+
+/// Whether the pod `name` is one of those a play with `multiplePods` makes
+/// of the documents: `NAME-pod-N`, with N below the replicas.
+pub fn is_replica(docs: &[Value], name: &str) -> bool {
+    let Some((base, n)) = name.rsplit_once('-') else {
+        return false;
+    };
+    let Some(n) = n.parse::<u64>().ok().filter(|i| i.to_string() == n) else {
+        return false;
+    };
+    docs.iter().any(|d| {
+        let kind = text(d, "kind");
+        replicas_of(kind, d).is_ok_and(|count| count > 1 && n < count)
+            && pod_name(kind, text(&d["metadata"], "name")) == base
+    })
+}
+
+/// What keeps the pods of a play with `multiplePods` from being there
+/// together: two containers of one name and, for pods that are started
+/// (`start`), a port of the host published twice.
+///
+/// The engine publishes a port with no address, on `0.0.0.0` or on `::` on
+/// every address of both families.  With `sockets` (rootless, or pasta) that
+/// is a socket for each family, which leaves no IPv6 address to another pod.
+/// Without, the firewall tells a port of one IPv6 address from it; only
+/// `::1` has a socket.
+pub fn check_together(pods: &[PodPlan], start: bool, sockets: bool) -> Result<(), String> {
+    use std::net::{IpAddr, Ipv6Addr};
+    let mut names = std::collections::HashSet::new();
+    if let Some(name) = pods
+        .iter()
+        .flat_map(|p| {
+            // (the infra container, when the YAML names it)
+            let infra = p.spec["infra_name"].as_str();
+            infra
+                .into_iter()
+                .chain(p.all_containers().map(|c| c.name.as_str()))
+        })
+        .find(|n| !names.insert(*n))
+    {
+        return Err(format!("two containers named {name}"));
+    }
+    let with_all = |ip: IpAddr| ip.is_ipv4() || sockets || ip == Ipv6Addr::LOCALHOST;
+    let overlap = |a: Option<IpAddr>, b: Option<IpAddr>| match (a, b) {
+        (None, None) => true,
+        (None, Some(ip)) | (Some(ip), None) => with_all(ip),
+        (Some(a), Some(b)) => a == b,
+    };
+    type Taken<'a> = Vec<(&'a str, Option<IpAddr>)>;
+    let mut taken: HashMap<(u64, &str), Taken<'_>> = HashMap::new();
+    for p in pods.iter().filter(|_| start) {
+        if matches!(p.spec["netns"]["nsmode"].as_str(), Some("host" | "none")) {
+            continue;
+        }
+        for m in list(&p.spec, "portmappings") {
+            let port = m["host_port"].as_u64().unwrap_or(0);
+            let proto = text(m, "protocol");
+            let ip = match text(m, "host_ip").trim_matches(['[', ']']) {
+                "" => None,
+                ip => match ip.parse::<IpAddr>() {
+                    Ok(ip) => Some(ip).filter(|ip| !ip.is_unspecified()),
+                    // (the engine says what is wrong with it)
+                    Err(_) => continue,
+                },
+            };
+            let others = taken.entry((port, proto)).or_default();
+            if let Some((other, _)) = others.iter().find(|(q, a)| *q != p.name && overlap(ip, *a)) {
+                return Err(format!(
+                    "the pods {other} and {} both publish the port {port}/{proto} of the host: \
+                     --publish gives each replica a port of its own",
+                    p.name
+                ));
+            }
+            others.push((p.name.as_str(), ip));
+        }
+    }
+    Ok(())
 }
 
 /// The Secrets a YAML makes (for `kube down`).
@@ -521,20 +665,26 @@ fn volume_files(
 
 /// The volumes of a pod spec: what a mount of each name becomes.
 enum PodVolume {
+    /// A claim, or the volume of an emptyDir
     Claim(String),
     Host(HostPath),
-    Tmpfs(Option<i64>),
     Anonymous,
     Files(String),
     Image(String),
 }
 
+/// `pod` starts the names of the volumes of files: the replicas of a
+/// Deployment share them (they are read-only).
+/// `name` is the pod's own, of its emptyDirs, which are the second answer.
 fn pod_volumes(
     spec: &Value,
     pod: &str,
+    name: &str,
     look: &Lookup<'_>,
     plan: &mut Plan,
-) -> Result<HashMap<String, PodVolume>, String> {
+) -> Result<(HashMap<String, PodVolume>, Vec<VolumePlan>), String> {
+    let own = name;
+    let mut empty_dirs = Vec::new();
     let mut out = HashMap::new();
     for v in list(spec, "volumes") {
         let name = text(v, "name");
@@ -551,11 +701,14 @@ fn pod_volumes(
                 Some(data) => {
                     let files = volume_files(src, data, 0o644)?;
                     let vname = format!("{pod}-{name}");
-                    plan.volumes.push(VolumePlan {
+                    let volume = VolumePlan {
                         name: vname.clone(),
                         files: Some(files),
                         ..Default::default()
-                    });
+                    };
+                    if !plan.volumes.contains(&volume) {
+                        plan.volumes.push(volume);
+                    }
                     Ok(PodVolume::Files(vname))
                 }
                 None if flag(src, "optional") => Ok(PodVolume::Anonymous),
@@ -596,15 +749,22 @@ fn pod_volumes(
                 kind,
             })
         } else if let Some(e) = v.get("emptyDir") {
+            let mut options = BTreeMap::new();
             if text(e, "medium") == "Memory" {
-                let size = match text(e, "sizeLimit") {
-                    "" => None,
-                    s => Some(memory_bytes(s)?),
-                };
-                PodVolume::Tmpfs(size)
-            } else {
-                PodVolume::Anonymous
+                options.insert("type".into(), "tmpfs".into());
+                options.insert("device".into(), "tmpfs".into());
+                if !text(e, "sizeLimit").is_empty() {
+                    let size = memory_bytes(text(e, "sizeLimit"))?;
+                    options.insert("o".into(), format!("size={size}"));
+                }
             }
+            let volume = format!("{own}-{name}");
+            empty_dirs.push(VolumePlan {
+                name: volume.clone(),
+                options,
+                ..Default::default()
+            });
+            PodVolume::Claim(volume)
         } else if let Some(c) = v.get("configMap") {
             let cm = text(c, "name");
             files_volume(plan, c, look.configmap(cm), "ConfigMap", cm)?
@@ -624,7 +784,43 @@ fn pod_volumes(
         };
         out.insert(name.to_string(), vol);
     }
-    Ok(out)
+    Ok((out, empty_dirs))
+}
+
+/// The options a claim gives its volume in podman's annotations.
+fn claim_options(volume: &mut VolumePlan, ann: &BTreeMap<String, String>) -> Result<(), String> {
+    for (k, v) in ann {
+        let Some(key) = k.strip_prefix("volume.podman.io/") else {
+            continue;
+        };
+        let option = match key {
+            "driver" => {
+                volume.driver = v.clone();
+                continue;
+            }
+            "type" | "device" => key,
+            "mount-options" => "o",
+            "uid" | "gid" => {
+                v.parse::<u32>()
+                    .map_err(|_| format!("invalid {k} `{v}` of {}", volume.name))?;
+                key
+            }
+            "import-source" | "image" => {
+                return Err(format!(
+                    "the annotation {k} of the PersistentVolumeClaim {} is not supported",
+                    volume.name
+                ))
+            }
+            _ => continue,
+        };
+        volume.options.insert(option.into(), v.clone());
+    }
+    Ok(())
+}
+
+/// The object `k` of `v`, none when it is null.
+fn given<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    v.get(k).filter(|o| o.is_object())
 }
 
 /// The variables of a container.
@@ -634,15 +830,15 @@ fn env_of(c: &Value, pod: &str, look: &Lookup<'_>) -> Result<Map<String, Value>,
         |b: Vec<u8>, what: &str| String::from_utf8(b).map_err(|_| format!("{what} is not UTF-8"));
     for from in list(c, "envFrom") {
         let prefix = text(from, "prefix");
-        let (data, optional) = if let Some(r) = from.get("configMapRef") {
+        let (data, optional) = if let Some(r) = given(from, "configMapRef") {
             (
                 look.configmap(text(r, "name")).cloned(),
                 flag(r, "optional"),
             )
-        } else if let Some(r) = from.get("secretRef") {
+        } else if let Some(r) = given(from, "secretRef") {
             (look.secret(text(r, "name")), flag(r, "optional"))
         } else {
-            return Err("an envFrom that is neither a configMapRef nor a secretRef".into());
+            continue;
         };
         match data {
             Some(d) => {
@@ -662,7 +858,7 @@ fn env_of(c: &Value, pod: &str, look: &Lookup<'_>) -> Result<Map<String, Value>,
         let value = match e.get("valueFrom") {
             None => Some(text(e, "value").to_string()),
             Some(from) => {
-                if let Some(r) = from.get("configMapKeyRef") {
+                if let Some(r) = given(from, "configMapKeyRef") {
                     let found = look
                         .configmap(text(r, "name"))
                         .and_then(|m| m.get(text(r, "key")).cloned());
@@ -671,22 +867,25 @@ fn env_of(c: &Value, pod: &str, look: &Lookup<'_>) -> Result<Map<String, Value>,
                         None if flag(r, "optional") => None,
                         None => return Err(format!("no ConfigMap key for the variable {name}")),
                     }
-                } else if let Some(r) = from.get("secretKeyRef") {
+                } else if let Some(r) = given(from, "secretKeyRef") {
                     match look.secret_key(text(r, "name"), text(r, "key")) {
                         Some(v) => Some(utf8(v, name)?),
                         None if flag(r, "optional") => None,
                         None => return Err(format!("no Secret key for the variable {name}")),
                     }
-                } else if let Some(f) = from.get("fieldRef") {
+                } else if let Some(f) = given(from, "fieldRef") {
                     match text(f, "fieldPath") {
                         "metadata.name" => Some(pod.to_string()),
                         "metadata.namespace" => Some("default".to_string()),
                         p => return Err(format!("the fieldRef `{p}` is not supported")),
                     }
-                } else {
+                } else if given(from, "resourceFieldRef").is_some() {
                     return Err(format!(
-                        "the valueFrom of the variable {name} is not supported"
+                        "the resourceFieldRef of the variable {name} is not supported"
                     ));
+                } else {
+                    // (a source play does not know: skipped)
+                    Some(text(e, "value").to_string())
                 }
             }
         };
@@ -698,87 +897,6 @@ fn env_of(c: &Value, pod: &str, look: &Lookup<'_>) -> Result<Map<String, Value>,
 }
 
 /// The pull policy Kubernetes gives an image without one.
-/// A field with a meaning on a cluster that play cannot give: given with a
-/// value other than the one Kubernetes defaults to, it is refused, not
-/// ignored.  (What only steers a scheduler, a rollout or the API machinery
-/// of a cluster, with nothing to steer on one host, is left out of the
-/// tables on purpose.)
-type Refused = &'static [(&'static str, &'static [&'static str])];
-
-const POD_SPEC_REFUSED: Refused = &[
-    ("ephemeralContainers", &[]),
-    ("activeDeadlineSeconds", &[]),
-    ("dnsPolicy", &["ClusterFirst", "ClusterFirstWithHostNet"]),
-    ("setHostnameAsFQDN", &["false"]),
-    ("runtimeClassName", &[]),
-    ("readinessGates", &[]),
-    ("resourceClaims", &[]),
-    ("schedulingGates", &[]),
-    ("resources", &[]),
-];
-
-const POD_SC_REFUSED: Refused = &[
-    ("windowsOptions", &[]),
-    ("supplementalGroupsPolicy", &["Merge"]),
-    ("fsGroup", &[]),
-    ("fsGroupChangePolicy", &[]),
-    ("seLinuxChangePolicy", &[]),
-];
-
-const CONTAINER_REFUSED: Refused = &[
-    ("volumeDevices", &[]),
-    ("stdinOnce", &["false"]),
-    ("terminationMessagePath", &["/dev/termination-log"]),
-    ("terminationMessagePolicy", &["File"]),
-];
-
-const CONTAINER_SC_REFUSED: Refused = &[("windowsOptions", &[])];
-
-const RESOURCES_REFUSED: Refused = &[("claims", &[])];
-const PROBE_REFUSED: Refused = &[("terminationGracePeriodSeconds", &[])];
-/// A liveness probe succeeds once (Kubernetes refuses another value).
-const LIVENESS_REFUSED: Refused = &[("successThreshold", &["1"])];
-const LIFECYCLE_REFUSED: Refused = &[("postStart", &[]), ("preStop", &[])];
-const JOB_REFUSED: Refused = &[
-    ("activeDeadlineSeconds", &[]),
-    ("ttlSecondsAfterFinished", &[]),
-    ("suspend", &["false"]),
-    ("completionMode", &["NonIndexed"]),
-    ("podFailurePolicy", &[]),
-    ("successPolicy", &[]),
-    ("backoffLimitPerIndex", &[]),
-    ("maxFailedIndexes", &[]),
-    ("manualSelector", &["false"]),
-    ("podReplacementPolicy", &[]),
-    ("managedBy", &[]),
-];
-const PVC_REFUSED: Refused = &[
-    ("selector", &[]),
-    ("volumeName", &[]),
-    ("volumeMode", &["Filesystem"]),
-    ("dataSource", &[]),
-    ("dataSourceRef", &[]),
-    ("volumeAttributesClassName", &[]),
-];
-
-/// An error for each field of `v` that `table` refuses.
-fn refuse(v: &Value, what: &str, table: Refused) -> Result<(), String> {
-    for (key, default) in table {
-        let Some(given) = v.get(*key) else { continue };
-        let set = match given {
-            Value::Null => false,
-            Value::String(s) => !s.is_empty(),
-            Value::Array(a) => !a.is_empty(),
-            Value::Object(o) => !o.is_empty(),
-            _ => true,
-        };
-        if set && !given.as_str().is_some_and(|s| default.contains(&s)) {
-            return Err(format!("{key} of {what} is not supported"));
-        }
-    }
-    Ok(())
-}
-
 fn default_pull_policy(image: &str) -> &'static str {
     let parts = velarx_base::reference::split(image);
     match (parts.digest, parts.tag) {
@@ -859,7 +977,6 @@ fn shell_quote(s: &str) -> String {
 /// its command, an `httpGet` one `curl` and a `tcpSocket` one `nc` in the
 /// container (the image must have them); a gRPC probe is refused.
 fn health_config(p: &Value, what: &str, cname: &str, ports: &[Value]) -> Result<Value, String> {
-    refuse(p, &format!("the {what} of {cname}"), PROBE_REFUSED)?;
     let port = |h: &Value| -> Result<u16, String> {
         let v = text(h, "port");
         if let Ok(n) = v.parse::<u16>() {
@@ -911,10 +1028,6 @@ fn health_config(p: &Value, what: &str, cname: &str, ports: &[Value]) -> Result<
     } else if let Some(t) = p.get("tcpSocket").filter(|t| t.is_object()) {
         let cmd = format!("nc -z -v {} {} || exit 1", shell_quote(&host(t)), port(t)?);
         vec![json!("CMD-SHELL"), json!(cmd)]
-    } else if p.get("grpc").is_some() {
-        return Err(format!(
-            "the gRPC {what} of {cname} is not supported (exec, httpGet or tcpSocket)"
-        ));
     } else {
         return Err(format!("the {what} of {cname} has no handler"));
     };
@@ -965,39 +1078,85 @@ struct PodContext<'a> {
 /// podman's annotations of the pod and of its containers.
 const PODMAN_ANNOTATIONS: &str = "io.podman.annotations.";
 
-/// The annotations podman's play reads (`KEY` for the pod, `KEY/CONTAINER`
-/// for a container); the others of podman are refused rather than ignored.
-fn check_podman_annotations(ann: &BTreeMap<String, String>) -> Result<(), String> {
-    const POD: [&str; 2] = ["userns", "infra.name"];
-    const CONTAINER: [&str; 10] = [
-        "init",
-        "seccomp",
-        "label",
-        "apparmor",
-        "autoremove",
-        "privileged",
-        "ulimit",
-        "pids-limit",
-        "cpuset",
-        "init.container.type",
-    ];
-    for k in ann.keys() {
-        let Some(rest) = k.strip_prefix(PODMAN_ANNOTATIONS) else {
-            continue;
-        };
-        let ok = match rest.split_once('/') {
-            Some((key, ctr)) => CONTAINER.contains(&key) && !ctr.is_empty(),
-            None => POD.contains(&rest) || rest.starts_with("checkpoint."),
-        };
-        if !ok {
-            return Err(format!(
-                "the annotation {k} is not supported (pod: {}; per container: {})",
-                POD.join(", "),
-                CONTAINER.join(", ")
-            ));
-        }
+/// podman's annotations of a pod, and of one container (`KEY/CONTAINER`),
+/// that a play applies.  The pod's `ulimit` and `init.container.type` are
+/// for every container without its own; `userns` may name the pod.
+const POD_ANNOTATIONS: [&str; 4] = ["userns", "infra.name", "ulimit", "init.container.type"];
+const CONTAINER_ANNOTATIONS: [&str; 8] = [
+    "userns",
+    "init",
+    "label",
+    "autoremove",
+    "ulimit",
+    "pids-limit",
+    "cpuset",
+    "init.container.type",
+];
+
+/// Those podman's play applies and this one does not: refused.  The others
+/// have no effect in podman's play either (`privileged`, `seccomp` and
+/// `apparmor` are only shown by its inspect: the securityContext says what
+/// a container has).
+const POD_ANNOTATIONS_REFUSED: [&str; 2] = ["volumes-from", "autoremove-image"];
+const CONTAINER_ANNOTATIONS_REFUSED: [&str; 6] = [
+    "volumes-from",
+    "cid-file",
+    "keep-original-groups",
+    "kube.image.volumes.mount",
+    "memory-nodes",
+    "mount-context-type",
+];
+
+#[derive(PartialEq)]
+enum Annotation {
+    Applied,
+    Refused,
+    WithoutEffect,
+}
+
+fn podman_annotation(annotation: &str) -> Annotation {
+    let Some(rest) = annotation.strip_prefix(PODMAN_ANNOTATIONS) else {
+        return Annotation::Applied;
+    };
+    let (key, applied, refused): (_, &[&str], &[&str]) = match rest.split_once('/') {
+        Some((key, _)) => (key, &CONTAINER_ANNOTATIONS, &CONTAINER_ANNOTATIONS_REFUSED),
+        None => (rest, &POD_ANNOTATIONS, &POD_ANNOTATIONS_REFUSED),
+    };
+    if applied.contains(&key) || rest.starts_with("checkpoint.") {
+        Annotation::Applied
+    } else if refused.contains(&key) {
+        Annotation::Refused
+    } else {
+        Annotation::WithoutEffect
     }
-    Ok(())
+}
+
+/// Whether an annotation of podman is skipped.
+pub fn annotation_without_effect(annotation: &str) -> bool {
+    podman_annotation(annotation) == Annotation::WithoutEffect
+}
+
+fn check_podman_annotations(ann: &BTreeMap<String, String>) -> Result<(), String> {
+    match ann
+        .keys()
+        .find(|k| podman_annotation(k) == Annotation::Refused)
+    {
+        Some(k) => Err(format!("the annotation {k} is not supported")),
+        None => Ok(()),
+    }
+}
+
+/// The value of podman's annotation `key` for the container `ctr`: its own,
+/// else the pod's.
+fn inherited_annotation<'a>(
+    ann: &'a BTreeMap<String, String>,
+    key: &str,
+    ctr: &str,
+) -> Option<&'a str> {
+    container_annotation(ann, key, ctr).or_else(|| {
+        ann.get(&format!("{PODMAN_ANNOTATIONS}{key}"))
+            .map(String::as_str)
+    })
 }
 
 /// The value of podman's annotation `key` of the container `ctr`.
@@ -1015,30 +1174,13 @@ fn apply_container_annotations(
     s: &mut Map<String, Value>,
     cname: &str,
     ann: &BTreeMap<String, String>,
-    seccomp_root: &str,
 ) -> Result<(), String> {
     let truthy = |v: &str| v.eq_ignore_ascii_case("true");
     if let Some(v) = container_annotation(ann, "init", cname) {
         s.insert("init".into(), json!(truthy(v)));
     }
-    if let Some(v) = container_annotation(ann, "privileged", cname) {
-        if truthy(v) {
-            s.insert("privileged".into(), json!(true));
-        }
-    }
     if let Some(v) = container_annotation(ann, "autoremove", cname) {
         s.insert("remove".into(), json!(truthy(v)));
-    }
-    if let Some(v) = container_annotation(ann, "seccomp", cname) {
-        if let Some(p) = seccomp_path(v, seccomp_root, cname)? {
-            s.insert("seccomp_profile_path".into(), json!(p));
-        }
-    }
-    if let Some(v) = container_annotation(ann, "apparmor", cname) {
-        if v.contains(['\0', '\n']) {
-            return Err(format!("invalid apparmor profile of {cname}"));
-        }
-        s.insert("apparmor_profile".into(), json!(v));
     }
     if let Some(v) = container_annotation(ann, "label", cname) {
         // podman writes the options of --security-opt label=..., comma
@@ -1056,7 +1198,7 @@ fn apply_container_annotations(
         }
         s.insert("selinux_opts".into(), json!(opts));
     }
-    if let Some(v) = container_annotation(ann, "ulimit", cname) {
+    if let Some(v) = inherited_annotation(ann, "ulimit", cname) {
         let mut limits = Vec::new();
         for u in v.split(',').filter(|u| !u.is_empty()) {
             let (name, values) = u
@@ -1144,10 +1286,6 @@ fn container_plan(
         p @ ("Always" | "IfNotPresent" | "Never") => p,
         p => return Err(format!("invalid imagePullPolicy `{p}`")),
     };
-    let what = format!("the container {cname}");
-    refuse(c, &what, CONTAINER_REFUSED)?;
-    refuse(&c["securityContext"], &what, CONTAINER_SC_REFUSED)?;
-    refuse(&c["resources"], &what, RESOURCES_REFUSED)?;
     let mut s = Map::new();
     let name = if ctx.opts.no_pod_prefix {
         cname.to_string()
@@ -1186,23 +1324,23 @@ fn container_plan(
         s.insert("use_image_hostname".into(), json!(true));
     }
     for p in list(c, "ports") {
-        let cp: u16 = text(p, "containerPort")
-            .parse()
-            .map_err(|_| format!("invalid containerPort of {cname}"))?;
-        // as podman: only a port with a hostPort is published, or with
-        // publishAllPorts every port, on the same port of the host
-        let host_port = match text(p, "hostPort") {
-            "" if ctx.opts.publish_all => Some(cp.to_string()),
-            "" => None,
-            h => Some(h.to_string()),
+        let port = |k: &str| match text(p, k) {
+            "" => Ok(0),
+            v => v
+                .parse::<u16>()
+                .map_err(|_| format!("invalid {k} of {cname}")),
         };
-        if let Some(hp) = host_port {
-            let hp: u16 = hp
-                .parse()
-                .map_err(|_| format!("invalid hostPort of {cname}"))?;
-            let proto = match text(p, "protocol") {
-                "" | "TCP" => "tcp",
-                "UDP" => "udp",
+        // as podman: only a port with a hostPort (0 is none) is published,
+        // or with publishAllPorts every port, on the same port of the host
+        let (cp, hp) = match (port("containerPort")?, port("hostPort")?) {
+            (0, hp) => (hp, hp),
+            (cp, 0) if ctx.opts.publish_all => (cp, cp),
+            ports => ports,
+        };
+        if hp != 0 {
+            let proto = match text(p, "protocol").to_ascii_lowercase().as_str() {
+                "" | "tcp" => "tcp",
+                "udp" => "udp",
                 pr => return Err(format!("the protocol {pr} is not supported")),
             };
             ports.push(json!({"container_port": cp, "host_port": hp, "host_ip": text(p, "hostIP"), "protocol": proto}));
@@ -1252,13 +1390,7 @@ fn container_plan(
         }
     };
     // (a whole block of the container's, else the pod's)
-    let inherited = |k: &str| {
-        if sc.get(k).is_some() {
-            &sc[k]
-        } else {
-            &ctx.pod_sc[k]
-        }
-    };
+    let inherited = |k: &str| given(sc, k).unwrap_or(&ctx.pod_sc[k]);
     if flag(sc, "privileged") {
         s.insert("privileged".into(), json!(true));
     }
@@ -1336,7 +1468,7 @@ fn container_plan(
     }
     let se = inherited("seLinuxOptions");
     let mut selinux = Vec::new();
-    for k in ["user", "role", "type", "level"] {
+    for k in ["user", "role", "type", "filetype", "level"] {
         let v = text(se, k);
         if !v.is_empty() {
             if v.contains(['\0', '\n']) {
@@ -1348,49 +1480,49 @@ fn container_plan(
     if !selinux.is_empty() {
         s.insert("selinux_opts".into(), json!(selinux));
     }
-    let seccomp = inherited("seccompProfile");
     let root = ctx
         .opts
         .seccomp_profile_root
         .as_deref()
         .unwrap_or(SECCOMP_PROFILE_ROOT);
-    let profile = match text(seccomp, "type") {
-        // Kubernetes' annotations of before the field: the container's,
-        // else the pod's
-        "" => match ctx
-            .annotations
-            .get(&format!("{SECCOMP_CONTAINER_ANNOTATION}{cname}"))
-            .or_else(|| ctx.annotations.get(SECCOMP_POD_ANNOTATION))
-        {
-            Some(v) => seccomp_path(v, root, cname)?,
-            None => None,
-        },
-        "RuntimeDefault" => None,
-        "Unconfined" => Some("unconfined".to_string()),
-        "Localhost" => Some(localhost_profile(
-            root,
-            text(seccomp, "localhostProfile"),
-            cname,
-        )?),
-        t => return Err(format!("the seccompProfile type {t} is not supported")),
+    let field = |p: &Value| match text(p, "type") {
+        "RuntimeDefault" => Ok(None),
+        "Unconfined" => Ok(Some("unconfined".to_string())),
+        "Localhost" => localhost_profile(root, text(p, "localhostProfile"), cname).map(Some),
+        t => Err(format!("the seccompProfile type {t} is not supported")),
+    };
+    // Kubernetes' annotations of before the field come after it, for the
+    // container and then for the pod, as in podman
+    let annotation = |k: &str| ctx.annotations.get(k);
+    let profile = if let Some(p) = given(sc, "seccompProfile") {
+        field(p)?
+    } else if let Some(v) = annotation(&format!("{SECCOMP_CONTAINER_ANNOTATION}{cname}")) {
+        seccomp_path(v, root, cname)?
+    } else if let Some(p) = given(ctx.pod_sc, "seccompProfile") {
+        field(p)?
+    } else if let Some(v) = annotation(SECCOMP_POD_ANNOTATION) {
+        seccomp_path(v, root, cname)?
+    } else {
+        None
     };
     if let Some(p) = profile {
         s.insert("seccomp_profile_path".into(), json!(p));
     }
     // the probes as health checks, as podman makes them
     let probe_ports = list(c, "ports");
-    let liveness = match c.get("livenessProbe").filter(|p| p.is_object()) {
-        Some(p) => {
-            refuse(
-                p,
-                &format!("the livenessProbe of {cname}"),
-                LIVENESS_REFUSED,
-            )?;
-            Some(health_config(p, "livenessProbe", cname, probe_ports)?)
-        }
+    // (one without a handler play knows, a gRPC one, checks nothing)
+    let probe = |k: &str| {
+        c.get(k).filter(|p| {
+            ["exec", "httpGet", "tcpSocket"]
+                .iter()
+                .any(|h| given(p, h).is_some())
+        })
+    };
+    let liveness = match probe("livenessProbe") {
+        Some(p) => Some(health_config(p, "livenessProbe", cname, probe_ports)?),
         None => None,
     };
-    let startup = match c.get("startupProbe").filter(|p| p.is_object()) {
+    let startup = match probe("startupProbe") {
         Some(p) => {
             let mut hc = health_config(p, "startupProbe", cname, probe_ports)?;
             hc["Successes"] = json!(probe_number(p, "successThreshold", 1)?);
@@ -1398,11 +1530,8 @@ fn container_plan(
         }
         None => None,
     };
-    // a readiness probe only takes a pod out of the endpoints of its
-    // Services, which a play does not make: checked, with nothing to do
-    if let Some(p) = c.get("readinessProbe").filter(|p| p.is_object()) {
-        health_config(p, "readinessProbe", cname, probe_ports)?;
-    }
+    // (a readiness probe only takes a pod out of the endpoints of its
+    // Services, which a play does not make: nothing to do)
     if let Some(hc) = match (&liveness, &startup) {
         (Some(hc), _) => Some(hc.clone()),
         // a startup check goes with a health check: one that passes, at
@@ -1427,7 +1556,6 @@ fn container_plan(
         }
     }
     if let Some(l) = c.get("lifecycle").filter(|l| l.is_object()) {
-        refuse(l, &format!("the lifecycle of {cname}"), LIFECYCLE_REFUSED)?;
         match text(l, "stopSignal") {
             "" => {}
             sig if sig.len() > 3
@@ -1464,20 +1592,31 @@ fn container_plan(
         }
         s.insert("log_configuration".into(), Value::Object(lc));
     }
-    if !ctx.opts.annotations.is_empty() {
-        s.insert("annotations".into(), json!(ctx.opts.annotations));
+    // (podman's own are read here, they are nothing to the runtime)
+    let annotations: Map<String, Value> = ctx
+        .annotations
+        .iter()
+        .filter(|(k, _)| !k.starts_with(PODMAN_ANNOTATIONS))
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
+    if !annotations.is_empty() {
+        s.insert("annotations".into(), Value::Object(annotations));
     }
     let (mut mounts, mut volumes, mut images) = (Vec::new(), Vec::new(), Vec::new());
     for m in list(c, "volumeMounts") {
         let vname = text(m, "name");
-        let dest = text(m, "mountPath");
-        if !dest.starts_with('/') {
-            return Err(format!("the mountPath of {vname} is not absolute"));
+        // as podman: DIR, or DIR:OPTION[,OPTION...]
+        let (dest, path_options) = match text(m, "mountPath").split_once(':') {
+            Some((dest, options)) => (dest, options),
+            None => (text(m, "mountPath"), ""),
+        };
+        if !dest.starts_with('/') || path_options.contains(':') {
+            return Err(format!(
+                "the mountPath of {vname} is not absolute, or not DIR[:OPTIONS]"
+            ));
         }
-        if m.get("subPathExpr").is_some() {
-            return Err("subPathExpr is not supported".into());
-        }
-        let ro = flag(m, "readOnly");
+        let path_options: Vec<&str> = path_options.split(',').filter(|o| !o.is_empty()).collect();
+        let ro = flag(m, "readOnly") || path_options.contains(&"ro");
         let sub = text(m, "subPath");
         if !sub.is_empty() {
             check_rel(sub)?;
@@ -1500,7 +1639,13 @@ fn container_plan(
             }
             r => return Err(format!("invalid recursiveReadOnly `{r}` of {vname}")),
         };
-        let ro_opt = |o: &mut Vec<Value>| {
+        let ro_opt = |o: &mut Vec<Value>, ro: bool| {
+            o.extend(
+                path_options
+                    .iter()
+                    .filter(|p| **p != "ro" && !(ro && **p == "rw"))
+                    .map(|p| json!(p)),
+            );
             if ro {
                 o.push(json!("ro"));
             }
@@ -1522,11 +1667,9 @@ fn container_plan(
         match ctx.volumes.get(vname) {
             None => return Err(format!("no volume {vname} for the mount at {dest}")),
             Some(PodVolume::Claim(claim)) | Some(PodVolume::Files(claim)) => {
+                let files = matches!(ctx.volumes.get(vname), Some(PodVolume::Files(_)));
                 let mut o = Vec::new();
-                if matches!(ctx.volumes.get(vname), Some(PodVolume::Files(_))) && !ro {
-                    o.push(json!("ro"));
-                }
-                ro_opt(&mut o);
+                ro_opt(&mut o, ro || files);
                 let mut v = json!({"Name": claim, "Dest": dest, "Options": o});
                 if !sub.is_empty() {
                     v["SubPath"] = json!(sub);
@@ -1534,31 +1677,33 @@ fn container_plan(
                 volumes.push(v);
             }
             Some(PodVolume::Anonymous) => {
-                plain("emptyDir")?;
                 volumes.push(json!({"Name": "", "Dest": dest, "IsAnonymous": true}));
             }
             Some(PodVolume::Host(h)) => {
                 let mut o = vec![json!("rbind")];
-                ro_opt(&mut o);
+                ro_opt(&mut o, ro);
+                // (podman's `kube generate` says so that a bind is relabelled)
+                if let Some((_, option)) = ctx
+                    .annotations
+                    .get("bind-mount-options")
+                    .and_then(|v| v.rsplit_once(':'))
+                    .filter(|(source, _)| *source == h.path)
+                {
+                    if !matches!(option, "z" | "Z") {
+                        return Err(format!(
+                            "the option `{option}` of the annotation bind-mount-options is not supported"
+                        ));
+                    }
+                    if !path_options.iter().any(|p| matches!(*p, "z" | "Z")) {
+                        o.push(json!(option));
+                    }
+                }
                 let mut m =
                     json!({"type": "bind", "source": h.path, "destination": dest, "options": o});
                 if !sub.is_empty() {
                     m["subpath"] = json!(sub);
                 }
                 mounts.push(m);
-            }
-            Some(PodVolume::Tmpfs(size)) => {
-                if rro {
-                    plain("emptyDir")?;
-                }
-                let mut o = vec![json!("rw")];
-                if let Some(sz) = size {
-                    o.push(json!(format!("size={sz}")));
-                }
-                ro_opt(&mut o);
-                mounts.push(
-                    json!({"type": "tmpfs", "source": "tmpfs", "destination": dest, "options": o}),
-                );
             }
             Some(PodVolume::Image(r)) => {
                 plain("image")?;
@@ -1579,7 +1724,7 @@ fn container_plan(
     if !images.is_empty() {
         s.insert("image_volumes".into(), json!(images));
     }
-    apply_container_annotations(&mut s, cname, ctx.annotations, root)?;
+    apply_container_annotations(&mut s, cname, ctx.annotations)?;
     let sdnotify = sdnotify_of(ctx.object_annotations, cname, ctx.init)?;
     let mut labels: Map<String, Value> = ctx
         .labels
@@ -1611,6 +1756,11 @@ fn container_plan(
     })
 }
 
+/// Whether a play reads the documents of a kind; the others are skipped.
+pub fn is_played(kind: &str) -> bool {
+    POD_KINDS.contains(&kind) || matches!(kind, "ConfigMap" | "Secret" | "PersistentVolumeClaim")
+}
+
 /// The kinds of the documents a play makes a pod of.
 const POD_KINDS: &[&str] = &["Pod", "Deployment", "DaemonSet", "ReplicaSet", "Job"];
 
@@ -1625,25 +1775,57 @@ fn pod_template<'a>(kind: &str, doc: &'a Value) -> (&'a Value, &'a Value) {
     }
 }
 
+/// The pods of a document: one, or one for each replica.
+fn pod_plans(
+    kind: &str,
+    doc: &Value,
+    look: &Lookup<'_>,
+    opts: &Options,
+    plan: &mut Plan,
+) -> Result<Vec<PodPlan>, String> {
+    let replicas = replicas_of(kind, doc)?;
+    if replicas <= 1 || !opts.multiple_pods {
+        return Ok(vec![pod_plan(kind, doc, None, look, opts, plan)?]);
+    }
+    let published = opts.publish.len();
+    if published > 0 && published as u64 != replicas {
+        return Err(format!(
+            "the {kind} {} has {replicas} replicas and --publish gives {published} ports: \
+             one for each replica is needed",
+            text(&doc["metadata"], "name")
+        ));
+    }
+    let mut own = opts.clone();
+    (0..replicas)
+        .map(|n| {
+            own.publish = opts.publish.get(n as usize).cloned().into_iter().collect();
+            pod_plan(kind, doc, Some(n), look, &own, plan)
+        })
+        .collect()
+}
+
 fn pod_plan(
     kind: &str,
     doc: &Value,
+    replica: Option<u64>,
     look: &Lookup<'_>,
     opts: &Options,
     plan: &mut Plan,
 ) -> Result<PodPlan, String> {
     let meta_name = text(&doc["metadata"], "name");
     check_name("object", meta_name)?;
-    let name = pod_name(kind, meta_name);
+    let object_pod = pod_name(kind, meta_name);
+    let name = match replica {
+        Some(n) => format!("{object_pod}-{n}"),
+        None => object_pod.clone(),
+    };
     let (meta, spec) = pod_template(kind, doc);
     if !spec.is_object() {
         return Err(format!("the {kind} {meta_name} has no pod spec"));
     }
     let what = format!("the {kind} {meta_name}");
-    refuse(spec, &what, POD_SPEC_REFUSED)?;
-    refuse(&spec["securityContext"], &what, POD_SC_REFUSED)?;
-    // as podman: one replica (and one completion of a Job) is played,
-    // with a warning
+    // as podman: one replica, unless several are asked for, and one
+    // completion of a Job is played, with a warning
     let count = |k: &str| -> Result<u64, String> {
         match text(&doc["spec"], k) {
             "" => Ok(1),
@@ -1655,14 +1837,13 @@ fn pod_plan(
     let mut retries = None;
     match kind {
         "Deployment" | "ReplicaSet" => {
-            if count("replicas")? > 1 {
+            if replica.is_none() && replicas_of(kind, doc)? > 1 {
                 plan.warnings.push(format!(
-                    "{what}: limiting the replica count to 1, more than one replica is not supported"
+                    "{what}: limiting the replica count to 1, --multiple-pods makes a pod of each replica"
                 ));
             }
         }
         "Job" => {
-            refuse(&doc["spec"], &what, JOB_REFUSED)?;
             for k in ["completions", "parallelism"] {
                 if count(k)? > 1 {
                     plan.warnings
@@ -1679,14 +1860,6 @@ fn pod_plan(
             };
         }
         _ => {}
-    }
-    if let Some(os) = spec.get("os").filter(|o| o.is_object()) {
-        if !matches!(text(os, "name"), "" | "linux") {
-            return Err(format!(
-                "the os `{}` of {what} is not supported: linux only",
-                text(os, "name")
-            ));
-        }
     }
     let stop_timeout = match text(spec, "terminationGracePeriodSeconds") {
         "" => None,
@@ -1715,7 +1888,7 @@ fn pod_plan(
     object_annotations.extend(opts.annotations.clone());
     // (the value of the pod is checked even when each container has its own)
     sdnotify_check(&object_annotations)?;
-    let volumes = pod_volumes(spec, &name, look, plan)?;
+    let (volumes, empty_dirs) = pod_volumes(spec, &object_pod, &name, look, plan)?;
     let host_paths = volumes
         .values()
         .filter_map(|v| match v {
@@ -1729,7 +1902,8 @@ fn pod_plan(
         r @ ("Always" | "OnFailure" | "Never") => r,
         r => return Err(format!("invalid restartPolicy `{r}`")),
     };
-    let pod_labels = strings_of(&meta["labels"], &format!("the labels of {what}"))?;
+    let mut pod_labels = strings_of(&meta["labels"], &format!("the labels of {what}"))?;
+    pod_labels.extend(opts.labels.clone());
     let ctx = PodContext {
         pod: &name,
         init: false,
@@ -1748,7 +1922,8 @@ fn pod_plan(
     let mut always_init = Vec::new();
     for c in list(spec, "initContainers") {
         let cname = text(c, "name");
-        let kind = match container_annotation(&annotations, "init.container.type", cname)
+        let kind = match inherited_annotation(&annotations, "init.container.type", cname)
+            .filter(|t| !t.is_empty())
             .unwrap_or("once")
         {
             k @ ("once" | "always") => k,
@@ -1875,7 +2050,7 @@ fn pod_plan(
     let userns = opts
         .userns
         .clone()
-        .or_else(|| annotations.get("io.podman.annotations.userns").cloned())
+        .or_else(|| inherited_annotation(&annotations, "userns", &name).map(str::to_string))
         .or_else(|| (!host_users).then(|| "auto".to_string()));
     if let Some(u) = &userns {
         let (mode, value) = velarx_proto::modes::UsernsChoice::parse(u)
@@ -1908,7 +2083,39 @@ fn pod_plan(
         init_containers,
         containers,
         host_paths,
+        empty_dirs,
     })
+}
+
+/// The documents of a ConfigMap file (`--configmap`) with those of the YAML,
+/// `docs`, whose first `own` are of the YAML itself: a file has nothing but
+/// ConfigMaps, none that the YAML has too; the first file that has one wins.
+pub fn add_configmaps(
+    docs: &mut Vec<Value>,
+    own: usize,
+    file: &str,
+    more: Vec<Value>,
+) -> Result<(), String> {
+    for d in more {
+        let kind = text(&d, "kind");
+        if kind != "ConfigMap" {
+            return Err(format!(
+                "{file}: a document of the kind {kind:?} in a file of ConfigMaps"
+            ));
+        }
+        let name = text(&d["metadata"], "name");
+        let there = docs
+            .iter()
+            .position(|o| text(o, "kind") == "ConfigMap" && text(&o["metadata"], "name") == name);
+        match there {
+            Some(n) if n < own => {
+                return Err(format!("{file}: the YAML has a ConfigMap {name} too"));
+            }
+            Some(_) => {}
+            None => docs.push(d),
+        }
+    }
+    Ok(())
 }
 
 /// The plan of the documents of a YAML.
@@ -1917,6 +2124,9 @@ pub fn plan(
     opts: &Options,
     store: &HashMap<String, Vec<u8>>,
 ) -> Result<Plan, String> {
+    for (k, v) in &opts.labels {
+        check_label(k, v)?;
+    }
     let mut look = Lookup {
         configmaps: HashMap::new(),
         secrets: HashMap::new(),
@@ -1955,10 +2165,14 @@ pub fn plan(
                     .map(|(k, v)| String::from_utf8(v.clone()).map(|s| (k, s)))
                     .collect::<Result<_, _>>()
                     .map_err(|_| format!("the Secret {name} has data that is not UTF-8"))?;
+                let mut labels =
+                    strings_of(&d["metadata"]["labels"], &format!("the labels of {of}"))?;
+                labels.extend(opts.labels.clone());
                 plan.secrets.push((
                     name.to_string(),
                     serde_json::to_vec(&text_map)
                         .map_err(|e| format!("the Secret {name} cannot be stored: {e}"))?,
+                    labels,
                 ));
                 look.secrets.insert(name.to_string(), m);
             }
@@ -1972,30 +2186,34 @@ pub fn plan(
             "PersistentVolumeClaim" => {
                 let name = text(&d["metadata"], "name");
                 check_name("PersistentVolumeClaim", name)?;
-                refuse(
-                    &d["spec"],
-                    &format!("the PersistentVolumeClaim {name}"),
-                    PVC_REFUSED,
-                )?;
-                let labels = strings_of(
+                let mut labels = strings_of(
                     &d["metadata"]["labels"],
                     &format!("the labels of the PersistentVolumeClaim {name}"),
                 )?;
-                plan.volumes.push(VolumePlan {
+                labels.extend(opts.labels.clone());
+                let mut volume = VolumePlan {
                     name: name.to_string(),
                     labels,
-                    files: None,
-                });
+                    ..Default::default()
+                };
+                let mut annotations = strings_of(
+                    &d["metadata"]["annotations"],
+                    &format!("the annotations of the PersistentVolumeClaim {name}"),
+                )?;
+                annotations.extend(opts.annotations.clone());
+                claim_options(&mut volume, &annotations)?;
+                plan.volumes.push(volume);
             }
             k if POD_KINDS.contains(&k) => {
-                let p = pod_plan(kind, d, &look, opts, &mut plan)?;
-                if plan.pods.iter().any(|q| q.name == p.name) {
-                    return Err(format!("two pods named {}", p.name));
+                for p in pod_plans(kind, d, &look, opts, &mut plan)? {
+                    if plan.pods.iter().any(|q| q.name == p.name) {
+                        return Err(format!("two pods named {}", p.name));
+                    }
+                    plan.pods.push(p);
                 }
-                plan.pods.push(p);
             }
-            "" => return Err("a document without kind".into()),
-            // (as podman's: a Service, StatefulSet, Ingress... is not played)
+            // (as podman's: a Service, StatefulSet, Ingress... is not played,
+            // nor a document without a kind)
             _ => {}
         }
     }
@@ -2294,7 +2512,7 @@ spec:
         );
         assert!(vols
             .iter()
-            .any(|v| v["IsAnonymous"] == true && v["Dest"] == "/disk"));
+            .any(|v| v["Name"] == "kweb-pod-disk" && v["Dest"] == "/disk"));
         assert!(vols
             .iter()
             .any(|v| v["Name"] == "kweb-pod-conf" && v["Options"] == json!(["ro"])));
@@ -2303,7 +2521,6 @@ spec:
         // a sub path of a host directory is looked up inside it at each
         // start, so the source is the directory itself
         assert!(mounts.contains(&json!({"type": "bind", "source": "/srv/web", "destination": "/hostsub", "options": ["rbind", "ro"], "subpath": "web/x"})));
-        assert!(mounts.contains(&json!({"type": "tmpfs", "source": "tmpfs", "destination": "/scratch", "options": ["rw", "size=16777216"]})));
         assert_eq!(pod_names(&docs), ["kweb-pod"]);
         assert_eq!(volume_names(&docs), ["kubeplayvol"]);
         let docs = crate::yaml::parse_documents(
@@ -2311,6 +2528,413 @@ spec:
         )
         .unwrap();
         assert_eq!(secret_names(&docs), ["s1"]);
+    }
+
+    #[test]
+    fn the_replicas_of_a_deployment_are_pods_when_asked() {
+        let docs = parse_documents(&WEB.replace("replicas: 1", "replicas: 3")).unwrap();
+        // not asked: one, with a warning
+        let one = plan(&docs, &Options::default(), &stored()).unwrap();
+        assert_eq!(one.pods.len(), 1);
+        assert_eq!(one.pods[0].name, "kweb-pod");
+        assert!(one.warnings[0].contains("--multiple-pods"));
+
+        let mut opts = Options {
+            multiple_pods: true,
+            ..Default::default()
+        };
+        let p = plan(&docs, &opts, &stored()).unwrap();
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        let names: Vec<&str> = p.pods.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["kweb-pod-0", "kweb-pod-1", "kweb-pod-2"]);
+        let c = &p.pods[2].containers[0];
+        assert_eq!(c.name, "kweb-pod-2-srv");
+        assert_eq!(c.spec["env"]["POD"], "kweb-pod-2");
+        // one volume of files for all of them, that a down finds
+        let volumes: Vec<&str> = p.volumes.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(volumes, ["kubeplayvol", "kweb-pod-conf", "kweb-pod-creds"]);
+        assert_eq!(
+            file_volume_names(&docs),
+            ["kweb-pod-conf", "kweb-pod-creds"]
+        );
+
+        // the hostPort of the YAML is one: only one of them could start
+        let e = check_together(&p.pods, true, false).unwrap_err();
+        assert!(e.contains("8080/tcp") && e.contains("kweb-pod-1"), "{e}");
+        check_together(&p.pods, false, false).unwrap();
+        // a published port each
+        opts.publish = ["8081:80", "8082:80", "8083:80"].map(String::from).into();
+        let p = plan(&docs, &opts, &stored()).unwrap();
+        check_together(&p.pods, true, true).unwrap();
+        for (n, pod) in p.pods.iter().enumerate() {
+            let ports = pod.spec["portmappings"].as_array().unwrap();
+            assert_eq!(ports.len(), 1);
+            assert_eq!(ports[0]["host_port"], 8081 + n);
+        }
+        opts.publish.pop();
+        let e = plan(&docs, &opts, &stored()).unwrap_err();
+        assert!(e.contains("3 replicas") && e.contains("2 ports"), "{e}");
+        // the containers of the replicas need the names of their pods
+        opts.publish.clear();
+        opts.no_pod_prefix = true;
+        let p = plan(&docs, &opts, &stored()).unwrap();
+        let e = check_together(&p.pods, false, false).unwrap_err();
+        assert_eq!(e, "two containers named srv");
+        // as does the infra container the YAML names, which is one name
+        opts.no_pod_prefix = false;
+        opts.annotations =
+            BTreeMap::from([("io.podman.annotations.infra.name".into(), "inf".into())]);
+        let p = plan(&docs, &opts, &stored()).unwrap();
+        let e = check_together(&p.pods, false, false).unwrap_err();
+        assert_eq!(e, "two containers named inf");
+    }
+
+    #[test]
+    fn a_port_of_two_addresses_is_two_ports() {
+        let docs = parse_documents(concat!(
+            "kind: Pod\nmetadata: {name: a}\nspec:\n  containers:\n",
+            "  - {name: c, image: i, ports: [{containerPort: 1, hostPort: 80, hostIP: 127.0.0.1}]}\n",
+            "---\nkind: Pod\nmetadata: {name: b}\nspec:\n  containers:\n",
+            "  - {name: c, image: i, ports: [{containerPort: 1, hostPort: 80, hostIP: 127.0.0.2}]}\n",
+        ))
+        .unwrap();
+        let mut pods = plan(&docs, &Options::default(), &stored()).unwrap().pods;
+        // (the addresses, together with sockets, together without)
+        for (a, b, sockets, firewall) in [
+            ("127.0.0.1", "127.0.0.2", true, true),
+            ("127.0.0.1", "127.0.0.1", false, false),
+            ("127.0.0.1", "", false, false),
+            ("127.0.0.1", "0.0.0.0", false, false),
+            ("127.0.0.1", "::", false, false),
+            ("0.0.0.0", "::", false, false),
+            ("127.0.0.1", "::1", true, true),
+            ("0.0.0.0", "::1", false, false),
+            ("0.0.0.0", "2001:db8::1", false, true),
+            ("::", "[2001:db8::1]", false, true),
+            ("2001:db8::1", "2001:db8:0::1", false, false),
+        ] {
+            for (x, y) in [(a, b), (b, a)] {
+                pods[0].spec["portmappings"][0]["host_ip"] = json!(x);
+                pods[1].spec["portmappings"][0]["host_ip"] = json!(y);
+                let fit = |s| check_together(&pods, true, s).is_ok();
+                assert_eq!((fit(true), fit(false)), (sockets, firewall), "{x} {y}");
+            }
+        }
+        pods[1].spec["portmappings"][0]["host_ip"] = json!("");
+        pods[1].spec["portmappings"][0]["protocol"] = json!("udp");
+        check_together(&pods, true, true).unwrap();
+    }
+
+    /// What the validation skips changes nothing of the plan.
+    #[test]
+    fn a_play_skips_what_it_does_not_know() {
+        let of = |yaml: &str| {
+            let docs = crate::validate::documents(yaml).unwrap();
+            plan(&docs, &Options::default(), &stored()).unwrap()
+        };
+        let pod = |meta: &str, spec: &str, c: &str| {
+            format!("kind: Pod\nmetadata: {{name: p{meta}}}\nspec:\n{spec}  containers:\n  - name: c\n    image: i:1\n{c}")
+        };
+        let plain = of(&pod("", "", ""));
+        for (meta, spec, c) in [
+            (", bogus: 1", "  bogus: 1\n", "    bogus: {a: [1]}\n    securityContext: {bogus: 1}\n"),
+            (", annotations: {io.podman.annotations.publish-all/c: x, io.podman.annotations.init: x}", "", ""),
+            ("", "  os: {name: windows}\n  dnsPolicy: None\n  securityContext: {fsGroup: 5}\n", ""),
+            ("", "  runtimeClassName: gvisor\n  resources: {limits: {memory: 1Gi}}\n", ""),
+            ("", "  securityContext: {supplementalGroupsPolicy: Strict}\n", ""),
+            (", annotations: {io.podman.annotations.seccomp: x, io.podman.annotations.pids-limit: x, io.podman.annotations.cpuset: x}", "", ""),
+            ("", "  activeDeadlineSeconds: 5\n  tolerations: [{key: a}]\n", ""),
+            ("", "", "    livenessProbe: {grpc: {port: 9}}\n    startupProbe: {periodSeconds: 3}\n"),
+            ("", "", "    readinessProbe: {httpGet: {port: nope}}\n    envFrom: [{bogus: 1, secretRef: null}]\n"),
+            ("", "", "    lifecycle: {preStop: {exec: {command: [x]}}}\n    resources: {claims: [{name: g}]}\n"),
+        ] {
+            assert_eq!(of(&pod(meta, spec, c)), plain, "{meta} {spec} {c}");
+        }
+        let p = of(&pod(
+            "",
+            "",
+            "    env: [{name: A, valueFrom: {fileKeyRef: {key: x}}}]\n",
+        ));
+        assert_eq!(p.pods[0].containers[0].spec["env"], json!({"A": ""}));
+        let p = of(&pod(
+            "",
+            "",
+            "    securityContext: {seLinuxOptions: {filetype: x_t}}\n",
+        ));
+        assert_eq!(
+            p.pods[0].containers[0].spec["selinux_opts"],
+            json!(["filetype:x_t"])
+        );
+    }
+
+    #[test]
+    fn the_annotations_of_podman_for_the_whole_pod() {
+        let of = |ann: &str| {
+            let y = format!("kind: Pod\nmetadata: {{name: p, annotations: {{{ann}}}}}\nspec:\n  initContainers: [{{name: i, image: x}}]\n  containers: [{{name: a, image: x}}, {{name: b, image: x}}]\n");
+            plan(
+                &parse_documents(&y).unwrap(),
+                &Options::default(),
+                &stored(),
+            )
+        };
+        let p = of("io.podman.annotations.ulimit: nofile=5, io.podman.annotations.ulimit/b: nofile=6, io.podman.annotations.init.container.type: always").unwrap();
+        // (the `always` init container is made with the others)
+        let soft: Vec<_> = p.pods[0]
+            .containers
+            .iter()
+            .map(|c| c.spec["r_limits"][0]["soft"].as_i64().unwrap())
+            .collect();
+        assert_eq!(soft, [5, 5, 6]);
+        assert!(p.pods[0].init_containers.is_empty());
+        let p =
+            of("io.podman.annotations.userns/p: auto, io.podman.annotations.userns/q: x").unwrap();
+        assert_eq!(p.pods[0].spec["userns"]["nsmode"], "auto");
+        for ann in [
+            "volumes-from",
+            "volumes-from/a",
+            "autoremove-image",
+            "memory-nodes/a",
+        ] {
+            assert!(
+                of(&format!("io.podman.annotations.{ann}: x")).is_err(),
+                "{ann}"
+            );
+        }
+        of("io.podman.annotations.memory-nodes: x, io.podman.annotations.cid-file: x").unwrap();
+    }
+
+    /// The plan of the pod `p` with the container `c`: its spec, and that
+    /// of the container.
+    fn one(meta: &str, spec: &str, c: &str) -> Result<PodPlan, String> {
+        let y = format!("kind: Pod\nmetadata: {{name: p{meta}}}\nspec:\n{spec}  containers:\n  - name: c\n    image: i:1\n{c}");
+        plan(
+            &parse_documents(&y).unwrap(),
+            &Options::default(),
+            &stored(),
+        )
+        .map(|mut p| p.pods.remove(0))
+    }
+
+    #[test]
+    fn an_empty_dir_is_a_volume_of_the_pod() {
+        let docs = parse_documents(concat!(
+            "kind: Deployment\nmetadata: {name: d}\nspec:\n  replicas: 2\n  template:\n    spec:\n",
+            "      volumes: [{name: e, emptyDir: {}}, {name: m, emptyDir: {medium: Memory, sizeLimit: 1Mi}}]\n",
+            "      containers:\n",
+            "      - {name: a, image: i, volumeMounts: [{name: e, mountPath: /e}, {name: m, mountPath: /m}]}\n",
+            "      - {name: b, image: i, volumeMounts: [{name: e, mountPath: /e, readOnly: true, subPath: s}]}\n",
+        ))
+        .unwrap();
+        let opts = Options {
+            multiple_pods: true,
+            ..Default::default()
+        };
+        let p = plan(&docs, &opts, &stored()).unwrap();
+        assert!(p.volumes.is_empty());
+        let pod = &p.pods[1];
+        let names: Vec<&str> = pod.empty_dirs.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["d-pod-1-e", "d-pod-1-m"]);
+        assert!(pod.empty_dirs[0].options.is_empty());
+        assert_eq!(pod.empty_dirs[1].options["type"], "tmpfs");
+        assert_eq!(pod.empty_dirs[1].options["o"], "size=1048576");
+        assert_eq!(
+            pod.containers[1].spec["volumes"],
+            json!([{"Name": "d-pod-1-e", "Dest": "/e", "Options": ["ro"], "SubPath": "s"}])
+        );
+    }
+
+    #[test]
+    fn the_sources_of_the_confinement_of_a_container() {
+        // a null of the container is not given: the pod's holds
+        let p = one(
+            "",
+            "  securityContext: {seccompProfile: {type: Unconfined}, seLinuxOptions: {level: s0}, appArmorProfile: {type: Unconfined}}\n",
+            "    securityContext: {seccompProfile: null, seLinuxOptions: null, appArmorProfile: null}\n",
+        )
+        .unwrap();
+        let s = &p.containers[0].spec;
+        assert_eq!(s["seccomp_profile_path"], "unconfined");
+        assert_eq!(s["selinux_opts"], json!(["level:s0"]));
+        assert_eq!(s["apparmor_profile"], "unconfined");
+        // the container's field, its annotation, the pod's field, its annotation
+        let ann = format!(", annotations: {{{SECCOMP_CONTAINER_ANNOTATION}c: runtime/default, {SECCOMP_POD_ANNOTATION}: localhost/pod.json}}");
+        let pod_ann = format!(", annotations: {{{SECCOMP_POD_ANNOTATION}: localhost/pod.json}}");
+        let pod = "  securityContext: {seccompProfile: {type: Unconfined}}\n";
+        let own = "    securityContext: {seccompProfile: {type: Localhost, localhostProfile: own.json}}\n";
+        let file = |f: &str| json!(format!("{SECCOMP_PROFILE_ROOT}/{f}"));
+        for (meta, spec, c, want) in [
+            (&ann, pod, own, file("own.json")),
+            (&ann, pod, "", Value::Null),
+            (&pod_ann, pod, "", json!("unconfined")),
+            (&pod_ann, "", "", file("pod.json")),
+        ] {
+            let p = one(meta, spec, c).unwrap();
+            assert_eq!(
+                p.containers[0].spec["seccomp_profile_path"], want,
+                "{meta} {spec} {c}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_options_of_the_mounts_and_the_ports() {
+        let vols = "  volumes: [{name: h, hostPath: {path: /srv}}, {name: v, persistentVolumeClaim: {claimName: c}}]\n";
+        let mount = |m: &str| format!("    volumeMounts: [{{{m}}}]\n");
+        let of =
+            |ann: &str, m: &str| one(ann, vols, &mount(m)).map(|p| p.containers[0].spec.clone());
+        let s = of("", "name: v, mountPath: '/v:ro,z'").unwrap();
+        assert_eq!(
+            s["volumes"],
+            json!([{"Name": "c", "Dest": "/v", "Options": ["z", "ro"]}])
+        );
+        let bind = ", annotations: {bind-mount-options: '/srv:Z'}";
+        let s = of(bind, "name: h, mountPath: /h").unwrap();
+        assert_eq!(s["mounts"][0]["options"], json!(["rbind", "Z"]));
+        let s = of(bind, "name: h, mountPath: '/h:z'").unwrap();
+        assert_eq!(s["mounts"][0]["options"], json!(["rbind", "z"]));
+        assert!(of(
+            ", annotations: {bind-mount-options: '/srv:U'}",
+            "name: h, mountPath: /h"
+        )
+        .is_err());
+        assert!(of("", "name: v, mountPath: '/v:ro:z'").is_err());
+
+        let p = one("", "", "    ports: [{containerPort: 80, hostPort: 0}, {hostPort: 81, protocol: udp}, {name: x}]\n").unwrap();
+        assert_eq!(
+            p.spec["portmappings"],
+            json!([{"container_port": 81, "host_port": 81, "host_ip": "", "protocol": "udp"}])
+        );
+    }
+
+    #[test]
+    fn the_annotations_of_a_claim_are_options_of_its_volume() {
+        let of = |ann: &str| {
+            let y = format!(
+                "kind: PersistentVolumeClaim\nmetadata: {{name: v, annotations: {{{ann}}}}}\n"
+            );
+            plan(
+                &parse_documents(&y).unwrap(),
+                &Options::default(),
+                &stored(),
+            )
+        };
+        let p = of("volume.podman.io/driver: local, volume.podman.io/type: tmpfs, volume.podman.io/device: tmpfs, volume.podman.io/mount-options: size=1m, volume.podman.io/uid: 5, other: x").unwrap();
+        let v = &p.volumes[0];
+        assert_eq!(v.driver, "local");
+        let options: Vec<_> = v
+            .options
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                ("device", "tmpfs"),
+                ("o", "size=1m"),
+                ("type", "tmpfs"),
+                ("uid", "5")
+            ]
+        );
+        for bad in ["import-source: /x.tar", "image: x", "gid: staff"] {
+            assert!(of(&format!("volume.podman.io/{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_configmap_file_has_configmaps_the_yaml_does_not() {
+        let docs = |y: &str| crate::validate::documents(y).unwrap();
+        let map = |name: &str, v: &str| {
+            docs(&format!(
+                "kind: ConfigMap\nmetadata: {{name: {name}}}\ndata: {{k: {v}}}\n"
+            ))
+        };
+        let mut all = map("a", "1");
+        assert!(add_configmaps(&mut all, 1, "f", map("a", "2")).is_err());
+        assert!(add_configmaps(&mut all, 1, "f", docs("kind: Pod\n")).is_err());
+        add_configmaps(&mut all, 1, "f", map("b", "3")).unwrap();
+        add_configmaps(&mut all, 1, "g", map("b", "4")).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1]["data"]["k"], "3");
+    }
+
+    #[test]
+    fn the_replicas_a_down_finds() {
+        let docs = parse_documents(concat!(
+            "kind: Deployment\nmetadata: {name: d}\nspec: {replicas: 3}\n---\n",
+            "kind: Deployment\nmetadata: {name: one}\nspec: {replicas: 1}\n---\n",
+            "kind: Pod\nmetadata: {name: p}\nspec: {replicas: 3}\n",
+        ))
+        .unwrap();
+        assert!(has_replicas(&docs) && !has_replicas(&docs[1..]));
+        for name in ["d-pod-0", "d-pod-2"] {
+            assert!(is_replica(&docs, name), "{name}");
+        }
+        for name in [
+            "d-pod",
+            "d-pod-3",
+            "d-pod-01",
+            "d-pod-+1",
+            "d-pod-",
+            "d-0",
+            "one-pod-0",
+            "p-0",
+            "x",
+        ] {
+            assert!(!is_replica(&docs, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn labels_of_the_command_are_over_those_of_the_yaml() {
+        let docs = parse_documents(WEB).unwrap();
+        let with = |k: &str, v: &str| {
+            let opts = Options {
+                labels: BTreeMap::from([(k.to_string(), v.to_string())]),
+                ..Default::default()
+            };
+            plan(&docs, &opts, &stored())
+        };
+        let p = with("app", "mine").unwrap();
+        assert_eq!(p.pods[0].spec["labels"], json!({"app": "mine"}));
+        assert_eq!(
+            p.pods[0].containers[0].spec["labels"],
+            json!({"app": "mine"})
+        );
+        assert_eq!(p.volumes[0].labels["app"], "mine");
+        // a secret has those of the YAML too, asked for or not
+        let secret = parse_documents(
+            "kind: Secret\nmetadata: {name: s, labels: {app: yaml, own: y}}\nstringData: {a: b}\n",
+        )
+        .unwrap();
+        for (labels, app) in [(None, "yaml"), (Some(("app", "mine")), "mine")] {
+            let opts = Options {
+                labels: labels
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                ..Default::default()
+            };
+            let p = plan(&secret, &opts, &stored()).unwrap();
+            let want =
+                BTreeMap::from([("app", app), ("own", "y")].map(|(k, v)| (k.into(), v.into())));
+            assert_eq!(p.secrets[0].2, want);
+        }
+        with("example.com/a.b_c", "").unwrap();
+        for (k, v) in [
+            ("", "x"),
+            ("a b", "x"),
+            ("-a", "x"),
+            ("Example.com/a", "x"),
+            ("/a", "x"),
+            ("a/", "x"),
+            ("a/b/c", "x"),
+            ("a", "x y"),
+            ("a", "x-"),
+        ] {
+            assert!(with(k, v).is_err(), "{k}={v}");
+        }
+        assert!(with(&"a".repeat(64), "x").is_err());
+        assert!(with("a", &"x".repeat(64)).is_err());
     }
 
     #[test]
@@ -2331,7 +2955,6 @@ spec:
             pod("  containers:\n  - name: c\n    image: i\n    resources:\n      limits: {memory: lots}\n"),
             pod("  initContainers:\n  - name: c\n    image: i\n  containers:\n  - name: c\n    image: i\n"),
             "kind: Pod\nmetadata:\n  name: p\n  annotations:\n    io.podman.annotations.volumes-from/c: x\nspec:\n  containers:\n  - name: c\n    image: i\n".to_string(),
-            "kind: Pod\nmetadata:\n  name: p\n  annotations:\n    io.podman.annotations.seccomp/c: localhost/../x.json\nspec:\n  containers:\n  - name: c\n    image: i\n".to_string(),
             pod("  volumes:\n  - name: v\n    persistentVolumeClaim: {claimName: c}\n  containers:\n  - name: c\n    image: i\n    volumeMounts:\n    - {name: v, mountPath: /x, subPath: ../up}\n"),
             "kind: Pod\nmetadata:\n  name: ../x\nspec:\n  containers:\n  - name: c\n    image: i\n".to_string(),
         ];
@@ -2401,7 +3024,7 @@ spec:
     }
 
     #[test]
-    fn fields_without_an_effect_are_refused_by_name() {
+    fn what_a_play_refuses_is_named() {
         let pod = |extra: &str, cextra: &str| {
             format!("kind: Pod\nmetadata:\n  name: p\nspec:\n{extra}  containers:\n  - name: c\n    image: i\n{cextra}")
         };
@@ -2409,43 +3032,24 @@ spec:
             format!("kind: {kind}\nmetadata:\n  name: p\nspec:\n{spec}  template:\n    spec:\n      containers:\n      - name: c\n        image: i\n")
         };
         let cases = [
-            (pod("", "    readinessProbe: {grpc: {port: 9}}\n"), "gRPC readinessProbe of c"),
             (pod("", "    startupProbe: {httpGet: {port: http}}\n"), "unknown port `http`"),
             (
                 pod("", "    livenessProbe: {exec: {command: [x]}, periodSeconds: 9999999999999}\n"),
                 "invalid periodSeconds",
             ),
-            (pod("", "    livenessProbe: {grpc: {port: 9}}\n"), "gRPC livenessProbe"),
-            (pod("", "    livenessProbe: {periodSeconds: 3}\n"), "has no handler"),
-            (pod("", "    lifecycle: {preStop: {exec: {command: [x]}}}\n"), "preStop of the lifecycle of c"),
-            (pod("", "    lifecycle: {postStart: {exec: {command: [x]}}}\n"), "postStart"),
             (pod("", "    lifecycle: {stopSignal: TERM}\n"), "stopSignal"),
-            (pod("", "    volumeDevices: [{name: a, devicePath: /d}]\n"), "volumeDevices"),
-            (pod("", "    terminationMessagePath: /x\n"), "terminationMessagePath"),
             (pod("", "    securityContext: {runAsNonRoot: true, runAsUser: 0}\n"), "runAsNonRoot"),
             (pod("", "    securityContext: {procMount: Hidden}\n"), "procMount"),
             (pod("", "    securityContext: {appArmorProfile: {type: Other}}\n"), "appArmorProfile"),
             (pod("", "    securityContext: {seccompProfile: {type: Localhost, localhostProfile: /etc/x.json}}\n"), "localhost seccomp profile"),
-            (pod("", "    resources: {claims: [{name: g}]}\n"), "claims"),
-            (pod("", "    livenessProbe: {exec: {command: [x]}, successThreshold: 2}\n"), "successThreshold"),
-            (pod("", "    livenessProbe: {exec: {command: [x]}, terminationGracePeriodSeconds: 2}\n"), "terminationGracePeriodSeconds"),
-            (pod("  volumes:\n  - {name: v, emptyDir: {}}\n", "    volumeMounts:\n    - {name: v, mountPath: /v, mountPropagation: Bidirectional}\n"), "propagation"),
             (pod("  volumes:\n  - {name: v, emptyDir: {}}\n", "    volumeMounts:\n    - {name: v, mountPath: /v, mountPropagation: Sideways}\n"), "mountPropagation"),
             (pod("  volumes:\n  - {name: v, hostPath: {path: /x}}\n", "    volumeMounts:\n    - {name: v, mountPath: /v, recursiveReadOnly: Enabled}\n"), "must be readOnly"),
-            (pod("  securityContext: {fsGroup: 1000}\n", ""), "fsGroup"),
             (pod("  securityContext: {runAsNonRoot: true, runAsUser: 0}\n", ""), "runAsNonRoot"),
-            (pod("  activeDeadlineSeconds: 5\n", ""), "activeDeadlineSeconds"),
-            (pod("  dnsPolicy: None\n", ""), "dnsPolicy"),
             (pod("  hostUsers: maybe\n", ""), "hostUsers"),
-            (pod("  setHostnameAsFQDN: true\n", ""), "setHostnameAsFQDN"),
-            (pod("  runtimeClassName: gvisor\n", ""), "runtimeClassName"),
-            (pod("  os: {name: windows}\n", ""), "os `windows`"),
             (pod("  terminationGracePeriodSeconds: soon\n", ""), "terminationGracePeriodSeconds"),
+            (pod("", "    env: [{name: A, valueFrom: {resourceFieldRef: {resource: limits.cpu}}}]\n"), "resourceFieldRef"),
             (doc("Deployment", "  replicas: many\n"), "replicas"),
             (doc("Job", "  backoffLimit: -1\n"), "backoffLimit"),
-            (doc("Job", "  ttlSecondsAfterFinished: 4\n"), "ttlSecondsAfterFinished"),
-            ("kind: PersistentVolumeClaim\nmetadata:\n  name: p\nspec:\n  volumeMode: Block\n".to_string(), "volumeMode"),
-            ("kind: PersistentVolumeClaim\nmetadata:\n  name: p\nspec:\n  dataSource: {kind: PersistentVolumeClaim, name: o}\n".to_string(), "dataSource"),
         ];
         for (yaml, field) in cases {
             let docs = parse_documents(&yaml).unwrap();
@@ -2548,9 +3152,12 @@ spec:
         assert_eq!(
             a.spec["mounts"],
             json!([
-                {"type": "bind", "source": "/srv", "destination": "/h", "options": ["rbind", "ro", "rro", "rslave"]},
-                {"type": "tmpfs", "source": "tmpfs", "destination": "/e", "options": ["rw", "rshared"]},
-            ])
+            {"type": "bind", "source": "/srv", "destination": "/h", "options": ["rbind", "ro", "rro", "rslave"]},
+                        ])
+        );
+        assert_eq!(
+            a.spec["volumes"],
+            json!([{"Name": format!("{}-e", pod.name), "Dest": "/e", "Options": ["rshared"]}])
         );
         // a startup check alone: a health check that passes at its pace
         assert_eq!(
@@ -2892,7 +3499,7 @@ spec:
 
     #[test]
     fn annotations_and_init_containers() {
-        let y = "kind: Pod\nmetadata:\n  name: p\n  annotations:\n    io.podman.annotations.init/c: \"true\"\n    io.podman.annotations.autoremove/c: \"TRUE\"\n    io.podman.annotations.label/c: type:spc_t,level:s0\n    io.podman.annotations.seccomp/c: unconfined\n    io.podman.annotations.apparmor/c: unconfined\n    io.podman.annotations.ulimit/c: nofile=1024:2048,core=-1\n    io.podman.annotations.pids-limit/c: \"100\"\n    io.podman.annotations.cpuset/c: 0-1\n    io.podman.annotations.userns: auto\n    io.podman.annotations.infra.name: p-infra\n    other.annotation: ignored\nspec:\n  initContainers:\n  - name: setup\n    image: i:1\n    command: [touch, /v/ready]\n  containers:\n  - name: c\n    image: i:1\n";
+        let y = "kind: Pod\nmetadata:\n  name: p\n  annotations:\n    io.podman.annotations.init/c: \"true\"\n    io.podman.annotations.autoremove/c: \"TRUE\"\n    io.podman.annotations.label/c: type:spc_t,level:s0\n    io.podman.annotations.seccomp/c: unconfined\n    io.podman.annotations.apparmor/c: unconfined\n    io.podman.annotations.privileged/c: \"true\"\n    io.podman.annotations.ulimit/c: nofile=1024:2048,core=-1\n    io.podman.annotations.pids-limit/c: \"100\"\n    io.podman.annotations.cpuset/c: 0-1\n    io.podman.annotations.userns: auto\n    io.podman.annotations.infra.name: p-infra\n    other.annotation: ignored\nspec:\n  initContainers:\n  - name: setup\n    image: i:1\n    command: [touch, /v/ready]\n  containers:\n  - name: c\n    image: i:1\n";
         let p = plan(&parse_documents(y).unwrap(), &Options::default(), &stored()).unwrap();
         let pod = &p.pods[0];
         assert_eq!(pod.spec["userns"], json!({"nsmode": "auto", "value": ""}));
@@ -2906,8 +3513,12 @@ spec:
             (Some(true), Some(true))
         );
         assert_eq!(c["selinux_opts"], json!(["type:spc_t", "level:s0"]));
-        assert_eq!(c["seccomp_profile_path"], "unconfined");
-        assert_eq!(c["apparmor_profile"], "unconfined");
+        // (podman's inspect shows these, they change nothing)
+        for k in ["seccomp_profile_path", "apparmor_profile", "privileged"] {
+            assert!(c.get(k).is_none(), "{k}");
+        }
+        // those that are not podman's go to the runtime
+        assert_eq!(c["annotations"], json!({"other.annotation": "ignored"}));
         assert_eq!(
             c["r_limits"],
             json!([{"type": "RLIMIT_NOFILE", "soft": 1024, "hard": 2048}, {"type": "RLIMIT_CORE", "soft": -1, "hard": -1}])

@@ -38,6 +38,8 @@ pub struct PlayArgs {
     /// The n-th address to the n-th pod
     pub static_ips: Vec<String>,
     pub static_macs: Vec<String>,
+    /// What is done with the fields and kinds of the YAML that are skipped
+    pub validate: crate::validate::Mode,
     pub options: play::Options,
 }
 
@@ -107,6 +109,8 @@ impl Resolved {
 /// A play, decided: nothing is made yet.
 pub struct Prepared {
     plan: Plan,
+    /// The pods the YAML names that the play removes first
+    replaced: Vec<String>,
     args: PlayArgs,
     /// The images to build, by the directory of their context: opened now,
     /// what the engine builds from is this descriptor, never a path
@@ -224,12 +228,8 @@ pub async fn prepare(engine: &Engine, docs: &[Value], args: PlayArgs) -> Result<
             return Err(Error::new(format!("invalid MAC address `{mac}`")));
         }
     }
-    let warnings: Vec<String> = docs
-        .iter()
-        .flat_map(crate::validate::unknown_fields)
-        .collect();
-    if !warnings.is_empty() {
-        return Err(Error::new(format!("validating {}", warnings.join("; "))));
+    for w in crate::validate::check(docs, args.validate).map_err(Error::new)? {
+        eprintln!("Warning: kube play: {w}");
     }
     // the stored secrets the YAML refers to
     let mut refs = Vec::new();
@@ -244,7 +244,18 @@ pub async fn prepare(engine: &Engine, docs: &[Value], args: PlayArgs) -> Result<
     for w in &plan.warnings {
         eprintln!("Warning: kube play: {w}");
     }
+    if args.options.multiple_pods {
+        // (as the engine of this user decides it)
+        let rootless = velarx_base::conf::rootless().map_err(|e| Error::new(e.to_string()))?;
+        let sockets = rootless || args.options.networks.iter().any(|n| n == "pasta");
+        play::check_together(&plan.pods, args.start, sockets).map_err(Error::new)?;
+    }
     static_addresses(&mut plan.pods, &args.static_ips, &args.static_macs)?;
+    let replaced = if args.replace {
+        pods_of(engine, docs).await?
+    } else {
+        Vec::new()
+    };
     let mut builds = BTreeMap::new();
     if args.build != Some(false) {
         for c in plan.pods.iter().flat_map(PodPlan::all_containers) {
@@ -259,7 +270,12 @@ pub async fn prepare(engine: &Engine, docs: &[Value], args: PlayArgs) -> Result<
             }
         }
     }
-    Ok(Prepared { plan, args, builds })
+    Ok(Prepared {
+        plan,
+        replaced,
+        args,
+        builds,
+    })
 }
 
 impl Prepared {
@@ -472,27 +488,47 @@ async fn check_non_root(engine: &Engine, c: &ContainerPlan) -> Result<()> {
 
 /// Make what the YAML describes.
 pub async fn play(engine: &Engine, prepared: &Prepared, access: &Resolved) -> Result<PlayReport> {
-    let Prepared { plan, args, builds } = prepared;
+    let Prepared {
+        plan,
+        replaced,
+        args,
+        builds,
+    } = prepared;
     let replace = args.replace;
-    for p in &plan.pods {
-        if engine.pod(&p.name).await?.is_some() {
+    // (a volume of the user is never taken for an emptyDir)
+    for v in plan.pods.iter().flat_map(|p| &p.empty_dirs) {
+        if engine.volume(&v.name).await?.is_some_and(|v| !v.anonymous) {
+            return Err(Error::new(format!(
+                "a volume named {} is there already: it is the name of an emptyDir",
+                v.name
+            )));
+        }
+    }
+    // (a play with and one without `multiplePods` name the pods of a
+    // Deployment otherwise: both are replaced)
+    for name in plan.pods.iter().map(|p| &p.name).chain(replaced) {
+        if engine.pod(name).await?.is_some() {
             if !replace {
-                return Err(Error::new(format!("{}: pod already exists", p.name)));
+                return Err(Error::new(format!("{name}: pod already exists")));
             }
-            engine.pod_remove(&p.name, STOP_TIMEOUT).await?;
+            engine.pod_remove(name, STOP_TIMEOUT).await?;
         }
     }
     let mut report = PlayReport::default();
-    for (name, data) in &plan.secrets {
-        report
-            .secret_ids
-            .push(engine.secret_create(name, data.clone(), replace).await?);
+    for (name, data, labels) in &plan.secrets {
+        report.secret_ids.push(
+            engine
+                .secret_create(name, data.clone(), labels, replace)
+                .await?,
+        );
     }
     for v in &plan.volumes {
         if engine.volume(&v.name).await?.is_none() {
             let spec = VolumeSpec {
                 name: v.name.clone(),
                 labels: v.labels.clone(),
+                driver: v.driver.clone(),
+                options: v.options.clone(),
                 ..Default::default()
             };
             engine.volume_create(&spec).await?;
@@ -550,19 +586,39 @@ pub async fn play(engine: &Engine, prepared: &Prepared, access: &Resolved) -> Re
                 | velarx_proto::podgen::SpecError::NotImplemented(m) => m,
             })
         })?;
-        let pod_id = engine
-            .pod_create(serde_json::to_vec(&pod_spec).map_err(|e| Error::new(e.to_string()))?)
-            .await?;
-        match populate(engine, p, &pod_id, args.start, &digests).await {
-            Ok(containers) => report.pods.push(PlayedPod {
-                id: pod_id,
+        let pod_spec = serde_json::to_vec(&pod_spec).map_err(|e| Error::new(e.to_string()))?;
+        let mut pod = None;
+        let made = async {
+            for v in &p.empty_dirs {
+                // (one that a play which was killed left)
+                engine.volume_discard(&v.name).await?;
+                let spec = VolumeSpec {
+                    name: v.name.clone(),
+                    options: v.options.clone(),
+                    anonymous: true,
+                    ..Default::default()
+                };
+                engine.volume_create(&spec).await?;
+            }
+            let id = pod.insert(engine.pod_create(pod_spec).await?);
+            populate(engine, p, id, args.start, &digests).await
+        }
+        .await;
+        match (made, pod) {
+            (Ok(containers), Some(id)) => report.pods.push(PlayedPod {
+                id,
                 containers,
                 sdnotify: p.containers.iter().map(|c| c.sdnotify.clone()).collect(),
             }),
-            Err(e) => {
+            (made, pod) => {
                 // what this play made of the pod goes
-                let _ = engine.pod_remove(&pod_id, STOP_TIMEOUT).await;
-                return Err(e);
+                if let Some(id) = pod {
+                    let _ = engine.pod_remove(&id, STOP_TIMEOUT).await;
+                }
+                for v in &p.empty_dirs {
+                    let _ = engine.volume_discard(&v.name).await;
+                }
+                made?;
             }
         }
     }
@@ -606,11 +662,22 @@ async fn populate(
     Ok(ids)
 }
 
+/// The names of the pods a play may have made of the documents: one for each
+/// object, and the replicas the engine has.
+async fn pods_of(engine: &Engine, docs: &[Value]) -> Result<Vec<String>> {
+    let mut names = play::pod_names(docs);
+    if play::has_replicas(docs) {
+        let there = engine.pod_names().await?;
+        names.extend(there.into_iter().filter(|n| play::is_replica(docs, n)));
+    }
+    Ok(names)
+}
+
 /// Remove the pods and the secrets of the documents (and with `force` their
 /// volumes).
 pub async fn down(engine: &Engine, docs: &[Value], force: bool) -> Result<DownReport> {
     let mut report = DownReport::default();
-    for name in play::pod_names(docs) {
+    for name in pods_of(engine, docs).await? {
         let Some(pod) = engine.pod(&name).await? else {
             continue;
         };

@@ -45,6 +45,7 @@ pub(super) fn run_volume_command(cmd: VolumeCommands, inv: &Invocation<'_>) -> a
                     driver,
                     labels: parse_pairs(&label).into_iter().collect(),
                     options: options.into_iter().collect(),
+                    ..Default::default()
                 },
                 ignore,
             )?;
