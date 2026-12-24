@@ -39,8 +39,12 @@ OOMPolicy=continue
 KillMode=control-group
 OOMScoreAdjust=-999
 
-# Store file descriptors for graceful restart
+# The engine keeps in its file descriptor store what it must not lose at a
+# restart and must not write to a disk: the credentials of the lazy pulls
+# (one file).  Kept while it is stopped (an idle exit too):
+# `systemctl clean --what=fdstore velarx-engine` drops it
 FileDescriptorStoreMax=128
+FileDescriptorStorePreserve=yes
 
 # /run/velarx is the state of the containers that run: it stays when the
 # engine leaves, private to root as in tmpfiles.d

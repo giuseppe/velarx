@@ -92,7 +92,11 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   which the next `PullImage` starts over and `RemoveImage` removes; it does
   not survive a reboot, after which the kubelet pulls it again.  The
   registry must stay reachable while a container runs on a pull that is not
-  complete: with `on-demand` that is for as long as the image is used.
+  complete: with `on-demand` that is for as long as the image is used.  The
+  credentials of its `imagePullSecrets` stay with the engine service for
+  those reads, across a restart of `velarx-engine` too (its file
+  descriptor store, docs/STORAGE.md): the kubelet does not pull an image
+  that is present again, and would not bring them.
 * `--metrics-address ADDRESS` serves `GET /metrics` (Prometheus text format) there:
   `velarx_cri_calls_total{operation,code}` counts the calls of the CRI by RPC
   and gRPC code, and `velarx_cri_call_duration_seconds` is the histogram of the

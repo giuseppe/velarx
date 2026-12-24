@@ -22,6 +22,12 @@ Delegate=yes
 # A container or a pull worker the kernel kills for its memory leaves the
 # engine running
 OOMPolicy=continue
+# The engine keeps in its file descriptor store what it must not lose at a
+# restart and must not write to a disk: the credentials of the lazy pulls
+# (one file).  Kept while it is stopped (an idle exit too):
+# `systemctl --user clean --what=fdstore velarx-engine` drops it
+FileDescriptorStoreMax=128
+FileDescriptorStorePreserve=yes
 # The containers are in the unit's cgroup (--cgroups=split, the default): a
 # stop or a restart of the unit stops them (see the system unit).
 KillMode=control-group
