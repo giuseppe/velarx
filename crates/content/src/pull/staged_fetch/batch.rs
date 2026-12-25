@@ -35,6 +35,13 @@ type Progress<'a> = &'a (dyn Fn(u64) + Send + Sync);
 /// Told the key of each file as soon as it is staged.
 type Staged<'a> = &'a (dyn Fn(&str) + Send + Sync);
 
+/// Whether the store holds the file of a key.  A lazy pull's file is staged
+/// where the commit of another layer that has it too may take it (that
+/// commit links it into the store, then its staged name goes): a file a
+/// fetcher said it staged that is not there, or not as staged, is the
+/// fetcher's lie only when the store does not have it.
+pub type Committed = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// How a fetcher's reply to a request for files ended.
 pub(super) enum Said {
     Fine,
@@ -132,7 +139,7 @@ impl StagedFetch {
             layer,
             toc,
             (keys, reuse),
-            (&staging.dir, Some((sink, staging, taking))),
+            (&staging.dir, Some((sink, staging, taking)), None),
             (Urgency::Wait, true),
             (progress, &|_| {}),
         )
@@ -156,7 +163,7 @@ impl StagedFetch {
             layer,
             toc,
             (keys, &Reuses::default()),
-            (&staging.dir, Some((sink, staging, taking))),
+            (&staging.dir, Some((sink, staging, taking)), None),
             (Urgency::Wait, false),
             (progress, &|_| {}),
         )
@@ -169,21 +176,23 @@ impl StagedFetch {
     /// them there, named as the object contract says: the staging of a lazy
     /// pull.  The caller holds the lease of the layer.  `staged` is told
     /// the key of each file as soon as it is staged (a miss waits for its
-    /// file, not for the batch).  Returns the compressed bytes fetched.
+    /// file, not for the batch).  `committed` says whether the store has a
+    /// file: one the commit of another layer took from the staging
+    /// meanwhile.  Returns the compressed bytes fetched.
     pub async fn stage_files(
         &self,
         stem: &str,
         layer: &OciDescriptor,
         toc: (&Toc, &[u8]),
         keys: Vec<String>,
-        (urgency, staged): (Urgency, Staged<'_>),
+        (urgency, staged, committed): (Urgency, Staged<'_>, &Committed),
     ) -> ImageResult<Walked> {
         let dir = self.lazy_staging(stem).await?;
         self.walk(
             layer,
             toc,
             (keys, &Reuses::default()),
-            (&dir, None),
+            (&dir, None, Some(committed)),
             (urgency, true),
             (&|_| {}, staged),
         )
@@ -193,13 +202,14 @@ impl StagedFetch {
     /// Tell the fetchers of `layer` once, then walk the list for the files
     /// `keys` in batches: each staged file is given to the sink (and its
     /// name taken away from the staging unless it is `kept`), or left where
-    /// it is staged.  The origin only `with_origin`.
+    /// it is staged (a lazy pull's, which `committed` the store may have
+    /// taken).  The origin only `with_origin`.
     async fn walk(
         &self,
         layer: &OciDescriptor,
         (toc, toc_z): (&Toc, &[u8]),
         (keys, reuse): (Vec<String>, &Reuses),
-        (dir, sink): (&File, Option<Eager<'_>>),
+        (dir, sink, committed): (&File, Option<Eager<'_>>, Option<&Committed>),
         (urgency, with_origin): (Urgency, bool),
         (progress, staged): (Progress<'_>, Staged<'_>),
     ) -> ImageResult<Walked> {
@@ -241,8 +251,15 @@ impl StagedFetch {
                         breaker,
                         with_origin,
                     };
-                    self.fetch_batch(name, (&batch, reuse), (dir, names), sink, urgency, counts)
-                        .await
+                    self.fetch_batch(
+                        name,
+                        (&batch, reuse),
+                        (dir, names, committed),
+                        sink,
+                        urgency,
+                        counts,
+                    )
+                    .await
                 })
                 .buffer_unordered(FETCHES_AT_ONCE)
                 .try_collect::<Vec<()>>()
@@ -273,7 +290,11 @@ impl StagedFetch {
         &self,
         layer: &str,
         (batch, reuse): (&[String], &Reuses),
-        (dir, names): (&File, &std::collections::HashMap<String, String>),
+        (dir, names, committed): (
+            &File,
+            &std::collections::HashMap<String, String>,
+            Option<&Committed>,
+        ),
         sink: Option<Eager<'_>>,
         urgency: Urgency,
         counts: Counts<'_>,
@@ -450,9 +471,21 @@ impl StagedFetch {
                                     None => {
                                         let (dir, key) = (dir.try_clone()?, batch[i].clone());
                                         let (verity, euid) = (self.verity, self.euid);
+                                        let committed = committed.cloned();
                                         let checked = tokio::task::spawn_blocking(move || {
-                                            check_staged(&dir, &key, (verity, euid))
-                                                .and_then(|file| lazy_read_only(&file))
+                                            let checked = check_staged(&dir, &key, (verity, euid))
+                                                .and_then(|file| lazy_read_only(&file));
+                                            // (the commit of another layer that
+                                            // has the file took it meanwhile: it
+                                            // linked it into the store before
+                                            // its staged name went, and the file
+                                            // is there, not a lie of the fetcher)
+                                            match checked {
+                                                Err(_) if committed.is_some_and(|c| c(&key)) => {
+                                                    Ok(())
+                                                }
+                                                checked => checked,
+                                            }
                                         })
                                         .await
                                         .map_err(|e| {

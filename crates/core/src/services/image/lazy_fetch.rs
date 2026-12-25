@@ -27,7 +27,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex as StdMutex, Weak};
 use velarx_base::sync::Locked;
 use velarx_content::fetcher::fetch::{Parts, Urgency};
-use velarx_content::pull::staged_fetch::StagedFetch;
+use velarx_content::pull::staged_fetch::{Committed, StagedFetch};
 use velarx_content::pull::start_set;
 use velarx_registry::auth::RegistryAccess;
 
@@ -862,7 +862,7 @@ impl ImageService {
                             &ctx.desc,
                             (&ctx.toc, &ctx.toc_z),
                             left,
-                            (urgency, told),
+                            (urgency, told, &self.committed()),
                         )
                         .await;
                     stale = walker.stale();
@@ -882,6 +882,19 @@ impl ImageService {
         drop(lease);
         self.prune_lease(key);
         staged
+    }
+
+    /// Whether the store holds a file, for a walk that stages into a lazy
+    /// layer: the commit of another layer that has the file (the completion
+    /// of another image that shares it) may take it from this staging while
+    /// the walk checks it, which is no lie of the fetcher that staged it.
+    fn committed(&self) -> Committed {
+        let storage = self.storage.clone();
+        Arc::new(move |key: &str| {
+            storage
+                .holds(&[key.to_string()])
+                .is_ok_and(|held| held.first() == Some(&true))
+        })
     }
 
     /// The files of `files` (fs-verity digests) that neither the store nor
@@ -934,7 +947,7 @@ impl ImageService {
                         layer,
                         (toc, toc_z),
                         left,
-                        (Urgency::Wait, &|_| {}),
+                        (Urgency::Wait, &|_| {}, &self.committed()),
                     )
                     .await
             }
@@ -1659,6 +1672,22 @@ mod tests {
         Toc,
         velarx_content::serve_fetch::LocalFetcher,
     ) {
+        start_rig_with(dir, None).await
+    }
+
+    /// [`start_rig`], `meanwhile` done to the file the fetcher stages before
+    /// it says so.
+    async fn start_rig_with(
+        dir: &std::path::Path,
+        meanwhile: Option<velarx_content::fakes::Meanwhile>,
+    ) -> (
+        ImageService,
+        LayerKey,
+        String,
+        OciDescriptor,
+        Toc,
+        velarx_content::serve_fetch::LocalFetcher,
+    ) {
         use velarx_content::fakes::{Fake, Stages};
         use velarx_content::fetcher::fetch_client::FetchConn;
         use velarx_content::serve_fetch::LocalFetcher;
@@ -1685,8 +1714,12 @@ mod tests {
             "size": 1,
         }))
         .unwrap();
+        let fake = Fake::new(Stages::Right, &file, &body, Default::default());
         let registry = LocalFetcher::start(
-            Arc::new(Fake::new(Stages::Right, &file, &body, Default::default())),
+            Arc::new(match meanwhile {
+                Some(meanwhile) => fake.meanwhile(meanwhile),
+                None => fake,
+            }),
             velarx_content::activation::Limits::default(),
         )
         .unwrap();
@@ -1713,6 +1746,37 @@ mod tests {
             .await;
         assert!(service.lazy_file(&key, &file).unwrap().is_none());
         (service, key, file, desc, toc, registry)
+    }
+
+    /// The completion of another image that shares the file commits it
+    /// after the fetcher staged it into this layer and before the fetch
+    /// checked it: it is linked into the store, then its staged name goes.
+    /// The fetch is done (the file is the store's), the fetcher is not
+    /// blamed for a file it did stage.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_another_completion_committed_meanwhile_is_staged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = velarx_fuse::composefs::pool_dir(tmp.path());
+        let commit: velarx_content::fakes::Meanwhile = Arc::new(move |dir, rel, _key| {
+            let bytes = std::fs::read(velarx_sys::fd::proc_str(dir) + "/" + rel).unwrap();
+            FileStore::new(&pool)
+                .unwrap()
+                .put(Algorithm::Sha256, &bytes)
+                .unwrap();
+            rustix::fs::unlinkat(dir, rel, rustix::fs::AtFlags::empty()).unwrap();
+        });
+        let (service, key, file, _, _, _registry) = start_rig_with(tmp.path(), Some(commit)).await;
+        service
+            .stage_lazy(&key, vec![file.clone()], Urgency::Background)
+            .await
+            .unwrap();
+        let mut read = String::new();
+        std::io::Read::read_to_string(
+            &mut service.lazy_file(&key, &file).unwrap().unwrap(),
+            &mut read,
+        )
+        .unwrap();
+        assert_eq!(read, "root:x:0:0");
     }
 
     fn pulled_from() -> PulledFrom {

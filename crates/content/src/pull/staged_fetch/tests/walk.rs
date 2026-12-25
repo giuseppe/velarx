@@ -44,7 +44,7 @@ async fn a_fetcher_that_stays_silent_is_left_for_the_next_fetcher() {
             &desc,
             (&toc, &toc_z(&toc)),
             vec![key_of(1)],
-            (Urgency::OnDemand, &|_| {}),
+            (Urgency::OnDemand, &|_| {}, &nothing_committed()),
         )
         .await
         .unwrap();
@@ -147,7 +147,7 @@ async fn a_fetcher_that_stops_answering_is_waited_for_once() {
                 &desc,
                 (&toc, &toc_z(&toc)),
                 vec![key_of(n)],
-                (Urgency::OnDemand, &|_| {}),
+                (Urgency::OnDemand, &|_| {}, &nothing_committed()),
             )
             .await
             .unwrap();
@@ -202,7 +202,7 @@ async fn the_last_fetcher_that_fails_a_layer_is_left_out() {
             &desc,
             (&toc, &toc_z(&toc)),
             vec![key_of(1)],
-            (Urgency::OnDemand, &|_| {}),
+            (Urgency::OnDemand, &|_| {}, &nothing_committed()),
         )
         .await
         .unwrap();
@@ -290,7 +290,7 @@ async fn failed_walk(
             &desc,
             (&toc, &toc_z(&toc)),
             vec![key_of(1)],
-            (Urgency::OnDemand, &|_| {}),
+            (Urgency::OnDemand, &|_| {}, &nothing_committed()),
         )
         .await
         .err()
@@ -381,7 +381,7 @@ async fn a_staging_made_again_is_told_again() {
                 &desc,
                 (&toc, &toc_z(&toc)),
                 vec![name.into()],
-                (Urgency::OnDemand, &|_| {}),
+                (Urgency::OnDemand, &|_| {}, &nothing_committed()),
             )
             .await
             .unwrap();
@@ -430,7 +430,7 @@ async fn a_layer_told_ahead_is_fetched_into_the_staging_it_was_told() {
             &desc,
             (&toc, &sent),
             vec![name.clone()],
-            (Urgency::OnDemand, &|_| {}),
+            (Urgency::OnDemand, &|_| {}, &nothing_committed()),
         )
         .await
         .unwrap();
@@ -484,7 +484,7 @@ async fn a_fetch_of_a_lazy_layer_does_not_walk_its_table() {
                 &desc,
                 (&toc, &sent),
                 vec![key_of(n)],
-                (Urgency::OnDemand, &|_| {}),
+                (Urgency::OnDemand, &|_| {}, &nothing_committed()),
             )
             .await
             .unwrap();
@@ -529,7 +529,7 @@ async fn a_fetcher_that_failed_is_asked_again_by_the_next_call() {
                 &desc,
                 (&toc, &toc_z(&toc)),
                 vec![key_of(n)],
-                (Urgency::OnDemand, &|_| {}),
+                (Urgency::OnDemand, &|_| {}, &nothing_committed()),
             )
             .await
             .unwrap();
@@ -600,7 +600,7 @@ async fn a_fetcher_that_lost_the_layer_does_not_end_the_walk() {
             &desc,
             (&toc, &toc_z(&toc)),
             vec![key_of(1)],
-            (Urgency::OnDemand, &|_| {}),
+            (Urgency::OnDemand, &|_| {}, &nothing_committed()),
         )
         .await
         .unwrap();
@@ -617,7 +617,7 @@ async fn a_fetcher_that_lost_the_layer_does_not_end_the_walk() {
             &desc,
             (&toc, &toc_z(&toc)),
             vec![key_of(2)],
-            (Urgency::OnDemand, &|_| {}),
+            (Urgency::OnDemand, &|_| {}, &nothing_committed()),
         )
         .await
         .unwrap();
@@ -628,7 +628,7 @@ async fn a_fetcher_that_lost_the_layer_does_not_end_the_walk() {
             &desc,
             (&toc, &toc_z(&toc)),
             vec![key_of(4)],
-            (Urgency::OnDemand, &|_| {}),
+            (Urgency::OnDemand, &|_| {}, &nothing_committed()),
         )
         .await
         .unwrap();
@@ -684,7 +684,7 @@ async fn the_bytes_of_a_file_a_fetcher_did_not_stage_are_not_counted() {
             &desc,
             (&toc, &toc_z(&toc)),
             vec![key_of(1)],
-            (Urgency::OnDemand, &|_| {}),
+            (Urgency::OnDemand, &|_| {}, &nothing_committed()),
         )
         .await
         .unwrap();
@@ -742,7 +742,7 @@ async fn a_count_that_goes_down_is_not_counted_twice() {
             &desc,
             (&toc, &toc_z(&toc)),
             vec![key_of(1)],
-            (Urgency::OnDemand, &|_| {}),
+            (Urgency::OnDemand, &|_| {}, &nothing_committed()),
         )
         .await
         .unwrap();
@@ -797,10 +797,90 @@ async fn the_bytes_that_come_with_the_name_of_a_staged_file_are_counted() {
             &desc,
             (&toc, &toc_z(&toc)),
             vec![key_of(1)],
-            (Urgency::OnDemand, &|_| {}),
+            (Urgency::OnDemand, &|_| {}, &nothing_committed()),
         )
         .await
         .unwrap();
     let peers = walked.sources.iter().find(|s| s.name == "peers").unwrap();
     assert_eq!((peers.bytes, peers.files), (5, 1), "{walked:?}");
+}
+
+/// A fetcher that stages the files it is asked for, and before it says so
+/// the commit of another layer that has them too (the completion of another
+/// image) takes them: each is in `store` now, and its staged name is gone.
+struct TakenMeanwhile(std::path::PathBuf);
+
+#[async_trait]
+impl StagingFetcher for TakenMeanwhile {
+    fn described(&self) -> Described {
+        described_for_tests()
+    }
+
+    async fn fetch(
+        &self,
+        _scope: &Scope,
+        layer: &crate::serve_fetch::LayerScope,
+        call: crate::serve_fetch::FetchCall,
+        out: &Out<Event>,
+    ) -> Result<(), FetcherError> {
+        stage_names(layer, &call, false)?;
+        for name in &call.objects {
+            let rel = staged_rel(name).unwrap();
+            rustix::fs::renameat(
+                &layer.staging,
+                rel.as_str(),
+                rustix::fs::CWD,
+                self.0.join(name),
+            )
+            .map_err(|e| FetcherError::failed(e.to_string()))?;
+        }
+        say_staged(&call, out).await
+    }
+}
+
+/// A lazy pull's file that a commit took from the staging after the fetcher
+/// staged it is in the store: the walk takes it as staged, and the fetcher
+/// did not lie.  A file that is gone, which the store does not have, is
+/// still the fetcher's lie.
+#[tokio::test]
+async fn a_file_a_commit_took_meanwhile_is_no_lie() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    let (staged, _keep) = walk_of(
+        Vec::new(),
+        Arc::new(TakenMeanwhile(store.clone())),
+        root.path(),
+    )
+    .await;
+    let (desc, toc) = layer_and_toc();
+    let walk = |committed: Committed| {
+        let (staged, desc, toc) = (staged.clone(), desc.clone(), toc.clone());
+        async move {
+            staged
+                .stage_files(
+                    "stem",
+                    &desc,
+                    (&toc, &toc_z(&toc)),
+                    vec![key_of(1), key_of(2)],
+                    (Urgency::OnDemand, &|_| {}, &committed),
+                )
+                .await
+        }
+    };
+    let err = walk(nothing_committed()).await.unwrap_err().to_string();
+    assert!(
+        err.contains("it staged") && err.contains(&key_of(1)),
+        "{err}"
+    );
+    for n in [1, 2] {
+        let _ = std::fs::remove_file(store.join(key_of(n)));
+    }
+    let held = store.clone();
+    walk(Arc::new(move |key: &str| held.join(key).is_file()))
+        .await
+        .unwrap();
+    for n in [1, 2] {
+        assert_eq!(std::fs::read(store.join(key_of(n))).unwrap(), body_of(n));
+    }
 }
