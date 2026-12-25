@@ -63,7 +63,7 @@ pub fn take_lock(socket: &Path) -> io::Result<velarx_sys::flock::Held> {
     if let Some(dir) = socket.parent().filter(|p| !p.as_os_str().is_empty()) {
         velarx_base::ipc::ensure_private_dir(dir)?;
     }
-    velarx_storage::locks::lock(&lock_path(socket), true)?
+    velarx_files::locks::lock(&lock_path(socket), true)?
         .ok_or_else(|| io::Error::other("the lock of the socket was not taken"))
 }
 
@@ -73,7 +73,7 @@ pub fn open_lock(socket: &Path) -> io::Result<std::fs::File> {
     if let Some(dir) = socket.parent().filter(|p| !p.as_os_str().is_empty()) {
         velarx_base::ipc::ensure_private_dir(dir)?;
     }
-    velarx_storage::locks::open_unlocked(&lock_path(socket))
+    velarx_files::locks::open_unlocked(&lock_path(socket))
 }
 
 /// Take the lock of `socket` on `file`, the lock file opened before.  A
@@ -601,7 +601,7 @@ impl Busy {
     }
 
     /// Whose connection this is, when it is one.
-    pub(crate) fn client(&self) -> Option<Client> {
+    pub fn client(&self) -> Option<Client> {
         self.client
     }
 
@@ -1718,8 +1718,7 @@ mod tests {
         use std::process::{Command, Stdio};
         const SERVE: &str = "VELARX_TEST_PEER_SERVE";
         const CALL: &str = "VELARX_TEST_PEER_CALL";
-        const NAME: &str =
-            "activation::tests::a_client_outside_the_pid_namespace_is_served_and_counted_alone";
+        const NAME: &str = "tests::a_client_outside_the_pid_namespace_is_served_and_counted_alone";
         const READY: &str = "the service is ready";
         // (a connection that is served is told `y`)
         let call = |socket: &std::path::Path| {
@@ -1987,8 +1986,8 @@ mod tests {
     /// each reply the descriptor sent with it.
     #[tokio::test]
     async fn replies_larger_than_the_queue_arrive_whole_with_their_descriptor() {
-        use crate::fetcher::fetch::FetcherError;
         use std::io::{Read, Seek, Write};
+        use velarx_proto::engine::EngineError;
         const REPLIES: usize = 4;
         const SIZE: usize = 20 * MAX_QUEUED_BYTES;
         let local = tokio::task::LocalSet::new();
@@ -2031,7 +2030,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     let (reply, fds) = tokio::time::timeout(
                         Duration::from_secs(10),
-                        conn.read_mut().receive_reply::<String, FetcherError>(),
+                        conn.read_mut().receive_reply::<String, EngineError>(),
                     )
                     .await
                     .expect("the reply comes")

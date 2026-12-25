@@ -19,6 +19,7 @@ pub mod helper;
 pub mod hints;
 #[cfg(feature = "net")]
 pub mod netpolicy;
+pub mod platform;
 #[cfg(feature = "net")]
 pub mod resume;
 #[cfg(feature = "engine")]

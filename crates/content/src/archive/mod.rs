@@ -17,7 +17,7 @@
 //! the one of the synthesised bytes, as in podman, which synthesises one
 //! too).  What Velarx writes stays OCI.
 
-pub mod guard;
+pub use velarx_archive::guard;
 
 use crate::pull::tar::{Kind, TarReader};
 use serde::Deserialize;

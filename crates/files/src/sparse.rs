@@ -349,11 +349,7 @@ pub enum Piece<'a> {
 /// Give all of `file` to `f` in order, its holes (`SEEK_HOLE`) as lengths
 /// (a file system that cannot tell has none), its data in pieces of at most
 /// `most` bytes.  Returns the size.
-pub(crate) fn read_sparse_by(
-    file: &File,
-    most: u64,
-    mut f: impl FnMut(Piece<'_>),
-) -> io::Result<u64> {
+pub fn read_sparse_by(file: &File, most: u64, mut f: impl FnMut(Piece<'_>)) -> io::Result<u64> {
     use rustix::fs::{seek, SeekFrom};
     let size = file.metadata()?.len();
     // (not a megabyte cleared for each of 100,000 small files)
@@ -477,10 +473,6 @@ mod tests {
             .unwrap();
             assert_eq!(size, data.len() as u64);
             assert_eq!(read, data, "{head} {tail}");
-            assert_eq!(
-                crate::fsverity_digest_file(velarx_types::digest::Algorithm::Sha256, &f).unwrap(),
-                crate::fsverity_digest_of(velarx_types::digest::Algorithm::Sha256, &data)
-            );
             // (a file system that has holes did not read them)
             if f.metadata().unwrap().blocks() < 1024 {
                 assert!(zeros >= (2 << 20) - 2 * HOLE_BLOCK as u64, "{zeros}");
@@ -541,6 +533,21 @@ mod tests {
         f
     }
 
+    /// Whether two files have the same bytes, read a piece at a time.
+    fn same_content(a: &std::path::Path, b: &std::path::Path) -> bool {
+        let (mut a, mut b) = (File::open(a).unwrap(), File::open(b).unwrap());
+        let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+        loop {
+            let n = a.read(&mut x).unwrap();
+            if b.read_exact(&mut y[..n]).is_err() || x[..n] != y[..n] {
+                return false;
+            }
+            if n == 0 {
+                return b.read(&mut y).unwrap() == 0;
+            }
+        }
+    }
+
     /// A copy has the content, the size and the holes of the file: a 1 GiB
     /// file with a few bytes takes a few blocks, and so does its copy.
     #[test]
@@ -575,11 +582,8 @@ mod tests {
         assert_eq!(&word, b"\0mid");
         to.read_exact_at(&mut word[..3], G - 3).unwrap();
         assert_eq!(&word[..3], b"end");
-        // the digest of the content is that of a file without holes
-        assert_eq!(
-            crate::fsverity_digest_file(velarx_types::digest::Algorithm::Sha256, &to).unwrap(),
-            crate::fsverity_digest_file(velarx_types::digest::Algorithm::Sha256, &from).unwrap()
-        );
+        // the content is that of the file
+        assert!(same_content(&dir.path().join("a"), &dir.path().join("b")));
         // a part of the file, and a file that ends in a hole
         let part = File::create(dir.path().join("c")).unwrap();
         assert_eq!(copy_file(&from, &part, 100, || Ok(())).unwrap(), 100);
@@ -699,32 +703,5 @@ mod tests {
         w.finish().unwrap();
         assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), data);
         assert!(f.metadata().unwrap().blocks() < 64);
-    }
-
-    /// On a file system with fs-verity (VELARX_VERITY_DIR): a sparse
-    /// file has it, keeps its holes, and the kernel measures the digest of
-    /// its content.
-    #[test]
-    fn fs_verity_of_a_sparse_file_is_that_of_its_content() {
-        let Some(dir) = std::env::var_os("VELARX_VERITY_DIR") else {
-            eprintln!("VELARX_VERITY_DIR not set: skipped");
-            return;
-        };
-        let tmp = tempfile::tempdir_in(dir).unwrap();
-        let path = tmp.path().join("f");
-        let mut data = vec![3u8; 4096];
-        data.extend(vec![0u8; 8 << 20]);
-        let f = File::create(&path).unwrap();
-        copy_sparse(&data[..], &f, |_| {}).unwrap();
-        drop(f);
-        crate::FsVerityManager::new().enable(&path).unwrap();
-        let f = File::open(&path).unwrap();
-        let m = crate::measure_file(&f).unwrap();
-        assert_eq!(
-            m.object().unwrap().to_string(),
-            crate::fsverity_digest_of(velarx_types::digest::Algorithm::Sha256, &data)
-        );
-        assert!(f.metadata().unwrap().blocks() < 1024);
-        assert_eq!(std::fs::read(&path).unwrap(), data);
     }
 }

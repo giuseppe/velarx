@@ -749,7 +749,14 @@ mod tests {
             return;
         };
         let _p = velarx_sys::unnamed::pretend_missing(velarx_sys::unnamed::NO_TMPFILE);
-        let mut f = crate::pull::unnamed::unnamed_to_link(Path::new(&dir)).unwrap();
+        let mut f = velarx_sys::unnamed::open(
+            rustix::fs::CWD,
+            Path::new(&dir),
+            rustix::fs::OFlags::RDWR,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            true,
+        )
+        .unwrap();
         f.write_all(b"half a file").unwrap();
         println!("made");
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -765,7 +772,7 @@ mod tests {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "pull::holds::tests::writer_in_the_staging",
+                "holds::tests::writer_in_the_staging",
                 "--nocapture",
             ])
             .args(["--test-threads", "1"])

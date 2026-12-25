@@ -968,10 +968,10 @@ impl WritableDiff {
             .map_err(DriverError::into_io)?
             .upper;
         let lower = self.lower.clone().map(|tree| {
-            Arc::new(dirtar::Lower {
+            Arc::new(dirtar::lower(
                 tree,
-                objects: Arc::new(DriverObjects::new(self.driver.clone())),
-            })
+                Arc::new(DriverObjects::new(self.driver.clone())),
+            ))
         });
         let mut o = walk.clone();
         o.lower = lower;

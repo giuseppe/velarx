@@ -422,7 +422,10 @@ impl ImageService {
             .transpose()
             .map_err(ImageError::Invalid)?;
         let below = match (&spec.walk.root_of, spec.walk.root) {
-            (Some(image), WalkRoot::Changed) => self.root_entry(image).await?.map(Arc::new),
+            (Some(image), WalkRoot::Changed) => self
+                .root_entry(image)
+                .await?
+                .map(|e| Arc::new(dirtar::below_entry(&e))),
             _ => None,
         };
         let walk = dirtar::Options {

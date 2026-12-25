@@ -522,21 +522,7 @@ impl FileStore {
     }
 }
 
-/// Where the bytes of the objects of a store are read back from: the file
-/// store itself, or a storage driver that holds them (the read-back seam of
-/// `velarx_graph::LayerStore::open_object`).  What reads the content of
-/// a stored layer (the tar of a push, a save, an export) takes this, never a
-/// path of the engine's own store.
-pub trait ObjectOpener: Send + Sync {
-    /// The object `key` (its fs-verity digest, the key the table of contents
-    /// of a layer names it by) as a regular file of exactly `size` bytes.
-    /// An object that is not there is `NotFound`; a key that is no digest of
-    /// an object, a name that is not a regular file, and a size that is not
-    /// the stored one are errors too, whatever the key is.
-    fn object_file(&self, key: &str, size: u64) -> io::Result<File>;
-}
-
-impl ObjectOpener for FileStore {
+impl crate::ObjectOpener for FileStore {
     fn object_file(&self, key: &str, size: u64) -> io::Result<File> {
         let file = FileStore::open_object(self, key)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not in the store"))??;
@@ -896,13 +882,13 @@ mod tests {
         std::fs::write(dir.path().join("secret"), b"secret").unwrap();
         let id = store.put(Algorithm::Sha256, b"hello").unwrap();
         let mut got = String::new();
-        ObjectOpener::object_file(&store, &id, 5)
+        crate::ObjectOpener::object_file(&store, &id, 5)
             .unwrap()
             .read_to_string(&mut got)
             .unwrap();
         assert_eq!(got, "hello");
         for size in [0, 4, 6] {
-            let e = ObjectOpener::object_file(&store, &id, size).unwrap_err();
+            let e = crate::ObjectOpener::object_file(&store, &id, size).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{size}");
         }
         let absent = format!("fsverity-sha256-12:{}", "cd".repeat(32));
@@ -913,7 +899,7 @@ mod tests {
             "",
             "sha256:abc",
         ] {
-            let e = ObjectOpener::object_file(&store, key, 6).unwrap_err();
+            let e = crate::ObjectOpener::object_file(&store, key, 6).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::NotFound, "{key:?}");
         }
     }

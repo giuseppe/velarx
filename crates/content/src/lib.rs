@@ -7,7 +7,7 @@
 //! merged views) and the image archives.  The requests to the registries
 //! are made by the fetcher process (`velarx-registry`).
 
-pub mod activation;
+pub use velarx_activation as activation;
 pub mod archive;
 /// Telling gzip and zstd by the first bytes and reading them, the window of zstd capped.
 pub use velarx_tarsplit::decompress;
@@ -16,7 +16,7 @@ pub mod dir_fetch;
 pub mod dir_origin;
 pub mod dir_push;
 pub mod docker_daemon;
-pub mod external;
+pub use velarx_archive::external;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fakes;
 pub mod fetcher;

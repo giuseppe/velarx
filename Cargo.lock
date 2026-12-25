@@ -4671,6 +4671,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "velarx-activation"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "velarx-base",
+ "velarx-config",
+ "velarx-files",
+ "velarx-proto",
+ "velarx-sys",
+ "velarx-wire",
+ "zlink",
+]
+
+[[package]]
 name = "velarx-addr-core"
 version = "0.1.0"
 
@@ -4723,6 +4743,27 @@ dependencies = [
  "velarx-base",
  "velarx-proto",
  "velarx-sys",
+]
+
+[[package]]
+name = "velarx-archive"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "libc",
+ "rustix",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "velarx-base",
+ "velarx-bpf-core",
+ "velarx-files",
+ "velarx-sys",
+ "velarx-tar-core",
+ "velarx-tarsplit-header",
+ "velarx-wire",
+ "zstd",
 ]
 
 [[package]]
@@ -4873,6 +4914,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "velarx-activation",
+ "velarx-archive",
  "velarx-base",
  "velarx-bpf-core",
  "velarx-chunk-core",
@@ -4880,6 +4923,7 @@ dependencies = [
  "velarx-config",
  "velarx-db",
  "velarx-fetchwalk-core",
+ "velarx-files",
  "velarx-fuse",
  "velarx-lazy-policy-core",
  "velarx-lock-core",
@@ -5092,6 +5136,18 @@ version = "0.1.0"
 [[package]]
 name = "velarx-fetchwalk-core"
 version = "0.1.0"
+
+[[package]]
+name = "velarx-files"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "tempfile",
+ "tracing",
+ "velarx-base",
+ "velarx-sys",
+]
 
 [[package]]
 name = "velarx-fuse"
@@ -5705,7 +5761,6 @@ dependencies = [
  "tempfile",
  "tracing",
  "velarx-base",
- "velarx-storage",
  "velarx-sys",
 ]
 
@@ -5790,9 +5845,11 @@ dependencies = [
  "tokio",
  "tracing",
  "velarx-base",
+ "velarx-files",
  "velarx-lock-core",
  "velarx-overlay-core",
  "velarx-sys",
+ "velarx-tar-core",
  "velarx-tarsplit-header",
  "velarx-types",
 ]

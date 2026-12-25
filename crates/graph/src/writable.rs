@@ -25,10 +25,10 @@ fn walk(
     opts: &DiffOptions,
 ) -> dirtar::Options {
     opts.walk(lower.map(|tree| {
-        Arc::new(dirtar::Lower {
+        Arc::new(dirtar::lower(
             tree,
-            objects: Arc::new(DriverObjects::new(store.clone())),
-        })
+            Arc::new(DriverObjects::new(store.clone())),
+        ))
     }))
 }
 

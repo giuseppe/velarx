@@ -400,12 +400,13 @@ pub fn format_of(head: &[u8]) -> Option<&'static str> {
 }
 
 /// `file` itself when it is neither an xz nor a bzip2 file, else its content
-/// as a file without a name in `staging`.  More than `limit` bytes is an
-/// error, and the stream is read to its end, where the status of the
-/// program tells a cut or a corrupt archive.
+/// in the file `out` makes (one without a name in the staging of the
+/// store).  More than `limit` bytes is an error, and the stream is read to
+/// its end, where the status of the program tells a cut or a corrupt
+/// archive.
 pub fn unpacked(
     file: std::fs::File,
-    staging: &std::fs::File,
+    out: impl FnOnce() -> io::Result<std::fs::File>,
     limit: u64,
 ) -> io::Result<std::fs::File> {
     use std::os::unix::fs::FileExt;
@@ -417,7 +418,7 @@ pub fn unpacked(
     GLOBAL
         .get()
         .ok_or_else(|| io::Error::other("the decompressor spawner is not started"))?
-        .unpack(format, file, staging, limit)
+        .unpack(format, file, out, limit)
 }
 
 impl Decompressors {
@@ -425,15 +426,16 @@ impl Decompressors {
         &self,
         format: &str,
         mut file: std::fs::File,
-        staging: &std::fs::File,
+        out: impl FnOnce() -> io::Result<std::fs::File>,
         limit: u64,
     ) -> io::Result<std::fs::File> {
         use std::io::Seek;
         file.seek(io::SeekFrom::Start(0))?;
-        let out = crate::pull::unnamed::unnamed_file_at(staging)?;
+        let out = out()?;
         let mut stream = self.run(format, io::BufReader::new(file))?;
         // (the zeros of the tar are holes of the file)
-        let copied = velarx_storage::copy_sparse((&mut stream).take(limit + 1), &out, |_| {})?;
+        let copied =
+            velarx_files::sparse::copy_sparse((&mut stream).take(limit + 1), &out, |_| {})?;
         if copied > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -831,22 +833,22 @@ mod tests {
     fn an_unpacked_file_is_the_content_cut_at_the_limit() {
         use std::io::{Read, Write};
         let d = tempfile::tempdir().unwrap();
-        let staging = std::fs::File::open(d.path()).unwrap();
+        let staging = || tempfile::tempfile_in(d.path());
         let file = |bytes: &[u8]| {
             let mut f = tempfile::tempfile().unwrap();
             f.write_all(bytes).unwrap();
             f
         };
-        let kept = unpacked(file(b"just a tar"), &staging, 1).unwrap();
+        let kept = unpacked(file(b"just a tar"), staging, 1).unwrap();
         assert_eq!(kept.metadata().unwrap().len(), 10);
         let s = fake(script(d.path(), "xz", "cat > /dev/null; printf 0123456789"));
         let mut out = String::new();
-        s.unpack("xz", file(&XZ_OK), &staging, 10)
+        s.unpack("xz", file(&XZ_OK), staging, 10)
             .unwrap()
             .read_to_string(&mut out)
             .unwrap();
         assert_eq!(out, "0123456789");
-        let e = s.unpack("xz", file(&XZ_OK), &staging, 9).unwrap_err();
+        let e = s.unpack("xz", file(&XZ_OK), staging, 9).unwrap_err();
         assert!(e.to_string().contains("larger than 9 bytes"), "{e}");
         // a cut archive: the program writes and then fails
         let s = fake(script(
@@ -854,7 +856,7 @@ mod tests {
             "xz",
             "cat > /dev/null; printf 0123; exit 1",
         ));
-        let e = s.unpack("xz", file(&XZ_OK), &staging, 100).unwrap_err();
+        let e = s.unpack("xz", file(&XZ_OK), staging, 100).unwrap_err();
         assert!(
             matches!(typed(&e), ExternalError::Failed { code: 1, .. }),
             "{e}"

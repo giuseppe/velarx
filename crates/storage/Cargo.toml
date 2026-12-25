@@ -23,6 +23,8 @@ test-support = []
 
 [dependencies]
 velarx-base = { path = "../base" }
+velarx-files = { path = "../files" }
+velarx-tar-core = { path = "../tar-core" }
 velarx-types = { path = "../types" }
 velarx-overlay-core = { path = "../overlay-core" }
 velarx-tarsplit-header = { path = "../tarsplit-header" }

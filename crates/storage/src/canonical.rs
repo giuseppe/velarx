@@ -117,8 +117,7 @@ pub(crate) const MAX_XATTR_VALUE: usize = 65536;
 pub(crate) const MAX_PAX_DATA: u64 = 1 << 20;
 pub(crate) const MAX_XATTRS: usize = 1024;
 pub(crate) const MAX_PATH: usize = 4096;
-/// The most entries of a layer, as many as a pull takes.
-pub const MAX_ENTRIES: usize = 4 << 20;
+pub use velarx_tar_core::MAX_ENTRIES;
 /// The most bytes of the names of a layer together: a table of contents
 /// with more is larger than a pull takes (128 MiB).  With `MAX_ENTRIES` it
 /// bounds what a reader of a tar remembers of the entries before.

@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-files"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Files outside the store: held work directories, lock files, sparse copies"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Files and directories, with no database and no storage driver: the store
+# (velarx-storage), the engine and velarx-build share them.
+
+[lib]
+name = "velarx_files"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+velarx-base = { path = "../base" }
+velarx-sys = { path = "../sys" }
+rustix = { workspace = true, features = ["fs", "process"] }
+libc.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

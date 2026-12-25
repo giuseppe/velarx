@@ -851,10 +851,10 @@ fn object_name(alg: Algorithm, raw: &[u8]) -> String {
 pub fn fsverity_digest_file(alg: Algorithm, file: &std::fs::File) -> io::Result<String> {
     let mut hasher = VerityHasher::new(alg);
     let mut failed = Ok(());
-    crate::sparse::read_sparse_by(file, WIDE_PIECE, |piece| match piece {
+    velarx_files::sparse::read_sparse_by(file, WIDE_PIECE, |piece| match piece {
         _ if failed.is_err() => {}
-        crate::sparse::Piece::Data(d) => failed = hasher.update_wide(d),
-        crate::sparse::Piece::Zeros(n) => hasher.update_zeros(n),
+        velarx_files::sparse::Piece::Data(d) => failed = hasher.update_wide(d),
+        velarx_files::sparse::Piece::Zeros(n) => hasher.update_zeros(n),
     })?;
     failed?;
     Ok(hasher.finish())
@@ -1447,5 +1447,33 @@ mod tests {
             FsVerityHashAlgorithm::Sha512
         );
         assert_eq!(manager.config().block_size, 4096);
+    }
+
+    /// On a file system with fs-verity (VELARX_VERITY_DIR): a sparse
+    /// file has it, keeps its holes, and the kernel measures the digest of
+    /// its content.
+    #[test]
+    fn fs_verity_of_a_sparse_file_is_that_of_its_content() {
+        use std::os::unix::fs::MetadataExt;
+        let Some(dir) = std::env::var_os("VELARX_VERITY_DIR") else {
+            eprintln!("VELARX_VERITY_DIR not set: skipped");
+            return;
+        };
+        let tmp = tempfile::tempdir_in(dir).unwrap();
+        let path = tmp.path().join("f");
+        let mut data = vec![3u8; 4096];
+        data.extend(vec![0u8; 8 << 20]);
+        let f = std::fs::File::create(&path).unwrap();
+        crate::copy_sparse(&data[..], &f, |_| {}).unwrap();
+        drop(f);
+        FsVerityManager::new().enable(&path).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let m = measure_file(&f).unwrap();
+        assert_eq!(
+            m.object().unwrap().to_string(),
+            fsverity_digest_of(velarx_types::digest::Algorithm::Sha256, &data)
+        );
+        assert!(f.metadata().unwrap().blocks() < 1024);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
     }
 }
