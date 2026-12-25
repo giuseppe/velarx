@@ -199,7 +199,7 @@ fn forget_the_original(req: &mut CreateContainerRequest) {
     req.replace = false;
     // (a clone of the container of a build is no container of it: `system
     // prune --build` would remove it)
-    req.build_owner = None;
+    req.build_hold = None;
 }
 
 /// The request that made CONTAINER, as it was asked (with what `update`
@@ -470,12 +470,12 @@ mod tests {
     fn a_clone_of_the_container_of_a_build_is_not_one() {
         let mut req = CreateContainerRequest {
             id: Some("x".into()),
-            build_owner: Some(42),
+            build_hold: Some("build-1".into()),
             replace: true,
             ..Default::default()
         };
         forget_the_original(&mut req);
-        assert_eq!(req.build_owner, None);
+        assert_eq!(req.build_hold, None);
         assert_eq!(req.id, None);
         assert!(!req.replace);
     }

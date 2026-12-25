@@ -824,18 +824,25 @@ async fn write_output(
     use futures::StreamExt;
     let failed = |e: &dyn std::fmt::Display| BuildError::StepFailed(e.to_string());
     let backend = front.builds.backend.clone();
-    let id = backend
+    // (a hold of its own: the container goes with it, however this ends)
+    let hold = backend.hold().await.map_err(|e| failed(&e))?;
+    let made = backend
         .create_container(velarx_proto::request::CreateContainerRequest {
             image: image.to_string(),
             command: vec!["true".into()],
-            build_owner: Some(std::process::id()),
+            build_hold: Some(hold.name().to_string()),
             ..Default::default()
         })
-        .await
-        .map_err(|e| match e {
-            BuildError::Container(e) => failed(&e),
-            e => failed(&e),
-        })?;
+        .await;
+    let id = match made {
+        Ok(id) => id,
+        Err(e) => {
+            if let Err(e) = backend.release(hold).await {
+                tracing::warn!("Cannot end the hold of the export: {e}");
+            }
+            return Err(failed(&e));
+        }
+    };
     let written = async {
         let mut stream = host.export(&id).await.map_err(|e| failed(&e))?;
         let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(4);
@@ -874,7 +881,7 @@ async fn write_output(
         task.await.map_err(|e| failed(&e))?.map_err(|e| failed(&e))
     }
     .await;
-    if let Err(e) = backend.remove_container(&id).await {
+    if let Err(e) = backend.release(hold).await {
         tracing::warn!("Cannot remove the build container {id}: {e}");
     }
     written

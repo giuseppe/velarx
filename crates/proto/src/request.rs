@@ -159,12 +159,13 @@ pub struct CreateContainerRequest {
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub annotations: BTreeMap<String, String>,
-    /// The pid of the build process that makes this container (a RUN step,
-    /// the export of `--output`).  Only the engine's build code and the
-    /// clients of a build set it: a label or an image cannot, so `system
-    /// prune --build` takes no other container for one of a build.
+    /// The hold of the build that makes this container (a RUN step, the
+    /// export of `--output`; `ImageHold`): the container is in use while
+    /// the hold lives, and goes when it ends.  Only a build sets it (the
+    /// REST API clears it): a label or an image cannot, so no other
+    /// container is taken for one of a build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_owner: Option<u32>,
+    pub build_hold: Option<String>,
     #[serde(default)]
     pub hostname: String,
     #[serde(default)]

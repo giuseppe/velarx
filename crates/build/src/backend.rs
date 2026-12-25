@@ -67,9 +67,9 @@ pub struct PullOptions {
 }
 
 /// The hold of a build: the images pinned in it ([`BuildBackend::pin`], a
-/// pull, a commit) stay in the store while it lives.  It is the locked
-/// descriptor of its directory, which this process keeps (and gives to no
-/// other: it is opened close-on-exec); it ends with
+/// pull, a commit) and the containers made for it stay while it lives.  It
+/// is the locked descriptor of its directory, which this process keeps
+/// (and gives to no other: it is opened close-on-exec); it ends with
 /// [`BuildBackend::release`], or when this process does, however it ends.
 pub struct BuildHold {
     name: String,
@@ -238,7 +238,7 @@ pub trait BuildBackend: Send + Sync {
     /// A new hold, which pins nothing yet.
     async fn hold(&self) -> ImageResult<BuildHold>;
 
-    /// End the hold `hold`.
+    /// End the hold `hold`: the containers made for it go, then it does.
     async fn release(&self, hold: BuildHold) -> ImageResult<()>;
 
     /// The image `reference` (a name or an id) pinned in the hold `hold`

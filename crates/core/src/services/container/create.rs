@@ -180,7 +180,7 @@ impl ContainerService {
         }
         // (`[containers] cgroups` of the configuration; an explicit mode wins,
         // and the RUN containers of a build do not take it: buildah does not)
-        if req.cgroups.is_unset() && req.build_owner.is_none() {
+        if req.cgroups.is_unset() && req.build_hold.is_none() {
             req.cgroups = self.default_cgroups;
         }
         self.apply_defaults(req)?;
@@ -237,6 +237,16 @@ impl ContainerService {
     ) -> ContainerResult<String> {
         velarx_base::trace::point("create start");
         self.prepared(&mut req)?;
+        // (a step of a build that ended is not made: nothing would remove
+        // it but a prune)
+        if let Some(hold) = &req.build_hold {
+            if !self.image_service.build_hold_live(hold)? {
+                return Err(ContainerError::InvalidArgument(format!(
+                    "the hold of the build {} ended",
+                    velarx_types::printable(hold)
+                )));
+            }
+        }
         // (the container it replaces goes before the locks of the sandboxes
         // it joins are taken: its removal waits for a start of it, which
         // may wait for one of them.  One that takes the name meanwhile is
@@ -1083,7 +1093,7 @@ impl ContainerService {
             working_dir,
             env,
             labels: super::bundle::container_labels(&image_config.config.labels, &req.labels),
-            build_owner: req.build_owner,
+            build_hold: req.build_hold.clone(),
             hostname,
             hosts_names: None,
             user: req.user.clone(),
@@ -1120,7 +1130,7 @@ impl ContainerService {
             pids_limit: req.pids_limit.or_else(|| {
                 (cgroups_path.is_some()
                     && self.containers_config.pids_limit > 0
-                    && req.build_owner.is_none())
+                    && req.build_hold.is_none())
                 .then_some(self.containers_config.pids_limit)
             }),
             oom_score_adj: req.oom_score_adj,
@@ -1785,7 +1795,7 @@ impl ContainerService {
         // (what finds its files after a crash of the machine is the row: a
         // container that stays is made durable, its files first, one thrown
         // away is not)
-        if !(config.throw_away() || req.build_owner.is_some()) {
+        if !(config.throw_away() || req.build_hold.is_some()) {
             let synced = async {
                 // (a directory, and the sub path of a volume in it)
                 let mut dirs: Vec<(PathBuf, Option<String>)> = vec![

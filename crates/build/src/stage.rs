@@ -738,6 +738,7 @@ impl<'a> Build<'a> {
                 warn!("Cannot remove the intermediate image {id}: {e}");
             }
         }
+        // (the containers made for it go with it)
         if let Some(hold) = self.hold.take() {
             if let Err(e) = self.svc.backend.release(hold).await {
                 warn!("Cannot end the hold of the build: {e}");

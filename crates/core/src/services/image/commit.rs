@@ -463,6 +463,12 @@ impl ImageService {
         Ok(tree.node(velarx_fuse::ROOT).map(|n| n.entry.clone()))
     }
 
+    /// The directory of the hold `name` (not checked: see
+    /// [`ImageService::build_hold_live`]).
+    pub fn hold_path(&self, name: &str) -> std::path::PathBuf {
+        self.staging_dir.join(name)
+    }
+
     /// Whether `name` is the hold of a build (`build-<id>`) that its build
     /// still holds.
     pub fn build_hold_live(&self, name: &str) -> ImageResult<bool> {

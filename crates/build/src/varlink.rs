@@ -794,14 +794,25 @@ impl BuildBackend for VarlinkBackend {
     }
 
     async fn create_container(&self, req: CreateContainerRequest) -> BuildResult<String> {
+        // The id is the build's own (`StepId`): a create asked again after
+        // the engine restarted finds the container the first one made.
         let body = serde_json::to_vec(&req)?;
-        let mut conn = self.conn().await?;
-        let made = conn
-            .container_create(0, vec![pipe_of(body)?])
-            .await
-            .map_err(Failure::from)?
-            .map_err(|e| BuildError::Container(e.to_string()))?;
-        Ok(made.id)
+        let mut refused = 0;
+        loop {
+            let mut conn = self.conn().await?;
+            match conn.container_create(0, vec![pipe_of(body.clone())?]).await {
+                Ok(Ok(made)) => return Ok(made.id),
+                Ok(Err(e)) if restarting(&e) && refused < RESTART_RETRIES => refused += 1,
+                Ok(Err(e)) => {
+                    return match (&e, &req.id) {
+                        (EngineError::Conflict { .. }, Some(id)) if refused > 0 => Ok(id.clone()),
+                        _ => Err(BuildError::Container(e.to_string())),
+                    }
+                }
+                Err(_) if refused < RESTART_RETRIES => refused += 1,
+                Err(e) => return Err(Failure::from(e).into()),
+            }
+        }
     }
 
     async fn run_attached(

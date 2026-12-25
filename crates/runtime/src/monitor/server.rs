@@ -54,6 +54,7 @@ use velarx_wire::monitor::proto::{
 use velarx_wire::monitor::sys;
 use velarx_wire::varlink::{encode_error, encode_reply, Method};
 
+mod buildhold;
 mod entry;
 mod execs;
 mod exit;
@@ -210,6 +211,8 @@ enum Src {
     /// The pipe of a client's input.
     ClientIn(u64),
     Oom,
+    /// The build the container is a step of ended.
+    BuildGone,
     Notify,
     /// The seccomp notifier has calls to tell or a container to stop.
     Seccomp,
@@ -324,6 +327,8 @@ pub struct Monitor {
     execs: Vec<ExecSession>,
     exec_seq: u64,
     oom_watch: Option<OomWatch>,
+    /// The end of the build the container is a step of
+    build_hold: Option<buildhold::BuildHoldWatch>,
     oom: bool,
     /// Where the container sends its sd_notify messages.
     notify_sock: Option<OwnedFd>,
@@ -634,6 +639,9 @@ impl Monitor {
         if let Some(fd) = self.oom_watch.as_ref().and_then(|w| w.fd()) {
             set.add(Src::Oom, fd, PollFlags::PRI);
         }
+        if let Some(w) = &self.build_hold {
+            set.add(Src::BuildGone, w.fd(), PollFlags::IN);
+        }
         if let Some(fd) = &self.notify_sock {
             set.add(Src::Notify, fd.as_fd(), PollFlags::IN);
         }
@@ -747,6 +755,7 @@ impl Monitor {
             }
             Src::ClientIn(id) => self.read_client_input(id),
             Src::Oom => self.check_oom(),
+            Src::BuildGone => self.build_gone(),
             Src::Notify => self.forward_notifications(),
             Src::Seccomp => self.tell_seccomp_calls(),
             Src::Settle => self.settler.reap(),

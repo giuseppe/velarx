@@ -393,6 +393,12 @@ pub struct MonitorConfig {
     /// command returned)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor_pid_file: Option<PathBuf>,
+    /// The hold of the build the container is a step of (its directory in
+    /// the staging area): when nobody holds it any more (the build ended
+    /// however it ended), the container is killed and removed
+    /// (`server::buildhold`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_hold: Option<PathBuf>,
 }
 
 fn default_stop_signal() -> i32 {

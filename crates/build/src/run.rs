@@ -62,9 +62,10 @@ impl Drop for StepMounts {
     }
 }
 
-/// The container of a running step.  A prune of the build containers
-/// leaves it while this process lives: the request names it as the owner
-/// (`build_owner`).
+/// The container of a running step, of an id of the build's own (a create
+/// asked again after a restart of the engine finds it).  It is made for the
+/// hold of the build (`build_hold`): no prune takes it while the build
+/// runs, and its monitor removes it when the build ends.
 pub(super) struct StepId(String);
 
 impl StepId {
@@ -1005,7 +1006,7 @@ impl Build<'_> {
             // the upper layer is read through the page cache at the end of
             // the step, and a crashed build is over)
             volatile: true,
-            build_owner: Some(std::process::id()),
+            build_hold: Some(self.hold_name.clone()),
             mounts: std::mem::take(&mut mounts.configs),
             volumes,
             volume_mounts,

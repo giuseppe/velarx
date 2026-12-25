@@ -3130,9 +3130,10 @@ pub trait EngineProxy {
 
     /// A new hold of a build: the images pinned in it (`ImagePin`, a pull
     /// or a commit that names it, `BuildCacheGet`) stay in the store while
-    /// it lives.  The reply carries its directory as the descriptor `hold`,
-    /// locked: the hold lives while the build keeps that descriptor open (an
-    /// engine that restarts meanwhile keeps nothing of it), and ends when the
+    /// it lives, and so do the containers made for it (`build_hold`).  The
+    /// reply carries its directory as the descriptor `hold`, locked: the
+    /// hold lives while the build keeps that descriptor open (an engine
+    /// that restarts meanwhile keeps nothing of it), and ends when the
     /// build closes it, however it ends, or with `ImageHoldRelease`.  The
     /// build gives the descriptor to no other process.
     #[zlink(return_fds)]
@@ -3140,7 +3141,8 @@ pub trait EngineProxy {
         -> zlink::Result<(Result<BuildHeld, EngineError>, Vec<OwnedFd>)>;
 
     /// End the hold `name`, whose descriptor `hold` names (the one of
-    /// `ImageHold`).  A hold that ended already is no error.
+    /// `ImageHold`): the containers made for it are removed, then it is let
+    /// go.  A hold that ended already is no error.
     async fn image_hold_release(
         &mut self,
         name: &str,

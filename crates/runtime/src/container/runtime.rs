@@ -108,10 +108,11 @@ pub struct ContainerConfig {
     pub working_dir: String,
     pub env: Vec<String>,
     pub labels: HashMap<String, String>,
-    /// The pid of the build process that made the container, from the
-    /// request of the build: never from a label, which an image sets
+    /// The hold of the build that made the container (its name in the
+    /// staging directory of the store), from the request of the build:
+    /// never from a label, which an image sets
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_owner: Option<u32>,
+    pub build_hold: Option<String>,
     pub hostname: String,
     /// The names its /etc/hosts has on the address of a sandbox whose
     /// network gives it as it attaches (on the loopback until then)

@@ -243,16 +243,24 @@ impl Local {
     ) -> anyhow::Result<()> {
         use velarx_wire::buildopts::Output;
         let backend = self.builder.front.builds.backend.clone();
-        let id = self.rt.block_on(backend.create_container(
+        // (a container of a hold of its own: it goes with the hold,
+        // however this ends)
+        let hold = self.rt.block_on(backend.hold())?;
+        let made = self.rt.block_on(backend.create_container(
             velarx_proto::request::CreateContainerRequest {
                 image: image.to_string(),
                 command: vec!["true".into()],
-                // (a container of this build: `system prune --build` leaves
-                // it while this process lives)
-                build_owner: Some(std::process::id()),
+                build_hold: Some(hold.name().to_string()),
                 ..Default::default()
             },
-        ))?;
+        ));
+        let id = match made {
+            Ok(id) => id,
+            Err(e) => {
+                self.rt.block_on(backend.release(hold))?;
+                return Err(e.into());
+            }
+        };
         let exported = (|| -> anyhow::Result<()> {
             let stream = self
                 .rt
@@ -272,7 +280,7 @@ impl Local {
             }
             Ok(())
         })();
-        let removed = self.rt.block_on(backend.remove_container(&id));
+        let removed = self.rt.block_on(backend.release(hold));
         exported?;
         removed?;
         Ok(())

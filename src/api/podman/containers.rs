@@ -434,7 +434,7 @@ fn filter_match(filters: &Filters, info: &Info, bounds: &Bounds) -> bool {
                 // --build` takes it)
                 "is-build" => want
                     .parse::<bool>()
-                    .is_ok_and(|w| w == info.cfg.build_owner.is_some()),
+                    .is_ok_and(|w| w == info.cfg.build_hold.is_some()),
                 "should-start-on-boot" => {
                     let policy = info.cfg.restart_policy.as_ref().map(|p| p.policy.word());
                     let on_boot = velarx_core::services::boot::should_start_on_boot(

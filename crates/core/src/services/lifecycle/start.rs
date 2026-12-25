@@ -456,7 +456,7 @@ impl ContainerService {
     /// runtime has the option (a default, not something asked for: a
     /// runtime without it makes them one), as root ones always have.
     fn no_new_keyring(&self, runtime: &Path, config: &ContainerConfig) -> ContainerResult<bool> {
-        if config.build_owner.is_some() {
+        if config.build_hold.is_some() {
             return Ok(
                 velarx_base::conf::rootless()? && crate::container::has_no_new_keyring(runtime)
             );
@@ -571,6 +571,10 @@ impl ContainerService {
             seccomp_notifier: None,
             pid_file: config.pid_file.as_ref().map(PathBuf::from),
             monitor_pid_file: config.conmon_pid_file.as_ref().map(PathBuf::from),
+            build_hold: config
+                .build_hold
+                .as_deref()
+                .map(|h| self.image_service.hold_path(h)),
         };
         Ok(mc)
     }

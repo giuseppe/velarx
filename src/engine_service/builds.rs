@@ -41,9 +41,10 @@ pub(super) async fn image_hold(engine: &Engine) -> (Result<BuildHeld, EngineErro
     with_fds(held)
 }
 
-/// End the hold `name` whose descriptor the build gives back.  The
-/// descriptor proves the caller holds it; one that is not the hold any more
-/// (it ended) is no error.
+/// End the hold `name` whose descriptor the build gives back: the
+/// containers made for it go, then the hold.  The descriptor proves the
+/// caller holds it; one that is not the hold any more (it ended) is no
+/// error.
 pub(super) async fn image_hold_release(
     engine: &Engine,
     name: String,
@@ -58,8 +59,14 @@ pub(super) async fn image_hold_release(
         .map_err(EngineError::invalid)?;
     engine
         .api(ErrorKind::Image, |state| async move {
-            // (let go as it is dropped)
-            let _adopted = state.image_service.adopt_build_hold(&name, fd)?;
+            let Some(adopted) = state.image_service.adopt_build_hold(&name, fd)? else {
+                return Ok(Ack {});
+            };
+            state
+                .container_service
+                .remove_build_containers(&name)
+                .await?;
+            drop(adopted);
             Ok(Ack {})
         })
         .await
