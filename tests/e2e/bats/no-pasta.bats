@@ -114,7 +114,7 @@ none_left () {
     out=$(PATH=$NOPASTA "$SH" container start -a np6 2>&1) && e2e_die "a start without pasta succeeded"
     [[ $out == *'cannot find `pasta`'* ]] || e2e_die "the error does not say pasta is missing: $out"
     check "state after the refused start" created "$("$SH" container inspect --format '{{.State.Status}}' np6)"
-    check "no namespace recorded" 0 "$(e2e_netns_records "$XDG_DATA_HOME/velarx/db.sqlite" "container/$id")"
+    check "no namespace recorded" 0 "$(e2e_netns_records "$XDG_RUNTIME_DIR/velarx" "container/$id")"
     check "start with pasta" ran "$("$SH" container start -a np6)"
     "$SH" container rm np6 > /dev/null
     none_left "restart"

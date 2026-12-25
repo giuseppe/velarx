@@ -657,7 +657,7 @@ options ndots:3" "$(sc container run --rm --pod "$p" --dns 10.9.9.9 "$IMAGE" cat
     sc pod start netonly > /dev/null
     check "start" 0 $?
     id=$(sc pod inspect netonly --format '{{.Id}}')
-    check "it has a network namespace and no more" "net" "$(python3 -I -c 'import sqlite3, sys; print(",".join(sorted(r[0] for r in sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True).execute("SELECT kind FROM namespaces WHERE scope = ?", ("container/" + sys.argv[2],)))))' "$XDG_DATA_HOME/velarx/db.sqlite" "$id")"
+    check "it has a network namespace and no more" "net" "$(e2e_ns_record "$XDG_RUNTIME_DIR/velarx" "container/$id" | awk '$1 == "ns" { print $2 }' | sort | paste -sd,)"
     sc pod rm -t 0 -f netonly > /dev/null 2>&1
 }
 
@@ -962,19 +962,9 @@ options ndots:3" "$(sc container run --rm --pod "$p" --dns 10.9.9.9 "$IMAGE" cat
     id=$(sc pod inspect reinit --format '{{.Id}}')
     cid=$(sc container inspect reinitm --format '{{.Id}}')
     monitor=$(pgrep -f "^velarx-monitor: ${cid:0:12} ")
-    python3 -I - "$XDG_DATA_HOME/velarx/db.sqlite" "container/$id" \
-        "container/$(sc pod inspect reinit2 --format '{{.Id}}')" << 'EOT'
-import sqlite3, sys
-c = sqlite3.connect(sys.argv[1], timeout=30)
-for t in ("namespaces", "holders", "holder_fds"):
-    c.execute("delete from %s where scope = ?" % t, (sys.argv[2],))
-    rows = c.execute("select * from %s where scope = ?" % t, (sys.argv[3],))
-    names = [d[0] for d in rows.description]
-    for r in rows.fetchall():
-        r = [sys.argv[2] if n == "scope" else v for n, v in zip(names, r)]
-        c.execute("insert into %s (%s) values (%s)" % (t, ",".join(names), ",".join("?" * len(r))), r)
-c.commit()
-EOT
+    # (the record of the second, whole, as the first's)
+    e2e_ns_edit "$XDG_RUNTIME_DIR/velarx" "container/$id" \
+        "container/$(sc pod inspect reinit2 --format '{{.Id}}')"
     check "it is still initialized" initialized "$(sc container inspect reinitm --format '{{.State.Status}}')"
     sc container start reinitm > /dev/null
     check "start" 0 $?
@@ -1088,7 +1078,11 @@ EOT
     id=$(sc container run -d --pod onbr "$IMAGE" sleep 300)
     check "a member runs" 0 $?
     mon=$(pgrep -f "^velarx-monitor: ${id:0:12} " | head -1)
-    check "its monitor is a holder of the namespace of the bridges" 1 "$(python3 -I -c 'import sqlite3, sys; print(sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True).execute("SELECT count(*) FROM holders WHERE scope = ? AND role = ? AND pid = ?", ("rootless-netns", "monitor", int(sys.argv[2]))).fetchone()[0])' "$XDG_DATA_HOME/velarx/db.sqlite" "${mon:-0}")"
+    local holder bridges
+    holder=$(e2e_ns_record "$XDG_RUNTIME_DIR/velarx" rootless-netns | awk '$1 == "holder" && $4 == "netns" { print $2 }')
+    bridges=$(readlink "/proc/${holder:-0}/ns/net")
+    check "its monitor holds the namespace of the bridges by a descriptor" "$bridges" \
+        "$(for f in /proc/${mon:-0}/fd/*; do readlink "$f" 2> /dev/null; done | grep -Fx "$bridges" | head -1)"
     sc pod rm -t 0 -f onbr > /dev/null 2>&1
     sc network rm heldbr > /dev/null 2>&1
 }

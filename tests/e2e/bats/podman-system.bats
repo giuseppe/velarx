@@ -277,6 +277,7 @@ teardown_file () {
         echo "# kept $WORKDIR" >&3
     else
         pause=$(cat "$XDG_RUNTIME_DIR/libpod/tmp/pause.pid" 2> /dev/null)
+        e2e_stop_pauses "$WORKDIR"
         chmod -R u+rwX "$WORKDIR" 2> /dev/null
         rm -rf "$WORKDIR" 2> /dev/null ||
             "$REAL_PODMAN" unshare rm -rf "$WORKDIR"

@@ -7,8 +7,8 @@
 //! as long as the container lives, and the runtime joins it by the path of
 //! that descriptor in the monitor (`velarx_nsid::path_in`).  When the last
 //! descriptor and the last process in it are gone, the kernel destroys the
-//! namespace and the links in it.  What is recorded is who it is (the
-//! namespaces tables of the store, one scope per container,
+//! namespace and the links in it.  What is recorded is who it is (a file of
+//! the run directory per container, [`velarx_nsid::store`], scope
 //! [`velarx_nsid::store::container_scope`]) and which processes hold it.
 //!
 //! A process that holds none opens it again through a holder that lives, as
@@ -106,76 +106,67 @@ pub mod testing {
 
     static WATCHED: Mutex<Vec<(PathBuf, Vec<ThreadId>)>> = Mutex::new(Vec::new());
 
-    /// From now on, the threads that call the records of the database `db`.
-    pub fn watch(db: &Path) {
+    /// From now on, the threads that call the records of the run directory
+    /// `run`.
+    pub fn watch(run: &Path) {
         let mut all = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
-        all.push((db.to_path_buf(), Vec::new()));
+        all.push((run.to_path_buf(), Vec::new()));
     }
 
-    /// The threads that called the records of `db` since [`watch`].
-    pub fn threads(db: &Path) -> Vec<ThreadId> {
+    /// The threads that called the records of `run` since [`watch`].
+    pub fn threads(run: &Path) -> Vec<ThreadId> {
         let all = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
-        (all.iter().find(|(d, _)| d == db))
+        (all.iter().find(|(d, _)| d == run))
             .map(|(_, t)| t.clone())
             .unwrap_or_default()
     }
 
-    pub(super) fn called(db: &Path) {
+    pub(super) fn called(run: &Path) {
         let mut all = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, t)) = all.iter_mut().find(|(d, _)| d == db) {
+        if let Some((_, t)) = all.iter_mut().find(|(d, _)| d == run) {
             t.push(std::thread::current().id());
         }
     }
 }
 
-/// The records of the namespaces of the containers and of the pods: the
-/// namespaces tables of the store.
+/// The records of the namespaces of the containers and of the pods: files
+/// of the run directory ([`velarx_nsid::store`]).
 #[derive(Clone)]
 pub struct Records {
-    db: PathBuf,
-    boot_id: Option<String>,
-    /// The connection, opened by the first call: a list of pods asks for
-    /// each of them
-    conn: Arc<std::sync::Mutex<Option<store::Opened>>>,
+    /// what the tests watch it by ([`testing`])
+    #[cfg(any(test, feature = "test-support"))]
+    run: PathBuf,
+    store: Option<store::Store>,
 }
 
 impl Records {
-    /// The records of the store whose database is `db`.
-    pub fn new(db: &Path) -> Self {
+    /// The records of the run directory `run` (the state directory of the
+    /// server).
+    pub fn new(run: &Path) -> Self {
         Self {
-            db: db.to_path_buf(),
-            boot_id: velarx_nsid::store::boot_id().ok(),
-            conn: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            run: run.to_path_buf(),
+            store: store::open(run).ok(),
         }
     }
 
-    fn with<T>(
-        &self,
-        f: impl FnOnce(&rusqlite::Connection, &str) -> rusqlite::Result<T>,
-    ) -> io::Result<T> {
-        let boot = self
-            .boot_id
-            .as_deref()
-            .ok_or_else(|| io::Error::other("the boot id is not known"))?;
-        let mut open = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        if open.is_none() {
-            *open = Some(store::open(&self.db)?);
-        }
-        let conn = open.as_ref().expect("opened above");
+    fn with<T>(&self, f: impl FnOnce(&store::Store) -> io::Result<T>) -> io::Result<T> {
+        let store =
+            (self.store.as_ref()).ok_or_else(|| io::Error::other("the boot id is not known"))?;
         #[cfg(any(test, feature = "test-support"))]
-        testing::called(&self.db);
-        f(conn, boot).map_err(io::Error::other)
+        testing::called(&self.run);
+        f(store)
     }
 
     /// The namespace of container `id` is `ns`; the holders it had are
     /// not its holders.
     pub fn record(&self, id: &str, ns: &NamespaceId) -> io::Result<()> {
         let scope = store::container_scope(id);
-        self.with(|c, boot| {
-            store::in_transaction(c, |c| {
-                store::clear_holders(c, boot, &scope)?;
-                store::drop_scope(c, boot, &release_failed_scope(id))?;
-                store::store(c, boot, &scope, Kind::Net, ns)
+        self.with(|s| {
+            s.change(|c| {
+                c.clear_holders(&scope)?;
+                c.drop_scope(&release_failed_scope(id))?;
+                c.store(&scope, Kind::Net, ns)
             })
         })
     }
@@ -185,11 +176,11 @@ impl Records {
     /// a setup is making ([`Self::release_failed_at`]).
     pub fn release_failed(&self, id: &str) -> io::Result<()> {
         let scope = store::container_scope(id);
-        self.with(|c, boot| {
-            store::in_transaction(c, |c| {
-                let stored = store::load(c, boot, &scope)?;
+        self.with(|s| {
+            s.change(|c| {
+                let stored = c.load(&scope)?;
                 match stored.namespace(Kind::Net) {
-                    Some(ns) => store::store(c, boot, &release_failed_scope(id), Kind::Net, ns),
+                    Some(ns) => c.store(&release_failed_scope(id), Kind::Net, ns),
                     None => Ok(()),
                 }
             })
@@ -200,8 +191,19 @@ impl Records {
     /// and no setup recorded its namespace since.
     pub fn release_failed_at(&self, id: &str) -> bool {
         let scope = release_failed_scope(id);
-        self.with(|c, boot| store::load(c, boot, &scope))
+        self.with(|s| s.load(&scope))
             .is_ok_and(|s| s.namespace(Kind::Net).is_some())
+    }
+
+    /// Whether a namespace of container `id` is recorded that is not one
+    /// whose release failed ([`Self::release_failed`]): the one a setup
+    /// made, read at once with the failure.
+    pub fn in_use(&self, id: &str) -> bool {
+        let (scope, failed) = (store::container_scope(id), release_failed_scope(id));
+        self.with(|s| s.load_each(&[&scope, &failed]))
+            .is_ok_and(|both| {
+                both[0].namespace(Kind::Net).is_some() && both[1].namespace(Kind::Net).is_none()
+            })
     }
 
     /// Process `pid` keeps the namespace of container `id` as its descriptor
@@ -216,23 +218,23 @@ impl Records {
             start,
             role: role.to_string(),
         };
-        self.with(|c, boot| store::add_held(c, boot, &scope, &holder, Kind::Net, fd))
+        self.with(|s| s.change(|c| c.add_held(&scope, &holder, Kind::Net, fd)))
     }
 
     /// What is recorded of the namespace of container `id`.
     pub fn load(&self, id: &str) -> io::Result<velarx_nsid::Stored> {
         let scope = store::container_scope(id);
-        self.with(|c, boot| store::load(c, boot, &scope))
+        self.with(|s| s.load(&scope))
     }
 
     /// Forget the namespace of container `id`: it is gone (or is not the
     /// container's any more).
     pub fn forget(&self, id: &str) -> io::Result<()> {
         let scope = store::container_scope(id);
-        self.with(|c, boot| {
-            store::in_transaction(c, |c| {
-                store::drop_scope(c, boot, &release_failed_scope(id))?;
-                store::drop_scope(c, boot, &scope)
+        self.with(|s| {
+            s.change(|c| {
+                c.drop_scope(&release_failed_scope(id))?;
+                c.drop_scope(&scope)
             })
         })
     }
@@ -249,12 +251,7 @@ impl Records {
     pub fn held_path(&self, id: &str, role: &str) -> Option<PathBuf> {
         let scope = store::container_scope(id);
         let (stored, held) = self
-            .with(|c, boot| {
-                Ok((
-                    store::load(c, boot, &scope)?,
-                    store::held(c, boot, &scope, Kind::Net)?,
-                ))
-            })
+            .with(|s| Ok((s.load(&scope)?, s.held(&scope, Kind::Net)?)))
             .ok()?;
         let recorded = stored.namespace(Kind::Net)?;
         held.into_iter()
@@ -277,11 +274,11 @@ impl Records {
     /// not its holders.
     pub fn record_pod(&self, pod: &str, made: &[(Kind, NamespaceId)]) -> io::Result<()> {
         let scope = store::container_scope(pod);
-        self.with(|c, boot| {
-            store::in_transaction(c, |c| {
-                store::drop_scope(c, boot, &scope)?;
+        self.with(|s| {
+            s.change(|c| {
+                c.drop_scope(&scope)?;
                 made.iter()
-                    .try_for_each(|(kind, id)| store::store(c, boot, &scope, *kind, id))
+                    .try_for_each(|(kind, id)| c.store(&scope, *kind, id))
             })
         })
     }
@@ -304,11 +301,10 @@ impl Records {
             start,
             role: role.to_string(),
         };
-        self.with(|c, boot| {
-            store::in_transaction(c, |c| {
-                fds.iter().try_for_each(|(kind, fd)| {
-                    store::add_held(c, boot, &scope, &holder, *kind, *fd)
-                })
+        self.with(|s| {
+            s.change(|c| {
+                fds.iter()
+                    .try_for_each(|(kind, fd)| c.add_held(&scope, &holder, *kind, *fd))
             })
         })
     }
@@ -337,11 +333,11 @@ impl Records {
     /// not those of a sandbox of the pod that was stopped since.
     pub fn pod_held_by(&self, pod: &str, pid: i32) -> io::Result<bool> {
         let scope = store::container_scope(pod);
-        self.with(|c, boot| {
+        self.with(|s| {
             // (the descriptors of `pid` alone are opened, the first that is
             // the namespace recorded is the answer)
-            for (kind, recorded) in store::load(c, boot, &scope)?.namespaces {
-                for (holder, fd) in store::held(c, boot, &scope, kind)? {
+            for (kind, recorded) in s.load(&scope)?.namespaces {
+                for (holder, fd) in s.held(&scope, kind)? {
                     if holder == pid && Self::holds(holder, fd, &recorded) {
                         return Ok(true);
                     }
@@ -361,13 +357,13 @@ impl Records {
     /// The processes that keep each namespace recorded for the pod `pod`.
     fn pod_holders(&self, pod: &str) -> io::Result<Vec<Vec<i32>>> {
         let scope = store::container_scope(pod);
-        self.with(|c, boot| {
+        self.with(|s| {
             let mut out = Vec::new();
             // (one that closed its descriptors and lives on holds nothing:
             // each is opened and is the namespace recorded)
-            for (kind, recorded) in store::load(c, boot, &scope)?.namespaces {
+            for (kind, recorded) in s.load(&scope)?.namespaces {
                 let mut pids = Vec::new();
-                for (pid, fd) in store::held(c, boot, &scope, kind)? {
+                for (pid, fd) in s.held(&scope, kind)? {
                     if Self::holds(pid, fd, &recorded) {
                         pids.push(pid);
                     }
@@ -380,13 +376,13 @@ impl Records {
 
     /// A number that moves when a namespace is recorded or forgotten.
     pub fn changes(&self) -> io::Result<i64> {
-        self.with(|c, _| c.query_row("SELECT n FROM namespace_changes", [], |r| r.get(0)))
+        self.with(|s| s.changes())
     }
 
     /// Whether namespaces are recorded for the pod `pod`.
     pub fn pod_recorded(&self, pod: &str) -> bool {
         let scope = store::container_scope(pod);
-        self.with(|c, boot| Ok(!store::load(c, boot, &scope)?.namespaces.is_empty()))
+        self.with(|s| Ok(!s.load(&scope)?.namespaces.is_empty()))
             .unwrap_or(false)
     }
 
@@ -398,11 +394,11 @@ impl Records {
 
     /// [`Records::pod_is`] for each of `pods`, in one look at the records.
     pub fn pods_are(&self, pods: &[(&str, Vec<(Kind, NamespaceId)>)]) -> io::Result<Vec<bool>> {
-        self.with(|c, boot| {
+        self.with(|s| {
             pods.iter()
                 .map(|(pod, ids)| {
                     let scope = store::container_scope(pod);
-                    let recorded = store::load(c, boot, &scope)?.namespaces;
+                    let recorded = s.load(&scope)?.namespaces;
                     Ok(recorded.len() == ids.len()
                         && ids
                             .iter()
@@ -418,23 +414,21 @@ impl Records {
     /// handles).  `None` unless all of them can be.
     pub fn open_pod(&self, pod: &str, pids: &[i32]) -> Option<Vec<(Kind, OwnedFd)>> {
         let scope = store::container_scope(pod);
-        self.with(|c, boot| {
+        self.with(|s| {
             let mut out = Vec::new();
-            for (kind, id) in store::load(c, boot, &scope)?.namespaces {
+            for (kind, id) in s.load(&scope)?.namespaces {
                 // (the one recorded when the first was read: a stop and a
                 // start by another process in between give another; a
                 // member that moved to another namespace is not it)
                 let is_it =
                     |fd: &OwnedFd| velarx_nsid::id_of(fd.as_fd()).is_ok_and(|o| o.is_same(&id));
-                let fd = store::reopen(c, boot, &scope, kind)?
-                    .filter(is_it)
-                    .or_else(|| {
-                        pids.iter().find_map(|pid| {
-                            velarx_nsid::open_of(&pid.to_string(), kind)
-                                .ok()
-                                .filter(is_it)
-                        })
-                    });
+                let fd = s.reopen(&scope, kind)?.filter(is_it).or_else(|| {
+                    pids.iter().find_map(|pid| {
+                        velarx_nsid::open_of(&pid.to_string(), kind)
+                            .ok()
+                            .filter(is_it)
+                    })
+                });
                 match fd {
                     Some(fd) => out.push((kind, fd)),
                     None => return Ok(None),
@@ -454,11 +448,11 @@ impl Records {
     /// the record names is there any more.
     pub fn open(&self, id: &str, pids: &[i32]) -> Option<Netns> {
         let scope = store::container_scope(id);
-        self.with(|c, boot| {
-            if let Some(fd) = store::reopen(c, boot, &scope, Kind::Net)? {
+        self.with(|s| {
+            if let Some(fd) = s.reopen(&scope, Kind::Net)? {
                 return Ok(Some(fd));
             }
-            let Some(recorded) = store::load(c, boot, &scope)?.namespace(Kind::Net).cloned() else {
+            let Some(recorded) = s.load(&scope)?.namespace(Kind::Net).cloned() else {
                 return Ok(None);
             };
             Ok(pids.iter().find_map(|pid| {
@@ -520,7 +514,7 @@ mod tests {
     #[test]
     fn a_container_has_a_record_of_its_own() {
         let dir = tempfile::tempdir().unwrap();
-        let records = Records::new(&dir.path().join("db.sqlite"));
+        let records = Records::new(dir.path());
         assert!(!records.exists("a"));
         records.record("a", &mine()).unwrap();
         records.record("b", &mine()).unwrap();
@@ -541,38 +535,46 @@ mod tests {
         assert!(records.exists("b"));
     }
 
-    /// A record that fails halfway (the write of the namespace, after the
-    /// holders were cleared) leaves the old record whole.
+    /// A namespace is in use while recorded and its release has not
+    /// failed; a setup that records it again makes it one in use.
+    #[test]
+    fn a_namespace_whose_release_failed_is_not_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(dir.path());
+        assert!(!records.in_use("a"));
+        records.record("a", &mine()).unwrap();
+        assert!(records.in_use("a"));
+        records.release_failed("a").unwrap();
+        assert!(!records.in_use("a"));
+        assert!(records.exists("a"));
+        records.record("a", &mine()).unwrap();
+        assert!(records.in_use("a"));
+    }
+
+    /// A record that cannot be written (here: its directory cannot be)
+    /// leaves the old record whole.
     #[test]
     fn a_failed_record_leaves_the_old_record() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("db.sqlite");
-        let records = Records::new(&db);
+        let records = Records::new(dir.path());
         let me = std::process::id() as i32;
         records.record("a", &mine()).unwrap();
         records.add_holder("a", me, 0, "monitor").unwrap();
-        let c = velarx_nsid::store::open(&db).unwrap();
-        c.execute_batch(
-            "CREATE TRIGGER fails BEFORE INSERT ON namespaces BEGIN SELECT RAISE(ABORT, 'no'); END",
-        )
-        .unwrap();
-        assert!(records.record("a", &mine()).is_err());
+        let ns = dir.path().join("ns");
+        let mode = |m| std::fs::set_permissions(&ns, std::fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        let refused = records.record("a", &mine());
+        mode(0o700).unwrap();
+        // (root writes anyway)
+        if !rustix::process::geteuid().is_root() {
+            assert!(refused.is_err());
+        }
         let a = records.load("a").unwrap();
         assert!(a.namespace(Kind::Net).unwrap().is_same(&mine()));
-        assert_eq!(a.holders.len(), 1);
-    }
-
-    /// The records are read through one connection, not one for each call.
-    #[test]
-    fn the_records_keep_their_connection() {
-        let dir = tempfile::tempdir().unwrap();
-        let records = Records::new(&dir.path().join("db.sqlite"));
-        records
-            .with(|c, _| c.execute_batch("CREATE TEMP TABLE kept (x)"))
-            .unwrap();
-        records
-            .with(|c, _| c.execute_batch("INSERT INTO kept VALUES (1)"))
-            .unwrap();
+        if refused.is_err() {
+            assert_eq!(a.holders.len(), 1);
+        }
     }
 
     /// One whose holders are gone opens through a process of the container
@@ -580,7 +582,7 @@ mod tests {
     #[test]
     fn a_recorded_namespace_opens_through_a_process_in_it() {
         let dir = tempfile::tempdir().unwrap();
-        let records = Records::new(&dir.path().join("db.sqlite"));
+        let records = Records::new(dir.path());
         // (the first process of a container, in a namespace of its own: it
         // says so once it is there, or ends, which closes its output)
         let mut init = std::process::Command::new("unshare")
@@ -626,7 +628,7 @@ mod tests {
     #[test]
     fn a_recorded_namespace_opens_through_its_holder() {
         let dir = tempfile::tempdir().unwrap();
-        let records = Records::new(&dir.path().join("db.sqlite"));
+        let records = Records::new(dir.path());
         let me = std::process::id() as i32;
         assert!(records.open("c", &[]).is_none(), "nothing recorded");
         let held = Netns::of_process(me).unwrap();
@@ -679,7 +681,7 @@ mod tests {
     #[test]
     fn the_changes_move_with_the_namespaces_recorded() {
         let dir = tempfile::tempdir().unwrap();
-        let records = Records::new(&dir.path().join("db.sqlite"));
+        let records = Records::new(dir.path());
         let at = |r: &Records| r.changes().unwrap();
         let first = at(&records);
         records.record_pod("p", &[(Kind::Net, mine())]).unwrap();
@@ -698,7 +700,7 @@ mod tests {
     #[test]
     fn a_pod_is_held_elsewhere_when_all_of_its_namespaces_are() {
         let dir = tempfile::tempdir().unwrap();
-        let records = Records::new(&dir.path().join("db.sqlite"));
+        let records = Records::new(dir.path());
         let uts = velarx_nsid::own(Kind::Uts).unwrap();
         records
             .record_pod("p", &[(Kind::Net, mine()), (Kind::Uts, uts)])
@@ -730,7 +732,7 @@ mod tests {
     #[test]
     fn a_pod_opens_through_a_process_in_its_namespaces() {
         let dir = tempfile::tempdir().unwrap();
-        let records = Records::new(&dir.path().join("db.sqlite"));
+        let records = Records::new(dir.path());
         let me = std::process::id() as i32;
         let uts = velarx_nsid::own(Kind::Uts).unwrap();
         records
@@ -756,7 +758,7 @@ mod tests {
     #[test]
     fn a_kept_network_namespace_of_a_pod_is_held_by_its_copy() {
         let dir = tempfile::tempdir().unwrap();
-        let records = Records::new(&dir.path().join("db.sqlite"));
+        let records = Records::new(dir.path());
         let me = std::process::id() as i32;
         records.record_pod("p", &[(Kind::Net, mine())]).unwrap();
         assert!(!records.pod_held_by("p", me).unwrap());
@@ -771,7 +773,7 @@ mod tests {
     #[test]
     fn a_pod_is_what_was_recorded_for_it_last() {
         let dir = tempfile::tempdir().unwrap();
-        let records = Records::new(&dir.path().join("db.sqlite"));
+        let records = Records::new(dir.path());
         let made = [(Kind::Net, mine())];
         let other = [(Kind::Net, velarx_nsid::own(Kind::Uts).unwrap())];
 

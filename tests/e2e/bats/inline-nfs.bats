@@ -181,6 +181,7 @@ kind = "composefs"
 additional = ["$NFSDIR/mnt"]
 EOT
     out=$(on_b "su - $u -c '$B_BINDIR_NFS/velarx --config /var/tmp/inline-nfs-$u/b.toml container run --rm --pull=never --network none $IMAGE sh -c \"cd /data && for f in \\\$(ls); do sha256sum \\\$f; done\"'" 2>&1)
-    on_b "rm -rf /var/tmp/inline-nfs-$u" > /dev/null 2>&1
+    # (the reset stops the pause process of the user's namespaces)
+    on_b "su - $u -c '$B_BINDIR_NFS/velarx --config /var/tmp/inline-nfs-$u/b.toml system reset -f'; rm -rf /var/tmp/inline-nfs-$u" > /dev/null 2>&1
     check "a rootless container reads the image of the NFS store" "$(cat "$WORKDIR/data.sums")" "$out"
 }

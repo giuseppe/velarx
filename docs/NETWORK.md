@@ -27,7 +27,9 @@ attachment.
 
 The rootless engine keeps its bridges in a network namespace of its own,
 held by `velarx netns-holder` and connected to the host by pasta; that
-namespace is the bridge driver's.
+namespace is the bridge driver's.  Which network namespace a container, a
+pod or the bridges have, and which processes hold it, is recorded in the run
+directory (`STATE_DIR/ns/namespaces`, docs/USERNS.md), not in the database.
 
 ## The driver interface
 

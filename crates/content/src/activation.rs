@@ -130,6 +130,144 @@ pub fn remove_own_socket(socket: &Path, id: Option<(u64, u64)>) {
     }
 }
 
+/// A listener of the engine service that outlives it: the service manager
+/// keeps it in its file descriptor store, named `PREFIX.DEV.INO` (the
+/// socket file it was bound at), for the next start of the service, and a
+/// reload hands it on ([`KeptListener::hand_on`]); the clients that connect
+/// meanwhile wait in its backlog for the next engine.  Only its socket file
+/// says whether it is still the one at its path: the next engine takes it
+/// when the file is the one its name says, and binds the path again only
+/// when it is not.
+pub struct KeptListener {
+    prefix: &'static str,
+    socket: PathBuf,
+    bound: Option<(u64, u64)>,
+    /// A copy of the listener, for [`KeptListener::hand_on`]
+    copy: OwnedFd,
+    stored: bool,
+}
+
+/// The socket file a name of the file descriptor store says a listener of
+/// `prefix` was bound at ([`KeptListener`]); none for the name of another
+/// descriptor.
+pub fn kept_listener_file(prefix: &str, name: &str) -> Option<(u64, u64)> {
+    let (dev, ino) = name
+        .strip_prefix(prefix)?
+        .strip_prefix('.')?
+        .split_once('.')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(dev) || !digits(ino) {
+        return None;
+    }
+    Some((dev.parse().ok()?, ino.parse().ok()?))
+}
+
+impl KeptListener {
+    /// The listener of `socket`: the one of `kept` (the descriptors the last
+    /// engine kept, by their names, those of `prefix`) bound at the socket
+    /// file that is there, else what `bind` gives, under the lock of the
+    /// socket (None: another process serves it, and this keeps nothing).
+    /// With `store`, the notification socket of a service manager that keeps
+    /// descriptors (`velarx_wire::sdnotify::fd_store`), the listener is
+    /// handed to it, and those of `kept` that are not it are taken out of
+    /// it.
+    pub fn take_or_bind(
+        socket: &Path,
+        prefix: &'static str,
+        kept: Vec<(String, OwnedFd)>,
+        store: Option<&std::ffi::OsStr>,
+        bind: impl FnOnce(&Path) -> io::Result<Option<std::os::unix::net::UnixListener>>,
+    ) -> io::Result<Option<(Self, std::os::unix::net::UnixListener)>> {
+        use std::os::fd::AsFd;
+        use std::os::unix::ffi::OsStrExt;
+        let (listener, bound) = {
+            let _lock = take_lock(socket)?;
+            let file = socket_file_id(socket);
+            let mut inherited = None;
+            let mut stale = Vec::new();
+            for (name, fd) in kept {
+                let named = kept_listener_file(prefix, &name);
+                if named.is_none() {
+                    continue;
+                }
+                if inherited.is_none()
+                    && file.is_some()
+                    && named == file
+                    && is_unix_listener(fd.as_fd())
+                {
+                    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+                    inherited = Some(std::os::unix::net::UnixListener::from(fd));
+                } else if named != file {
+                    stale.push(name);
+                }
+            }
+            if let Some(path) = store {
+                for name in stale {
+                    if let Err(e) = velarx_wire::sdnotify::remove_stored_to(path.as_bytes(), &name)
+                    {
+                        warn!("Cannot take {name} out of the store of the service manager: {e}");
+                    }
+                }
+            }
+            let listener = match inherited {
+                Some(listener) => listener,
+                None => match bind(socket)? {
+                    Some(listener) => listener,
+                    None => return Ok(None),
+                },
+            };
+            (listener, socket_file_id(socket))
+        };
+        let copy = listener.as_fd().try_clone_to_owned()?;
+        // (stored again when it was already: the manager keeps one of the
+        // same socket)
+        let stored = match (store, bound) {
+            (Some(path), Some(bound)) => {
+                let name = format!("{prefix}.{}.{}", bound.0, bound.1);
+                match velarx_wire::sdnotify::store_fd_to(path.as_bytes(), &name, listener.as_fd()) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!(
+                            "The service manager does not keep {}: {e}",
+                            socket.display()
+                        );
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
+        let kept = Self {
+            prefix,
+            socket: socket.to_path_buf(),
+            bound,
+            copy,
+            stored,
+        };
+        Ok(Some((kept, listener)))
+    }
+
+    /// Whether the service manager keeps it: its socket file stays when
+    /// this process ends.
+    pub fn stored(&self) -> bool {
+        self.stored
+    }
+
+    /// The listener, by its name in the store, for the engine that this
+    /// process executes (a reload); none when its socket file was not known
+    /// at the bind.
+    pub fn hand_on(self) -> Option<(String, OwnedFd)> {
+        let (dev, ino) = self.bound?;
+        Some((format!("{}.{dev}.{ino}", self.prefix), self.copy))
+    }
+
+    /// Take its socket away, unless another process bound the path since:
+    /// what a process that keeps nothing for the next does as it ends.
+    pub fn remove_socket(&self) {
+        remove_own_socket(&self.socket, self.bound);
+    }
+}
+
 /// Under the lock: a connection to the instance that serves `socket`, or
 /// else the socket, bound here.
 pub fn connect_or_bind(
@@ -151,7 +289,8 @@ pub fn connect_or_bind_on(
     connect_or_bind_held(socket)
 }
 
-fn connect_or_bind_held(
+/// [`connect_or_bind`] with the lock of `socket` taken by the caller.
+pub fn connect_or_bind_held(
     socket: &Path,
 ) -> io::Result<Result<std::os::unix::net::UnixStream, std::os::unix::net::UnixListener>> {
     match std::os::unix::net::UnixStream::connect(socket) {
@@ -920,6 +1059,16 @@ pub fn activated_listener(
     std::env::remove_var("LISTEN_FDS");
     std::env::remove_var("LISTEN_FDNAMES");
     Some(inherited_listener(startup, 3))
+}
+
+/// Whether `fd` is a listening unix stream socket.
+pub fn is_unix_listener(fd: std::os::fd::BorrowedFd<'_>) -> bool {
+    use rustix::net::sockopt;
+    matches!(
+        sockopt::socket_type(fd),
+        Ok(rustix::net::SocketType::STREAM)
+    ) && matches!(sockopt::socket_domain(fd), Ok(d) if d == rustix::net::AddressFamily::UNIX)
+        && sockopt::socket_acceptconn(fd).unwrap_or(false)
 }
 
 /// The listener of descriptor `fd`, checked to be a listening unix socket.

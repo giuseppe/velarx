@@ -17,12 +17,13 @@
 //! terminal of the command that started it may stop before the containers
 //! of the others.
 //!
-//! The namespace is not pinned: who it is (device, inode and file handle,
-//! like the `userns` table) and its holder (pid and start time) are in the
-//! namespaces tables of the store (`velarx_nsid::store`, scope
+//! The namespace is not pinned: who it is (device, inode and file handle)
+//! and its holder (pid and start time) are in a record of the state
+//! directory (`velarx_nsid::store`, scope
 //! [`velarx_nsid::store::ROOTLESS_NETNS`]).  Whoever needs the namespace
 //! opens `/proc/PID/ns/net` of the holder: every process of the user lives
-//! in the one user-namespace tree (`userns::tree`), so it may, and it
+//! in the one user namespace of the rootless user (`userns::pair`), so it
+//! may, and it
 //! checks that it is the recorded one.  The pasta of the namespace runs on
 //! that path and does not watch it (pasta cannot be asked to open the
 //! directory of a process's descriptors): the holder stops it when it ends
@@ -30,9 +31,10 @@
 //! next holder before it starts its own, the release of the namespace, the
 //! sweep when the engine starts.  The holder that was killed (kill
 //! -9, the out-of-memory killer, a stopped scope) while containers have
-//! links there is told from a namespace that is gone by looking for a
-//! process of the tree that is in the recorded namespace (the DNS server, the
-//! port forwarders, the monitor of a container); the next holder is
+//! links there is told from a namespace that is gone by the processes still
+//! in it or holding it, found in `/proc` and recorded nowhere: the monitors
+//! of the containers, which hold it through a descriptor, its DNS server
+//! and its port forwarders; the next holder is
 //! started in that namespace, as podman rejoins a running container's
 //! namespaces when its pause process is gone, and the bridges stay one (and
 //! the pasta is started again, on the new holder).  When nothing keeps it
@@ -48,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use tracing::{debug, warn};
-use velarx_nsid::{store, tree, Holder, Kind, NamespaceId};
+use velarx_nsid::{store, Holder, Kind, NamespaceId};
 
 /// The file a setup holds (shared) while it uses the namespace, and a
 /// release needs (exclusive).
@@ -57,105 +59,37 @@ pub const USERS: &str = "rootless-netns.users";
 /// The role the holder is recorded with.
 pub const ROLE: &str = "netns";
 
-/// The role a monitor that holds the namespace (a descriptor of it) is
-/// recorded with.
-pub const MONITOR_ROLE: &str = "monitor";
-
-/// The namespaces tables of the store `db`, and the boot they are read for.
-pub fn with_store<T>(
-    db: &Path,
-    f: impl FnOnce(&rusqlite::Connection, &str) -> rusqlite::Result<T>,
-) -> io::Result<T> {
-    let boot = velarx_nsid::store::boot_id()?;
-    let conn = store::open(db)?;
-    f(&conn, &boot).map_err(io::Error::other)
+/// The records of the namespaces of the state directory `state` (its
+/// `ns/`, [`velarx_nsid::store`]).
+fn records(state: &Path) -> io::Result<store::Store> {
+    store::open(state)
 }
 
-/// What the database says: the namespace and its holder.
+/// What the record says: the namespace and its holder.
 pub struct Record {
     pub id: NamespaceId,
     pub holder: Option<Holder>,
-    /// The monitors that hold it, through a descriptor
-    pub monitors: Vec<Holder>,
 }
 
-pub fn read_record(db: &Path) -> io::Result<Option<Record>> {
-    let stored = with_store(db, |c, boot| store::load(c, boot, store::ROOTLESS_NETNS))?;
+pub fn read_record(state: &Path) -> io::Result<Option<Record>> {
+    let stored = records(state)?.load(store::ROOTLESS_NETNS)?;
     let id = stored.namespace(Kind::Net).cloned();
-    Ok(id.map(|id| {
-        let (monitors, others): (Vec<Holder>, Vec<Holder>) = stored
-            .holders
-            .into_iter()
-            .partition(|h| h.role == MONITOR_ROLE);
-        Record {
-            id,
-            holder: others.into_iter().find(|h| h.role == ROLE),
-            monitors,
-        }
+    Ok(id.map(|id| Record {
+        id,
+        holder: stored.holders.into_iter().find(|h| h.role == ROLE),
     }))
 }
 
-pub fn write_record(db: &Path, id: &NamespaceId, holder: &Holder) -> io::Result<()> {
-    with_store(db, |c, boot| {
-        store::in_transaction(c, |c| {
-            // (the monitors that hold the namespace stay: a holder that joins
-            // the namespace after a killed one is the same namespace's)
-            let stored = store::load(c, boot, store::ROOTLESS_NETNS)?;
-            let old: Vec<Holder> = stored
-                .holders
-                .into_iter()
-                .filter(|h| h.role != MONITOR_ROLE)
-                .collect();
-            store::remove_holders(c, boot, store::ROOTLESS_NETNS, &old)?;
-            store::store(c, boot, store::ROOTLESS_NETNS, Kind::Net, id)?;
-            store::add_holder(c, boot, store::ROOTLESS_NETNS, holder)
-        })
+pub fn write_record(state: &Path, id: &NamespaceId, holder: &Holder) -> io::Result<()> {
+    records(state)?.change(|c| {
+        c.clear_holders(store::ROOTLESS_NETNS)?;
+        c.store(store::ROOTLESS_NETNS, Kind::Net, id)?;
+        c.add_holder(store::ROOTLESS_NETNS, holder)
     })
 }
 
-/// The monitor `pid` holds the namespace through a descriptor: the
-/// namespace is found through it when the holder process is gone.
-pub fn add_monitor_holder(db: &Path, pid: i32) -> io::Result<()> {
-    let start = velarx_nsid::start_time(pid)
-        .ok_or_else(|| io::Error::other("the monitor's start time is not known"))?;
-    with_store(db, |c, boot| {
-        store::add_holder(
-            c,
-            boot,
-            store::ROOTLESS_NETNS,
-            &Holder {
-                pid,
-                start,
-                role: MONITOR_ROLE.into(),
-            },
-        )
-    })
-}
-
-/// The monitor `pid` lets go of the namespace (its container's network is
-/// released).
-pub fn remove_monitor_holder(db: &Path, pid: i32) -> io::Result<()> {
-    let Some(start) = velarx_nsid::start_time(pid) else {
-        return Ok(());
-    };
-    with_store(db, |c, boot| {
-        store::remove_holders(
-            c,
-            boot,
-            store::ROOTLESS_NETNS,
-            &[Holder {
-                pid,
-                start,
-                role: MONITOR_ROLE.into(),
-            }],
-        )
-    })
-}
-
-pub fn forget_record(db: &Path) -> io::Result<()> {
-    with_store(db, |c, boot| {
-        store::drop_scope(c, boot, store::ROOTLESS_NETNS)
-    })
+pub fn forget_record(state: &Path) -> io::Result<()> {
+    records(state)?.change(|c| c.drop_scope(store::ROOTLESS_NETNS))
 }
 
 /// The pid file of the pasta of the namespace of `run`.
@@ -229,17 +163,15 @@ pub struct Found {
     pub holder: bool,
 }
 
-/// The namespace `run` records, if something keeps it: the holder, or the
-/// first of `members` (a thunk: the database is read only when the holder
-/// fails) that is in it.  None when nothing does: the namespace is gone,
-/// whatever the records say.  Namespaces tables that cannot be read are an
-/// error.
-pub fn locate(
-    run: &Path,
-    db: &Path,
-    members: impl FnOnce() -> io::Result<Vec<i32>>,
-) -> io::Result<Option<Found>> {
-    let Some(rec) = read_record(db)? else {
+/// The namespace the state directory `state` records, if something keeps
+/// it: the holder, else any process of the user namespace of this one that
+/// is in it (the DNS server, the port forwarders) or holds it through a
+/// descriptor (the monitors of the containers on the bridges), found in
+/// `/proc`; its pasta, which is in it, is no reason for it to stay.  None
+/// when nothing does: the namespace is gone, whatever the record says.  A
+/// record that cannot be read is an error.
+pub fn locate(state: &Path) -> io::Result<Option<Found>> {
+    let Some(rec) = read_record(state)? else {
         return Ok(None);
     };
     let holder = rec
@@ -253,56 +185,60 @@ pub fn locate(
             holder: true,
         }));
     }
-    // (a monitor that holds it through a descriptor)
-    for m in rec
-        .monitors
-        .iter()
-        .filter(|h| velarx_nsid::start_time(h.pid) == Some(h.start))
-    {
-        let Some(fd) = velarx_nsid::fd_of(m.pid as u32, Kind::Net, &rec.id) else {
+    let pid_file = pasta_pid_file(&state.join("networks"));
+    let user = std::fs::read_link("/proc/self/ns/user")?;
+    let me = std::process::id();
+    for entry in std::fs::read_dir("/proc")?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
             continue;
         };
-        let path = PathBuf::from(format!("/proc/{}/fd/{fd}", m.pid));
-        if let Some(ns) = open_if(&path, &rec.id) {
+        // (the processes of this user namespace alone: the others are not
+        // velarx's, nor would they open)
+        if pid == me
+            || std::fs::read_link(format!("/proc/{pid}/ns/user")).ok() != Some(user.clone())
+        {
+            continue;
+        }
+        let pid = pid as i32;
+        if crate::pasta::is_pasta_of(pid, &pid_file) {
+            continue;
+        }
+        if let Some(ns) = open_if(&ns_path(pid), &rec.id) {
             return Ok(Some(Found {
-                path,
+                path: ns_path(pid),
                 ns,
                 holder: false,
             }));
         }
+        if let Some(fd) = velarx_nsid::fd_of(pid as u32, Kind::Net, &rec.id) {
+            let path = PathBuf::from(format!("/proc/{pid}/fd/{fd}"));
+            if let Some(ns) = open_if(&path, &rec.id) {
+                return Ok(Some(Found {
+                    path,
+                    ns,
+                    holder: false,
+                }));
+            }
+        }
     }
-    // (the pasta of the namespace is in it, and keeps it for as long as it
-    // runs: it is no reason for the namespace to stay; it is told by what it
-    // is, a pasta started with that pid file, not by a number in a file: a
-    // stale file whose pid another process has is not it)
-    let pid_file = pasta_pid_file(run);
-    Ok(members()?
-        .into_iter()
-        .filter(|p| !crate::pasta::is_pasta_of(*p, &pid_file))
-        .find_map(|pid| {
-            open_if(&ns_path(pid), &rec.id).map(|ns| Found {
-                path: ns_path(pid),
-                ns,
-                holder: false,
-            })
-        }))
+    Ok(None)
 }
 
-/// The rootless network namespace of the networks in `run` (`<run>/networks`
-/// of the state directory), if something keeps it: the holder, or when it is
-/// gone another process of the tree that is in the same namespace.
-pub fn path_in(
-    run: &Path,
-    db: &Path,
-    members: impl FnOnce() -> io::Result<Vec<i32>>,
-) -> io::Result<Option<PathBuf>> {
-    Ok(locate(run, db, members)?.map(|f| f.path))
+/// The rootless network namespace of the networks of the state directory `state`, if
+/// something keeps it: the holder, or when it is gone another process in
+/// it or holding it ([`locate`]).
+pub fn path_in(state: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(locate(state)?.map(|f| f.path))
 }
 
 /// Stop the holder and forget the namespace: it ends with the last process
 /// or descriptor in it.
-pub fn stop(db: &Path) {
-    match read_record(db) {
+pub fn stop(state: &Path) {
+    match read_record(state) {
         Ok(Some(Record {
             holder: Some(h), ..
         })) => {
@@ -330,7 +266,7 @@ pub fn stop(db: &Path) {
         Ok(_) => {}
         Err(e) => tracing::warn!("read the record of the rootless network namespace: {e}"),
     }
-    if let Err(e) = forget_record(db) {
+    if let Err(e) = forget_record(state) {
         tracing::warn!("forget the rootless network namespace: {e}");
     }
 }
@@ -344,8 +280,8 @@ pub const PASTA_WATCH: &str = "rootless-netns";
 pub struct Rootless {
     /// `<state>/networks`
     pub run: PathBuf,
-    /// The store's database: the record of the namespace
-    pub db: PathBuf,
+    /// The state directory: the record of the namespace is in its `ns/`
+    pub state: PathBuf,
     /// A holder started now goes in a scope of its own, not in the cgroup
     /// of the caller (the engine's choice of the call)
     #[serde(skip)]
@@ -365,7 +301,7 @@ impl Rootless {
         let log_file = self.run.join("rootless-netns.pasta.log");
         std::fs::create_dir_all(&self.run)?;
         let _lock = crate::bridge::lock_networks(&self.run)?;
-        let (path, started) = start(&self.run, &self.db, self.own_scope)?;
+        let (path, started) = start(&self.run, &self.state, self.own_scope)?;
         if started {
             // (a pasta that runs is on the holder before this one, or on a
             // namespace that is gone: it is waited for, its tap device
@@ -394,20 +330,12 @@ impl Rootless {
         // (a release does not take the namespace away until it is opened)
         let _keep = keep(&self.run)?;
         self.ensure()?;
-        Ok(locate(&self.run, &self.db, velarx_nsid::tree::members)?.map(|f| f.ns))
+        Ok(locate(&self.state)?.map(|f| f.ns))
     }
 
     /// Where the namespace is, if it lives: none is made.
     pub fn path(&self) -> NetworkResult<Option<PathBuf>> {
-        Ok(path_in(&self.run, &self.db, velarx_nsid::tree::members)?)
-    }
-
-    /// A monitor that held the namespace lets go of it: this process, when
-    /// it is one (no record for any other).
-    pub fn leave(&self) {
-        if let Err(e) = remove_monitor_holder(&self.db, std::process::id() as i32) {
-            tracing::debug!("the monitor is still a holder of the namespace: {e}");
-        }
+        Ok(path_in(&self.state)?)
     }
 }
 
@@ -416,18 +344,18 @@ impl Rootless {
 /// now (a new namespace, or one that was found by other means: a pasta on
 /// the path of the holder before is on a process that is gone, and must be
 /// stopped before another one starts, which it would keep from making its
-/// tap device).  When the holder is gone but a process of the tree keeps
-/// its namespace, the new holder joins that namespace: the containers that
+/// tap device).  When the holder is gone but another process keeps its
+/// namespace ([`locate`]), the new holder joins that namespace: the containers that
 /// have links there stay on the same bridges.  The caller holds the lock of
 /// the networks.
-pub fn start(run: &Path, db: &Path, own_scope: bool) -> io::Result<(PathBuf, bool)> {
-    let join = match locate(run, db, tree::members)? {
+pub fn start(run: &Path, state: &Path, own_scope: bool) -> io::Result<(PathBuf, bool)> {
+    let join = match locate(state)? {
         Some(f) if f.holder => return Ok((f.path, false)),
         found => found,
     };
     if join.is_none() {
         // nothing keeps the recorded namespace: what is left of it goes
-        forget_record(db)?;
+        forget_record(state)?;
     }
     // The namespace to join goes to the holder as descriptor 4: the process
     // it was found through may exit meanwhile, the descriptor keeps it.
@@ -495,7 +423,7 @@ pub fn start(run: &Path, db: &Path, own_scope: bool) -> io::Result<(PathBuf, boo
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    let recorded = record_holder(db, own_scope, pid);
+    let recorded = record_holder(state, own_scope, pid);
     if recorded.is_err() {
         let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::TERM);
     }
@@ -504,7 +432,7 @@ pub fn start(run: &Path, db: &Path, own_scope: bool) -> io::Result<(PathBuf, boo
 
 /// What `start` does once the holder `pid` made the namespace: its scope
 /// and the record.
-fn record_holder(db: &Path, own_scope: bool, pid: i32) -> io::Result<(PathBuf, bool)> {
+fn record_holder(state: &Path, own_scope: bool, pid: i32) -> io::Result<(PathBuf, bool)> {
     // It serves the containers of every command and unit: in a scope of its
     // own when a manager answers, so that it does not end with the cgroup of
     // the command or unit that happened to start it.  Started for a
@@ -539,7 +467,7 @@ fn record_holder(db: &Path, own_scope: bool, pid: i32) -> io::Result<(PathBuf, b
     let ns = std::fs::File::open(ns_path(pid)).map_err(|_| gone())?;
     let id = velarx_nsid::id_of(ns.as_fd()).map_err(|_| gone())?;
     write_record(
-        db,
+        state,
         &id,
         &Holder {
             pid,
@@ -547,13 +475,12 @@ fn record_holder(db: &Path, own_scope: bool, pid: i32) -> io::Result<(PathBuf, b
             role: crate::rootless_netns::ROLE.into(),
         },
     )?;
-    tree::register_holder(pid as u32, "netns");
     Ok((ns_path(pid), true))
 }
 
 /// The holder: a process in a new network namespace, loopback up, or, when
 /// `join`, in the namespace of descriptor 4, which the starter
-/// checked to be the one the namespaces tables record (the holder
+/// checked to be the one recorded (the holder
 /// before this one died: its loopback is up already).  Descriptor 3 is
 /// where it says it is ready.
 pub fn holder_main(run: &Path, join: bool, startup: &velarx_sys::fd::Startup) -> ! {
@@ -628,7 +555,7 @@ pub struct Held {
     pasta: crate::pasta::Found,
     /// The namespace, open: none when nothing keeps it
     pub(crate) ns: Option<Found>,
-    /// The namespace the database recorded when nothing kept it: the
+    /// The namespace recorded when nothing kept it: the
     /// release goes on only while the record is the same
     record: Option<velarx_nsid::NamespaceId>,
 }
@@ -648,20 +575,20 @@ impl Rootless {
     pub fn hold(&self) -> NetworkResult<Held> {
         let pid_file = pasta_pid_file(&self.run);
         let pasta = crate::pasta::find(&pid_file, true);
-        let ns = locate(&self.run, &self.db, velarx_nsid::tree::members)?;
+        let ns = locate(&self.state)?;
         let record = match &ns {
             Some(_) => None,
-            None => read_record(&self.db)?.map(|r| r.id),
+            None => read_record(&self.state)?.map(|r| r.id),
         };
         Ok(Held { pasta, ns, record })
     }
 
-    /// Whether what [`Self::hold`] found is still what the database records,
+    /// Whether what [`Self::hold`] found is still what is recorded,
     /// under the locks of [`Self::release_unused`]: another release may have
     /// given the namespace up since, and a setup made a new one, which is not
     /// this release's to stop.
     fn still_recorded(&self, held: &Held) -> NetworkResult<bool> {
-        let now = read_record(&self.db)?.map(|r| r.id);
+        let now = read_record(&self.state)?.map(|r| r.id);
         Ok(match (&held.ns, now) {
             (Some(found), Some(now)) => {
                 velarx_nsid::id_of(found.ns.as_fd()).is_ok_and(|id| id.is_same(&now))
@@ -726,7 +653,7 @@ impl Rootless {
             // no process is in the namespace any more: what is left of it
             // goes
             stop_pasta();
-            stop(&self.db);
+            stop(&self.state);
             return Ok(false);
         };
         // (a bridge stays after its last container, until its network goes:
@@ -743,7 +670,7 @@ impl Rootless {
             return Ok(false);
         }
         stop_pasta();
-        stop(&self.db);
+        stop(&self.state);
         Ok(true)
     }
 }
@@ -752,15 +679,15 @@ impl Rootless {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use velarx_nsid::{Kind, NamespaceId};
+    use velarx_nsid::NamespaceId;
 
-    /// The store of the directory of the test.
-    fn db(run: &Path) -> PathBuf {
-        run.parent().unwrap().join("db.sqlite")
+    /// The state directory of the test.
+    fn state(run: &Path) -> PathBuf {
+        run.parent().unwrap().to_path_buf()
     }
 
-    fn located(run: &Path, members: impl FnOnce() -> Vec<i32>) -> Option<Found> {
-        locate(run, &db(run), || Ok(members())).unwrap()
+    fn located(run: &Path) -> Option<Found> {
+        locate(&state(run)).unwrap()
     }
 
     #[test]
@@ -802,7 +729,7 @@ mod tests {
 
     fn write(run: &Path, pid: i32, start: u64, id: &NamespaceId) {
         write_record(
-            &db(run),
+            &state(run),
             id,
             &Holder {
                 pid,
@@ -813,57 +740,30 @@ mod tests {
         .unwrap();
     }
 
-    /// A record that fails halfway (the write of the namespace, after the
-    /// old holder was removed) leaves the old record whole.
-    #[test]
-    fn a_failed_write_record_leaves_the_old_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let run = &networks(&dir);
-        let id = mine();
-        write(run, 42, 7, &id);
-        with_store(&db(run), |c, _| {
-            c.execute_batch(
-                "CREATE TRIGGER fails BEFORE INSERT ON namespaces BEGIN SELECT RAISE(ABORT, 'no'); END",
-            )
-        })
-        .unwrap();
-        let holder = Holder {
-            pid: 43,
-            start: 8,
-            role: ROLE.into(),
-        };
-        assert!(write_record(&db(run), &id, &holder).is_err());
-        let rec = read_record(&db(run)).unwrap().unwrap();
-        assert!(rec.id.is_same(&id));
-        assert_eq!(rec.holder.unwrap().pid, 42);
-    }
-
     #[test]
     fn the_record_keeps_the_identity_of_the_namespace_and_its_holder() {
         let dir = tempfile::tempdir().unwrap();
         let run = &networks(&dir);
-        assert!(read_record(&db(run)).unwrap().is_none());
+        assert!(read_record(&state(run)).unwrap().is_none());
         let id = mine();
         write(run, 42, 7, &id);
-        let rec = read_record(&db(run)).unwrap().unwrap();
+        let rec = read_record(&state(run)).unwrap().unwrap();
         assert!(rec.id.is_same(&id));
         let h = rec.holder.unwrap();
         assert_eq!((h.pid, h.start, h.role.as_str()), (42, 7, ROLE));
         // the next holder replaces the last
         write(run, 43, 8, &id);
         assert_eq!(
-            read_record(&db(run)).unwrap().unwrap().holder.unwrap().pid,
+            read_record(&state(run))
+                .unwrap()
+                .unwrap()
+                .holder
+                .unwrap()
+                .pid,
             43
         );
-        // the scope is its own: the tree's records are not touched
-        with_store(&db(run), |c, boot| {
-            store::store(c, boot, store::TREE, Kind::User, &mine())
-        })
-        .unwrap();
-        forget_record(&db(run)).unwrap();
-        assert!(read_record(&db(run)).unwrap().is_none());
-        let tree_user = with_store(&db(run), |c, boot| store::load(c, boot, store::TREE)).unwrap();
-        assert!(tree_user.namespace(Kind::User).is_some());
+        forget_record(&state(run)).unwrap();
+        assert!(read_record(&state(run)).unwrap().is_none());
     }
 
     #[test]
@@ -872,106 +772,46 @@ mod tests {
         let run = &networks(&dir);
         let me = std::process::id() as i32;
         let start = velarx_nsid::start_time(me).unwrap();
-        assert!(located(run, Vec::new).is_none(), "no holder yet");
+        assert!(located(run).is_none(), "no holder yet");
         write(run, me, start, &mine());
-        let found = located(run, Vec::new).unwrap();
+        let found = located(run).unwrap();
         assert!(found.holder);
         assert_eq!(found.path, PathBuf::from(format!("/proc/{me}/ns/net")));
-        // the pid of another process now
-        write(run, me, start + 1, &mine());
-        assert!(located(run, Vec::new).is_none());
-        write(run, i32::MAX, 1, &mine());
-        assert!(located(run, Vec::new).is_none());
-        forget_record(&db(run)).unwrap();
-        assert!(located(run, || vec![me]).is_none());
+        // the pid of another process now, or one that is gone: a namespace
+        // nothing is in (every process of the test is in this one's)
+        let gone = NamespaceId {
+            ino: mine().ino ^ 1,
+            handle: None,
+            ..mine()
+        };
+        write(run, me, start + 1, &gone);
+        assert!(located(run).is_none());
+        write(run, i32::MAX, 1, &gone);
+        assert!(located(run).is_none());
+        forget_record(&state(run)).unwrap();
+        assert!(located(run).is_none());
     }
 
-    /// The pasta of the namespace is no member that keeps it, told by what
-    /// it is: a pid file that names a process that is not a pasta (a pid
-    /// reused) does not hide that process.
+    /// A namespace whose holder is gone is found through another process
+    /// that is in it, recorded nowhere (here: the namespace of this
+    /// process, which its child is in).
     #[test]
-    fn a_stale_pid_file_does_not_hide_a_member() {
+    fn a_namespace_whose_holder_was_killed_is_found_through_a_process_in_it() {
         let dir = tempfile::tempdir().unwrap();
         let run = &networks(&dir);
-        let me = std::process::id() as i32;
-        write(run, i32::MAX, 1, &mine());
-        std::fs::write(pasta_pid_file(run), me.to_string()).unwrap();
-        let found = located(run, || vec![me]).unwrap();
-        assert!(!found.holder);
-        assert_eq!(found.path, PathBuf::from(format!("/proc/{me}/ns/net")));
-    }
-
-    /// The members are read when nothing else keeps the namespace: a
-    /// database that cannot be read is the error of the lookup, not "gone".
-    #[test]
-    fn a_database_that_cannot_be_read_is_an_error_of_the_lookup() {
-        let dir = tempfile::tempdir().unwrap();
-        let run = &networks(&dir);
-        write(run, i32::MAX, 1, &mine());
-        let e = locate(run, &db(run), || Err(io::Error::other("unreadable")))
-            .err()
+        let mut child = Command::new("sleep")
+            .arg("1000")
+            .stdin(Stdio::null())
+            .spawn()
             .unwrap();
-        assert!(e.to_string().contains("unreadable"), "{e}");
-    }
-
-    #[test]
-    fn a_namespace_whose_holder_died_is_found_through_a_process_in_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let run = &networks(&dir);
-        let me = std::process::id() as i32;
-        // the holder is gone; this process is in the namespace it made
         write(run, i32::MAX, 1, &mine());
-        let found = located(run, || vec![i32::MAX - 1, me]).unwrap();
+        let found = located(run).unwrap();
         assert!(!found.holder);
-        assert_eq!(found.path, ns_path(me));
-        // the thunk is not asked while the holder lives
-        let start = velarx_nsid::start_time(me).unwrap();
-        write(run, me, start, &mine());
-        assert!(located(run, || unreachable!()).unwrap().holder);
-        // no process in it: the namespace is gone
-        write(run, i32::MAX, 1, &mine());
-        assert!(located(run, || vec![i32::MAX - 1]).is_none());
-        // a process in another namespace is not in it
-        let mut other = mine();
-        other.ino += 1;
-        write(run, i32::MAX, 1, &other);
-        assert!(located(run, || vec![me]).is_none(), "another namespace");
-        let mut other = mine();
-        if let Some(h) = other.handle.as_mut() {
-            h.bytes[0] ^= 1;
-            write(run, i32::MAX, 1, &other);
-            assert!(located(run, || vec![me]).is_none(), "another handle");
-        }
-    }
-
-    /// A monitor that holds the namespace through a descriptor keeps it when
-    /// the holder is killed, and a holder started in it afterwards does not
-    /// make it forget the monitor.
-    #[test]
-    fn a_namespace_whose_holder_was_killed_is_found_through_a_monitor_s_descriptor() {
-        let dir = tempfile::tempdir().unwrap();
-        let run = &networks(&dir);
-        let me = std::process::id() as i32;
-        let _held = std::fs::File::open("/proc/self/ns/net").unwrap();
-        write(run, i32::MAX, 1, &mine());
-        add_monitor_holder(&db(run), me).unwrap();
-        // (no member of the tree: only the monitor's descriptor says)
-        let found = located(run, Vec::new).unwrap();
-        assert!(!found.holder);
-        assert!(
-            found.path.starts_with(format!("/proc/{me}/fd/")),
-            "{:?}",
-            found.path
-        );
-        // a new holder in the namespace: the monitor stays one of its users
-        write(run, i32::MAX - 1, 1, &mine());
-        let rec = read_record(&db(run)).unwrap().unwrap();
-        assert_eq!(rec.monitors.len(), 1);
-        assert_eq!(rec.holder.map(|h| h.pid), Some(i32::MAX - 1));
-        // and lets go of it
-        remove_monitor_holder(&db(run), me).unwrap();
-        assert!(read_record(&db(run)).unwrap().unwrap().monitors.is_empty());
-        assert!(located(run, Vec::new).is_none());
+        assert!(velarx_nsid::id_of(found.ns.as_fd())
+            .unwrap()
+            .is_same(&mine()));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// The networks directory of a state directory DIR.

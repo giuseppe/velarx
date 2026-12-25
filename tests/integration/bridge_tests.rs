@@ -726,7 +726,6 @@ async fn network_create_checks_the_host() {
             db.clone(),
             EngineOptions {
                 state_dir: work.path().to_path_buf(),
-                db_path: work.path().join("db.sqlite"),
                 bridge: cfg.bridge.clone(),
                 table: "shcreate".into(),
                 helper_exe: helper_exe(),

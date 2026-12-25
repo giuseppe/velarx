@@ -68,7 +68,7 @@ pub fn daemonless(cmd: &Commands) -> Daemonless {
 }
 
 /// Whether the process that runs `cmd` is in the rootless user's user and
-/// mount namespaces (`userns::tree`): the engine of the command, in its
+/// mount namespaces (`userns::pair`): the engine of the command, in its
 /// process or as the engine service.  The commands that only ask a server, and
 /// those that touch no container, have no use for them.
 pub fn joins_namespaces(cmd: &Commands) -> bool {
@@ -79,57 +79,6 @@ pub fn joins_namespaces(cmd: &Commands) -> bool {
             matches!(cmd, Commands::Varlink { .. } | Commands::Unshare { .. })
         }
     }
-}
-
-/// Whether the engine of `cmd` (in the process, `joins_namespaces`) may
-/// start processes that outlive it, a container's monitor or what the
-/// network needs, or lives on itself (the engine service, `unshare`): the
-/// process is recorded as a holder of the namespaces from its join on, so
-/// that the holder it joined through cannot end, and another command make a
-/// second pair of namespaces, before the monitor that holds them is
-/// recorded.  The commands that only read write nothing; a command not
-/// named here is a holder (a holder too many costs a write, one too few
-/// ends the namespaces under what lives in them).
-pub fn starts_processes(cmd: &Commands) -> bool {
-    match cmd {
-        Commands::Container(c) => container_starts_processes(c),
-        Commands::Pod(c) => !matches!(c, PodCommands::List { .. }),
-        Commands::Network(c) => !matches!(
-            c,
-            NetworkCommands::List { .. }
-                | NetworkCommands::Exists { .. }
-                | NetworkCommands::Inspect { .. }
-        ),
-        Commands::Image(_)
-        | Commands::Volume(_)
-        | Commands::Secret(_)
-        | Commands::Manifest(_)
-        | Commands::Artifact(_)
-        | Commands::Registry(_)
-        | Commands::Info { .. }
-        | Commands::Stats { .. }
-        | Commands::Events { .. }
-        | Commands::System(_) => false,
-        // (`healthcheck run` restarts a container whose policy says so)
-        _ => true,
-    }
-}
-
-/// [`starts_processes`] for a container command.
-pub fn container_starts_processes(c: &ContainerCommands) -> bool {
-    !matches!(
-        c,
-        ContainerCommands::List { .. }
-            | ContainerCommands::Exists { .. }
-            | ContainerCommands::Port { .. }
-            | ContainerCommands::Inspect { .. }
-            | ContainerCommands::Logs { .. }
-            | ContainerCommands::ReopenLog { .. }
-            | ContainerCommands::Top { .. }
-            | ContainerCommands::Diff { .. }
-            | ContainerCommands::Stats { .. }
-            | ContainerCommands::Wait { .. }
-    )
 }
 
 #[cfg(test)]

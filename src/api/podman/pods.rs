@@ -1515,7 +1515,7 @@ mod tests {
         // (its namespaces, held by this process)
         let ipc = velarx_nsid::open_file("/proc/self/ns/ipc").unwrap();
         let ns = velarx_nsid::id_of(ipc.as_fd()).unwrap();
-        let records = velarx_netkernel::netns::Records::new(&state.config.paths().database());
+        let records = velarx_netkernel::netns::Records::new(&state.config.server.state_dir);
         records
             .record_pod(&id, &[(velarx_nsid::Kind::Ipc, ns)])
             .unwrap();

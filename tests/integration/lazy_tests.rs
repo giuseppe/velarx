@@ -1430,10 +1430,10 @@ async fn test_the_fetches_of_a_layer_are_one_fetch_through_the_engine() {
     let tokens = HashMap::from([(key.clone(), e.area().layer_token(&layer).unwrap())]);
     let services = tempfile::tempdir().unwrap();
     let endpoint = ProxyEndpoint::new((*e.service).clone(), tokio::runtime::Handle::current());
-    let _proxy = Proxy::start(services.path(), endpoint).unwrap();
+    let _proxy = Proxy::start(services.path(), endpoint, Vec::new(), None).unwrap();
     // a second engine cannot serve the same store
     let again = ProxyEndpoint::new((*e.service).clone(), tokio::runtime::Handle::current());
-    assert!(Proxy::start(services.path(), again).is_err());
+    assert!(Proxy::start(services.path(), again, Vec::new(), None).is_err());
     let socket = velarx_content::imagefetch::socket(services.path());
     // (the connections come through a connector, as in the FUSE server)
     let connector = std::sync::Arc::new(
@@ -1748,6 +1748,7 @@ async fn test_the_credentials_of_a_lazy_pull_outlive_the_engine_in_the_fd_store(
         .prefix("fdstore-")
         .tempdir_in("/var/tmp")
         .unwrap();
+    let _pause = crate::common::StopPause(work.path().join("state"));
     let ended = tokio::task::spawn_blocking({
         let base = work.path().to_path_buf();
         let (sent, creds) = (sent.clone(), creds.clone());

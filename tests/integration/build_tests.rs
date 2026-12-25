@@ -607,7 +607,6 @@ fn container_service(
             e.db.clone(),
             velarx_runtime::network::engine::EngineOptions {
                 state_dir: dir.join("state"),
-                db_path: dir.join("db.sqlite"),
                 bridge: Default::default(),
                 table: "velarx".into(),
                 helper_exe: "velarx".into(),

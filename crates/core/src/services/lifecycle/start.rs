@@ -3113,12 +3113,6 @@ impl ContainerService {
                 own_monitor = true;
                 // What podman calls the ConmonPidFile
                 if let Some(pid) = pid {
-                    // it outlives the engine that started it: the next
-                    // command joins the namespaces through it
-                    let _ = tokio::task::spawn_blocking(move || {
-                        velarx_nsid::tree::register_holder(pid, "monitor")
-                    })
-                    .await;
                     if let Err(e) = std::fs::write(dir.join(MONITOR_PID_FILE), pid.to_string()) {
                         debug!(
                             "Cannot write the pid of the monitor of {}: {}",
@@ -3668,7 +3662,7 @@ mod tests {
         use super::{pod_ns_held_by, Kind};
         use std::os::fd::{AsFd, AsRawFd};
         let dir = tempfile::tempdir().unwrap();
-        let records = velarx_netkernel::netns::Records::new(&dir.path().join("db.sqlite"));
+        let records = velarx_netkernel::netns::Records::new(dir.path());
         let ipc = velarx_nsid::open_file("/proc/self/ns/ipc").unwrap();
         let pod = "7a".repeat(32);
         let ns = velarx_nsid::id_of(ipc.as_fd()).unwrap();

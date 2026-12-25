@@ -344,13 +344,7 @@ pub fn start(state: &Path, exe: &Path) -> io::Result<()> {
     // The process forks the server and exits.
     let _ = child.wait();
     match line.trim().parse::<u32>() {
-        // (it lives in the namespace of the bridges: whoever looks for a
-        // process there finds it)
-        Ok(0) => Ok(()),
-        Ok(pid) => {
-            velarx_nsid::tree::register_holder(pid, "dns-server");
-            Ok(())
-        }
+        Ok(_) => Ok(()),
         Err(_) => Err(io::Error::other("cannot start the DNS server")),
     }
 }

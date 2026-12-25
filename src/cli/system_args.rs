@@ -921,8 +921,10 @@ pub enum SystemCommands {
         long_about = "Remove all containers, pods, networks, volumes, images, secrets and artifacts, \
                       the data of the store, its database, the shared checkpoints and the work of the \
                       builds, and start with a new store.  The configuration and the events log are \
-                      kept.  Refused while a container runs or another process (another engine of \
-                      the store, a store service, a fetcher) uses the store."
+                      kept.  Rootless, the pause process of the user namespaces stops too (not when \
+                      the engine service does the reset: it lives on in them).  Refused while a \
+                      container runs or another process (another engine of the store, a store \
+                      service, a fetcher) uses the store."
     )]
     Reset {
         /// Do not prompt for confirmation

@@ -14,6 +14,12 @@
                                matches it
   wait.py gone PATH LIMIT      until PATH does not exist (inotify on its directory)
   wait.py exit PID LIMIT       until the process PID has ended (a pidfd)
+  wait.py pause RUN LIMIT      stop the pause process of the rootless
+                               namespaces recorded in the run directory RUN
+                               (`RUN/ns/pair`: SIGTERM through its pidfd,
+                               when it has the recorded start time) and
+                               wait until it has ended; nothing to do when
+                               none is recorded or it is gone
   wait.py group PGID LIMIT     until no process of the group PGID is left
   wait.py line FILE REGEX LIMIT [COUNT]
                                until COUNT (default 1) lines of FILE match
@@ -37,7 +43,7 @@ LIMIT is an upper bound, not a delay; the exit status is 0 when the event
 came and 1 when the limit passed (with what was waited for, and what was
 seen, on stderr); 2 for arguments that name nothing to wait for.
 """
-import ctypes, ctypes.util, os, re, select, socket, struct, sys, time
+import ctypes, ctypes.util, os, re, select, signal, socket, struct, sys, time
 
 IN_MODIFY, IN_CREATE, IN_MOVED_TO, IN_CLOSE_WRITE, IN_DELETE, IN_MOVED_FROM = 0x2, 0x100, 0x80, 0x8, 0x200, 0x40
 libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
@@ -199,6 +205,35 @@ def process_exit(pid, limit):
     except OSError:
         cmd = ""
     return timed_out("the process %s (%s) did not end" % (pid, cmd.strip()), limit)
+
+
+def stop_pause(run, limit):
+    try:
+        with open(os.path.join(run, "ns", "pair")) as f:
+            fields = [l.split() for l in f if l.startswith("pause ")][0]
+    except (OSError, IndexError):
+        return 0
+    pid, start = int(fields[1]), fields[2]
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return 0
+    # (opened first, then its start time: a pid given again is another
+    # process, never the one signalled)
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            started = f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return 0
+    if started != start:
+        return 0
+    try:
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+    except ProcessLookupError:
+        return 0
+    if wait_fd(fd, time.monotonic() + limit):
+        return 0
+    return timed_out("the pause process %d of %s did not end" % (pid, run), limit)
 
 
 def group(pgid, limit):
@@ -372,6 +407,8 @@ def main(argv):
         return gone(argv[2], float(argv[3]))
     if cmd == "exit":
         return process_exit(argv[2], float(argv[3]))
+    if cmd == "pause":
+        return stop_pause(argv[2], float(argv[3]))
     if cmd == "group":
         return group(argv[2], float(argv[3]))
     if cmd == "line":

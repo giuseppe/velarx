@@ -50,23 +50,12 @@
 //!
 //! A scope is one call on a connection (one function of the crate): [`run`].
 //! What a function of the crate does outside of a [`run`] is durable.
-//!
-//! The namespaces of a boot (`namespaces`, `holders`) are volatile too: the
-//! processes that join the namespaces of the rootless user write them before
-//! they have a thread, through a plain connection of their own ([`open`]),
-//! kept until the engine's connection is open ([`keep`]) so that the engine's
-//! closes last.  It changes no setting either, and never writes the log back
-//! while it is open (`wal_autocheckpoint = 0`: no checkpoint before a thread).
 
-use crate::{apply_pragmas, schema};
 use rusqlite::Connection as Sqlite;
 use std::cell::Cell;
-use std::ops::{Deref, DerefMut};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use velarx_base::sync::Locked;
-use velarx_types::{DbError, DbResult};
+use velarx_types::DbResult;
 
 /// The log a process that wrote nothing durable leaves for the next one,
 /// at most: past it the close writes the log back (and syncs it).
@@ -277,112 +266,6 @@ pub(crate) fn after_close(path: &std::path::Path) {
     if logged() {
         let _ = std::fs::File::create(&mark);
     }
-}
-
-/// The cache of the connection (KiB): it reads and writes a few rows.
-const CACHE_KIB: u32 = 500;
-
-fn sqlite(e: rusqlite::Error) -> DbError {
-    DbError::Sqlite(e.into())
-}
-
-/// A connection of [`open`]: a plain connection to the store, which syncs
-/// at its close only as the last connection of the store.
-pub struct Connection(Option<rusqlite::Connection>);
-
-impl Deref for Connection {
-    type Target = rusqlite::Connection;
-    fn deref(&self) -> &rusqlite::Connection {
-        self.0
-            .as_ref()
-            .expect("the connection is there until the drop")
-    }
-}
-
-impl DerefMut for Connection {
-    fn deref_mut(&mut self) -> &mut rusqlite::Connection {
-        self.0
-            .as_mut()
-            .expect("the connection is there until the drop")
-    }
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        let Some(conn) = self.0.take() else {
-            return;
-        };
-        // (its rows are volatile: a process that wrote nothing else leaves
-        // the log to the next one, see the module)
-        if conn.total_changes() > 0 {
-            VOLATILE.store(true, Ordering::Release);
-        }
-        before_close(&conn);
-        let path = conn.path().map(PathBuf::from);
-        if conn.close().is_ok() {
-            if let Some(path) = path {
-                after_close(&path);
-            }
-        }
-    }
-}
-
-/// A plain connection (for the code that runs before any thread) to the
-/// store at `path`, made (with its directories, the user's alone) when it is
-/// not there, by the code the engine makes it with: the same settings, the
-/// same schema.  Its commits are volatile (see the module) and it does not
-/// write the log back while it is open.
-pub fn open(path: &Path) -> DbResult<Connection> {
-    velarx_base::ipc::make_private_file(path)
-        .map_err(|e| super::other(format!("{}: {e}", path.display())))?;
-    let mut conn = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(sqlite)?;
-    apply_pragmas(&conn, true, CACHE_KIB).map_err(sqlite)?;
-    // (a store that is not there is made by the engine's code, with the
-    // syncs of the engine's connection)
-    schema::init(&mut conn)
-        .map_err(|e| DbError::Sqlite(velarx_types::SqlError::Other(Box::new(e))))?;
-    conn.execute_batch("PRAGMA wal_autocheckpoint = 0;")
-        .map_err(sqlite)?;
-    Ok(Connection(Some(conn)))
-}
-
-/// The connection [`keep`] keeps, the process that kept it and its store.
-static KEPT: Mutex<Option<(u32, PathBuf, Connection)>> = Mutex::new(None);
-
-/// Keep `conn`, of the store at `path`, open until this process opens that
-/// store with the engine's connection ([`crate::Database::open`]) or ends:
-/// the engine's connection is then the one that closes last, and `conn`
-/// closes with no sync.
-pub fn keep(path: &Path, conn: Connection) {
-    static AT_EXIT: std::sync::Once = std::sync::Once::new();
-    AT_EXIT.call_once(|| velarx_sys::process::at_exit(release_at_exit));
-    *KEPT.locked() = Some((std::process::id(), path.to_path_buf(), conn));
-}
-
-/// Close the connection [`keep`] kept for the store at `path` (`None`: of
-/// any store).  Only in the process that kept it: a child that forked from
-/// it leaves it to its parent.
-pub(crate) fn release(path: Option<&Path>) {
-    let mut kept = KEPT.locked();
-    if kept
-        .as_ref()
-        .is_some_and(|(_, p, _)| path.is_none_or(|path| path == p))
-    {
-        match kept.take() {
-            Some((pid, _, conn)) if pid == std::process::id() => drop(conn),
-            other => std::mem::forget(other),
-        }
-    }
-}
-
-extern "C" fn release_at_exit() {
-    release(None);
 }
 
 #[cfg(test)]
@@ -607,114 +490,5 @@ mod tests {
         conn.close().unwrap();
         after_close(&dir.path().join("db"));
         assert!(!mark.exists());
-    }
-
-    fn side_files(path: &Path) -> Vec<bool> {
-        ["-wal", "-shm"]
-            .iter()
-            .map(|ext| {
-                let mut p = path.as_os_str().to_owned();
-                p.push(ext);
-                Path::new(&p).exists()
-            })
-            .collect()
-    }
-
-    fn holders(conn: &rusqlite::Connection) -> i64 {
-        conn.query_row("SELECT count(*) FROM holders", [], |r| r.get(0))
-            .unwrap()
-    }
-
-    fn insert(conn: &rusqlite::Connection) {
-        conn.execute(
-            "INSERT INTO holders (boot_id, scope, pid, start, role) VALUES ('b', 's', 1, 2, 'r')",
-            [],
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn a_connection_makes_the_store_and_is_the_stores() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a/b/db.sqlite");
-        let conn = open(&path).unwrap();
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(version, schema::SCHEMA_VERSION);
-        let mode: String = conn
-            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(mode, "wal");
-        let tables: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name IN ('namespaces', 'holders', 'containers')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(tables, 3);
-    }
-
-    /// What the connection wrote stays in the log while another connection
-    /// of the store is open (its close writes nothing back), and the close of
-    /// the last one writes it back and leaves no file next to the store.
-    #[test]
-    fn the_log_is_written_back_by_the_last_connection_to_close() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.sqlite");
-        let store = open(&path).unwrap();
-        // (a connection of the store as the engine has it)
-        let mut engine = rusqlite::Connection::open(&path).unwrap();
-        apply_pragmas(&engine, true, CACHE_KIB).unwrap();
-        schema::init(&mut engine).unwrap();
-        drop(store);
-        let conn = open(&path).unwrap();
-        insert(&conn);
-        drop(conn);
-        assert_eq!(side_files(&path), [true, true], "the engine's is open");
-        assert!(
-            std::fs::metadata(dir.path().join("db.sqlite-wal"))
-                .unwrap()
-                .len()
-                > 0
-        );
-        assert_eq!(holders(&engine), 1);
-        drop(engine);
-        assert_eq!(side_files(&path), [false, false], "the last close");
-        let file = rusqlite::Connection::open_with_flags(
-            &path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        assert_eq!(holders(&file), 1, "the rows are in the file");
-    }
-
-    /// A connection that is the last to close writes the log back too.
-    #[test]
-    fn the_last_connection_leaves_no_log() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.sqlite");
-        let conn = open(&path).unwrap();
-        insert(&conn);
-        drop(conn);
-        assert_eq!(side_files(&path), [false, false]);
-        assert_eq!(holders(&open(&path).unwrap()), 1);
-    }
-
-    /// A kept connection is closed by the open of the engine's.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_kept_connection_closes_when_the_engine_opens_the_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.sqlite");
-        let conn = open(&path).unwrap();
-        insert(&conn);
-        keep(&path, conn);
-        assert!(KEPT.lock().unwrap().is_some());
-        let db = crate::Database::open(&path).await.unwrap();
-        assert!(KEPT.lock().unwrap().is_none(), "closed by the open");
-        assert_eq!(side_files(&path), [true, true], "and not the last");
-        drop(db);
-        assert_eq!(side_files(&path), [false, false]);
     }
 }

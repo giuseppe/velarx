@@ -381,9 +381,6 @@ pub fn start(argv: &[String], netns: &Path, pid_file: &Path, log_file: &Path) ->
         .stderr(log)
         .status()?;
     if status.success() {
-        if let Some(pid) = read_pid(pid_file) {
-            velarx_nsid::tree::register_holder(pid.as_raw_nonzero().get() as u32, "pasta");
-        }
         return Ok(());
     }
     let mut msg = String::new();

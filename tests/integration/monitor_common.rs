@@ -1042,7 +1042,6 @@ fn detach(dir: &Path) -> velarx_netdetach::teardown::Detach {
         run: run.clone(),
         pool_dir: dir.join("netns-pool"),
         state_dir: dir.to_path_buf(),
-        db: dir.join("db.sqlite"),
         drivers: velarx_netkernel::driver::Drivers {
             bridge: velarx_netkernel::bridge::BridgeOptions {
                 state_dir: run,

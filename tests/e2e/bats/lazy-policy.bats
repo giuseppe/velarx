@@ -103,6 +103,7 @@ stop_daemon () {
 # a store with nothing in it, the daemon restarted on it
 fresh_store () {
     stop_daemon
+    e2e_stop_pauses "$WORKDIR/state"
     rm -rf "$WORKDIR/store" "$WORKDIR/root" "$WORKDIR/state"
     start_daemon
 }

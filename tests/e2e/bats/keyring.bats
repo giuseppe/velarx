@@ -276,6 +276,7 @@ spare_cleanup () {
     spare_daemon_stop
     spare_keyring_drop
     e2e_detach_mounts "$SPARE_DIR"
+    e2e_stop_pauses "$SPARE_DIR"
     rm -rf "$SPARE_DIR" "$WORKDIR/$SPARE_DIR_FILE_NAME"
     SPARE_DIR=
     return 0

@@ -54,9 +54,6 @@ impl Database {
         };
         db.init_pragmas().await?;
         db.init_schema().await?;
-        // (the connection of the namespaces of the command closes now that
-        // this one is open: this one writes the log back)
-        volatile::release(db.path.as_deref().map(|p| p.as_path()));
         velarx_base::trace::point("db ready");
         Ok(db)
     }
@@ -274,7 +271,9 @@ impl Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        let Some(conn) = self.conn.take().filter(|_| self.file) else {
+        // (one that was closed has nothing of the store left to close)
+        let closed = self.closed.load(std::sync::atomic::Ordering::Acquire);
+        let Some(conn) = self.conn.take().filter(|_| self.file && !closed) else {
             return;
         };
         // (a thread: this may be a task of a runtime, which cannot wait for

@@ -2053,12 +2053,12 @@ cmds_end () { cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null; }
 # that holds them is there, the number is what the descriptor is); "missing"
 # when the process PID is recorded at none
 held_rows () {
-    python3 -I - "$XDG_DATA_HOME/velarx/db.sqlite" "container/$1" "${2:-0}" << 'EOT'
-import os, sqlite3, sys
+    e2e_ns_record "$XDG_RUNTIME_DIR/velarx" "container/$1" | python3 -I -c '
+import os, sys
 bad = 0
-db = sqlite3.connect(sys.argv[1], timeout=30)
-ns = dict(db.execute("select kind, ino from namespaces where scope = ?", (sys.argv[2],)).fetchall())
-rows = db.execute("select pid, kind, fd from holder_fds where scope = ?", (sys.argv[2],)).fetchall()
+lines = [l.split() for l in sys.stdin]
+ns = {l[1]: int(l[3]) for l in lines if l[0] == "ns"}
+rows = [(int(l[1]), l[3], int(l[4])) for l in lines if l[0] == "fd"]
 for pid, kind, fd in rows:
     try:
         link = os.readlink("/proc/%d/fd/%d" % (pid, fd))
@@ -2067,12 +2067,12 @@ for pid, kind, fd in rows:
     # (a holder that ended has no descriptors: it is no holder)
     if os.path.exists("/proc/%d" % pid):
         bad += link != "%s:[%s]" % (kind, ns.get(kind))
-want = int(sys.argv[3])
+want = int(sys.argv[1])
 if want and not any(pid == want for pid, _, _ in rows):
     print("missing")
 else:
     print(bad if rows else "none")
-EOT
+' "${2:-0}"
 }
 
 @test "a sandbox without infra: the monitor of a run in process is recorded at the descriptors it has" {
@@ -2099,13 +2099,7 @@ EOT
 @test "a sandbox without infra: its namespaces lost while a member runs are not made again" {
     local hp pod ctr name rec
     cmds_pod lost
-    python3 -I - "$XDG_DATA_HOME/velarx/db.sqlite" "container/$pod" << 'EOT'
-import sqlite3, sys
-c = sqlite3.connect(sys.argv[1], timeout=30)
-for t in ("namespaces", "holders", "holder_fds"):
-    c.execute("delete from %s where scope = ?" % t, (sys.argv[2],))
-c.commit()
-EOT
+    e2e_ns_edit "$XDG_RUNTIME_DIR/velarx" "container/$pod"
     sc pod start "$name" > "$WORKDIR/lost.out" 2>&1
     check "pod start is refused" 1 $(( $? != 0 ? 1 : 0 ))
     check "it says why" 1 "$(grep -c "depends on them" "$WORKDIR/lost.out")"

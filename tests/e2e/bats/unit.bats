@@ -270,7 +270,7 @@ print(s.recv(4096).decode().strip())
     check "T7 pasta runs for it" 1 "$(ls "$WORKDIR/state/networks/pasta/" 2> /dev/null | grep -c '\.pid$')"
     "${SCTL[@]}" stop "$P-net.service"
     check "T7 pasta goes with the unit" 0 "$(ls "$WORKDIR/state/networks/pasta/" 2> /dev/null | grep -c '\.pid$')"
-    check "T7 no namespace of a container is left" 0 "$(e2e_netns_records "$WORKDIR/data/storage/db.sqlite")"
+    check "T7 no namespace of a container is left" 0 "$(e2e_netns_records "$WORKDIR/state")"
 }
 
 @test "a unit's container on a rootless bridge network has its port through the forwarder" {

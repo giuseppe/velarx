@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-# The user-namespace tree of a rootless user (userns::tree): every rootless
-# process of a store joins the one user and mount namespace pair that a
-# process lives in, and makes a new pair when none does; nothing holds the
-# pair but the processes that live in it (no keeper, no waiter).
+# The user and mount namespaces of a rootless user (userns::pair): every
+# rootless process of a store joins the one pair that its pause process
+# keeps (by the handles of the namespaces, else through the pause process),
+# and the first makes the pair and the pause process.
 #
-#   VELARX_BINDIR=target/debug bats tests/e2e/bats/userns-tree.bats   # as a user (skipped as root)
+#   VELARX_BINDIR=target/debug bats tests/e2e/bats/userns-pair.bats   # as a user (skipped as root)
 #
 # IMAGE is any image with a shell (default localhost:5000/alpine:chunked,
 # pulled over plain HTTP).  The store, the runtime directory and the daemon
 # are in a work directory of its own.
 #
-# The tests share the namespaces of the tree, the containers and the daemon,
+# The tests share the namespaces of the pair, the containers and the daemon,
 # and run in order: what crosses tests (UNS, CREATOR, DAEMON_PID, ...) is in
 # $WORKDIR/tree.env.
 
@@ -44,23 +44,8 @@ monitor_of () {
 }
 # what a command sees of the namespaces
 un_user () { sh_ unshare readlink /proc/self/ns/user; }
-# change the records of the namespaces in their database (in the store's database)
-dbx () {
-    python3 -I - "$WORKDIR/storage/db.sqlite" "$1" << 'EOT'
-import sqlite3, sys
-c = sqlite3.connect(sys.argv[1])
-c.executescript(sys.argv[2])
-c.close()
-EOT
-}
-# the records of the namespaces in their database
-dbq () {
-    python3 -I - "$WORKDIR/storage/db.sqlite" "$1" << 'EOT'
-import sqlite3, sys
-for row in sqlite3.connect(sys.argv[1]).execute(sys.argv[2]):
-    print(*row)
-EOT
-}
+# the pause process of the pair, as its record says
+pause_pid () { awk '$1 == "pause" { print $2 }' "$WORKDIR/state/ns/pair" 2> /dev/null; }
 # the velarx processes of the store (monitors included), and their names
 velarx_processes () { e2e_store_processes "$WORKDIR" | awk '{ print $2 }' | sort | tr '\n' ' '; }
 # Keep the user namespace of PID alive, by an open descriptor (of a process
@@ -87,10 +72,12 @@ as_root () {
     fi
 }
 
+# the record of the namespaces of SCOPE in the run directory
+record_of () { e2e_ns_record "$WORKDIR/state" "$1"; }
 # the holder of the rootless network namespace and the namespace it made
-# (device, inode, handle), as the namespaces tables have them
-holder_pid () { dbq "select pid from holders where scope = 'rootless-netns' and role = 'netns'" 2> /dev/null; }
-holder_file () { dbq "select dev, ino, hex(handle) from namespaces where scope = 'rootless-netns'" 2> /dev/null; }
+# (device, inode, handle), as their record has them
+holder_pid () { record_of rootless-netns | awk '$1 == "holder" && $4 == "netns" { print $2 }'; }
+holder_file () { record_of rootless-netns | awk '$1 == "ns" { print $3, $4, $7 }'; }
 netns_of () { readlink "/proc/$1/ns/net" 2> /dev/null; }
 ip_of () { sh_ container inspect --format "{{(index .NetworkSettings.Networks \"$2\").IPAddress}}" "$1" 2> /dev/null; }
 wait_gone () { e2e_wait_exit "$1"; }
@@ -168,11 +155,18 @@ teardown_file () {
     UNS=$(userns_of "$CREATOR")
     save CREATOR UNS
     differ "the first command lives in a user namespace of its own" "$UNS" "$(userns_of $$)"
-    check "the pair is recorded: user and mount" "mnt user" \
-        "$(dbq 'select kind from namespaces order by kind' | tr '\n' ' ' | sed 's/ $//')"
-    check "and the boot it is for" "$(cat /proc/sys/kernel/random/boot_id)" \
-        "$(dbq 'select distinct boot_id from namespaces')"
-    check "the creator is the holder" "$CREATOR" "$(dbq "select pid from holders where scope = 'tree'")"
+    check "the pair is recorded in the run directory: user, mount, pause" "user mnt pause" \
+        "$(awk '{ print $1 }' "$WORKDIR/state/ns/pair" | tr '\n' ' ' | sed 's/ $//')"
+    PAUSE=$(pause_pid)
+    save PAUSE
+    check "a pause process keeps it" velarx-pause "$(cat "/proc/${PAUSE:-0}/comm" 2> /dev/null)"
+    check "in the user namespace" "$UNS" "$(userns_of "$PAUSE")"
+    check "and the mount namespace" "$(readlink /proc/$CREATOR/ns/mnt)" "$(readlink "/proc/$PAUSE/ns/mnt")"
+    check "in a session of its own" "$PAUSE" "$(ps -o sid= -p "$PAUSE" | tr -d ' ')"
+    check "its command line says whose it is" "--pause $WORKDIR/state" \
+        "$(tr '\0' ' ' < "/proc/$PAUSE/cmdline" | sed 's/^[^ ]* //; s/ *$//')"
+    check "the store's database has no record of namespaces" 0 \
+        "$(python3 -I -c 'import sqlite3, sys; print(sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True).execute("select count(*) from sqlite_master where name in (\"namespaces\", \"holders\", \"holder_fds\")").fetchone()[0])' "$WORKDIR/storage/db.sqlite" 2> /dev/null || echo 0)"
     check "the next command joins the user namespace" "$UNS" "$(un_user)"
     check "and the mount namespace" "$(readlink /proc/$CREATOR/ns/mnt)" \
         "$(sh_ unshare readlink /proc/self/ns/mnt)"
@@ -224,13 +218,13 @@ teardown_file () {
 # --- a container: nothing but the client, the monitor, the container and
 # pasta
 
-@test "a container: nothing but the client, the monitor, the container and pasta" {
+@test "a container: nothing but the client, the monitor, the pause process, the container and pasta" {
     restore
     sh_ container run -d --name t1 "$IMAGE" sleep 300 > /dev/null
     check "the container is in the namespace" "$UNS" "$(userns_of "$(cpid t1)")"
     check "so is its monitor" "$UNS" "$(userns_of "$(monitor_of t1)")"
-    check "the monitor is the only velarx process (the creator runs sleep)" \
-        "velarx-monitor " "$(velarx_processes)"
+    check "the monitor and the pause process are the velarx processes (the creator runs sleep)" \
+        "velarx-monitor velarx-pause " "$(velarx_processes)"
     check "the monitor is the container's parent" "$(monitor_of t1)" "$(ps -o ppid= -p "$(cpid t1)" | tr -d ' ')"
     check "and has a readable command line" "velarx-monitor: $(sh_ container inspect --format '{{.Id}}' t1 | cut -c1-12) t1 $IMAGE" \
         "$(tr '\0' ' ' < "/proc/$(monitor_of t1)/cmdline" | sed 's/ *$//')"
@@ -238,10 +232,11 @@ teardown_file () {
 
 @test "the namespaces outlive the command that made them" {
     restore
-    # The creator is killed: the container keeps the namespaces
+    # The creator is killed: the pause process keeps the namespaces
     kill -9 "$CREATOR"
     wait_gone "$CREATOR"
     check "the namespaces outlive the command that made them" "$UNS" "$(un_user)"
+    check "the pause process is the same" "$PAUSE" "$(pause_pid)"
     check "exec reaches the container" "$UNS" "$(sh_ container exec t1 readlink /proc/self/ns/user)"
     echo hello > "$WORKDIR/hello"
     sh_ container cp "$WORKDIR/hello" t1:/tmp/hello > /dev/null 2>&1
@@ -261,8 +256,8 @@ teardown_file () {
     mon=$(monitor_of t2)
     check "run: the client joined the namespaces in place" "$UNS" "$(userns_of "$CLIENT")"
     check "run: the client has no child but the monitor" "$mon" "$(pgrep -P "$CLIENT" | tr '\n' ' ' | sed 's/ $//')"
-    check "run: the velarx processes are the client and the monitors" \
-        "velarx velarx-monitor velarx-monitor " "$(velarx_processes)"
+    check "run: the velarx processes are the client, the monitors and the pause process" \
+        "velarx velarx-monitor velarx-monitor velarx-pause " "$(velarx_processes)"
     # (the jobs of the monitor are threads of it)
     check "run: the container is the child of the monitor" 1 \
         "$(ps -o comm= --ppid "$mon" | grep -vcx velarx)"
@@ -279,13 +274,13 @@ teardown_file () {
     kill -9 "$mon"
     e2e_wait_exit "$mon"
     check "kill -9 of a monitor: the other container is served" "$UNS" "$(sh_ container exec t1 readlink /proc/self/ns/user)"
-    check "and a new command is in the same tree" "$UNS" "$(un_user)"
+    check "and a new command is in the same pair" "$UNS" "$(un_user)"
     sh_ container rm -t 0 -f t3 > /dev/null 2>&1
 }
 
-# --- the daemon is in the tree; so are the modes that need it
+# --- the daemon is in the pair; so are the modes that need it
 
-@test "the daemon is in the tree; so are the modes that need it" {
+@test "the daemon is in the pair; so are the modes that need it" {
     restore
     setsid "$SH" varlink > "$WORKDIR/daemon.log" 2>&1 3>&- &
     DAEMON_PID=$!
@@ -293,8 +288,6 @@ teardown_file () {
     e2e_wait_path "$SOCK"
     check "the daemon is in the same user namespace" "$UNS" "$(userns_of "$DAEMON_PID")"
     check "its only process is the daemon (no waiter)" "1" "$(pgrep -fc -- "--config $CONF varlink")"
-    check "the pair has the daemon as a holder" 1 \
-        "$(dbq "select count(*) from holders where role = 'daemon'")"
     check "--network container: through the daemon" 0 \
         "$(sh_ container run --rm --network container:t1 "$IMAGE" true > /dev/null 2>&1; echo $?)"
 }
@@ -314,17 +307,17 @@ teardown_file () {
     check "the monitor of the container holds its network namespace by a descriptor" "$n1ns" \
         "$(for f in /proc/$(monitor_of n1)/fd/*; do readlink "$f" 2> /dev/null; done | grep -Fx "$n1ns" | head -1)"
     check "the namespace of the container is recorded, with the monitor as a holder" "1 1" \
-        "$(dbq "select count(*) from namespaces where scope = 'container/$n1id' and kind = 'net'") $(dbq "select count(*) from holders where scope = 'container/$n1id' and role = 'monitor' and pid = $(monitor_of n1)")"
+        "$(record_of "container/$n1id" | grep -c '^ns net ') $(record_of "container/$n1id" | awk -v p="$(monitor_of n1)" '$1 == "holder" && $2 == p && $4 == "monitor"' | wc -l)"
     holder=$(holder_pid)
     check "the rootless network namespace is held by one process" "velarx-netns" "$(cat "/proc/${holder:-0}/comm" 2> /dev/null)"
-    check "and that process is in the tree" "$UNS" "$(userns_of "${holder:-0}")"
+    check "and that process is in the pair" "$UNS" "$(userns_of "${holder:-0}")"
     check "the unshare command reaches the bridges" 0 \
         "$(sh_ unshare --rootless-netns ip link show > /dev/null 2>&1; echo $?)"
     sh_ container rm -t 0 -f n1 n2 > /dev/null 2>&1
     sh_ network rm treenet > /dev/null 2>&1
     e2e_wait_exit "$holder"
     check "the namespace of a container is forgotten with it" 0 \
-        "$(dbq "select count(*) from namespaces where scope = 'container/$n1id'")"
+        "$(record_of "container/$n1id" | grep -c '^ns ')"
     check "the holder of the network namespace goes with the last bridge" "" "$(holder_file)"
     check "nothing is pinned for the namespaces of the containers or the bridges" "" \
         "$(ls "$NETNS_DIR" 2> /dev/null)"
@@ -344,8 +337,6 @@ teardown_file () {
     NS1=$(netns_of "$H1")
     check "the database records the namespace: device, inode and handle" 1 \
         "$(holder_file | awk '$2 == "'"${NS1//[^0-9]/}"'" { print 1 }' | head -1)"
-    check "the DNS server of the network is in the namespace and a holder" 1 \
-        "$(dbq "select count(*) from holders where role = 'dns-server'")"
     PASTA1=$(cat "$NETNS_PASTA" 2> /dev/null)
     check "pasta runs on the holder" 1 "$(pgrep -fc -- "--netns /proc/$H1/ns/net")"
     kill -9 "$H1"
@@ -362,10 +353,8 @@ teardown_file () {
     PASTA2=$(cat "$NETNS_PASTA" 2> /dev/null)
     differ "and a new pasta, on the new holder" "$PASTA1" "$PASTA2"
     check "the new pasta is on the new holder" 1 "$(pgrep -fc -- "--netns /proc/$H2/ns/net")"
-    check "the new holder is a holder of the tree" 1 \
-        "$(dbq "select count(*) from holders where scope = 'tree' and role = 'netns' and pid = ${H2:-0}")"
     check "and the holder of the namespace" 1 \
-        "$(dbq "select count(*) from holders where scope = 'rootless-netns' and pid = ${H2:-0}")"
+        "$(record_of rootless-netns | awk -v p="${H2:-0}" '$1 == "holder" && $2 == p' | wc -l)"
     check "the new container reaches the first" 0 \
         "$(sh_ container exec r3 ping -c1 -W3 "$(ip_of r1 recnet)" > /dev/null 2>&1; echo $?)"
     check "and the second, by name" 0 \
@@ -448,7 +437,7 @@ teardown_file () {
     GW=$(ip route show default 2> /dev/null | awk '{ print $3; exit }')
     [ -z "$GW" ] || ping -c1 -W3 "$GW" > /dev/null 2>&1 || GW=
     check "no file and no mount holds the namespace" "" "$(ls "$NETNS_DIR" 2> /dev/null)"
-    check "no mount of the namespace is in the mount namespace of the tree" 0 \
+    check "no mount of the namespace is in the mount namespace of the pair" 0 \
         "$(sh_ unshare sh -c "grep -c ' $NETNS_DIR' /proc/self/mountinfo")"
     kill -9 "$H3"
     wait_gone "$H3"
@@ -475,40 +464,53 @@ teardown_file () {
     sh_ network rm barenet > /dev/null 2>&1
 }
 
-# --- the boot is part of the key
+# --- the pause process is killed while containers run
 
-@test "the boot is part of the key" {
+# The next command joins the pair through the monitor of a container (the
+# pid files of the monitors in the run directory), as podman rejoins its
+# containers when its pause process is gone, and starts a new pause process
+# in it: the containers stay reachable.
+@test "a killed pause process: the next command rejoins the pair through a monitor" {
     restore
-    pin_userns "$(cpid t1)"
-    dbx "update namespaces set boot_id = 'another-boot'; update holders set boot_id = 'another-boot'"
-    "$SH" unshare sh -c 'echo up; exec sleep 300' 3>&- > "$WORKDIR/boot.out" 2>&1 &
-    BOOT_HOLDER=$!
-    save BOOT_HOLDER
-    e2e_wait_line "$WORKDIR/boot.out" '^up$' 30 || e2e_die "the command did not start within 30 s"
-    BOOT_NS=$(userns_of "$BOOT_HOLDER")
-    differ "the record of another boot is of no use: a new pair" "$UNS" "$BOOT_NS"
-    check "the records of the old boot are gone" 1 "$(dbq 'select count(distinct boot_id) from namespaces')"
-    check "and the new ones are for this boot" "$(cat /proc/sys/kernel/random/boot_id)" \
-        "$(dbq 'select distinct boot_id from namespaces')"
-    check "the next command joins the new pair" "$BOOT_NS" "$(un_user)"
-    kill "$BOOT_HOLDER"
-    wait "$BOOT_HOLDER" 2> /dev/null
-    BOOT_HOLDER=
-    save BOOT_HOLDER
+    kill -9 "$PAUSE"
+    wait_gone "$PAUSE"
+    check "the namespaces live on in the container" "$UNS" "$(userns_of "$(cpid t1)")"
+    check "the next command is in the same pair" "$UNS" "$(un_user)"
+    PAUSE2=$(pause_pid)
+    differ "a new pause process" "$PAUSE" "$PAUSE2"
+    check "it is the pause process" velarx-pause "$(cat "/proc/${PAUSE2:-0}/comm" 2> /dev/null)"
+    check "in the pair" "$UNS" "$(userns_of "$PAUSE2")"
+    check "exec reaches the container" "$UNS" "$(sh_ container exec t1 readlink /proc/self/ns/user)"
+    check "--network container: joins it" 0 \
+        "$(sh_ container run --rm --network container:t1 "$IMAGE" true > /dev/null 2>&1; echo $?)"
+    PAUSE=$PAUSE2
+    save PAUSE
 }
 
-# --- everything stops: the next command makes a new pair
+# The signals of a terminal and of a session do not end the pause process.
+@test "the pause process ignores the signals of a terminal and of a session" {
+    restore
+    kill -HUP "$PAUSE"; kill -INT "$PAUSE"; kill -USR1 "$PAUSE"
+    check "SIGHUP, SIGINT and SIGUSR1 are ignored" alive "$(e2e_alive "$PAUSE")"
+    check "it is still the pause process" velarx-pause "$(cat "/proc/$PAUSE/comm" 2> /dev/null)"
+}
 
-@test "everything stops: the next command makes a new pair" {
+# --- everything stops, the pause process too: the next command makes a new pair
+
+@test "everything stops, the pause process too: the next command makes a new pair" {
     restore
     sh_ container rm -t 0 -f t1 > /dev/null 2>&1
-    procs=$(e2e_store_processes "$WORKDIR" | awk '{ print $1 }')
+    procs=$(e2e_store_processes "$WORKDIR" | awk '$2 != "velarx-pause" { print $1 }')
     kill -INT "$DAEMON_PID" 2> /dev/null
     wait_gone "$DAEMON_PID"
     DAEMON_PID=
     save DAEMON_PID
     for p in $procs; do e2e_wait_exit "$p"; done
-    check "nothing of the store is left" "" "$(e2e_store_processes "$WORKDIR" | awk '{ print $2 }' | tr '\n' ' ')"
+    check "the pause process alone is left" "velarx-pause " "$(e2e_store_processes "$WORKDIR" | awk '{ print $2 }' | tr '\n' ' ')"
+    check "and keeps the pair" "$UNS" "$(un_user)"
+    pin_userns "$PAUSE"
+    kill "$PAUSE"
+    wait_gone "$PAUSE"
     AFTER=$(un_user)
     differ "no process lived in the namespaces: a new pair" "$UNS" "$AFTER"
 }
@@ -517,23 +519,31 @@ teardown_file () {
 
 @test "two commands that start together share one pair" {
     restore
+    # (from nothing: the pause process of the test before goes)
+    p=$(pause_pid)
+    kill "${p:-0}" 2> /dev/null
+    wait_gone "${p:-0}"
     for n in 1 2 3; do
         ( "$SH" unshare sh -c 'readlink /proc/self/ns/user; sleep 1' > "$WORKDIR/race$n.out" 2>&1 ) 3>&- &
     done
     wait
     check "the first commands of a new boot: one user namespace" 1 \
         "$(cat "$WORKDIR"/race?.out | sort -u | wc -l)"
+    check "and one pause process" 1 "$(e2e_store_processes "$WORKDIR" | grep -c velarx-pause)"
 }
 
 # Containers started together from nothing share the user namespace of one
-# creator (the pair is made under the lock of the database); each monitor
+# creator (the pair is made under the lock of its record); each monitor
 # has a mount namespace of its own (its FUSE and overlay mounts are its
 # own), a later command joins the user namespace and does not see them.
 @test "containers that start together from nothing share one user namespace" {
     restore
     # (the commands of the test before leave their processes behind them: each is waited for)
     local p
-    for p in $(e2e_store_processes "$WORKDIR" | awk '{ print $1 }'); do e2e_wait_exit "$p"; done
+    for p in $(e2e_store_processes "$WORKDIR" | awk '$2 != "velarx-pause" { print $1 }'); do e2e_wait_exit "$p"; done
+    p=$(pause_pid)
+    kill "${p:-0}" 2> /dev/null
+    wait_gone "${p:-0}"
     check "nothing of the store is left" "" "$(e2e_store_processes "$WORKDIR" | awk '{ print $2 }' | tr '\n' ' ')"
     for n in 1 2 3 4; do
         ( sh_ container run -d --name par$n "$IMAGE" sleep 300 > /dev/null 2>&1 ) 3>&- &
@@ -586,4 +596,67 @@ $(userns_of "$(cpid par$n)")
     sh_ container rm -t 0 -f k2 > /dev/null 2>&1
     sh_ container rm -t 0 -f k1 k2 > /dev/null 2>&1
     sh_ network rm crashnet > /dev/null 2>&1
+}
+
+# system reset stops the pause process: the namespaces end with the last
+# process in them, and the next command makes a new pair
+@test "system reset stops the pause process" {
+    restore
+    sh_ container run --rm "$IMAGE" true > /dev/null 2>&1
+    P=$(pause_pid)
+    check "a pause process" velarx-pause "$(cat "/proc/${P:-0}/comm" 2> /dev/null)"
+    BEFORE=$(un_user)
+    pin_userns "$P"
+    sh_ system reset -f > /dev/null 2>&1
+    wait_gone "${P:-0}"
+    check "the reset stopped it" gone "$(e2e_alive "${P:-0}")"
+    check "and forgot it" "" "$(pause_pid)"
+    differ "the next command makes a new pair" "$BEFORE" "$(un_user)"
+}
+
+# A pause process watches nothing (no inotify instance: the user's are few,
+# one per store would run out) and lives until it is stopped: whatever
+# removes a store stops it first, through the pid its run directory
+# records (e2e_stop_pauses).  A run root given relative to the working
+# directory is the same directory for the pause process.
+pause_of () { awk '$1 == "pause" { print $2 }' "$1/ns/pair" 2> /dev/null; }
+@test "the pause process holds no descriptor and lives until it is stopped" {
+    (cd "$WORKDIR" && VELARX_RUNROOT=s-rel/run VELARX_ROOT=$WORKDIR/s-rel/root \
+        "$SH" unshare true) > /dev/null 2>&1
+    P=$(pause_of "$WORKDIR/s-rel/run")
+    check "a pause process" velarx-pause "$(cat "/proc/${P:-0}/comm" 2> /dev/null)"
+    check "it names its run directory whole" "$WORKDIR/s-rel/run" \
+        "$(tr '\0' '\n' < "/proc/${P:-0}/cmdline" | tail -1)"
+    check "no descriptor but the standard ones" "0 1 2" \
+        "$(ls "/proc/${P:-0}/fd" 2> /dev/null | sort -n | tr '\n' ' ' | sed 's/ $//')"
+    rm -rf "$WORKDIR/s-rel/root"
+    check "it outlives the root of its store" alive "$(e2e_alive "${P:-0}")"
+    e2e_stop_pauses "$WORKDIR/s-rel"
+    check "stopped through its record" gone "$(e2e_alive "${P:-0}")"
+    rm -rf "$WORKDIR/s-rel"
+}
+
+# A pause process started by a command that ignores SIGTERM (a shell's
+# `trap '' TERM`, a service manager's settings) still ends with it
+@test "SIGTERM ends a pause process whose starter ignored it" {
+    (trap '' TERM; VELARX_RUNROOT=$WORKDIR/ign exec "$SH" unshare true) > /dev/null 2>&1
+    P=$(awk '$1 == "pause" { print $2 }' "$WORKDIR/ign/ns/pair" 2> /dev/null)
+    check "a pause process" velarx-pause "$(cat "/proc/${P:-0}/comm" 2> /dev/null)"
+    check "it does not ignore SIGTERM" 0 \
+        "$(( 0x$(awk '$1 == "SigIgn:" { print $2 }' "/proc/${P:-0}/status") >> 14 & 1 ))"
+    kill -TERM "$P"
+    wait_gone "$P"
+    check "it ended" gone "$(e2e_alive "$P")"
+    rm -rf "$WORKDIR/ign"
+}
+
+# With a manager of the user, the pause process is in a scope of its own,
+# `velarx-pause-PID.scope`
+@test "the pause process is in its scope" {
+    systemctl --user show-environment > /dev/null 2>&1 || skip "no manager of the user"
+    VELARX_RUNROOT=$WORKDIR/sc/run VELARX_ROOT=$WORKDIR/sc/root "$SH" unshare true > /dev/null 2>&1
+    P=$(pause_of "$WORKDIR/sc/run")
+    check "its cgroup is its scope" "velarx-pause-$P.scope" "$(sed -n 's|^0::.*/||p' "/proc/${P:-0}/cgroup")"
+    e2e_stop_pauses "$WORKDIR/sc"
+    rm -rf "$WORKDIR/sc"
 }

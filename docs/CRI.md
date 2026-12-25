@@ -357,11 +357,18 @@ The engine makes the network, IPC, UTS and user namespaces of the sandbox,
 and they live as long as a descriptor of them does: the engine holds them, and
 so does the monitor of every container of the pod, from its creation
 (`CreateContainer` initializes it).  Such a sandbox is Ready until it is
-stopped or its namespaces are gone, so an engine that restarts keeps the
-sandboxes that have a container; one with no container running or created is
-NotReady after the restart, and the kubelet makes another.  The restart
-closes such a sandbox (it releases its network and published ports) when it
-finds no running member.  Its verbose status has no process (`pid` 0).
+stopped or its namespaces are gone.  The engine service keeps what it holds
+of each sandbox (its namespaces, its `/dev/shm` and the socket it is served
+on, its published ports) for the next engine: in the file descriptor store
+of its service manager (`velarx-pod.ID.N`, one entry a sandbox) and across a
+reload, from the start of the sandbox until it is stopped.  So an engine
+that restarts, stops, leaves when idle or dies keeps every sandbox up, and
+its published ports are never free for another process meanwhile.  An
+engine with no store (no unit, or one without `FileDescriptorStoreMax`) keeps
+across a stop only the sandboxes that have a container: it closes one with
+no container running or created as it ends (it releases its network and
+published ports), which is NotReady after it, and the kubelet makes another;
+a reboot ends them all.  Its verbose status has no process (`pid` 0).
 
 A pod with a shared PID namespace has an infra container, as does one of a
 runtime that is not crun, runc or youki (a virtual machine runtime needs a

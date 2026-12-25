@@ -101,6 +101,8 @@ reboot () {
     if [ "$(id -u)" = 0 ]; then
         findmnt -rn -o TARGET | grep "^$WORKDIR/" | sort -r | while read -r m; do umount -l "$m"; done
     fi
+    # the pause process of the rootless namespaces, by its record
+    e2e_stop_pauses "$STATE"
     rm -rf "$STATE"
 }
 # exec in a container prints what the command does

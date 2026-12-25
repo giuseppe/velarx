@@ -250,7 +250,6 @@ impl WithRuntime {
                 e.db.clone(),
                 velarx_runtime::network::engine::EngineOptions {
                     state_dir: tmp.join("state"),
-                    db_path: tmp.join("db.sqlite"),
                     bridge: Default::default(),
                     table: "velarx".into(),
                     helper_exe: "velarx".into(),
@@ -2391,15 +2390,15 @@ async fn the_adoption_of_a_sandbox_calls_its_records_off_the_async_thread() {
     }
     .modify(&pod, |p| p.closing = true)
     .unwrap();
-    let db = tmp.path().join("db.sqlite");
-    velarx_netkernel::netns::testing::watch(&db);
+    let run = tmp.path().join("state");
+    velarx_netkernel::netns::testing::watch(&run);
     // (no published ports: its adoption is waited for by its end)
     for going in pods.adopt_sandboxes().await {
         going.await.unwrap();
     }
     let after = pods.get(&pod).await.unwrap();
     assert!(!after.closing, "the stop that did not end is ended");
-    let threads = velarx_netkernel::netns::testing::threads(&db);
+    let threads = velarx_netkernel::netns::testing::threads(&run);
     assert!(!records.pod_recorded(&pod), "its records are forgotten");
     assert!(!threads.is_empty(), "no call of the records");
     let me = std::thread::current().id();

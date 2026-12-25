@@ -134,7 +134,7 @@ teardown_file () {
     if test -z "${E2E_KEEP:-}" && [ "$(id -u)" != 0 ]; then
         # the files of user namespaces of containers (velarx's own unshare:
         # podman's would start its pause process, which outlives the test)
-        "$BIN/velarx" unshare rm -rf "$WORKDIR" 2> /dev/null
+        e2e_unshare_rm "$WORKDIR" "$BIN/velarx" 2> /dev/null
     fi
     e2e_teardown_file
 }

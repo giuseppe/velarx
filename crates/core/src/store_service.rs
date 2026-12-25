@@ -1384,9 +1384,28 @@ pub async fn serve(
     trusted: fn(u32) -> bool,
     limits: activation::Limits,
 ) -> io::Result<()> {
+    serve_on(
+        listener,
+        service,
+        idle,
+        trusted,
+        activation::Activity::new(limits),
+    )
+    .await
+}
+
+/// [`serve`] with the [`activation::Activity`] the caller keeps (to stop
+/// accepting for the process that follows).
+async fn serve_on(
+    listener: tokio::net::UnixListener,
+    service: StoreService,
+    idle: Option<IdleExit>,
+    trusted: fn(u32) -> bool,
+    activity: Arc<activation::Activity>,
+) -> io::Result<()> {
     let mut watcher = tokio::spawn(service.clone().watch());
     let serving =
-        activation::serve_varlink(listener, idle, trusted, limits, "store service", service);
+        activation::serve_varlink_on(listener, idle, trusted, activity, "store service", service);
     tokio::pin!(serving);
     let result = tokio::select! {
         () = &mut serving => Ok(()),
@@ -1413,17 +1432,28 @@ pub fn run_blocking(
         config,
         listener,
         idle,
-        &tokio::sync::watch::channel(false).1,
+        &tokio::sync::watch::channel(Stop::Run).1,
     )
 }
 
-/// [`run_blocking`] until `stop` says true: Ok then, and nothing of the
+/// What the store service of a thread is told ([`ServiceThread`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Run,
+    /// End now, the connections cut
+    Cut,
+    /// Take no more connections (they wait for the process that follows),
+    /// answer the calls in progress for at most this long, and end
+    Drain(std::time::Duration),
+}
+
+/// [`run_blocking`] until `stop` says to stop: Ok then, and nothing of the
 /// store is made (opened, created again) when it said so already.
 fn run_until(
     config: &Config,
     listener: std::os::unix::net::UnixListener,
     idle: Option<IdleExit>,
-    stop: &tokio::sync::watch::Receiver<bool>,
+    stop: &tokio::sync::watch::Receiver<Stop>,
 ) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1431,28 +1461,44 @@ fn run_until(
     let local = tokio::task::LocalSet::new();
     let mut stop = stop.clone();
     local.block_on(&runtime, async move {
-        if *stop.borrow() {
+        if *stop.borrow() != Stop::Run {
             return Ok(());
         }
         listener.set_nonblocking(true)?;
         let listener = tokio::net::UnixListener::from_std(listener)?;
         let service = StoreService::open(config).await?;
-        let limits = activation::Limits::of(&config.services);
-        let serving = serve(
+        let activity = activation::Activity::new(activation::Limits::of(&config.services));
+        let serving = serve_on(
             listener,
             service,
             idle,
             velarx_base::ipc::trusted_uid,
-            limits,
+            activity.clone(),
         );
-        tokio::select! {
-            served = serving => served,
+        tokio::pin!(serving);
+        let asked = tokio::select! {
+            served = &mut serving => return served,
             // (a sender that is gone, a detached service, never says stop)
-            _ = async {
-                if stop.wait_for(|stopped| *stopped).await.is_err() {
-                    std::future::pending::<()>().await;
+            asked = async {
+                match stop.wait_for(|s| *s != Stop::Run).await {
+                    Ok(asked) => *asked,
+                    Err(_) => std::future::pending().await,
                 }
-            } => Ok(()),
+            } => asked,
+        };
+        let Stop::Drain(limit) = asked else {
+            return Ok(());
+        };
+        let drained = async { tokio::join!(activity.stop_accepting(), &mut serving).1 };
+        match tokio::time::timeout(limit, drained).await {
+            Ok(served) => served,
+            Err(_) => {
+                warn!(
+                    "store service: calls not answered in {}s are cut",
+                    limit.as_secs()
+                );
+                Ok(())
+            }
         }
     })
 }
@@ -1463,11 +1509,25 @@ fn run_until(
 /// store again.  [`ServiceThread::detach`] lets it run for as long as the
 /// process does.
 pub struct ServiceThread {
-    stop: Option<tokio::sync::watch::Sender<bool>>,
+    stop: Option<tokio::sync::watch::Sender<Stop>>,
+    /// Closed when the thread has ended
+    ended: Option<tokio::sync::oneshot::Receiver<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ServiceThread {
+    /// Stop accepting connections, for the process that follows (they wait
+    /// in the backlog), answer the calls in progress for at most `limit`
+    /// and end the service.
+    pub async fn drain(mut self, limit: std::time::Duration) {
+        if let Some(stop) = self.stop.take() {
+            stop.send_replace(Stop::Drain(limit));
+        }
+        if let Some(ended) = self.ended.take() {
+            let _ = ended.await;
+        }
+    }
+
     /// Serve for as long as the process lives.
     pub fn detach(mut self) {
         // (the service takes a stop sender that is gone for "never")
@@ -1479,7 +1539,7 @@ impl ServiceThread {
 impl Drop for ServiceThread {
     fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {
-            stop.send_replace(true);
+            stop.send_replace(Stop::Cut);
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -1487,22 +1547,43 @@ impl Drop for ServiceThread {
     }
 }
 
+/// The name of the listener of the store service an engine serves, in the
+/// file descriptor store of the service manager
+/// ([`activation::KeptListener`]).
+pub const STORED_PREFIX: &str = "velarx-store";
+
+/// Whether `name` is that of the listener in the store.
+pub fn is_stored(name: &str) -> bool {
+    activation::kept_listener_file(STORED_PREFIX, name).is_some()
+}
+
 /// Serve the store service from this process, in a thread of its own
 /// (`velarx varlink`), when no other instance serves the store: None then.
-pub fn spawn_thread(config: &Config) -> io::Result<Option<ServiceThread>> {
+/// The listener is the one of `kept` that the engine before this one kept,
+/// when its socket file is there, else bound here; the service manager of
+/// `store` keeps it, and the engine hands it on at a reload
+/// ([`activation::KeptListener`]).
+pub fn spawn_thread(
+    config: &Config,
+    kept: Vec<(String, std::os::fd::OwnedFd)>,
+    store: Option<&std::ffi::OsStr>,
+) -> io::Result<Option<(ServiceThread, activation::KeptListener)>> {
     let socket = socket_path(config);
-    let listener = match activation::connect_or_bind(&socket)? {
-        Ok(_) => {
-            debug!("store service: another process serves {}", socket.display());
-            return Ok(None);
-        }
-        Err(listener) => listener,
+    let Some((kept, listener)) =
+        activation::KeptListener::take_or_bind(&socket, STORED_PREFIX, kept, store, |socket| {
+            Ok(activation::connect_or_bind_held(socket)?.err())
+        })?
+    else {
+        debug!("store service: another process serves {}", socket.display());
+        return Ok(None);
     };
     let config = config.clone();
-    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let (stop, stopped) = tokio::sync::watch::channel(Stop::Run);
+    let (ended_tx, ended) = tokio::sync::oneshot::channel();
     let thread = std::thread::Builder::new()
         .name("store-service".into())
         .spawn(move || {
+            let _ended: tokio::sync::oneshot::Sender<()> = ended_tx;
             let result = serve_again(RESTARTS, |_| {
                 run_until(&config, listener.try_clone()?, None, &stopped)
             });
@@ -1510,10 +1591,14 @@ pub fn spawn_thread(config: &Config) -> io::Result<Option<ServiceThread>> {
                 warn!("store service: {e}: it stays down until the daemon restarts");
             }
         })?;
-    Ok(Some(ServiceThread {
-        stop: Some(stop),
-        thread: Some(thread),
-    }))
+    Ok(Some((
+        ServiceThread {
+            stop: Some(stop),
+            ended: Some(ended),
+            thread: Some(thread),
+        },
+        kept,
+    )))
 }
 
 /// How many times the service of a daemon is started again after it lost

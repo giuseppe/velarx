@@ -392,7 +392,9 @@ marker, the database, `layers/`, `staging/`, `locks/`, the shared checkpoints
 and the work of the builds.  The configuration files, the events log (the
 history of the engine, not of the store) and the keys of velarx-p2p stay, and
 so do `storage.lock` and `users.lock`: a process that waits for them holds
-those files.  The engine starts again on the new store.
+those files.  Rootless, the pause process of the user namespaces is stopped
+(docs/USERNS.md), unless the engine service does the reset: it lives on in
+them.  The engine starts again on the new store.
 
 A process that keeps the store open would go on with a database and a
 staging area that are gone, so each one (an engine, a store service,

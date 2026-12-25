@@ -12,7 +12,6 @@ mod images;
 pub mod layer_files;
 mod layers;
 mod manifests;
-pub mod namespaces;
 mod networks;
 mod pulls;
 mod schema;

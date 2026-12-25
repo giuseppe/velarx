@@ -82,10 +82,9 @@ pub struct NetworkStatus {
 }
 
 pub struct EngineOptions {
-    /// The run root of the daemon: the network state goes below.
+    /// The run root of the daemon: the network state goes below, and the
+    /// records of the namespaces.
     pub state_dir: PathBuf,
-    /// The store's database: its namespaces tables record the namespaces.
-    pub db_path: PathBuf,
     pub bridge: BridgeConfig,
     /// The nftables table (`velarx`).
     pub table: String,
@@ -172,7 +171,7 @@ impl ContainerNetworks {
             netns: None,
             rootless: rootless_netns.then(|| Rootless {
                 run: run.clone(),
-                db: opts.db_path.clone(),
+                state: opts.state_dir.clone(),
                 own_scope: false,
                 supervisor: Some(pasta.clone()),
             }),
@@ -194,7 +193,6 @@ impl ContainerNetworks {
             run: run.clone(),
             pool_dir: pool_dir.clone(),
             state_dir: opts.state_dir.clone(),
-            db: opts.db_path.clone(),
             drivers: drivers.clone(),
             cfg: opts.bridge.clone(),
         };
@@ -210,7 +208,7 @@ impl ContainerNetworks {
             held: std::sync::Mutex::new(HashMap::new()),
             prepared: std::sync::Mutex::new(std::collections::HashSet::new()),
             monitors: std::sync::Mutex::new(HashMap::new()),
-            records: Records::new(&opts.db_path),
+            records: Records::new(&opts.state_dir),
         })
     }
 

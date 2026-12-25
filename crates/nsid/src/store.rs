@@ -1,355 +1,458 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The namespaces of a boot, in the tables of the store's database.
+//! The namespaces of a boot, in a file of the run directory.
 //!
-//! What identifies the namespaces is kept here under the key `boot_id`
-//! (`/proc/sys/kernel/random/boot_id`): the rows of another boot describe
-//! namespaces that are gone and are never read.  The functions take a plain
-//! connection: they are used before the process has any thread, where an
-//! asynchronous database is not available.
+//! The file `<run>/ns/namespaces` has a record per scope: the namespaces of
+//! the scope (one per kind: the device and inode of the namespace file and
+//! the file handle of `name_to_handle_at`, which carries the unique id of
+//! the namespace), the processes known to live in them (holders: monitors,
+//! helpers, the engine), each with its start time so that a recycled pid is
+//! not taken for them, and the descriptors a holder keeps them open as.  A
+//! scope is whoever the namespaces belong to: [`ROOTLESS_NETNS`] for the
+//! network namespace of the rootless bridge networks, [`container_scope`]
+//! for the namespaces of a container or of the sandbox of a pod.
 //!
-//! `namespaces` has one row per kind of namespace of a scope: the file
-//! handle of `name_to_handle_at` (it carries the unique id of the
-//! namespace) and the device and inode of the namespace file.  A scope is
-//! whoever the namespaces belong to: [`TREE`] for the user and mount
-//! namespaces of the rootless tree, [`ROOTLESS_NETNS`] for the network
-//! namespace of the rootless bridge networks, [`container_scope`] for the
-//! network namespace of a container.  `holders` lists the processes known
-//! to live in the namespaces of a scope (monitors, helpers, the daemon),
-//! each with its start time so that a recycled pid is not taken for them:
-//! where a new process can join the namespaces from.  `holder_fds` says as
-//! which descriptors a holder keeps them ([`add_held`], [`reopen`]).  Dropping
-//! a scope
-//! forgets its namespaces and its holders and no other.
+//! ```text
+//! boot BOOT
+//! changes N
+//! scope SCOPE
+//! ns KIND DEV INO TYPE MOUNT HANDLE
+//! holder PID START ROLE
+//! fd PID START KIND FD
+//! scope ...
+//! ```
 //!
-//! They are tables of the store's database (`velarx_db::namespaces` has the
-//! schema and the connection that is opened before the threads), not of a
-//! file of their own: one database for everything.  What is of one boot is
-//! pruned by the first namespace write of the next ([`store`], in the
-//! transaction of that write), and a command that only reads the store
-//! reads these tables and writes nothing: a process records itself (as a
-//! holder) only when it makes the namespaces, outlives the command or
-//! starts what does.
+//! The file names the boot it is of (`/proc/sys/kernel/random/boot_id`):
+//! one of another boot describes namespaces that are gone and reads as
+//! empty.  The run directory is a tmpfs, so it is never synced.  A
+//! [`Store::change`] writes it whole, every scope it changed and the count
+//! of changes together (a file beside it, renamed over it), under the lock
+//! `<run>/ns/namespaces.lock`: a reader, which takes no lock, sees all of a
+//! change or none of it.  The functions use no thread: they are called
+//! before the process has any (the user namespace of a rootless command) as
+//! well as on a blocking thread of the engine.
 
-use crate::{Handle, Holder, Kind, NamespaceId, Stored};
-use rusqlite::{params, Connection};
+use crate::{Holder, Kind, NamespaceId, Stored};
+use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
-
-/// The boot id of the running kernel.
-pub fn boot_id() -> std::io::Result<String> {
-    Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-        .trim()
-        .to_string())
-}
-
-/// Record that `holder` keeps the namespace of `kind` of `scope` open as its
-/// descriptor `fd`; the holders of the scope that are gone are forgotten.
-pub fn add_held(
-    conn: &Connection,
-    boot_id: &str,
-    scope: &str,
-    holder: &Holder,
-    kind: Kind,
-    fd: i32,
-) -> rusqlite::Result<()> {
-    let gone: Vec<Holder> = load(conn, boot_id, scope)?
-        .holders
-        .into_iter()
-        .filter(|h| crate::start_time(h.pid) != Some(h.start))
-        .collect();
-    remove_holders(conn, boot_id, scope, &gone)?;
-    add_holder(conn, boot_id, scope, holder)?;
-    conn.execute(
-        "INSERT OR REPLACE INTO holder_fds (boot_id, scope, pid, start, kind, fd)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            boot_id,
-            scope,
-            holder.pid,
-            holder.start as i64,
-            kind.name(),
-            fd
-        ],
-    )?;
-    Ok(())
-}
-
-/// The descriptors recorded for the namespace of `kind` of `scope`, of the
-/// holders that live, as (pid, descriptor); the latest recorded first.
-pub fn held(
-    conn: &Connection,
-    boot_id: &str,
-    scope: &str,
-    kind: Kind,
-) -> rusqlite::Result<Vec<(i32, i32)>> {
-    let mut stmt = conn.prepare(
-        "SELECT h.pid, h.start, f.fd FROM holders h
-         JOIN holder_fds f USING (boot_id, scope, pid, start)
-         WHERE h.boot_id = ?1 AND h.scope = ?2 AND f.kind = ?3 ORDER BY h.rowid DESC",
-    )?;
-    let rows = stmt
-        .query_map(params![boot_id, scope, kind.name()], |r| {
-            Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?))
-        })?
-        .collect::<rusqlite::Result<Vec<(i32, u64, i32)>>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(pid, start, _)| crate::start_time(*pid) == Some(*start))
-        .map(|(pid, _, fd)| (pid, fd))
-        .collect())
-}
-
-/// The namespace of `kind` of `scope`, opened again: the descriptor a live
-/// holder keeps it as, else its handle (which the kernel refuses to a
-/// rootless process that is not in the namespace).  Only the recorded
-/// namespace is returned; `None` when nothing opens it.
-pub fn reopen(
-    conn: &Connection,
-    boot_id: &str,
-    scope: &str,
-    kind: Kind,
-) -> rusqlite::Result<Option<OwnedFd>> {
-    let stored = load(conn, boot_id, scope)?;
-    let Some(recorded) = stored.namespace(kind) else {
-        return Ok(None);
-    };
-    let is_it = |fd: OwnedFd| {
-        crate::id_of(fd.as_fd())
-            .is_ok_and(|got| got.is_same(recorded))
-            .then_some(fd)
-    };
-    Ok(held(conn, boot_id, scope, kind)?
-        .into_iter()
-        .find_map(|(pid, fd)| {
-            crate::open_held(&crate::path_in(pid as u32, fd))
-                .ok()
-                .and_then(is_it)
-        })
-        .or_else(|| crate::open(recorded).ok().and_then(is_it)))
-}
-
-/// The pids of the live holders of `scope` of this boot: a process with
-/// the start time recorded for it.
-pub fn live_holders(conn: &Connection, boot_id: &str, scope: &str) -> rusqlite::Result<Vec<i32>> {
-    Ok(load(conn, boot_id, scope)?
-        .holders
-        .into_iter()
-        .filter(|h| crate::start_time(h.pid) == Some(h.start))
-        .map(|h| h.pid)
-        .collect())
-}
-
-/// What [`open`] gives.
-pub type Opened = velarx_db::volatile::Connection;
-
-/// A connection to the store at `db` for the namespaces of the boot, opened
-/// before any thread (`velarx_db::volatile::open`: made if it is not there,
-/// its commits not synced).
-pub fn open(db: &std::path::Path) -> std::io::Result<Opened> {
-    velarx_db::volatile::open(db).map_err(|e| {
-        std::io::Error::other(format!(
-            "the namespaces in the database ({}): {e}",
-            db.display()
-        ))
-    })
-}
-
-/// The scope of the user and mount namespaces of the rootless tree.
-pub const TREE: &str = "tree";
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 /// The scope of the network namespace of the rootless bridge networks.
 pub const ROOTLESS_NETNS: &str = "rootless-netns";
 
-/// The scope of the network namespace of the container `id`.
+/// The scope of the namespaces of the container (or pod) `id`.
 pub fn container_scope(id: &str) -> String {
     format!("container/{id}")
 }
 
-/// What is recorded for `scope` of `boot_id`.
-pub fn load(conn: &Connection, boot_id: &str, scope: &str) -> rusqlite::Result<Stored> {
-    let mut stmt = conn.prepare(
-        "SELECT kind, dev, ino, handle_type, mount_id, handle FROM namespaces
-         WHERE boot_id = ?1 AND scope = ?2 ORDER BY rowid",
-    )?;
-    let mut namespaces = Vec::new();
-    for row in stmt.query_map(params![boot_id, scope], |r| {
-        let kind: String = r.get(0)?;
-        let handle_type: Option<i32> = r.get(3)?;
-        let mount_id: Option<i32> = r.get(4)?;
-        let bytes: Option<Vec<u8>> = r.get(5)?;
-        let kind = Kind::parse(&kind).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
-                0,
-                rusqlite::types::Type::Text,
-                format!("unknown kind of namespace {kind:?}").into(),
-            )
-        })?;
-        Ok((
-            kind,
-            NamespaceId {
-                dev: r.get::<_, i64>(1)? as u64,
-                ino: r.get::<_, i64>(2)? as u64,
-                handle: match (handle_type, mount_id, bytes) {
-                    (Some(handle_type), Some(mount_id), Some(bytes)) => Some(Handle {
-                        handle_type,
-                        mount_id,
-                        bytes,
-                    }),
-                    _ => None,
-                },
-            },
-        ))
-    })? {
-        namespaces.push(row?);
+/// The file of the records, below [`crate::RUN_DIR`].
+const FILE: &str = "namespaces";
+/// The lock of every change of the records.
+const LOCK: &str = "namespaces.lock";
+
+/// The descriptor `fd` of the holder `pid` (started at `start`) is the
+/// namespace of `kind` of its scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldFd {
+    pid: i32,
+    start: u64,
+    kind: Kind,
+    fd: i32,
+}
+
+/// The record of a scope as it is in its file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Record {
+    stored: Stored,
+    fds: Vec<HeldFd>,
+}
+
+impl Record {
+    fn is_empty(&self) -> bool {
+        self.stored.namespaces.is_empty() && self.stored.holders.is_empty()
     }
-    let mut stmt = conn.prepare(
-        "SELECT pid, start, role FROM holders WHERE boot_id = ?1 AND scope = ?2 ORDER BY rowid",
-    )?;
-    let holders = stmt
-        .query_map(params![boot_id, scope], |r| {
-            Ok(Holder {
-                pid: r.get(0)?,
-                start: r.get::<_, i64>(1)? as u64,
-                role: r.get(2)?,
+
+    /// One line per namespace (`ns KIND DEV INO TYPE MOUNT HANDLE`), per
+    /// holder (`holder PID START ROLE`, the first recorded first) and per
+    /// descriptor (`fd PID START KIND FD`).
+    fn to_text(&self) -> String {
+        let mut text = String::new();
+        for (kind, id) in &self.stored.namespaces {
+            text += &format!("ns {} {}\n", kind.name(), id.to_fields());
+        }
+        for h in &self.stored.holders {
+            text += &format!("holder {} {} {}\n", h.pid, h.start, h.role);
+        }
+        for f in &self.fds {
+            text += &format!("fd {} {} {} {}\n", f.pid, f.start, f.kind.name(), f.fd);
+        }
+        text
+    }
+
+    /// Add the line `line` of the record; `None` when it is none.
+    fn parse_line(&mut self, line: &str) -> Option<()> {
+        let mut fields = line.split(' ');
+        match fields.next()? {
+            "ns" => {
+                let kind = Kind::parse(fields.next()?)?;
+                let id = NamespaceId::from_fields(&mut fields)?;
+                fields.next().is_none().then_some(())?;
+                self.stored.namespaces.push((kind, id));
+            }
+            "holder" => {
+                let pid = fields.next()?.parse().ok()?;
+                let start = fields.next()?.parse().ok()?;
+                let role = fields.collect::<Vec<_>>().join(" ");
+                self.stored.holders.push(Holder { pid, start, role });
+            }
+            "fd" => {
+                let held = HeldFd {
+                    pid: fields.next()?.parse().ok()?,
+                    start: fields.next()?.parse().ok()?,
+                    kind: Kind::parse(fields.next()?)?,
+                    fd: fields.next()?.parse().ok()?,
+                };
+                fields.next().is_none().then_some(())?;
+                self.fds.push(held);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// The descriptors of the namespace of `kind` of the holders that live,
+    /// as (pid, descriptor): the holder recorded last first.
+    fn held(&self, kind: Kind) -> Vec<(i32, i32)> {
+        (self.stored.holders.iter().rev())
+            .filter(|h| crate::start_time(h.pid) == Some(h.start))
+            .flat_map(|h| {
+                (self.fds.iter())
+                    .filter(move |f| f.pid == h.pid && f.start == h.start && f.kind == kind)
+                    .map(|f| (f.pid, f.fd))
             })
-        })?
-        .collect::<Result<_, _>>()?;
-    Ok(Stored {
-        namespaces,
-        holders,
+            .collect()
+    }
+}
+
+/// The file of the records: every scope, and the count of changes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Records {
+    changes: i64,
+    scopes: BTreeMap<String, Record>,
+}
+
+impl Records {
+    fn to_text(&self, boot: &str) -> String {
+        let mut text = format!("boot {boot}\nchanges {}\n", self.changes);
+        for (scope, record) in &self.scopes {
+            if !record.is_empty() {
+                text += &format!("scope {scope}\n{}", record.to_text());
+            }
+        }
+        text
+    }
+
+    /// The records in `text` if they are of `boot`, none if of another;
+    /// `None` when `text` is not the file of the records.
+    fn parse(text: &str, boot: &str) -> Option<Records> {
+        let mut lines = text.lines();
+        if lines.next()?.strip_prefix("boot ")? != boot {
+            return Some(Records::default());
+        }
+        let mut records = Records {
+            changes: lines.next()?.strip_prefix("changes ")?.parse().ok()?,
+            scopes: BTreeMap::new(),
+        };
+        let mut scope: Option<&mut Record> = None;
+        for line in lines {
+            if let Some(name) = line.strip_prefix("scope ") {
+                check_scope(name).ok()?;
+                scope = Some(records.scopes.entry(name.to_string()).or_default());
+            } else {
+                scope.as_deref_mut()?.parse_line(line)?;
+            }
+        }
+        Some(records)
+    }
+}
+
+/// The records of the namespaces of the run directory `<run>`, of this
+/// boot.
+#[derive(Debug, Clone)]
+pub struct Store {
+    dir: PathBuf,
+    boot: String,
+}
+
+/// What [`Store::change`] gives its closure: the records, read once under
+/// the lock and written when the closure succeeds.
+pub struct Change {
+    records: Records,
+    /// a namespace was recorded or forgotten
+    moved: bool,
+}
+
+/// The records of the namespaces in the run directory `run`.
+pub fn open(run: &Path) -> io::Result<Store> {
+    Ok(Store {
+        dir: run.join(crate::RUN_DIR),
+        boot: crate::boot_id()?,
     })
 }
 
-/// Run `f` in one write transaction: a reader never sees the namespace of
-/// a scope without the holders `f` is about to record (it would take a
-/// namespace that is alive for a dead one).
-pub fn in_transaction<T>(
-    conn: &Connection,
-    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
-) -> rusqlite::Result<T> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let r = f(&tx)?;
-    tx.commit()?;
-    Ok(r)
+fn context(what: String, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{what}: {e}"))
 }
 
-/// Record the namespace of `kind` of `scope` of `boot_id`, and forget the
-/// rows of the other boots.
-pub fn store(
-    conn: &Connection,
-    boot_id: &str,
-    scope: &str,
-    kind: Kind,
-    id: &NamespaceId,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM namespaces WHERE boot_id != ?1",
-        params![boot_id],
-    )?;
-    conn.execute("DELETE FROM holders WHERE boot_id != ?1", params![boot_id])?;
-    conn.execute(
-        "DELETE FROM holder_fds WHERE boot_id != ?1",
-        params![boot_id],
-    )?;
-    let h = id.handle.as_ref();
-    conn.execute(
-        "INSERT OR REPLACE INTO namespaces
-             (boot_id, scope, kind, dev, ino, handle_type, mount_id, handle)
-         VALUES (?1, ?8, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            boot_id,
-            kind.name(),
-            id.dev as i64,
-            id.ino as i64,
-            h.map(|h| h.handle_type),
-            h.map(|h| h.mount_id),
-            h.map(|h| h.bytes.as_slice()),
-            scope,
-        ],
-    )?;
-    Ok(())
-}
-
-/// Record a process that lives in the namespaces of `scope`.
-pub fn add_holder(
-    conn: &Connection,
-    boot_id: &str,
-    scope: &str,
-    holder: &Holder,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT OR REPLACE INTO holders (boot_id, scope, pid, start, role)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![boot_id, scope, holder.pid, holder.start as i64, holder.role],
-    )?;
-    Ok(())
-}
-
-/// Forget the processes `gone`.
-pub fn remove_holders(
-    conn: &Connection,
-    boot_id: &str,
-    scope: &str,
-    gone: &[Holder],
-) -> rusqlite::Result<()> {
-    for h in gone {
-        conn.execute(
-            "DELETE FROM holders WHERE boot_id = ?1 AND scope = ?2 AND pid = ?3 AND start = ?4",
-            params![boot_id, scope, h.pid, h.start as i64],
-        )?;
-        conn.execute(
-            "DELETE FROM holder_fds WHERE boot_id = ?1 AND scope = ?2 AND pid = ?3 AND start = ?4",
-            params![boot_id, scope, h.pid, h.start as i64],
-        )?;
+/// Whether `scope` is one: names of letters, digits, `-`, `_` and `.`
+/// joined by `/`, none of them `.` or `..`.
+fn check_scope(scope: &str) -> io::Result<()> {
+    let fine = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    if !scope.split('/').all(fine) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{scope:?} is not a scope of namespaces"),
+        ));
     }
     Ok(())
 }
 
-/// Forget every process of `scope`: the namespaces they lived in are not
-/// the ones that are recorded any more.
-pub fn clear_holders(conn: &Connection, boot_id: &str, scope: &str) -> rusqlite::Result<()> {
-    for table in ["holders", "holder_fds"] {
-        conn.execute(
-            &format!("DELETE FROM {table} WHERE boot_id = ?1 AND scope = ?2"),
-            params![boot_id, scope],
-        )?;
+impl Store {
+    fn file(&self) -> PathBuf {
+        self.dir.join(FILE)
     }
-    Ok(())
+
+    /// Every record, as the file has them now.
+    fn records(&self) -> io::Result<Records> {
+        let path = self.file();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Records::parse(&text, &self.boot).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: not the records of namespaces", path.display()),
+                )
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Records::default()),
+            Err(e) => Err(context(format!("read {}", path.display()), e)),
+        }
+    }
+
+    fn record(&self, scope: &str) -> io::Result<Record> {
+        check_scope(scope)?;
+        Ok(self.records()?.scopes.remove(scope).unwrap_or_default())
+    }
+
+    /// What is recorded for `scope`.
+    pub fn load(&self, scope: &str) -> io::Result<Stored> {
+        Ok(self.record(scope)?.stored)
+    }
+
+    /// What is recorded for each of `scopes`, read at once: one change
+    /// made all of them or none.
+    pub fn load_each(&self, scopes: &[&str]) -> io::Result<Vec<Stored>> {
+        for scope in scopes {
+            check_scope(scope)?;
+        }
+        let mut records = self.records()?;
+        Ok((scopes.iter())
+            .map(|scope| records.scopes.remove(*scope).unwrap_or_default().stored)
+            .collect())
+    }
+
+    /// The descriptors recorded for the namespace of `kind` of `scope`, of
+    /// the holders that live, as (pid, descriptor); the latest recorded
+    /// first.
+    pub fn held(&self, scope: &str, kind: Kind) -> io::Result<Vec<(i32, i32)>> {
+        Ok(self.record(scope)?.held(kind))
+    }
+
+    /// The namespace of `kind` of `scope`, opened again: the descriptor a
+    /// live holder keeps it as, else its handle (which the kernel refuses
+    /// to a rootless process that is not in the namespace).  Only the
+    /// recorded namespace is returned; `None` when nothing opens it.
+    pub fn reopen(&self, scope: &str, kind: Kind) -> io::Result<Option<OwnedFd>> {
+        let record = self.record(scope)?;
+        let Some(recorded) = record.stored.namespace(kind) else {
+            return Ok(None);
+        };
+        let is_it = |fd: OwnedFd| {
+            crate::id_of(fd.as_fd())
+                .is_ok_and(|got| got.is_same(recorded))
+                .then_some(fd)
+        };
+        Ok((record.held(kind).into_iter())
+            .find_map(|(pid, fd)| {
+                crate::open_held(&crate::path_in(pid as u32, fd))
+                    .ok()
+                    .and_then(is_it)
+            })
+            .or_else(|| crate::open(recorded).ok().and_then(is_it)))
+    }
+
+    /// A number that moves when a namespace is recorded or forgotten.
+    pub fn changes(&self) -> io::Result<i64> {
+        Ok(self.records()?.changes)
+    }
+
+    /// Run `f` on the records under their lock, and write what it changed,
+    /// whole, when it succeeds; nothing is written when it fails.
+    pub fn change<T>(&self, f: impl FnOnce(&mut Change) -> io::Result<T>) -> io::Result<T> {
+        velarx_base::ipc::create_private_dirs(&self.dir)?;
+        let path = self.dir.join(LOCK);
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)
+            .map_err(|e| context(format!("open {}", path.display()), e))?;
+        velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(|e| context(format!("lock {}", path.display()), e))?;
+        let before = self.records()?;
+        let mut change = Change {
+            records: before.clone(),
+            moved: false,
+        };
+        let out = f(&mut change)?;
+        let mut after = change.records;
+        after.scopes.retain(|_, record| !record.is_empty());
+        if change.moved {
+            after.changes = after.changes.wrapping_add(1);
+        }
+        if after != before {
+            self.write(&after)?;
+        }
+        drop(lock);
+        Ok(out)
+    }
+
+    /// Write `records` as the file, whole.
+    fn write(&self, records: &Records) -> io::Result<()> {
+        let path = self.file();
+        let tmp = self.dir.join(format!(".{FILE}.tmp"));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(records.to_text(&self.boot).as_bytes()))
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .map_err(|e| context(format!("write {}", path.display()), e))
+    }
 }
 
-/// Forget `scope`: its namespaces and its holders (the namespace of a
-/// container that ended).  The other scopes stay.
-pub fn drop_scope(conn: &Connection, boot_id: &str, scope: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM namespaces WHERE boot_id = ?1 AND scope = ?2",
-        params![boot_id, scope],
-    )?;
-    clear_holders(conn, boot_id, scope)
+impl Change {
+    fn record(&mut self, scope: &str) -> io::Result<&mut Record> {
+        check_scope(scope)?;
+        Ok(self.records.scopes.entry(scope.to_string()).or_default())
+    }
+
+    /// What is recorded for `scope`, with what this change did to it.
+    pub fn load(&mut self, scope: &str) -> io::Result<Stored> {
+        Ok(self.record(scope)?.stored.clone())
+    }
+
+    /// Record the namespace of `kind` of `scope`.
+    pub fn store(&mut self, scope: &str, kind: Kind, id: &NamespaceId) -> io::Result<()> {
+        let record = self.record(scope)?;
+        match record
+            .stored
+            .namespaces
+            .iter_mut()
+            .find(|(k, _)| *k == kind)
+        {
+            Some((_, old)) if old == id => return Ok(()),
+            Some((_, old)) => *old = id.clone(),
+            None => record.stored.namespaces.push((kind, id.clone())),
+        }
+        self.moved = true;
+        Ok(())
+    }
+
+    /// Record a process that lives in the namespaces of `scope`: the last
+    /// recorded, if it was already.
+    pub fn add_holder(&mut self, scope: &str, holder: &Holder) -> io::Result<()> {
+        let holders = &mut self.record(scope)?.stored.holders;
+        holders.retain(|h| (h.pid, h.start) != (holder.pid, holder.start));
+        holders.push(holder.clone());
+        Ok(())
+    }
+
+    /// Record that `holder` keeps the namespace of `kind` of `scope` open
+    /// as its descriptor `fd`; the holders of the scope that are gone are
+    /// forgotten.
+    pub fn add_held(
+        &mut self,
+        scope: &str,
+        holder: &Holder,
+        kind: Kind,
+        fd: i32,
+    ) -> io::Result<()> {
+        let gone: Vec<Holder> = (self.record(scope)?.stored.holders.iter())
+            .filter(|h| crate::start_time(h.pid) != Some(h.start))
+            .cloned()
+            .collect();
+        self.remove_holders(scope, &gone)?;
+        self.add_holder(scope, holder)?;
+        let fds = &mut self.record(scope)?.fds;
+        fds.retain(|f| (f.pid, f.start, f.kind) != (holder.pid, holder.start, kind));
+        fds.push(HeldFd {
+            pid: holder.pid,
+            start: holder.start,
+            kind,
+            fd,
+        });
+        Ok(())
+    }
+
+    /// Forget the processes `gone`, and the descriptors they kept.
+    pub fn remove_holders(&mut self, scope: &str, gone: &[Holder]) -> io::Result<()> {
+        let record = self.record(scope)?;
+        let is_gone = |pid: i32, start: u64| gone.iter().any(|g| (g.pid, g.start) == (pid, start));
+        record.stored.holders.retain(|h| !is_gone(h.pid, h.start));
+        record.fds.retain(|f| !is_gone(f.pid, f.start));
+        Ok(())
+    }
+
+    /// Forget every process of `scope`: the namespaces they lived in are not
+    /// the ones that are recorded any more.
+    pub fn clear_holders(&mut self, scope: &str) -> io::Result<()> {
+        let record = self.record(scope)?;
+        record.stored.holders.clear();
+        record.fds.clear();
+        Ok(())
+    }
+
+    /// Forget `scope`: its namespaces and its holders (the namespace of a
+    /// container that ended).  The other scopes stay.
+    pub fn drop_scope(&mut self, scope: &str) -> io::Result<()> {
+        let record = self.record(scope)?;
+        let had = !record.stored.namespaces.is_empty();
+        *record = Record::default();
+        self.moved |= had;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Handle;
 
-    /// The store's own tables, on a file in a directory that lives as long
-    /// as the connection (and goes after it).
-    struct Db {
-        conn: velarx_db::volatile::Connection,
-        _dir: tempfile::TempDir,
-    }
-
-    impl std::ops::Deref for Db {
-        type Target = Connection;
-        fn deref(&self) -> &Connection {
-            &self.conn
-        }
-    }
-
-    fn db() -> Db {
+    fn store() -> (Store, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        Db {
-            conn: velarx_db::volatile::open(&dir.path().join("db.sqlite")).unwrap(),
-            _dir: dir,
-        }
+        (open(dir.path()).unwrap(), dir)
     }
 
     fn id(ino: u64, with_handle: bool) -> NamespaceId {
@@ -372,217 +475,335 @@ mod tests {
         }
     }
 
+    fn me() -> Holder {
+        let pid = std::process::id() as i32;
+        Holder {
+            pid,
+            start: crate::start_time(pid).unwrap(),
+            role: "monitor".into(),
+        }
+    }
+
     /// A descriptor is held by a process that lives with the start time
     /// recorded; a pid another process took over holds nothing.
     #[test]
     fn a_holder_that_is_not_the_process_recorded_holds_nothing() {
-        let conn = db();
-        let me = std::process::id() as i32;
-        let start = crate::start_time(me).unwrap();
-        let mine = Holder {
-            pid: me,
-            start,
-            role: "monitor".into(),
-        };
-        add_held(&conn, "b", "s", &mine, Kind::Net, 3).unwrap();
-        assert_eq!(held(&conn, "b", "s", Kind::Net).unwrap(), [(me, 3)]);
+        let (s, _dir) = store();
+        let mine = me();
+        s.change(|c| c.add_held("s", &mine, Kind::Net, 3)).unwrap();
+        assert_eq!(s.held("s", Kind::Net).unwrap(), [(mine.pid, 3)]);
         let reused = Holder {
-            start: start + 1,
-            ..mine
+            start: mine.start + 1,
+            ..mine.clone()
         };
-        conn.execute("DELETE FROM holder_fds", []).unwrap();
-        conn.execute("DELETE FROM holders", []).unwrap();
-        add_holder(&conn, "b", "s", &reused).unwrap();
-        conn.execute(
-            "INSERT INTO holder_fds (boot_id, scope, pid, start, kind, fd) VALUES ('b', 's', ?1, ?2, 'net', 3)",
-            params![me, reused.start as i64],
-        )
+        s.change(|c| {
+            c.clear_holders("s")?;
+            c.add_held("s", &reused, Kind::Net, 3)
+        })
         .unwrap();
-        assert!(held(&conn, "b", "s", Kind::Net).unwrap().is_empty());
+        assert!(s.held("s", Kind::Net).unwrap().is_empty());
     }
 
+    /// Every field of a record reads back, a handle or none, a role with
+    /// spaces; a file that is no record is an error that names it.
     #[test]
-    fn a_boot_sees_its_own_rows() {
-        let conn = db();
-        assert_eq!(load(&conn, "boot-a", "s").unwrap(), Stored::default());
-        store(&conn, "boot-a", "s", Kind::User, &id(10, true)).unwrap();
-        store(&conn, "boot-a", "s", Kind::Mnt, &id(11, false)).unwrap();
-        add_holder(&conn, "boot-a", "s", &holder(5)).unwrap();
-        let a = load(&conn, "boot-a", "s").unwrap();
+    fn a_record_reads_back_as_it_was_written() {
+        let (s, dir) = store();
+        assert_eq!(s.load("s").unwrap(), Stored::default());
+        let spaced = Holder {
+            role: "a role".into(),
+            ..holder(5)
+        };
+        s.change(|c| {
+            c.store("s", Kind::User, &id(10, true))?;
+            c.store("s", Kind::Mnt, &id(11, false))?;
+            c.add_holder("s", &spaced)
+        })
+        .unwrap();
+        let a = s.load("s").unwrap();
         assert_eq!(a.namespace(Kind::User), Some(&id(10, true)));
         assert_eq!(a.namespace(Kind::Mnt), Some(&id(11, false)));
-        assert_eq!(a.holders, vec![holder(5)]);
-        assert_eq!(load(&conn, "boot-b", "s").unwrap(), Stored::default());
+        assert_eq!(a.holders, vec![spaced]);
+        let file = dir.path().join("ns/namespaces");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.starts_with(&format!("boot {}\nchanges ", s.boot)),
+            "{text}"
+        );
+        assert!(text.contains("\nscope s\n"), "{text}");
+        std::fs::write(&file, "boot x\nnope\n").unwrap();
+        assert!(s.load("s").is_ok(), "another boot reads as empty");
+        for bad in [
+            format!("boot {}\nnope\n", s.boot),
+            format!("boot {}\nchanges 1\nns net 1 2 3 4 -\n", s.boot),
+            format!("boot {}\nchanges 1\nscope ../x\n", s.boot),
+            format!("boot {}\nchanges x\n", s.boot),
+        ] {
+            std::fs::write(&file, bad).unwrap();
+            let e = s.load("s").unwrap_err();
+            assert!(e.to_string().contains(&file.display().to_string()), "{e}");
+            assert!(
+                s.change(|c| c.add_holder("s", &holder(1))).is_err(),
+                "no change on it"
+            );
+        }
     }
 
+    /// The record of another boot is of namespaces that are gone.
     #[test]
-    fn the_rows_of_another_boot_go_with_the_next_store() {
-        let conn = db();
-        store(&conn, "old", "s", Kind::User, &id(10, true)).unwrap();
-        add_holder(&conn, "old", "s", &holder(5)).unwrap();
-        store(&conn, "new", "s", Kind::User, &id(20, true)).unwrap();
-        assert_eq!(load(&conn, "old", "s").unwrap(), Stored::default());
-        assert_eq!(
-            load(&conn, "new", "s").unwrap().namespace(Kind::User),
-            Some(&id(20, true))
-        );
+    fn the_record_of_another_boot_is_empty() {
+        let (s, _dir) = store();
+        s.change(|c| c.store("s", Kind::User, &id(10, true)))
+            .unwrap();
+        let other = Store {
+            boot: "another-boot".into(),
+            ..s.clone()
+        };
+        assert_eq!(other.load("s").unwrap(), Stored::default());
+        other
+            .change(|c| c.store("s", Kind::User, &id(20, true)))
+            .unwrap();
+        assert_eq!(s.load("s").unwrap(), Stored::default());
     }
 
     #[test]
     fn one_kind_is_replaced_and_the_other_stays() {
-        let conn = db();
-        store(&conn, "b", "s", Kind::User, &id(10, true)).unwrap();
-        store(&conn, "b", "s", Kind::Mnt, &id(11, true)).unwrap();
-        store(&conn, "b", "s", Kind::Mnt, &id(12, true)).unwrap();
-        let s = load(&conn, "b", "s").unwrap();
-        assert_eq!(s.namespace(Kind::User), Some(&id(10, true)));
-        assert_eq!(s.namespace(Kind::Mnt), Some(&id(12, true)));
+        let (s, _dir) = store();
+        s.change(|c| {
+            c.store("s", Kind::User, &id(10, true))?;
+            c.store("s", Kind::Mnt, &id(11, true))
+        })
+        .unwrap();
+        s.change(|c| c.store("s", Kind::Mnt, &id(12, true)))
+            .unwrap();
+        let got = s.load("s").unwrap();
+        assert_eq!(got.namespace(Kind::User), Some(&id(10, true)));
+        assert_eq!(got.namespace(Kind::Mnt), Some(&id(12, true)));
     }
 
-    /// Every kind is stored and loaded back; a kind the schema does not
-    /// list is refused by the file.
     #[test]
-    fn every_kind_is_stored_and_no_other() {
-        let conn = db();
+    fn every_kind_is_stored() {
+        let (s, _dir) = store();
+        s.change(|c| {
+            (Kind::ALL.into_iter().enumerate())
+                .try_for_each(|(i, kind)| c.store("s", kind, &id(10 + i as u64, true)))
+        })
+        .unwrap();
+        let got = s.load("s").unwrap();
         for (i, kind) in Kind::ALL.into_iter().enumerate() {
-            store(&conn, "b", "s", kind, &id(10 + i as u64, true)).unwrap();
+            assert_eq!(got.namespace(kind), Some(&id(10 + i as u64, true)));
         }
-        let s = load(&conn, "b", "s").unwrap();
-        for (i, kind) in Kind::ALL.into_iter().enumerate() {
-            assert_eq!(s.namespace(kind), Some(&id(10 + i as u64, true)));
-        }
-        assert!(conn
-            .execute(
-                "INSERT INTO namespaces (boot_id, scope, kind, dev, ino) VALUES ('b', 's', 'nope', 1, 2)",
-                [],
-            )
-            .is_err());
     }
 
     #[test]
     fn holders_are_added_removed_and_cleared() {
-        let conn = db();
-        for pid in [1, 2, 3] {
-            add_holder(&conn, "b", "s", &holder(pid)).unwrap();
-        }
+        let (s, _dir) = store();
         // the same pid with another start time is another process
         let recycled = Holder {
             start: 5,
             ..holder(2)
         };
-        add_holder(&conn, "b", "s", &recycled).unwrap();
-        assert_eq!(load(&conn, "b", "s").unwrap().holders.len(), 4);
-        remove_holders(&conn, "b", "s", &[holder(2)]).unwrap();
-        let left = load(&conn, "b", "s").unwrap().holders;
+        s.change(|c| {
+            for pid in [1, 2, 3] {
+                c.add_holder("s", &holder(pid))?;
+            }
+            c.add_holder("s", &recycled)
+        })
+        .unwrap();
+        assert_eq!(s.load("s").unwrap().holders.len(), 4);
+        s.change(|c| c.remove_holders("s", &[holder(2)])).unwrap();
+        let left = s.load("s").unwrap().holders;
         assert_eq!(left, vec![holder(1), holder(3), recycled]);
-        clear_holders(&conn, "b", "s").unwrap();
-        assert!(load(&conn, "b", "s").unwrap().holders.is_empty());
+        s.change(|c| c.clear_holders("s")).unwrap();
+        assert!(s.load("s").unwrap().holders.is_empty());
     }
 
-    /// A record that fails halfway leaves the old one: the holders are not
-    /// cleared with the namespace unchanged.
+    /// A change that fails halfway writes nothing.
     #[test]
-    fn a_failed_record_changes_nothing() {
-        let conn = db();
-        add_holder(&conn, "b", "s", &holder(1)).unwrap();
-        let r: rusqlite::Result<()> = in_transaction(&conn, |c| {
-            clear_holders(c, "b", "s")?;
-            c.execute("SELECT * FROM no_such_table", [])?;
-            Ok(())
+    fn a_failed_change_writes_nothing() {
+        let (s, _dir) = store();
+        s.change(|c| c.add_holder("s", &holder(1))).unwrap();
+        let before = s.changes().unwrap();
+        let r: io::Result<()> = s.change(|c| {
+            c.clear_holders("s")?;
+            c.store("s", Kind::Net, &id(1, true))?;
+            Err(io::Error::other("halfway"))
         });
         assert!(r.is_err());
-        assert_eq!(load(&conn, "b", "s").unwrap().holders, vec![holder(1)]);
+        assert_eq!(s.load("s").unwrap().holders, vec![holder(1)]);
+        assert_eq!(s.changes().unwrap(), before);
     }
 
     /// A scope has its own namespaces and holders: dropping one leaves the
     /// others, and the same kind lives in each.
     #[test]
     fn scopes_are_kept_apart_and_dropped_alone() {
-        let conn = db();
+        let (s, dir) = store();
         let (a, b) = (container_scope("a"), container_scope("b"));
-        store(&conn, "x", &a, Kind::Net, &id(10, true)).unwrap();
-        store(&conn, "x", &b, Kind::Net, &id(20, true)).unwrap();
-        store(&conn, "x", TREE, Kind::User, &id(30, true)).unwrap();
-        add_holder(&conn, "x", &a, &holder(1)).unwrap();
-        add_holder(&conn, "x", &b, &holder(1)).unwrap();
-        add_holder(&conn, "x", &b, &holder(2)).unwrap();
+        s.change(|c| {
+            c.store(&a, Kind::Net, &id(10, true))?;
+            c.store(&b, Kind::Net, &id(20, true))?;
+            c.store(ROOTLESS_NETNS, Kind::User, &id(30, true))?;
+            c.add_holder(&a, &holder(1))?;
+            c.add_holder(&b, &holder(1))?;
+            c.add_holder(&b, &holder(2))
+        })
+        .unwrap();
         assert_eq!(
-            load(&conn, "x", &a).unwrap().namespace(Kind::Net),
+            s.load(&a).unwrap().namespace(Kind::Net),
             Some(&id(10, true))
         );
-        assert_eq!(load(&conn, "x", &b).unwrap().holders.len(), 2);
-        remove_holders(&conn, "x", &b, &[holder(1)]).unwrap();
-        assert_eq!(load(&conn, "x", &b).unwrap().holders, vec![holder(2)]);
-        assert_eq!(load(&conn, "x", &a).unwrap().holders, vec![holder(1)]);
-        drop_scope(&conn, "x", &a).unwrap();
-        assert_eq!(load(&conn, "x", &a).unwrap(), Stored::default());
+        assert_eq!(s.load(&b).unwrap().holders.len(), 2);
+        s.change(|c| c.remove_holders(&b, &[holder(1)])).unwrap();
+        assert_eq!(s.load(&b).unwrap().holders, vec![holder(2)]);
+        assert_eq!(s.load(&a).unwrap().holders, vec![holder(1)]);
+        s.change(|c| c.drop_scope(&a)).unwrap();
+        assert_eq!(s.load(&a).unwrap(), Stored::default());
+        let text = std::fs::read_to_string(dir.path().join("ns/namespaces")).unwrap();
+        assert!(!text.contains("scope container/a\n"), "{text}");
         assert_eq!(
-            load(&conn, "x", &b).unwrap().namespace(Kind::Net),
+            s.load(&b).unwrap().namespace(Kind::Net),
             Some(&id(20, true))
         );
         assert_eq!(
-            load(&conn, "x", TREE).unwrap().namespace(Kind::User),
+            s.load(ROOTLESS_NETNS).unwrap().namespace(Kind::User),
             Some(&id(30, true))
         );
-        clear_holders(&conn, "x", &b).unwrap();
-        assert!(load(&conn, "x", &b).unwrap().holders.is_empty());
-        assert!(load(&conn, "x", &b).unwrap().namespace(Kind::Net).is_some());
+        s.change(|c| c.clear_holders(&b)).unwrap();
+        assert!(s.load(&b).unwrap().holders.is_empty());
+        assert!(s.load(&b).unwrap().namespace(Kind::Net).is_some());
+    }
+
+    /// A scope is a name of the directory of the records, never a path out
+    /// of it.
+    #[test]
+    fn a_scope_stays_in_the_directory() {
+        let (s, _dir) = store();
+        for bad in ["", "../x", "a/../../x", "/x", "a//b", "a b"] {
+            assert!(s.load(bad).is_err(), "{bad:?}");
+            assert!(
+                s.change(|c| c.add_holder(bad, &holder(1))).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// The changes move when a namespace is recorded or forgotten, not when
+    /// a holder is.
+    #[test]
+    fn the_changes_move_with_the_namespaces() {
+        let (s, _dir) = store();
+        let n0 = s.changes().unwrap();
+        s.change(|c| c.add_holder("s", &holder(1))).unwrap();
+        assert_eq!(s.changes().unwrap(), n0);
+        s.change(|c| c.store("s", Kind::Net, &id(1, true))).unwrap();
+        let n1 = s.changes().unwrap();
+        assert_ne!(n1, n0);
+        s.change(|c| c.store("s", Kind::Net, &id(1, true))).unwrap();
+        assert_eq!(s.changes().unwrap(), n1, "the same namespace again");
+        s.change(|c| c.drop_scope("s")).unwrap();
+        assert_ne!(s.changes().unwrap(), n1);
+    }
+
+    /// The scopes a change touches and its count are written together, in
+    /// one file renamed over the old: a change that cannot be written
+    /// leaves all of the old one.
+    #[test]
+    fn a_change_is_written_whole_or_not_at_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let (s, dir) = store();
+        let (a, b) = (container_scope("a"), container_scope("b"));
+        s.change(|c| {
+            c.store(&a, Kind::Net, &id(1, true))?;
+            c.add_holder(&b, &holder(1))
+        })
+        .unwrap();
+        let before = std::fs::read_to_string(dir.path().join("ns/namespaces")).unwrap();
+        let ns = dir.path().join("ns");
+        let mode = |m| std::fs::set_permissions(&ns, std::fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        let refused = s.change(|c| {
+            c.drop_scope(&a)?;
+            c.store(&b, Kind::Net, &id(2, true))
+        });
+        mode(0o700).unwrap();
+        // (root writes anyway)
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        assert!(refused.is_err());
+        let after = std::fs::read_to_string(dir.path().join("ns/namespaces")).unwrap();
+        assert_eq!(after, before);
+    }
+
+    /// Changes by processes at once are made one after the other: none is
+    /// lost.
+    #[test]
+    fn concurrent_changes_are_all_kept() {
+        let (s, _dir) = store();
+        std::thread::scope(|t| {
+            for pid in 1..=8 {
+                let s = &s;
+                t.spawn(move || s.change(|c| c.add_holder("s", &holder(pid))).unwrap());
+            }
+        });
+        assert_eq!(s.load("s").unwrap().holders.len(), 8);
     }
 
     /// A namespace is opened again through the descriptor a holder keeps it
     /// as, and only when it is the recorded one.
     #[test]
     fn a_namespace_is_opened_through_the_descriptor_of_a_holder() {
-        let conn = db();
+        let (s, _dir) = store();
         let file = crate::open_file("/proc/self/ns/net").unwrap();
         let mine = crate::id_of(file.as_fd()).unwrap();
-        let me = std::process::id() as i32;
         let holder = Holder {
-            pid: me,
-            start: crate::start_time(me).unwrap(),
             role: "engine".into(),
+            ..me()
         };
         // (with no handle only a holder opens it)
         let recorded = NamespaceId {
             handle: None,
             ..mine.clone()
         };
-        store(&conn, "b", "s", Kind::Net, &recorded).unwrap();
-        assert!(reopen(&conn, "b", "s", Kind::Net).unwrap().is_none());
+        s.change(|c| c.store("s", Kind::Net, &recorded)).unwrap();
+        assert!(s.reopen("s", Kind::Net).unwrap().is_none());
         let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
-        add_held(&conn, "b", "s", &holder, Kind::Net, fd).unwrap();
-        assert_eq!(held(&conn, "b", "s", Kind::Net).unwrap(), vec![(me, fd)]);
-        let opened = reopen(&conn, "b", "s", Kind::Net).unwrap();
+        s.change(|c| c.add_held("s", &holder, Kind::Net, fd))
+            .unwrap();
+        assert_eq!(s.held("s", Kind::Net).unwrap(), vec![(holder.pid, fd)]);
+        let opened = s.reopen("s", Kind::Net).unwrap();
         // (a handle of the kernel is part of the identity: without one
         // recorded, only a kernel that gives none finds it the same)
         assert_eq!(opened.is_some(), mine.handle.is_none());
-        store(&conn, "b", "s", Kind::Net, &mine).unwrap();
-        assert!(reopen(&conn, "b", "s", Kind::Net).unwrap().is_some());
-        drop_scope(&conn, "b", "s").unwrap();
-        assert!(held(&conn, "b", "s", Kind::Net).unwrap().is_empty());
+        s.change(|c| c.store("s", Kind::Net, &mine)).unwrap();
+        assert!(s.reopen("s", Kind::Net).unwrap().is_some());
+        s.change(|c| c.drop_scope("s")).unwrap();
+        assert!(s.held("s", Kind::Net).unwrap().is_empty());
     }
+
     /// A holder keeps one descriptor of each kind, the last recorded; what a
     /// process that is gone kept is forgotten with it.
     #[test]
     fn a_holder_keeps_one_descriptor_of_each_kind() {
-        let conn = db();
-        let me = std::process::id() as i32;
-        let mine = Holder {
-            pid: me,
-            start: crate::start_time(me).unwrap(),
-            role: "monitor".into(),
-        };
-        // (a row with no descriptor, and one of a process that is gone)
-        add_holder(&conn, "b", "s", &mine).unwrap();
-        add_holder(&conn, "b", "s", &holder(i32::MAX)).unwrap();
-        assert!(held(&conn, "b", "s", Kind::Net).unwrap().is_empty());
-
-        add_held(&conn, "b", "s", &mine, Kind::Net, 7).unwrap();
-        add_held(&conn, "b", "s", &mine, Kind::Ipc, 8).unwrap();
-        add_held(&conn, "b", "s", &mine, Kind::Net, 9).unwrap();
-        assert_eq!(held(&conn, "b", "s", Kind::Net).unwrap(), vec![(me, 9)]);
-        assert_eq!(held(&conn, "b", "s", Kind::Ipc).unwrap(), vec![(me, 8)]);
-        let holders = load(&conn, "b", "s").unwrap().holders;
+        let (s, _dir) = store();
+        let mine = me();
+        // (a holder with no descriptor, and one of a process that is gone)
+        s.change(|c| {
+            c.add_holder("s", &mine)?;
+            c.add_holder("s", &holder(i32::MAX))
+        })
+        .unwrap();
+        assert!(s.held("s", Kind::Net).unwrap().is_empty());
+        s.change(|c| {
+            c.add_held("s", &mine, Kind::Net, 7)?;
+            c.add_held("s", &mine, Kind::Ipc, 8)?;
+            c.add_held("s", &mine, Kind::Net, 9)
+        })
+        .unwrap();
+        assert_eq!(s.held("s", Kind::Net).unwrap(), vec![(mine.pid, 9)]);
+        assert_eq!(s.held("s", Kind::Ipc).unwrap(), vec![(mine.pid, 8)]);
+        let holders = s.load("s").unwrap().holders;
         assert_eq!(holders, vec![mine], "the dead one is forgotten");
     }
 

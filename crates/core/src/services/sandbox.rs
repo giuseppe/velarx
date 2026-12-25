@@ -3,8 +3,8 @@
 //!
 //! The network, IPC, UTS and user namespaces the members share are made when
 //! the pod starts and kept by descriptors: of this process, and of the monitor
-//! of every member, each recorded as a holder of them (the namespaces tables
-//! of the store).  No process lives in them, nothing is mounted for them, and
+//! of every member, each recorded as a holder of them (the records of the
+//! namespaces in the run directory, `velarx_nsid::store`).  No process lives in them, nothing is mounted for them, and
 //! the last descriptor closed ends them.  What the pod has configured (the
 //! network, published ports, `/etc` files, `/dev/shm`, the SELinux label, the
 //! user mappings) is owned by the pod (`container::sandbox`).
@@ -23,6 +23,8 @@ use velarx_base::sync::Locked;
 use velarx_netkernel::netns::Netns;
 use velarx_nsid::{Kind, NamespaceId};
 use velarx_wire::request::IdMapping;
+
+pub mod kept;
 
 /// Whether the sysctl `key` is one of the IPC namespace.
 pub(in crate::services) fn of_ipc(key: &str) -> bool {
@@ -143,6 +145,8 @@ pub struct Sandbox {
     shm: Option<Arc<OwnedFd>>,
     /// The socket the engine service serves it on
     _served: Option<Served>,
+    /// What the engine service keeps of it for the next engine
+    stored: Mutex<Option<kept::Kept>>,
 }
 
 /// The socket an engine service serves the `/dev/shm` of a sandbox on,
@@ -153,6 +157,10 @@ struct Served {
     conns: Conns,
     path: PathBuf,
     file: (u64, u64),
+    /// A copy of the listener, kept for the next engine with the sandbox
+    listener: OwnedFd,
+    /// The next engine serves it on the same socket: it stays
+    stays: bool,
 }
 
 /// The connections being served, by a number of their own; none once the
@@ -172,7 +180,9 @@ impl Drop for Served {
         {
             let _ = conn.shutdown(std::net::Shutdown::Both);
         }
-        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.file) {
+        if !self.stays
+            && std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.file)
+        {
             let _ = std::fs::remove_file(&self.path);
             let _ = self.path.parent().map(std::fs::remove_dir);
         }
@@ -184,10 +194,17 @@ impl Drop for Served {
 /// ports and `/dev/shm` (with the socket that serves it) are closed here.
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        // (one kept for the next engine is served by it on the same socket)
+        if self.stored.locked().is_some() {
+            if let Some(served) = self._served.as_mut() {
+                served.stays = true;
+            }
+        }
         if !self.kept || !velarx_base::trace::enabled() {
             return;
         }
         drop(std::mem::take(&mut *self.ports.locked()));
+        drop(self.stored.locked().take());
         drop((
             self.net.take(),
             std::mem::take(&mut self.others),
@@ -233,6 +250,7 @@ impl Sandbox {
             kept: false,
             shm: None,
             _served: None,
+            stored: Mutex::new(None),
         })
     }
 
@@ -251,12 +269,20 @@ pub(crate) struct Sandboxes {
     /// with the namespaces recorded for their pods: its rules may still
     /// send what comes to them to the pod's address.  Kept until those
     /// records go, with the network ([`ContainerService::sandbox_drop`]).
-    stranded: Mutex<Vec<(String, Ids, Vec<OwnedFd>)>>,
+    /// With what is kept of them for the next engine.
+    stranded: Mutex<Vec<Stranded>>,
     /// The changes of the records when they were looked at last
     seen: Mutex<Option<i64>>,
+    /// Where the engine service keeps them for the next engine
+    keeper: std::sync::OnceLock<kept::Keeper>,
 }
 
 type Ids = Vec<(Kind, NamespaceId)>;
+
+/// The published ports of a sandbox let go whose network is not released:
+/// its pod, the namespaces recorded for it, and what is kept of it for the
+/// next engine.
+type Stranded = (String, Ids, Vec<OwnedFd>, Option<kept::Kept>);
 
 /// The namespaces to make for a sandbox and what is set in them.
 struct Wanted {
@@ -629,7 +655,7 @@ impl ContainerService {
                     .map_err(|e| failed("the sysctls", e))?;
             }
         }
-        self.sandbox_keep(pod, net, others, ports, shm).await
+        self.sandbox_keep(pod, net, others, ports, shm, None).await
     }
 
     /// The published ports of the sandbox of `pod`, bound.  Only the engine
@@ -662,7 +688,9 @@ impl ContainerService {
     /// Hold the namespaces `net` and `others` of the sandbox of `pod` and
     /// what goes with them, its published ports `ports` among them (taken
     /// once it is held: the caller keeps them when it is not), and record
-    /// this process as their holder.
+    /// this process as their holder.  It is kept for the next engine as
+    /// what the engine before kept of it, `restored`, else as what it
+    /// holds.
     async fn sandbox_keep(
         &self,
         pod: &str,
@@ -670,19 +698,33 @@ impl ContainerService {
         others: Vec<(Kind, Arc<OwnedFd>)>,
         ports: &mut Vec<OwnedFd>,
         shm: Option<Arc<OwnedFd>>,
+        restored: Option<kept::Restored>,
     ) -> ContainerResult<()> {
+        let (kept, served) = match restored {
+            Some(r) => (Some(r.kept), r.served),
+            None => (None, None),
+        };
+        let kept_at = served.as_ref().map(|(_, at)| *at);
         let extra = self.network.for_monitor(pod).await?;
         let mut sandbox = Sandbox::new(net, others, extra.bridge_netns, Vec::new())?;
         sandbox.kept = true;
         // (only the engine service: what a command of its own served would
         // end with it)
         if let (true, Some(shm)) = (self.outlives_the_call(), &shm) {
-            match self.sandbox_serve_shm(pod, shm) {
+            match self.sandbox_serve_shm(pod, shm, served) {
                 Ok(served) => sandbox._served = Some(served),
                 Err(e) => warn!("Cannot serve the /dev/shm of the sandbox of the pod {pod}: {e}"),
             }
         }
         sandbox.shm = shm;
+        // (what was kept names a socket that is not the one served now)
+        let kept = match kept {
+            Some(k) if sandbox._served.as_ref().map(|s| s.file) != kept_at => {
+                self.sandbox_unstore(Some(k));
+                None
+            }
+            kept => kept,
+        };
         let (records, owned, numbers) = (
             self.network.records().clone(),
             pod.to_string(),
@@ -692,6 +734,7 @@ impl ContainerService {
             records.add_pod_holder(&owned, std::process::id() as i32, &numbers, "engine")
         })
         .await?;
+        self.sandbox_store(pod, &sandbox, ports, kept);
         sandbox.ports = Mutex::new(std::mem::take(ports));
         self.sandboxes
             .held
@@ -712,21 +755,12 @@ impl ContainerService {
         if self.sandbox_kept_checked(pod).await.is_some() {
             return Ok(true);
         }
-        // (the records are a database another process may be writing to:
-        // read and written off the async threads, as is all of this)
-        let records = self.network.records().clone();
-        let owned = pod.to_string();
-        let open = crate::off_thread(move || Ok(records.open_pod(&owned, &[]))).await?;
-        let open = match open {
-            Some(open) => Some(open),
-            // (no holder lives and the kernel has no handles: the members
-            // whose processes are still in them)
-            None => {
-                let pids = self.sandbox_member_pids(pod).await;
-                let records = self.network.records().clone();
-                let owned = pod.to_string();
-                crate::off_thread(move || Ok(records.open_pod(&owned, &pids))).await?
-            }
+        // (what the engine before kept of it, its namespaces with it: those
+        // of a sandbox no member keeps live only there)
+        let restored = self.sandbox_restored(pod).await;
+        let open = match &restored {
+            Some((_, held)) => Some(kept::namespaces_of(held)?),
+            None => self.sandbox_open_recorded(pod).await?,
         };
         let Some(open) = open else {
             return Ok(false);
@@ -741,7 +775,9 @@ impl ContainerService {
         }
         // (before its network is held again: a process that may not hold
         // it leaves it)
+        let kept_shm = restored.as_ref().and_then(|(_, held)| kept::shm_of(held));
         let shm = match self.sandbox_shm_config(pod, &others).await? {
+            Some(_) if kept_shm.is_some() => kept_shm,
             Some(config) => match self.donors_shm(pod).await? {
                 Some(fd) => Some(fd),
                 // (no holder of it is left: only containers that do not join
@@ -766,9 +802,13 @@ impl ContainerService {
                 self.network.watch_again(pod, net).await?;
             }
         }
-        let mut ports = self.sandbox_hold_ports(pod).await?;
+        // (the ports the engine before kept, never let go of since)
+        let (mut ports, restored) = match restored {
+            Some((kept, held)) => kept::Restored::of(kept, held),
+            None => (self.sandbox_hold_ports(pod).await?, None),
+        };
         match self
-            .sandbox_keep(pod, net, others, &mut ports, shm.map(Arc::new))
+            .sandbox_keep(pod, net, others, &mut ports, shm.map(Arc::new), restored)
             .await
         {
             Ok(()) => Ok(true),
@@ -779,6 +819,31 @@ impl ContainerService {
                 Err(e)
             }
         }
+    }
+
+    /// The namespaces recorded for the sandbox of `pod`, opened through a
+    /// holder that lives, else through a member in them; none when neither
+    /// is there.
+    async fn sandbox_open_recorded(
+        &self,
+        pod: &str,
+    ) -> ContainerResult<Option<Vec<(Kind, OwnedFd)>>> {
+        // (the records are files under a lock another process may hold:
+        // read and written off the async threads, as is all of this)
+        let records = self.network.records().clone();
+        let owned = pod.to_string();
+        let open = crate::off_thread(move || Ok(records.open_pod(&owned, &[]))).await?;
+        Ok(match open {
+            Some(open) => Some(open),
+            // (no holder lives and the kernel has no handles: the members
+            // whose processes are still in them)
+            None => {
+                let pids = self.sandbox_member_pids(pod).await;
+                let records = self.network.records().clone();
+                let owned = pod.to_string();
+                crate::off_thread(move || Ok(records.open_pod(&owned, &pids))).await?
+            }
+        })
     }
 
     /// The processes of the containers that join a namespace of the
@@ -828,7 +893,7 @@ impl ContainerService {
             Some(Err(e)) => warn!("The network namespace of the pod {pod} is not kept: {e}"),
             None => {}
         }
-        let stranded = (pod.to_string(), namespaces, ports);
+        let stranded = (pod.to_string(), namespaces, ports, None);
         self.sandboxes.stranded.locked().push(stranded);
     }
 
@@ -936,8 +1001,13 @@ impl ContainerService {
     /// Serve the `/dev/shm` of the sandbox of `pod` to other processes, as
     /// a monitor serves its own (`HeldFd`), while the sandbox is held.  A
     /// socket an engine that ended left is replaced.
-    fn sandbox_serve_shm(&self, pod: &str, shm: &Arc<OwnedFd>) -> io::Result<Served> {
-        serve_shm(&self.sandbox_run_dir(pod), pod, shm)
+    fn sandbox_serve_shm(
+        &self,
+        pod: &str,
+        shm: &Arc<OwnedFd>,
+        kept: Option<(OwnedFd, (u64, u64))>,
+    ) -> io::Result<Served> {
+        serve_shm(&self.sandbox_run_dir(pod), pod, shm, kept)
     }
 
     /// The sandbox of the pod `pod`: the one this process holds, else one
@@ -1026,12 +1096,16 @@ impl ContainerService {
         if all.get(pod).is_some_and(|c| Arc::ptr_eq(c, held)) {
             all.remove(pod);
             self.network.let_go(pod);
-            if let Some(ids) = kept {
-                let ports = std::mem::take(&mut *held.ports.locked());
-                self.sandboxes
-                    .stranded
-                    .locked()
-                    .push((pod.into(), ids, ports));
+            let stored = held.stored.locked().take();
+            match kept {
+                Some(ids) => {
+                    let ports = std::mem::take(&mut *held.ports.locked());
+                    self.sandboxes
+                        .stranded
+                        .locked()
+                        .push((pod.into(), ids, ports, stored));
+                }
+                None => self.sandbox_unstore(stored),
             }
         }
     }
@@ -1069,7 +1143,7 @@ impl ContainerService {
             .map(|(pod, s)| (pod.clone(), Arc::clone(s), s.ids.clone()))
             .collect();
         let stranded: Vec<_> = (self.sandboxes.stranded.locked().iter())
-            .map(|(pod, ids, _)| (pod.clone(), ids.clone()))
+            .map(|(pod, ids, _, _)| (pod.clone(), ids.clone()))
             .collect();
         if kept.is_empty() && stranded.is_empty() {
             return;
@@ -1104,10 +1178,17 @@ impl ContainerService {
             .filter(|(_, same)| !**same)
             .map(|(stranded, _)| stranded)
             .collect();
-        self.sandboxes
-            .stranded
-            .locked()
-            .retain(|(pod, ids, _)| !gone.iter().any(|(p, i)| p == pod && i == ids));
+        let released: Vec<_> = {
+            let mut all = self.sandboxes.stranded.locked();
+            let (released, kept) = std::mem::take(&mut *all)
+                .into_iter()
+                .partition(|(pod, ids, _, _)| gone.iter().any(|(p, i)| p == pod && i == ids));
+            *all = kept;
+            released
+        };
+        for (_, _, _, stored) in released {
+            self.sandbox_unstore(stored);
+        }
     }
 
     /// In the engine service: let go of the published ports of a sandbox
@@ -1223,7 +1304,10 @@ impl ContainerService {
     /// `pod`, in this process and (once its pod is gone, or its records
     /// changed) in the engine service.
     pub(crate) fn sandbox_let_go(&self, pod: &str) {
-        self.sandboxes.held.locked().remove(pod);
+        let held = self.sandboxes.held.locked().remove(pod);
+        if let Some(held) = held {
+            self.sandbox_unstore(held.stored.locked().take());
+        }
         self.network.let_go(pod);
         // (an engine service holds its published ports until it sees this)
         self.db.announce_change();
@@ -1242,26 +1326,28 @@ impl ContainerService {
 }
 
 /// Serve `shm`, the `/dev/shm` of the sandbox `id`, on the socket of `dir` as
-/// a monitor serves its own ([`Served`]).
-fn serve_shm(dir: &Path, id: &str, shm: &Arc<OwnedFd>) -> io::Result<Served> {
+/// a monitor serves its own ([`Served`]): on `kept`, the listener the engine
+/// before served it on, when the socket file is still the one it was bound
+/// at, else on one bound here.
+fn serve_shm(
+    dir: &Path,
+    id: &str,
+    shm: &Arc<OwnedFd>,
+    kept: Option<(OwnedFd, (u64, u64))>,
+) -> io::Result<Served> {
     use std::os::unix::fs::MetadataExt;
     use velarx_wire::monitor::{client, iface::HELD_SHM, proto};
     std::fs::create_dir_all(dir)?;
     let path = dir.join(proto::SOCKET);
-    match std::fs::remove_file(&path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    // (through a descriptor of the directory: its path may be longer
-    // than a socket address allows)
-    let dirfd = rustix::fs::open(
-        dir,
-        rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?;
-    let listener =
-        std::os::unix::net::UnixListener::bind(proto::socket_path(&dirfd, proto::SOCKET))?;
+    let file = std::fs::symlink_metadata(&path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
+    let listener = match kept.filter(|(_, at)| Some(*at) == file) {
+        Some((listener, _)) => std::os::unix::net::UnixListener::from(listener),
+        None => bind_shm_socket(dir, &path)?,
+    };
     let meta = std::fs::symlink_metadata(&path)?;
+    let copy = listener.try_clone()?.into();
     listener.set_nonblocking(true)?;
     let listener = tokio::net::UnixListener::from_std(listener)?;
     let (id, shm) = (id.to_string(), Arc::clone(shm));
@@ -1300,7 +1386,27 @@ fn serve_shm(dir: &Path, id: &str, shm: &Arc<OwnedFd>) -> io::Result<Served> {
         conns,
         path,
         file: (meta.dev(), meta.ino()),
+        listener: copy,
+        stays: false,
     })
+}
+
+/// The listener of the socket `path` in `dir`, bound in place of what is
+/// there.
+fn bind_shm_socket(dir: &Path, path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+    use velarx_wire::monitor::proto;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    // (through a descriptor of the directory: its path may be longer
+    // than a socket address allows)
+    let dirfd = rustix::fs::open(
+        dir,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    std::os::unix::net::UnixListener::bind(proto::socket_path(&dirfd, proto::SOCKET))
 }
 
 #[cfg(test)]
@@ -1316,7 +1422,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let at = dir.path().join("sb");
         let shm = Arc::new(OwnedFd::from(std::fs::File::open(dir.path()).unwrap()));
-        let served = serve_shm(&at, "pod", &shm).unwrap();
+        let served = serve_shm(&at, "pod", &shm, None).unwrap();
         let dir2 = at.clone();
         let got = tokio::task::spawn_blocking(move || {
             let held = super::super::lifecycle::held_shm(&dir2).unwrap().unwrap();

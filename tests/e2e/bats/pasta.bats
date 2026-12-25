@@ -186,12 +186,12 @@ from-pod" "$out"
     newpid=$(cat "$pidfile")
     [ -n "$newpid" ] || { echo "needs the pasta of the container p1" >&2; exit 1; }
     id=$(sh_ container inspect --format '{{.Id}}' p1)
-    check "the namespace of the container is recorded" 1 "$(e2e_netns_records "$WORKDIR/storage/db.sqlite" "container/$id")"
+    check "the namespace of the container is recorded" 1 "$(e2e_netns_records "$WORKDIR/run/velarx" "container/$id")"
     sh_ container rm -t 0 -f p1 > /dev/null
     e2e_wait_exit "$newpid"
     check "pasta stopped with the container" "gone" "$(e2e_alive "$newpid")"
     check "no file of its pasta" "" "$(ls "$WORKDIR"/run/velarx/networks/pasta 2> /dev/null)"
-    check "and no record of its namespace" 0 "$(e2e_netns_records "$WORKDIR/storage/db.sqlite" "container/$id")"
+    check "and no record of its namespace" 0 "$(e2e_netns_records "$WORKDIR/run/velarx" "container/$id")"
 }
 
 # the runtime makes the network namespace of a container with a user
@@ -260,17 +260,17 @@ s.recv(4096)
     mon=$(monitor_of mk)
     pasta=$(cat "$WORKDIR/run/velarx/networks/pasta/$id.pid")
     check_match "its monitor" "^[0-9]+$" "$mon"
-    check "its namespace is recorded" 1 "$(e2e_netns_records "$WORKDIR/storage/db.sqlite" "container/$id")"
+    check "its namespace is recorded" 1 "$(e2e_netns_records "$WORKDIR/run/velarx" "container/$id")"
     kill -9 "$mon"
     e2e_wait_exit "$mon"
     check "the container runs on, its published port too" "from-mk" "$(fetch "$port")"
-    check "its namespace is still recorded" 1 "$(e2e_netns_records "$WORKDIR/storage/db.sqlite" "container/$id")"
+    check "its namespace is still recorded" 1 "$(e2e_netns_records "$WORKDIR/run/velarx" "container/$id")"
     kill -9 "$pid"
     timeout 30 "$CLI" --config "$CONF" --socket "$ESOCK" container wait mk > /dev/null ||
         e2e_die "the end of mk is not recorded"
     e2e_wait_exit "$pasta" || e2e_die "the pasta of mk outlived it"
     check "its pasta is gone" "gone" "$(e2e_alive "$pasta")"
-    check "and the record of its namespace" 0 "$(e2e_netns_records "$WORKDIR/storage/db.sqlite" "container/$id")"
+    check "and the record of its namespace" 0 "$(e2e_netns_records "$WORKDIR/run/velarx" "container/$id")"
     sh_ container rm mk > /dev/null
 }
 
@@ -367,15 +367,16 @@ restart_engine () {
     check "its pasta is gone" "gone" "$(e2e_alive "$pasta")"
     check "no file of its pasta" "" "$(ls "$WORKDIR/run/velarx/networks/pasta/$id".* 2> /dev/null)"
     check "its port is free" "free" "$(port_free "$port")"
-    check "no record of its namespace" 0 "$(e2e_netns_records "$WORKDIR/storage/db.sqlite" "container/$id")"
+    check "no record of its namespace" 0 "$(e2e_netns_records "$WORKDIR/run/velarx" "container/$id")"
     check "its row is gone" "gone" "$(store_row ek)"
 }
 
 # the monitor is killed in the middle of the release of the network: its
 # pasta is stopped, the record of its namespace is not forgotten yet (the
-# store's database is held from the stop of the pasta on, so the monitor
-# waits to forget it) and its exit is not in the store; the engine finds the
-# monitor gone and does the rest, with the same steps
+# lock of the records of the namespaces and the store's database are held
+# from the stop of the pasta on, so the monitor waits to forget it) and its
+# exit is not in the store; the engine finds the monitor gone and does the
+# rest, with the same steps
 @test "the monitor is killed while it releases the network: the engine finishes the release" {
     port=$((PORT + 14))
     sh_ container run -d --rm --name mh -p "$port:80" "$IMG" sh -c 'nc -lk -p 80 -e echo from-mh & sleep 5' > /dev/null
@@ -407,21 +408,23 @@ c.execute("ROLLBACK")
     e2e_wait_gone "$pidfile" 30 || e2e_die "the monitor did not stop the pasta of mh"
     echo > "$go"
     e2e_wait_line "$WORKDIR/mh.held" '^held$' 10 || e2e_die "the store database is not held"
+    e2e_hold_lock "$WORKDIR/run/velarx/ns/namespaces.lock"
     kill -CONT "$pasta"
     e2e_wait_exit "$pasta" 30 || e2e_die "the pasta of mh did not end"
     kill -9 "$mon"
     e2e_wait_exit "$mon" 10
     check "its port is free" "free" "$(port_free "$port")"
-    check "the record of its namespace stays" 1 "$(e2e_netns_records "$WORKDIR/storage/db.sqlite" "container/$id")"
+    check "the record of its namespace stays" 1 "$(e2e_netns_records "$WORKDIR/run/velarx" "container/$id")"
     check_match "its exit is not in the store" "^running" "$(store_row mh)"
     echo > "$release"
     wait "$holder"
+    e2e_release_lock
     rm -f "$go" "$release"
     # (its files go first, the monitor directory last, then its row)
     e2e_wait_gone "$WORKDIR/run/velarx/mon/${id:0:12}" 30 || e2e_die "the engine did not remove mh"
     for _ in $(seq 50); do [ "$(store_row mh)" = gone ] && break; sleep 0.1; done
     check "its row is gone" "gone" "$(store_row mh)"
-    check "and the record of its namespace" 0 "$(e2e_netns_records "$WORKDIR/storage/db.sqlite" "container/$id")"
+    check "and the record of its namespace" 0 "$(e2e_netns_records "$WORKDIR/run/velarx" "container/$id")"
     check "no file of its pasta" "" "$(ls "$WORKDIR/run/velarx/networks/pasta/$id".* 2> /dev/null)"
 }
 

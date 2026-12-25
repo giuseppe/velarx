@@ -198,6 +198,7 @@ teardown_file () {
         # (podman's files belong to its user namespace; its pause process
         # is named in the run directory that goes with them)
         pause=$(cat "$WORKDIR/run/libpod/tmp/pause.pid" 2> /dev/null)
+        e2e_stop_pauses "$WORKDIR"
         podman --root "$WORKDIR/podman/root" --runroot "$WORKDIR/podman/run" unshare rm -rf "$WORKDIR" 2> /dev/null
         [ -z "$pause" ] || kill "$pause" 2> /dev/null
     fi

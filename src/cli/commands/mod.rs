@@ -212,11 +212,7 @@ fn main_as(binary: Binary, startup: &velarx_sys::fd::Startup) -> anyhow::Result<
                 // `--help`, `version` and the like never get this far)
                 velarx_base::cgroup::require_v2().map_err(anyhow::Error::msg)?;
                 if cli::joins_namespaces(&cli.command) {
-                    velarx_runtime::userns::rootless::join(
-                        &cli.global.config,
-                        "engine",
-                        cli::starts_processes(&cli.command),
-                    )?;
+                    velarx_runtime::userns::rootless::join(&cli.global.config)?;
                 }
             }
             #[cfg(not(feature = "engine"))]
@@ -372,12 +368,11 @@ fn run_unshare(
             config.server.state_dir.clone().into_os_string(),
         ),
     ];
-    let netns_run = rootless_netns.then(|| config.server.state_dir.join("networks"));
     Err(velarx_runtime::userns::rootless::unshare(
-        &config.paths().database(),
+        &config.server.state_dir,
         &argv,
         &env,
-        netns_run.as_deref(),
+        rootless_netns,
     )
     .into())
 }

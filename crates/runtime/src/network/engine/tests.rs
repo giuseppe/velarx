@@ -32,7 +32,7 @@ fn a_connect_request_is_parsed_where_the_words_are() {
 #[test]
 fn an_attachment_with_a_namespace_is_not_stale() {
     let dir = tempfile::tempdir().unwrap();
-    let records = Records::new(&dir.path().join("db.sqlite"));
+    let records = Records::new(dir.path());
     let mine = velarx_nsid::own(velarx_nsid::Kind::Net).unwrap();
     records.record("starting", &mine).unwrap();
     records.record("removed", &mine).unwrap();
@@ -93,7 +93,6 @@ async fn a_container_disconnected_from_its_last_network_has_no_network() {
         db.clone(),
         EngineOptions {
             state_dir: dir.path().to_path_buf(),
-            db_path: dir.path().join("db.sqlite"),
             bridge: BridgeConfig::default(),
             table: "t".into(),
             helper_exe: "velarx".into(),
@@ -145,7 +144,6 @@ async fn a_host_port_of_another_container_is_picked_again() {
         db.clone(),
         EngineOptions {
             state_dir: dir.path().to_path_buf(),
-            db_path: dir.path().join("db.sqlite"),
             bridge: BridgeConfig::default(),
             table: "t".into(),
             helper_exe: "velarx".into(),
@@ -192,7 +190,6 @@ async fn rootless_without_pasta_fails_and_does_not_fall_back() {
         db,
         EngineOptions {
             state_dir: dir.path().to_path_buf(),
-            db_path: dir.path().join("db.sqlite"),
             bridge: BridgeConfig::default(),
             table: "t".into(),
             helper_exe: "velarx".into(),
@@ -612,7 +609,6 @@ async fn engine_with_a_driver_of(
         db.clone(),
         EngineOptions {
             state_dir: dir.to_path_buf(),
-            db_path: dir.join("db.sqlite"),
             bridge: BridgeConfig::default(),
             table: "t".into(),
             helper_exe: "velarx".into(),
@@ -1138,7 +1134,6 @@ async fn a_failed_prepare_detaches_the_drivers_before_it() {
         db.clone(),
         EngineOptions {
             state_dir: dir.path().to_path_buf(),
-            db_path: dir.path().join("db.sqlite"),
             bridge: BridgeConfig::default(),
             table: "t".into(),
             helper_exe: "velarx".into(),
@@ -1185,7 +1180,6 @@ async fn engine_on(dir: &std::path::Path) -> (Database, ContainerNetworks) {
         db.clone(),
         EngineOptions {
             state_dir: dir.to_path_buf(),
-            db_path: dir.join("db.sqlite"),
             bridge: BridgeConfig::default(),
             table: "t".into(),
             helper_exe: "velarx".into(),

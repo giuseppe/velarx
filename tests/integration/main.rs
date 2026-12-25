@@ -33,6 +33,7 @@ mod fuzz_corpus;
 mod gc_tests;
 mod hold_tests;
 mod integration_tests;
+mod kept_listeners_tests;
 mod lazy_tests;
 mod manifest_tests;
 mod merged_tree_tests;

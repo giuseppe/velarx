@@ -21,7 +21,7 @@ pub(super) fn cni_attachment_live(
 ) -> bool {
     running.contains(id)
         || (sandboxes.contains(id) && records.exists(id))
-        || (containers.contains(id) && records.exists(id) && !records.release_failed_at(id))
+        || (containers.contains(id) && records.in_use(id))
 }
 
 impl ContainerNetworks {

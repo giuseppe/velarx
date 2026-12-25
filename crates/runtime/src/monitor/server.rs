@@ -397,9 +397,10 @@ pub struct Monitor {
     /// when the check writes one: the engine's descriptor, replaced by
     /// `Update`.
     health_log_dir: Option<OwnedFd>,
-    /// The rootless namespace of the bridge networks, held for life: the
-    /// monitor is one of its holders.
-    bridge_netns: Option<OwnedFd>,
+    /// The rootless namespace of the bridge networks, held open for life:
+    /// it lives as long as a container is on a bridge, and is found
+    /// through this descriptor when its holder is gone.
+    _bridge_netns: Option<OwnedFd>,
     /// The other namespaces of the pod, held for life: their kinds are
     /// `MonitorConfig::pod_ns`.
     pod_ns: Vec<OwnedFd>,
