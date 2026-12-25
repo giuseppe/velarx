@@ -363,12 +363,13 @@ pub fn finish(
     }
     // (the image goes in the transaction of the row: a process that is
     // killed between the two would never remove it, no row says it is due)
-    let (id, rmi) = (plan.id.clone(), plan.image.clone());
+    let (id, rmi, staging) = (plan.id.clone(), plan.image.clone(), plan.staging.clone());
     let deleted = a.call(move |c| {
         velarx_db::delete_container_then(c, &id, |c| {
             // (the row is deleted: the transaction goes on with the image)
             velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::DeleteRow));
-            rmi.as_ref().and_then(|i| remove_image(c, &id, i))
+            rmi.as_ref()
+                .and_then(|i| remove_image(c, &id, i, staging.as_deref()))
         })
     });
     if matches!(deleted, Ok(_) | Err(DbError::NotFound(_))) {
@@ -414,6 +415,7 @@ fn remove_image(
     conn: &mut rusqlite::Connection,
     container: &str,
     image: &ImageRef,
+    staging: Option<&std::path::Path>,
 ) -> Option<ImageChange> {
     let warn = |why: &dyn std::fmt::Display| {
         tracing::warn!("The image of the container {container} is not removed: {why}");
@@ -436,14 +438,22 @@ fn remove_image(
     // (the image is there: the tags above are its)
     match velarx_db::containers_using_image(conn, &image.id) {
         Ok(users) => {
+            // (the pins of the builds that run, under the lock of the store
+            // held exclusive: a build pins under it held shared)
+            let pinned = match staging.map(velarx_storage::holds::pinned).transpose() {
+                Ok(p) => p.is_some_and(|p| p.images.contains(&image.id)),
+                Err(e) => return warn(&format!("the holds of the builds: {e}")),
+            };
             velarx_lock_core::traced!(saw_store(|s| {
                 s.image = Some(true);
                 s.rows = Some(!users.is_empty());
+                s.image_pinned = Some(pinned);
             }));
             // (podman's words when another container uses it)
-            match image_verdict(true, !users.is_empty()) {
+            match image_verdict(true, !users.is_empty(), pinned, false) {
                 ImageVerdict::Go => {}
                 ImageVerdict::InUse => return warn(&"image is in use by a container"),
+                ImageVerdict::Pinned => return warn(&"image is in use by a build in progress"),
                 // (it was looked at above: not reached, and said as it is)
                 ImageVerdict::Absent => return warn(&"the image is not there"),
             }
@@ -566,6 +576,7 @@ mod tests {
             db: db.clone(),
             start_lock: dir.path().join("c1.lock"),
             storage_lock: dir.path().join("storage.lock"),
+            staging: None,
             events: EventLog::File {
                 path: dir.path().join("events"),
                 max_size: 0,

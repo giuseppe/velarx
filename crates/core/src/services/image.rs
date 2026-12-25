@@ -1265,10 +1265,7 @@ impl ImageService {
             )));
         }
         // (the rows go with the lock of the store held exclusive, for a
-        // forced removal too: what a pull reads of the image holds it shared.
-        // A build that pins the image holds it shared while it does: asked
-        // under the exclusive one, the image is pinned or still free; a
-        // forced removal takes it away pinned)
+        // forced removal too: what a pull reads of the image holds it shared)
         let exclusive = StoreHeld::wait(
             &StorageLock::path_of_staging(&self.staging_dir),
             StoreRole::Take,
@@ -1288,7 +1285,17 @@ impl ImageService {
         // have removed the image: then it is not there, as for a removal
         // that comes after)
         let (found, users) = self.look_under_lock(&image.id).await?;
-        let image = match (image_verdict(found.is_some(), !users.is_empty()), found) {
+        // (a build pins an image under the lock held shared, after it
+        // looked that the image is there: asked under the exclusive one, the
+        // image is pinned or still free.  A forced removal takes it pinned,
+        // as podman's rmi -f; a prune is never forced)
+        let forced = force && !unless_pinned;
+        let pinned = found.is_some() && !forced && self.image_is_pinned(&image.id)?;
+        if !forced {
+            velarx_lock_core::traced!(saw_store(|s| s.image_pinned = Some(pinned)));
+        }
+        let verdict = image_verdict(found.is_some(), !users.is_empty(), pinned, forced);
+        let image = match (verdict, found) {
             (ImageVerdict::Go, Some(found)) => found,
             (ImageVerdict::InUse, _) => {
                 return Err(ImageError::Storage(format!(
@@ -1301,16 +1308,14 @@ impl ImageService {
                     }
                 )))
             }
+            (ImageVerdict::Pinned, _) if unless_pinned => return Ok(None),
+            (ImageVerdict::Pinned, _) => {
+                return Err(ImageError::Storage(
+                    "image is in use by a build in progress: wait for it, or force".into(),
+                ))
+            }
             _ => return Err(ImageError::NotFound(reference.to_string())),
         };
-        if (unless_pinned || !force) && self.image_is_pinned(&image.id)? {
-            if unless_pinned {
-                return Ok(None);
-            }
-            return Err(ImageError::Storage(
-                "image is in use by a build in progress: wait for it, or force".into(),
-            ));
-        }
         // (a removal that had the lock first may have removed it: then it
         // is not there, as for a removal that comes after)
         let deleted = match unchanged {

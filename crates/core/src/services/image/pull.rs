@@ -2754,7 +2754,7 @@ mod stored_tests {
         assert!(why.contains("in use by the container c1"), "{why}");
         assert!(service.get(&id).await.is_ok());
         assert_eq!(
-            replay::<Store>(Pc::RmStart, &record).unwrap().pc,
+            replay::<Store>(Pc::RmStart(false), &record).unwrap().pc,
             Pc::Done,
             "{record:?}"
         );
@@ -2867,7 +2867,7 @@ mod stored_tests {
         service.remove(&id, false).await.unwrap();
         let record = take_record();
         assert_eq!(
-            replay::<Store>(Pc::RmStart, &record).unwrap().pc,
+            replay::<Store>(Pc::RmStart(false), &record).unwrap().pc,
             Pc::Done,
             "{record:?}"
         );

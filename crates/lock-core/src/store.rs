@@ -30,6 +30,12 @@
 //! - the removal of an image (`image.rs`): exclusive for the check and the
 //!   delete of the row, then, with the lock let go, the release of the layers
 //!   it freed (`release_unused_layers`: a collection of the layers alone);
+//!   one that is not forced (`rmi`, a prune) leaves an image a build pins,
+//!   a forced one (`rmi -f`) removes it as podman does;
+//! - a build (`velarx-build`, through the engine's `ImagePin`): the store
+//!   shared to look that the image is there and pin it in its hold, which
+//!   the build keeps open; the pin ends when the hold does, with no lock
+//!   (the build ended, or its process died: the kernel drops the `flock`);
 //! - a collection (`gc.rs` `collect`): exclusive; the staging of a layer is removed
 //!   only while its lease is held, and the lease is only TRIED (a puller
 //!   holds it and waits for the store, so waiting for it would be a
@@ -103,7 +109,8 @@ pub fn layer_verdict(present: bool, named: bool, used: bool, pinned: bool) -> La
 }
 
 /// What the removal of an image finds (the store held exclusive): the image
-/// is not there, a container uses it (`used`), or it goes.
+/// is not there, a container uses it (`used`), a build pins it and the
+/// removal is not forced, or it goes.
 #[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Image {
@@ -111,17 +118,25 @@ pub enum Image {
     Absent,
     /// A container row uses the image: it is refused.
     InUse,
+    /// A live build pins the image and the removal is not forced: it is
+    /// refused (a prune leaves it).
+    Pinned,
     /// The image row is deleted.
     Go,
 }
 
-/// What the removal of an image does, from whether it is there (`present`)
-/// and whether a container uses it (`used`).
-pub fn image_verdict(present: bool, used: bool) -> Image {
+/// What the removal of an image does, from whether it is there (`present`),
+/// whether a container uses it (`used`), whether the hold of a live build
+/// pins it (`pinned`) and whether the removal is forced (`force`, podman's
+/// `rmi -f`, which removes an image a build uses: the build then fails
+/// when it reads it).
+pub fn image_verdict(present: bool, used: bool, pinned: bool, force: bool) -> Image {
     if !present {
         Image::Absent
     } else if used {
         Image::InUse
+    } else if pinned && !force {
+        Image::Pinned
     } else {
         Image::Go
     }
@@ -164,7 +179,8 @@ pub enum Lock {
 }
 
 /// Where an actor is.  The `bool` of a pull is whether the layer was there
-/// when it pinned it; of a settle, whether it is a `--rmi`.
+/// when it pinned it; of a settle, whether it is a `--rmi`; of the removal
+/// of an image, whether it is forced.
 #[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Pc {
@@ -195,8 +211,8 @@ pub enum Pc {
     SettleRmiTaken,
     SettleRmiRow,
     SettleRmiEnd,
-    RmStart,
-    RmLooks,
+    RmStart(bool),
+    RmLooks(bool),
     RmDeleted,
     RmRefused,
     ReleaseStart,
@@ -209,6 +225,11 @@ pub enum Pc {
     UnownedStart,
     UnownedHeld,
     UnownedEnd,
+    BuildStart,
+    BuildLooks,
+    BuildPinned,
+    BuildRefused,
+    BuildHolding,
     Done,
 }
 
@@ -226,6 +247,8 @@ pub struct Obs {
     pub pinned: bool,
     /// No other actor holds the lock a `TryLock` asks for.
     pub free: bool,
+    /// The hold of some live build pins the image.
+    pub image_pinned: bool,
 }
 
 /// What a step does to the locks and the world.
@@ -260,6 +283,10 @@ pub enum Op {
     RemoveLayer,
     /// The files of every container no row names are removed.
     RemoveOrphans,
+    /// The build pins the image in its hold.
+    PinImage,
+    /// The hold of the build ends (with no lock: the build ended or died).
+    UnpinImage,
 }
 
 #[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
@@ -285,7 +312,10 @@ pub fn held(pc: Pc) -> (Hold, Hold) {
         | Pc::CreateRefused
         | Pc::SettleHeld(_)
         | Pc::SettleDirGone(_)
-        | Pc::SettleRowGone => (Hold::No, Hold::Shared),
+        | Pc::SettleRowGone
+        | Pc::BuildLooks
+        | Pc::BuildPinned
+        | Pc::BuildRefused => (Hold::No, Hold::Shared),
         Pc::PullPlans | Pc::PullPinned(_) => (Hold::Exclusive, Hold::Shared),
         Pc::PullCommit(_) | Pc::PullLayered(_) | Pc::PullRecorded | Pc::PullUnpinned => {
             (Hold::Exclusive, Hold::Shared)
@@ -294,7 +324,7 @@ pub fn held(pc: Pc) -> (Hold, Hold) {
         Pc::SettleRmiTaken
         | Pc::SettleRmiRow
         | Pc::SettleRmiEnd
-        | Pc::RmLooks
+        | Pc::RmLooks(_)
         | Pc::RmDeleted
         | Pc::RmRefused
         | Pc::GcStaging
@@ -309,10 +339,12 @@ pub fn held(pc: Pc) -> (Hold, Hold) {
         | Pc::CreateStart
         | Pc::SettleStart(_)
         | Pc::SettleRmiFree
-        | Pc::RmStart
+        | Pc::RmStart(_)
         | Pc::ReleaseStart
         | Pc::GcStart
         | Pc::UnownedStart
+        | Pc::BuildStart
+        | Pc::BuildHolding
         | Pc::Done => (Hold::No, Hold::No),
     }
 }
@@ -366,16 +398,19 @@ pub fn step(pc: Pc, obs: Obs) -> Step {
             Pc::SettleRmiTaken,
         ),
         Pc::SettleRmiTaken => go(Op::DeleteRow, Pc::SettleRmiRow),
-        Pc::SettleRmiRow => match image_verdict(obs.image, obs.rows) {
+        Pc::SettleRmiRow => match image_verdict(obs.image, obs.rows, obs.image_pinned, false) {
             Image::Go => go(Op::DeleteImage, Pc::SettleRmiEnd),
-            Image::Absent | Image::InUse => go(Op::Nop, Pc::SettleRmiEnd),
+            Image::Absent | Image::InUse | Image::Pinned => go(Op::Nop, Pc::SettleRmiEnd),
         },
         Pc::SettleRmiEnd => go(Op::Unlock(Lock::Store), Pc::Done),
 
-        Pc::RmStart => go(Op::Lock(Lock::Store, store_mode(Role::Take)), Pc::RmLooks),
-        Pc::RmLooks => match image_verdict(obs.image, obs.rows) {
+        Pc::RmStart(force) => go(
+            Op::Lock(Lock::Store, store_mode(Role::Take)),
+            Pc::RmLooks(force),
+        ),
+        Pc::RmLooks(force) => match image_verdict(obs.image, obs.rows, obs.image_pinned, force) {
             Image::Go => go(Op::DeleteImage, Pc::RmDeleted),
-            Image::Absent | Image::InUse => go(Op::Nop, Pc::RmRefused),
+            Image::Absent | Image::InUse | Image::Pinned => go(Op::Nop, Pc::RmRefused),
         },
         Pc::RmDeleted => go(Op::Unlock(Lock::Store), Pc::ReleaseStart),
         Pc::ReleaseStart => go(Op::Lock(Lock::Store, store_mode(Role::Take)), Pc::GcLooks),
@@ -407,6 +442,18 @@ pub fn step(pc: Pc, obs: Obs) -> Step {
         Pc::UnownedHeld => go(Op::RemoveOrphans, Pc::UnownedEnd),
         Pc::UnownedEnd => go(Op::Unlock(Lock::Store), Pc::Done),
 
+        Pc::BuildStart => go(Op::Lock(Lock::Store, store_mode(Role::Use)), Pc::BuildLooks),
+        Pc::BuildLooks => {
+            if obs.image {
+                go(Op::PinImage, Pc::BuildPinned)
+            } else {
+                go(Op::Nop, Pc::BuildRefused)
+            }
+        }
+        Pc::BuildPinned => go(Op::Unlock(Lock::Store), Pc::BuildHolding),
+        Pc::BuildRefused => go(Op::Unlock(Lock::Store), Pc::Done),
+        Pc::BuildHolding => go(Op::UnpinImage, Pc::Done),
+
         Pc::Done => go(Op::Nop, Pc::Done),
     }
 }
@@ -422,6 +469,7 @@ mod tests {
             rows,
             pinned,
             free: true,
+            image_pinned: false,
         }
     }
 
@@ -453,11 +501,41 @@ mod tests {
     }
 
     #[test]
-    fn an_image_goes_only_when_it_is_there_and_no_container_uses_it() {
-        assert_eq!(image_verdict(false, false), Image::Absent);
-        assert_eq!(image_verdict(false, true), Image::Absent);
-        assert_eq!(image_verdict(true, true), Image::InUse);
-        assert_eq!(image_verdict(true, false), Image::Go);
+    fn an_image_goes_only_when_it_is_there_no_container_uses_it_and_no_build_keeps_it() {
+        for bits in 0..16u8 {
+            let (present, used, pinned, force) =
+                (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            let want = if !present {
+                Image::Absent
+            } else if used {
+                Image::InUse
+            } else if pinned && !force {
+                Image::Pinned
+            } else {
+                Image::Go
+            };
+            assert_eq!(image_verdict(present, used, pinned, force), want);
+        }
+    }
+
+    /// A build pins the image under the store shared, only when it is
+    /// there; an image it pins is left by a removal that is not forced,
+    /// and taken by a forced one.
+    #[test]
+    fn a_build_pins_its_image_and_only_a_forced_removal_takes_it() {
+        let kept = Obs {
+            image_pinned: true,
+            ..obs(true, true, false, false)
+        };
+        assert_eq!(step(Pc::BuildLooks, kept).op, Op::PinImage);
+        assert_eq!(held(Pc::BuildLooks), (Hold::No, Hold::Shared));
+        let gone = obs(false, true, false, false);
+        assert_eq!(step(Pc::BuildLooks, gone).next, Pc::BuildRefused);
+        assert_eq!(step(Pc::RmLooks(false), kept).op, Op::Nop);
+        assert_eq!(step(Pc::RmLooks(true), kept).op, Op::DeleteImage);
+        assert_eq!(step(Pc::SettleRmiRow, kept).op, Op::Nop);
+        assert_eq!(step(Pc::BuildHolding, kept).op, Op::UnpinImage);
+        assert_eq!(held(Pc::BuildHolding), (Hold::No, Hold::No));
     }
 
     #[test]
@@ -477,9 +555,11 @@ mod tests {
             Pc::CreateStart,
             Pc::SettleStart(false),
             Pc::SettleStart(true),
-            Pc::RmStart,
+            Pc::RmStart(false),
+            Pc::RmStart(true),
             Pc::GcStart,
             Pc::UnownedStart,
+            Pc::BuildStart,
         ];
         for start in starts {
             // (image, layer, rows, pinned)
@@ -538,8 +618,15 @@ mod tests {
             Pc::SettleRmiTaken,
             Pc::SettleRmiRow,
             Pc::SettleRmiEnd,
-            Pc::RmStart,
-            Pc::RmLooks,
+            Pc::RmStart(false),
+            Pc::RmLooks(false),
+            Pc::RmStart(true),
+            Pc::RmLooks(true),
+            Pc::BuildStart,
+            Pc::BuildLooks,
+            Pc::BuildPinned,
+            Pc::BuildRefused,
+            Pc::BuildHolding,
             Pc::RmDeleted,
             Pc::RmRefused,
             Pc::ReleaseStart,
@@ -555,13 +642,14 @@ mod tests {
             Pc::Done,
         ];
         for pc in pcs {
-            for bits in 0..16u8 {
+            for bits in 0..32u8 {
                 let o = Obs {
                     image: bits & 1 != 0,
                     layer: bits & 2 != 0,
                     rows: bits & 4 != 0,
                     pinned: false,
                     free: bits & 8 != 0,
+                    image_pinned: bits & 16 != 0,
                 };
                 if let Op::Lock(Lock::Lease, _) = step(pc, o).op {
                     assert_eq!(held(pc).1, Hold::No, "{pc:?} waits for the lease");

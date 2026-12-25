@@ -51,6 +51,7 @@ impl ContainerService {
                 .store_lock
                 .clone()
                 .unwrap_or_else(|| db.with_file_name("storage.lock")),
+            staging: Some(self.image_service.hold_path("")),
             db,
             start_lock: self.start_lock_file(id),
             events,
