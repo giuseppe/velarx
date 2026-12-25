@@ -18,12 +18,17 @@ pub enum Stages {
     Wrong,
 }
 
+/// What happens to a staged file before the fetcher says it staged it:
+/// told the staging directory, the file's name in it and its key.
+pub type Meanwhile = Arc<dyn Fn(&std::fs::File, &str, &str) + Send + Sync>;
+
 /// A fetcher of files by their fs-verity keys, with their bytes.
 pub struct Fake {
     how: Stages,
     /// The files it has: key, bytes
     files: Vec<(String, Vec<u8>)>,
     asked: Arc<AtomicUsize>,
+    meanwhile: Option<Meanwhile>,
 }
 
 impl Fake {
@@ -35,7 +40,21 @@ impl Fake {
 
     /// A fetcher that stages each file of `files` (key, bytes) as `how`.
     pub fn of(how: Stages, files: Vec<(String, Vec<u8>)>, asked: Arc<AtomicUsize>) -> Self {
-        Self { how, files, asked }
+        Self {
+            how,
+            files,
+            asked,
+            meanwhile: None,
+        }
+    }
+
+    /// The fetcher, with `meanwhile` done to each file it staged before it
+    /// says so (what another party does to the staging in between).
+    pub fn meanwhile(self, meanwhile: Meanwhile) -> Self {
+        Self {
+            meanwhile: Some(meanwhile),
+            ..self
+        }
     }
 }
 
@@ -93,6 +112,9 @@ impl StagingFetcher for Fake {
             std::fs::File::from(file)
                 .write_all(body)
                 .map_err(|e| failed(e.to_string()))?;
+            if let Some(meanwhile) = &self.meanwhile {
+                meanwhile(&layer.staging, &rel, name);
+            }
         }
         let staged = Event {
             objects: (0..call.objects.len() as u32).collect(),
