@@ -49,7 +49,16 @@ impl ContainerService {
             Event::Oom => ContainerNotice::Oom { id: id.to_string() },
             Event::Seccomp(call) => {
                 self.seccomp_called(id, &call).await;
-                return Ok(());
+                let (name, (image, mut attributes)) = self.names_of(id).await?;
+                attributes.push(("syscall".into(), call.call));
+                attributes.push(("times".into(), call.times.to_string()));
+                ContainerNotice::Action {
+                    id: id.to_string(),
+                    name,
+                    image,
+                    action: "seccomp_notified",
+                    attributes,
+                }
             }
             Event::Started {
                 restarted: true, ..

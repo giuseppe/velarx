@@ -88,7 +88,9 @@ pub enum ContainerNotice {
     /// (create, init, start, stop, kill, pause, unpause, restart, rename,
     /// remove), with its attributes (its labels first, as podman's events
     /// carry them); or the engine saw what CRI-O counts: `monitor_lost`,
-    /// its monitor is gone while it runs.
+    /// its monitor is gone while it runs, and `seccomp_notified`, its
+    /// monitor answered a call its profile denies (`syscall`, and `times`:
+    /// how many so far, told at the first and each power of two).
     Action {
         id: String,
         name: String,
