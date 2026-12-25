@@ -50,11 +50,21 @@ struct Pulls {
     layers_reused: u64,
 }
 
+/// What happened to the containers of the CRI.
+#[derive(Default)]
+struct Containers {
+    /// Killed by the kernel for lack of memory
+    oom: u64,
+    /// The same by the name of the container, while it is there
+    oom_by_name: BTreeMap<String, u64>,
+}
+
 #[derive(Default)]
 pub struct Metrics {
     /// The calls by RPC
     calls: Mutex<BTreeMap<String, Calls>>,
     pulls: Mutex<Pulls>,
+    containers: Mutex<Containers>,
     /// The series of CRI-O are given under its names too
     crio_names: bool,
 }
@@ -112,6 +122,18 @@ impl Metrics {
             .failed
             .entry(format!("{code:?}"))
             .or_default() += 1;
+    }
+
+    /// The kernel killed the container `name` for lack of memory.
+    pub fn oom_killed(&self, name: &str) {
+        let mut c = self.containers.locked();
+        c.oom += 1;
+        *c.oom_by_name.entry(name.to_string()).or_default() += 1;
+    }
+
+    /// The container `name` was removed: its series go.
+    pub fn forget(&self, name: &str) {
+        self.containers.locked().oom_by_name.remove(name);
     }
 
     /// The metrics as Prometheus reads them.
@@ -246,7 +268,38 @@ impl Metrics {
             "Layers of the pulls of PullImage that the store had already.",
             p.layers_reused,
         );
+        drop(p);
+        let c = self.containers.locked();
+        counter(
+            out,
+            prefix,
+            "containers_oom_total",
+            "Containers the kernel killed for lack of memory.",
+            c.oom,
+        );
+        header(
+            out,
+            prefix,
+            "containers_oom_count_total",
+            "counter",
+            "Containers the kernel killed for lack of memory, by the name of the container.",
+        );
+        for (name, n) in &c.oom_by_name {
+            let _ = writeln!(
+                out,
+                "{prefix}containers_oom_count_total{{name=\"{}\"}} {n}",
+                escaped(name)
+            );
+        }
     }
+}
+
+/// `value` as the value of a label.
+fn escaped(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 /// A counter without labels.
@@ -457,6 +510,38 @@ mod tests {
             "# HELP velarx_cri_image_pulls_success_total Pulls of PullImage that gave an image.\n\
              # TYPE velarx_cri_image_pulls_success_total counter\n"
         ));
+    }
+
+    #[test]
+    fn the_containers_killed_for_lack_of_memory_are_counted_by_name() {
+        let m = Metrics::default().with_crio_names();
+        m.oom_killed("k8s_web_p_ns_uid_0");
+        m.oom_killed("k8s_web_p_ns_uid_0");
+        m.oom_killed("k8s_db_p_ns_uid_1");
+        m.oom_killed("a \"quoted\" \\ name\n");
+        let text = m.render();
+        let lines = [
+            "velarx_cri_containers_oom_total 4",
+            r#"velarx_cri_containers_oom_count_total{name="a \"quoted\" \\ name\n"} 1"#,
+            r#"velarx_cri_containers_oom_count_total{name="k8s_db_p_ns_uid_1"} 1"#,
+            r#"velarx_cri_containers_oom_count_total{name="k8s_web_p_ns_uid_0"} 2"#,
+        ];
+        assert_eq!(lines_of(&text, "velarx_cri_containers_"), lines);
+        let crio: Vec<String> = lines
+            .iter()
+            .map(|l| l.replacen("velarx_cri_", "container_runtime_crio_", 1))
+            .collect();
+        assert_eq!(lines_of(&text, "container_runtime_crio_containers_"), crio);
+        // (a container that is removed takes its series, not the total)
+        m.forget("k8s_web_p_ns_uid_0");
+        m.forget("a \"quoted\" \\ name\n");
+        assert_eq!(
+            lines_of(&m.render(), "velarx_cri_containers_"),
+            [
+                "velarx_cri_containers_oom_total 4",
+                r#"velarx_cri_containers_oom_count_total{name="k8s_db_p_ns_uid_1"} 1"#,
+            ]
+        );
     }
 
     #[test]

@@ -1091,6 +1091,7 @@ async fn an_event_of_a_pod_the_engine_cannot_read_ends_the_stream_with_an_error(
     held.send(velarx_cri::engine::EngineEvent {
         object: "pod".into(),
         container_id: "pod9".into(),
+        name: String::new(),
         pod_id: String::new(),
         action: "create".into(),
         time_ns: 1,

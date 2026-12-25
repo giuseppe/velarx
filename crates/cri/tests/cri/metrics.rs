@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tonic::Request;
 use velarx_cri::api::image_service_server::ImageService;
 use velarx_cri::api::*;
+use velarx_cri::engine::EngineEvent;
 use velarx_cri::metrics::Metrics;
 use velarx_proto::workload::{BySource, TransferStats};
 
@@ -67,6 +68,79 @@ async fn the_pulls_of_pull_image_are_counted_with_their_bytes() {
             "velarx_cri_image_pulls_bytes_total 8192",
             "velarx_cri_image_pulls_skipped_bytes_total 2048",
             "velarx_cri_image_layer_reuse_total 2",
+        ]
+    );
+}
+
+/// The event `action` of the container `name` of the CRI (`kind`: with the
+/// label of the CRI), with `attributes`.
+fn event(action: &str, name: &str, kind: bool, attributes: &[(&str, &str)]) -> EngineEvent {
+    let mut all: std::collections::BTreeMap<String, String> = attributes
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    if kind {
+        all.insert(velarx_cri::meta::KIND.into(), "container".into());
+    }
+    EngineEvent {
+        object: "container".into(),
+        container_id: format!("id-{name}"),
+        name: name.into(),
+        pod_id: String::new(),
+        action: action.into(),
+        time_ns: 1,
+        attributes: all,
+    }
+}
+
+/// The events of the engine that `cri` follows, sent; returns when it
+/// counted them (it follows again once they end).
+async fn followed(
+    mock: &Mock,
+    cri: &Arc<velarx_cri::service::Cri<Mock>>,
+    events: Vec<EngineEvent>,
+) {
+    mock.st.lock().unwrap().hold_events = true;
+    cri.watch_events();
+    mock.events_held.notified().await;
+    let held = mock.st.lock().unwrap().events_held.take().unwrap();
+    for ev in events {
+        held.send(ev).await.unwrap();
+    }
+    drop(held);
+    mock.events_held.notified().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_containers_killed_for_lack_of_memory_are_counted() {
+    let metrics = Arc::new(Metrics::default());
+    let (mock, cri) = Mock::cri_with(|c| c.with_metrics(metrics.clone()));
+    let oom = [("oomKilled", "true")];
+    followed(
+        &mock,
+        &cri,
+        vec![
+            event("died", "k8s_web_p_ns_u_0", true, &oom),
+            event("died", "k8s_web_p_ns_u_1", true, &oom),
+            event(
+                "died",
+                "k8s_web_p_ns_u_1",
+                true,
+                &[("containerExitCode", "1")],
+            ),
+            event("died", "k8s_db_p_ns_u_0", true, &oom),
+            event("remove", "k8s_db_p_ns_u_0", true, &[]),
+            // (a container the CRI did not make)
+            event("died", "web", false, &oom),
+        ],
+    )
+    .await;
+    assert_eq!(
+        lines(&metrics, "velarx_cri_containers_oom"),
+        [
+            "velarx_cri_containers_oom_total 3",
+            r#"velarx_cri_containers_oom_count_total{name="k8s_web_p_ns_u_0"} 1"#,
+            r#"velarx_cri_containers_oom_count_total{name="k8s_web_p_ns_u_1"} 1"#,
         ]
     );
 }

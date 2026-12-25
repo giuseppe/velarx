@@ -223,6 +223,8 @@ pub struct EngineEvent {
     pub object: String,
     /// The id of the container, or of the pod
     pub container_id: String,
+    /// The name of the container, or of the pod
+    pub name: String,
     pub pod_id: String,
     pub action: String,
     pub time_ns: i64,

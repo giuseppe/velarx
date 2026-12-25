@@ -244,7 +244,7 @@ async fn watching(
     mock: &Arc<Mock>,
 ) -> tokio::sync::mpsc::Sender<velarx_cri::engine::EngineEvent> {
     mock.st.lock().unwrap().hold_events = true;
-    cri.watch_nri();
+    cri.watch_events();
     for _ in 0..200 {
         if let Some(tx) = mock.st.lock().unwrap().events_held.clone() {
             return tx;
@@ -258,6 +258,7 @@ fn died(id: &str, pod: &str) -> velarx_cri::engine::EngineEvent {
     velarx_cri::engine::EngineEvent {
         object: "container".into(),
         container_id: id.into(),
+        name: String::new(),
         pod_id: pod.into(),
         action: "died".into(),
         time_ns: 1,

@@ -3643,6 +3643,7 @@ async fn the_events_of_a_dropped_create_are_not_relayed() {
     let event = |action: &str| velarx_cri::engine::EngineEvent {
         object: "container".into(),
         container_id: c.id.clone(),
+        name: String::new(),
         pod_id: pod.clone(),
         action: action.into(),
         time_ns: 1,

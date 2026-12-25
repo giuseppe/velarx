@@ -575,7 +575,12 @@ pub fn demux(buf: &mut Vec<u8>, out: &mut Vec<u8>, err: &mut Vec<u8>) {
 fn event_of(ev: records::Event) -> EngineEvent {
     EngineEvent {
         object: ev.kind.word().to_string(),
-        container_id: if ev.id.is_empty() { ev.name } else { ev.id },
+        container_id: if ev.id.is_empty() {
+            ev.name.clone()
+        } else {
+            ev.id
+        },
+        name: ev.name,
         pod_id: ev.attributes.get("podId").cloned().unwrap_or_default(),
         action: ev.action,
         time_ns: ev.time_ns,

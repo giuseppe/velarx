@@ -302,11 +302,16 @@ impl<E: Engine> Cri<E> {
         }
     }
 
-    /// Tell the plugins of NRI that a container stopped when it ends on its
-    /// own, as the engine says, not only when the kubelet stops it.  Runs
-    /// until the process ends.
-    pub fn watch_nri(self: &Arc<Self>) {
-        let Some(nri) = self.nri.clone() else { return };
+    /// Follow the events of the engine, when NRI is on or the metrics are
+    /// served: the plugins of NRI are told that a container stopped when it
+    /// ends on its own, as the engine says, not only when the kubelet stops
+    /// it; the metrics count what happens to the containers.  Runs until the
+    /// process ends.
+    pub fn watch_events(self: &Arc<Self>) {
+        if self.nri.is_none() && self.metrics.is_none() {
+            return;
+        }
+        let (nri, metrics) = (self.nri.clone(), self.metrics.clone());
         let engine = self.engine.clone();
         tokio::spawn(async move {
             loop {
@@ -314,12 +319,17 @@ impl<E: Engine> Cri<E> {
                     Ok(mut events) => {
                         while let Some(ev) = events.recv().await {
                             if ev.object != "container"
-                                || ev.action != "died"
                                 || !crate::meta::is_kind(&ev.attributes, "container")
                             {
                                 continue;
                             }
-                            let (nri, engine) = (nri.clone(), engine.clone());
+                            if let Some(m) = &metrics {
+                                count_event(m, &ev);
+                            }
+                            let Some(nri) = nri.clone().filter(|_| ev.action == "died") else {
+                                continue;
+                            };
+                            let engine = engine.clone();
                             tokio::spawn(async move {
                                 let _held = nri.adaptation.hold().await;
                                 nri.container_stopped(engine.as_ref(), &ev.container_id)
@@ -327,7 +337,7 @@ impl<E: Engine> Cri<E> {
                             });
                         }
                     }
-                    Err(e) => tracing::warn!("NRI: the events of the engine: {e}"),
+                    Err(e) => tracing::warn!("the events of the engine: {e}"),
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
@@ -372,6 +382,17 @@ impl<E: Engine> Cri<E> {
 impl From<crate::meta::MetaError> for Status {
     fn from(e: crate::meta::MetaError) -> Status {
         Status::internal(e.to_string())
+    }
+}
+
+/// What the event `ev` of a container of the CRI counts in `m`.
+fn count_event(m: &crate::metrics::Metrics, ev: &crate::engine::EngineEvent) {
+    match ev.action.as_str() {
+        "died" if ev.attributes.get("oomKilled").is_some_and(|v| v == "true") => {
+            m.oom_killed(&ev.name)
+        }
+        "remove" => m.forget(&ev.name),
+        _ => {}
     }
 }
 

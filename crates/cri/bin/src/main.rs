@@ -510,7 +510,7 @@ fn main() -> anyhow::Result<()> {
                 tracing::warn!("NRI: the state of the pods and containers cannot be read: {e}");
             }
             let cri = Arc::new(cri);
-            cri.watch_nri();
+            cri.watch_events();
             // (the socket stays when this process ends: it may remove no file,
             // and the next start replaces a socket that nobody serves)
             let incoming =

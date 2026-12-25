@@ -172,6 +172,8 @@ pub struct Mock {
     pub resized: tokio::sync::Notify,
     /// Notified when a staging of a restore reached its gate
     pub stage_reached: tokio::sync::Notify,
+    /// Notified when the events are held for a test (`hold_events`)
+    pub events_held: tokio::sync::Notify,
 }
 
 impl Mock {
@@ -977,6 +979,7 @@ impl Engine for Mock {
             let mut s = self.st.lock().unwrap();
             if s.hold_events {
                 s.events_held = Some(tx);
+                self.events_held.notify_one();
                 return Ok(rx);
             }
         }
@@ -986,6 +989,7 @@ impl Engine for Mock {
             tx.send(EngineEvent {
                 object: "container".into(),
                 container_id: "ctr1".into(),
+                name: String::new(),
                 pod_id: String::new(),
                 action: action.into(),
                 time_ns: 1,
@@ -1008,6 +1012,7 @@ impl Engine for Mock {
                 tx.send(EngineEvent {
                     object: "pod".into(),
                     container_id: pod.into(),
+                    name: String::new(),
                     pod_id: String::new(),
                     action: action.into(),
                     time_ns: 2,
@@ -1020,6 +1025,7 @@ impl Engine for Mock {
         tx.send(EngineEvent {
             object: "container".into(),
             container_id: "other".into(),
+            name: String::new(),
             pod_id: String::new(),
             action: "start".into(),
             time_ns: 1,
