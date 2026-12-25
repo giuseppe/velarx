@@ -41,6 +41,11 @@ impl ContainerService {
             image,
             cgroup: None,
             hosts: self.shared_hosts(container, config).await,
+            cputune: config
+                .cpu_tuning
+                .as_ref()
+                .is_some_and(velarx_runtime::cputune::changes_host)
+                .then(|| self.cputune_record(id)),
             storage_lock: self
                 .supervision
                 .store_lock
@@ -144,6 +149,11 @@ impl ContainerService {
             let a = BlockingDb::new(&db);
             let exiting = settle::exit::begin(&a, &plan, Some(&info_owned), held)
                 .map_err(|e| io_error(io::Error::other(e)))?;
+            if let Some(record) = &plan.cputune {
+                if let Err(e) = velarx_runtime::cputune::restore(record) {
+                    warn!("{e}");
+                }
+            }
             let exited = settle::exit::finish(&a, &plan, exiting)
                 .map_err(|e| io_error(io::Error::other(e)))?;
             let (recorded, known) = (exited.recorded, exited.known);

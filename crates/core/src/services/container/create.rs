@@ -184,6 +184,7 @@ impl ContainerService {
             req.cgroups = self.default_cgroups;
         }
         self.apply_defaults(req)?;
+        self.resolve_cpu_tuning(req)?;
         self.resolve_cgroups(
             &mut req.cgroups,
             &mut req.cgroup_mode,
@@ -1154,6 +1155,8 @@ impl ContainerService {
             conmon_pid_file: req.conmon_pidfile.clone(),
             cid_file: req.cidfile.clone().filter(|f| !f.is_empty()),
             pinned: None,
+            cpu_tuning: req.cpu_tuning.clone(),
+            monitor_cpuset: req.monitor_cpuset.clone().filter(|c| !c.is_empty()),
         };
         // What only crun's annotations (`run.oci.*`) give: refused for a
         // runtime whose features do not allow them, which would ignore them.

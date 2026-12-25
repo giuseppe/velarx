@@ -97,6 +97,10 @@ pub struct CreateOptions {
     /// Intel RDT class of service (`--rdt-class`)
     #[serde(default)]
     pub rdt_class: Option<String>,
+    /// The CPUs the processes of the execs run on, once they are in the
+    /// cgroup of the container (`process.execCPUAffinity.final`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_cpus: Option<String>,
     /// bytes
     #[serde(default)]
     pub shm_size: Option<u64>,
@@ -810,6 +814,9 @@ pub fn apply(
     if let Some(c) = &o.rdt_class {
         spec["linux"]["intelRdt"] = json!({"closID": c});
     }
+    if let Some(c) = &o.exec_cpus {
+        spec["process"]["execCPUAffinity"] = json!({"final": c});
+    }
     if let Some(p) = o
         .rootfs_propagation
         .clone()
@@ -1251,6 +1258,7 @@ mod tests {
             read_only_tmpfs: true,
             personality: Some("LINUX32".into()),
             rdt_class: Some("gold".into()),
+            exec_cpus: Some("3".into()),
             oom_kill_disable: true,
             blkio_weight: Some(300),
             weight_devices: vec![weight_device("", Some((8, 16)), 100).unwrap()],
@@ -1307,6 +1315,7 @@ mod tests {
         assert!(dests.contains(&"/var/tmp") && dests.contains(&"/run"));
         assert_eq!(s["linux"]["personality"]["domain"], "LINUX32");
         assert_eq!(s["linux"]["intelRdt"]["closID"], "gold");
+        assert_eq!(s["process"]["execCPUAffinity"], json!({"final": "3"}));
         assert_eq!(s["linux"]["devices"][0]["path"], "/dev/n");
         let rules = s["linux"]["resources"]["devices"].as_array().unwrap();
         // after the default list

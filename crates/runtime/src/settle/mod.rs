@@ -59,6 +59,10 @@ pub struct SettlePlan {
     /// container whose network namespace it joined: they go with its exit
     #[serde(default)]
     pub hosts: Option<SharedHosts>,
+    /// The record of the tuning of its CPUs (`crate::cputune`), undone with
+    /// its exit
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cputune: Option<PathBuf>,
 }
 
 /// The names a member of a pod (or of `--network container:ID`) has in the

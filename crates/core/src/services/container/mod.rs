@@ -26,6 +26,7 @@ pub use velarx_wire::wire::{ContainerStats, TopResult};
 
 pub(crate) mod bundle;
 mod commit;
+mod cputune;
 mod create;
 mod defaults;
 mod mounts;
@@ -311,6 +312,9 @@ pub struct ContainerService {
     /// (their ids are chosen before they are made):
     /// [`ContainerService::prune_build_containers`] leaves them.
     pub(crate) build_steps: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// `[cpu]` of the configuration: the reserved and shared CPUs, and the
+    /// files the tuning of the CPUs of a container writes
+    pub(crate) cpu: velarx_config::CpuConfig,
 }
 
 /// What a [`ContainerService`] is made of.
@@ -438,6 +442,7 @@ impl ContainerService {
             default_scope: false,
             nri_policy: Default::default(),
             build_steps: Default::default(),
+            cpu: Default::default(),
         })
     }
 

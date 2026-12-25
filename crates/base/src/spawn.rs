@@ -69,6 +69,34 @@ pub struct SpawnOptions {
     /// After all the others, the socket the engine asks the monitor to serve
     /// FUSE mounts on (`--fs-fd`, `velarx_wire::fsserve`).
     pub fs_socket: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
+    /// The CPUs the monitor runs on (`[cpu] infra_ctr_cpuset`); `None`:
+    /// those of the caller
+    pub cpus: Option<rustix::thread::CpuSet>,
+}
+
+/// The CPUs of `list` (`0-3,7`) as a set of the scheduler.
+pub fn cpu_set(list: &str) -> io::Result<rustix::thread::CpuSet> {
+    let mut set = rustix::thread::CpuSet::new();
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{list:?} is not a list of CPUs"),
+        )
+    };
+    for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (a, b): (usize, usize) = (
+            a.parse().map_err(|_| invalid())?,
+            b.parse().map_err(|_| invalid())?,
+        );
+        if a > b || b >= rustix::thread::CpuSet::MAX_CPU {
+            return Err(invalid());
+        }
+        for cpu in a..=b {
+            set.set(cpu);
+        }
+    }
+    Ok(set)
 }
 
 /// The descriptor of the first connection of a monitor (`--varlink-fd`).
@@ -280,6 +308,7 @@ pub fn spawn_in_cgroup(
     }
     let exec_args = velarx_sys::spawn::ExecArgs::new(argv, envp);
     let keep = kept_fds(opts)?;
+    let cpus = opts.cpus;
     let fd = bootstrap.as_raw_fd();
     let dir = rustix::fs::open(
         cgroup,
@@ -296,7 +325,7 @@ pub fn spawn_in_cgroup(
     let pid = velarx_sys::spawn::fork_into_cgroup(dir.as_fd(), |child| {
         let result = (|| {
             child.dup2(null.as_raw_fd(), 0)?;
-            setup_child_fds(child, fd, &keep, None)?;
+            setup_child_fds(child, fd, &keep, None, cpus.as_ref())?;
             Err::<(), _>(exec_args.exec(&program))
         })();
         let errno = result
@@ -346,7 +375,11 @@ fn setup_child_fds(
     fd: i32,
     keep: &[i32],
     cgroup_procs: Option<&std::ffi::CStr>,
+    cpus: Option<&rustix::thread::CpuSet>,
 ) -> io::Result<()> {
+    if let Some(cpus) = cpus {
+        rustix::thread::sched_setaffinity(None, cpus)?;
+    }
     // Out of the way of 3 first: systemd's start at 3.
     let mut parked = [0i32; MAX_PRESERVED_FDS + MAX_FETCHER_FDS + MAX_ROOTFS_FDS + 1];
     let above = 4 + keep.len() as i32;
@@ -428,8 +461,9 @@ pub fn command(
     }
     let fd = bootstrap.as_raw_fd();
     let keep = kept_fds(opts)?;
+    let cpus = opts.cpus;
     velarx_sys::spawn::pre_exec(&mut cmd, move |child| {
-        setup_child_fds(child, fd, &keep, cgroup_procs.as_deref())
+        setup_child_fds(child, fd, &keep, cgroup_procs.as_deref(), cpus.as_ref())
     });
     Ok(cmd)
 }
@@ -536,6 +570,30 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir(&cg);
+    }
+
+    #[test]
+    fn the_monitor_runs_on_its_cpus() {
+        let mine = rustix::thread::sched_getaffinity(None).unwrap();
+        let first = (0..rustix::thread::CpuSet::MAX_CPU)
+            .find(|&c| mine.is_set(c))
+            .unwrap();
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = SpawnOptions {
+            cpus: Some(cpu_set(&first.to_string()).unwrap()),
+            ..SpawnOptions::default()
+        };
+        let status = command(Path::new(PROBE), tmp.path(), a.as_fd(), &opts)
+            .unwrap()
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let cpus = std::fs::read_to_string(tmp.path().join("cpus")).unwrap();
+        assert_eq!(cpus.trim(), first.to_string());
+        assert!(cpu_set("1-0").is_err() && cpu_set("x").is_err());
+        let set = cpu_set("0-2, 5").unwrap();
+        assert!((0..3).chain([5]).all(|c| set.is_set(c)) && !set.is_set(3));
     }
 
     #[test]

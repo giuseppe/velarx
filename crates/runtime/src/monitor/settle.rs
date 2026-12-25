@@ -685,6 +685,13 @@ fn exit_job(
             ));
         }
     }
+    // (the CPUs of the container are given back to the host: files of the
+    // host that the confined thread does not reach)
+    if let Some(record) = &plan.cputune {
+        if let Err(e) = crate::cputune::restore(record) {
+            super::server::diag(&e.to_string());
+        }
+    }
     // (what a confined thread may not do is done: the mounts, the pool's
     // bind mount, the CNI plugins)
     if let Err(e) = confine::exit_thread(&releasing_of(plan)) {
@@ -835,6 +842,7 @@ mod tests {
             pod: None,
             cgroup: None,
             hosts: None,
+            cputune: None,
         }
     }
 

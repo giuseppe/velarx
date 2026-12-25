@@ -690,6 +690,14 @@ impl ContainerService {
         if let Some(class) = &out.rdt_class {
             rdt_available(class, velarx_runtime::resctrl::root().as_deref()).map_err(inv)?;
         }
+        if let Some(t) = &req.cpu_tuning {
+            out.exec_cpus = self.exec_cpus(
+                t,
+                req.resources
+                    .as_ref()
+                    .and_then(|r| r.cpuset_cpus.as_deref()),
+            )?;
+        }
         out.rootfs_propagation = req
             .rootfs_propagation
             .as_deref()
