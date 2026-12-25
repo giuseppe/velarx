@@ -80,6 +80,11 @@ struct Args {
     /// without it there are no metrics and no listener
     #[arg(long, value_name = "ADDRESS")]
     metrics_address: Option<String>,
+    /// Give the series of the metrics that CRI-O has under its names
+    /// (`container_runtime_crio_*`) too, besides `velarx_cri_*`: the
+    /// dashboards and alerts made for CRI-O read them
+    #[arg(long)]
+    metrics_crio_names: bool,
     /// A pattern (`*`, `?`, `[a-z]`) of the keys of the pod annotations that
     /// are given to the containers of the pod, which the OCI runtime reads
     /// (CRI-O's `allowed_annotations`, here for every runtime handler; repeat
@@ -398,6 +403,7 @@ fn main() -> anyhow::Result<()> {
         .collect();
     let included_pod_metrics = args.included_pod_metrics;
     let tracing_endpoint = args.tracing_endpoint;
+    let metrics_crio_names = args.metrics_crio_names;
     let engine_gone = engine.engine_gone();
     let idle_timeout = std::time::Duration::from_secs(args.stream_idle_timeout);
     tokio::runtime::Builder::new_multi_thread()
@@ -416,7 +422,11 @@ fn main() -> anyhow::Result<()> {
             );
             let metrics = match metrics {
                 Some(l) => {
-                    let m = Arc::new(velarx_cri::metrics::Metrics::default());
+                    let mut m = velarx_cri::metrics::Metrics::default();
+                    if metrics_crio_names {
+                        m = m.with_crio_names();
+                    }
+                    let m = Arc::new(m);
                     tokio::spawn(velarx_cri::metrics::serve(
                         tokio::net::TcpListener::from_std(l)?,
                         m.clone(),

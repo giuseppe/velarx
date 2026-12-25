@@ -98,11 +98,9 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   those reads, across a restart of `velarx-engine` too (its file
   descriptor store, docs/STORAGE.md): the kubelet does not pull an image
   that is present again, and would not bring them.
-* `--metrics-address ADDRESS` serves `GET /metrics` (Prometheus text format) there:
-  `velarx_cri_calls_total{operation,code}` counts the calls of the CRI by RPC
-  and gRPC code, and `velarx_cri_call_duration_seconds` is the histogram of the
-  time to the start of the answer.  Without it nothing listens.  CRI-O's other
-  metrics (image pulls by size, OOMs, the engine's own) are not there.
+* `--metrics-address ADDRESS` serves `GET /metrics` (Prometheus text format)
+  there; without it nothing listens.  `--metrics-crio-names` gives the series
+  CRI-O has under its names too.  The series are in "Metrics" below.
 * `--allowed-annotation PATTERN` (repeat for more) is CRI-O's
   `allowed_annotations` for the whole node: the annotations of a pod whose key
   matches (`*`, `?`, `[a-z]`) are added to the annotations of its containers
@@ -573,6 +571,27 @@ real ones), and a command that counts the lines of `mount | grep /proc` finds
 that one too.  This is kept on purpose; the spec of the node e2e suite that
 counts those lines (`ProcMount will unmask proc mounts if requested`) is
 skipped for it in `tests/cri/node-e2e-userns-skip.txt`.
+
+## Metrics
+
+`--metrics-address ADDRESS` serves `GET /metrics` in the text format of
+Prometheus (plain HTTP; any other path is a 404).  The series:
+
+| series | type | labels | what |
+|---|---|---|---|
+| `velarx_cri_calls_total` | counter | `operation`, `code` | the calls of the CRI by RPC and gRPC code |
+| `velarx_cri_call_duration_seconds` | histogram | `operation` | the time from a call to the start of its answer (for a streaming RPC, until the stream is open) |
+| `velarx_cri_operations_total` | counter | `operation` | the calls by RPC |
+| `velarx_cri_operations_errors_total` | counter | `operation` | the calls by RPC that ended with an error (a gRPC code that is not `OK`) |
+| `velarx_cri_operations_latency_seconds` | gauge | `operation` | the time of the last call of the RPC |
+
+The `operations_*` series are CRI-O's (`server/metrics/metrics.go`):
+`--metrics-crio-names` gives them under CRI-O's names too
+(`container_runtime_crio_operations_total` and so on, the same labels), for
+the dashboards and alerts made for CRI-O.  CRI-O's summary
+`operations_latency_seconds_total` (quantiles over the last ten minutes) is
+not made: `velarx_cri_call_duration_seconds` is the histogram of the same
+times (`histogram_quantile` over its buckets).
 
 ## What CRI-O has that velarx does not
 
