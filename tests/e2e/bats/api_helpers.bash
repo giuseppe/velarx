@@ -56,6 +56,11 @@ dir = "$WORKDIR/peers"
 [pull]
 sources = ["peers", "registry"]
 EOT
+    # (a file that defines api_config_tail adds what it writes: more
+    # tables of the configuration, [api] for one)
+    if declare -F api_config_tail > /dev/null; then
+        api_config_tail >> "$XDG_CONFIG_HOME/velarx/config.toml"
+    fi
     # The commands that work in the process (a build) read the configuration
     # the default way: root of the host does not look in $XDG_CONFIG_HOME.
     CLI=$SH
