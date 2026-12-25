@@ -1151,6 +1151,9 @@ pub struct TransferStats {
     /// The layers that were in the store already
     pub layers_cached: u64,
     pub duration_ms: u64,
+    /// The size of each layer the pull fetched (as its manifest gives it),
+    /// not of those in the store already
+    pub layer_sizes: Vec<u64>,
 }
 
 /// The source of what a pull took from the registry fetcher.

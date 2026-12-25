@@ -526,6 +526,7 @@ mod tests {
             ],
             layers_cached: 2,
             duration_ms: 5,
+            layer_sizes: Vec::new(),
         });
         m.pulled(&TransferStats {
             by_source: vec![source("registry", 5)],

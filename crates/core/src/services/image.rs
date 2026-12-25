@@ -125,6 +125,8 @@ impl TransferStats {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct LayerStats {
     pub digest: String,
+    /// The size its manifest gives
+    pub size: u64,
     /// Bytes requested from the registry
     pub fetched_bytes: u64,
     /// Compressed bytes the store already had

@@ -52,6 +52,7 @@ async fn the_pulls_of_pull_image_are_counted_with_their_bytes() {
         ],
         layers_cached: 1,
         duration_ms: 1,
+        layer_sizes: Vec::new(),
     };
     cri.pull_image(pull("alpine")).await.unwrap();
     // (a lazy pull that is made whole is one pull)

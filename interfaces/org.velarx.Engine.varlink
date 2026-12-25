@@ -1625,7 +1625,10 @@ type TransferStats (
 	by_source: []BySource,
 	# The layers that were in the store already
 	layers_cached: int,
-	duration_ms: int
+	duration_ms: int,
+	# The size of each layer the pull fetched (as its manifest gives it),
+	# not of those in the store already
+	layer_sizes: []int
 )
 
 # A tag `ImagePush` pushed with `all_tags`, and the digest of its

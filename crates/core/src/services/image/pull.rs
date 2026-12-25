@@ -1069,6 +1069,15 @@ impl ImageService {
         let mut stats = TransferStats {
             layers_cached: manifest.layers.len() as u64,
             duration_ms: start.elapsed().as_millis() as u64,
+            layers: (manifest.layers.iter())
+                .map(|l| LayerStats {
+                    digest: l.digest.to_string(),
+                    size: l.size.max(0) as u64,
+                    deduplicated_bytes: l.size.max(0) as u64,
+                    cached: true,
+                    ..LayerStats::default()
+                })
+                .collect(),
             ..TransferStats::default()
         };
         stats.add(
@@ -1982,6 +1991,7 @@ impl ImageService {
                     }
                     stats.layers.push(LayerStats {
                         digest: layer.digest.to_string(),
+                        size: layer.size.max(0) as u64,
                         fetched_bytes: r.fetched_bytes,
                         deduplicated_bytes: r.reused_bytes,
                         fetched_files: r.fetched_files,
@@ -1993,6 +2003,7 @@ impl ImageService {
                     stats.add(SOURCE_STORE, layer.size.max(0) as u64, 0);
                     stats.layers.push(LayerStats {
                         digest: layer.digest.to_string(),
+                        size: layer.size.max(0) as u64,
                         deduplicated_bytes: layer.size.max(0) as u64,
                         cached: true,
                         ..LayerStats::default()
