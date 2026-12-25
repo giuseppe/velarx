@@ -79,9 +79,10 @@ libs() {
 	echo
 }
 
-# One row: name, stripped size, startup, shared libraries.  hyperfine's
-# CSV gives seconds, so the mean and the deviation become ms; the timing
-# column is empty when there is no hyperfine to time with.
+# One row: name, stripped size, startup, shared libraries.  The mean and
+# the deviation are the columns of hyperfine's CSV named so, in the unit
+# its unit column names, as ms; the timing column is empty when there is
+# no hyperfine to time with.
 printf '%-15s %10s %7s   %-16s %s\n' binary bytes MiB startup libraries
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/bench-startup.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -98,8 +99,20 @@ for n in $found; do
 			"'$dir/$n' --version" --export-csv "$tmp/csv" > /dev/null 2>&1 || true
 		start=failed
 		if [ -s "$tmp/csv" ]; then
-			start=$(tail -n 1 "$tmp/csv" | awk -F, \
-				'{ if (NF > 2) printf "%.1f ms ± %.1f", $2 * 1000, $3 * 1000; else print "failed" }')
+			start=$(awk -F, '
+				NR == 1 {
+					for (i = 1; i <= NF; i++) {
+						if ($i == "time_wall_clock_unit") u = i
+						if ($i == "time_wall_clock_mean") m = i
+						if ($i == "time_wall_clock_stddev") d = i
+					}
+					next
+				}
+				END {
+					f = $u == "s" ? 1000 : $u == "ms" ? 1 : 0
+					if (m && d && f) printf "%.1f ms ± %.1f", $m * f, $d * f
+					else print "failed"
+				}' "$tmp/csv")
 		fi
 	fi
 	printf '%-15s %10s %7s   %-16s %s\n' "$n" "$size" \
