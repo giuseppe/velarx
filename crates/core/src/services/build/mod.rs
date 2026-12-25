@@ -18,6 +18,7 @@
 
 mod admission;
 mod args;
+mod backend;
 mod base;
 mod cache;
 mod commit;
@@ -49,6 +50,7 @@ use crate::services::{
 };
 pub use admission::*;
 use args::*;
+pub use backend::*;
 use base::*;
 pub use context::*;
 use copy::{CopyJob, Item, ParentDir, Source};

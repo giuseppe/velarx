@@ -2,6 +2,7 @@
 pub mod artifact;
 pub mod boot;
 pub mod build;
+mod build_engine;
 mod cancel;
 mod cgroup;
 pub mod cgroups_mode;
@@ -45,6 +46,7 @@ pub type ByteStream =
     std::pin::Pin<Box<dyn futures::Stream<Item = std::io::Result<bytes::Bytes>> + Send>>;
 
 pub use build::*;
+pub use build_engine::EngineBackend;
 pub use cancel::Cancel;
 pub use cgroup::*;
 pub use check::*;
