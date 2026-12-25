@@ -77,6 +77,9 @@ struct Manager {
     notify_socket: Option<std::ffi::OsString>,
     watchdog: Option<Duration>,
     watchdog_usec: Option<std::ffi::OsString>,
+    /// `FDSTORE`: the number of descriptors the manager keeps for the
+    /// service (`FileDescriptorStoreMax`), as it said
+    fd_store: Option<std::ffi::OsString>,
 }
 
 static MANAGER: OnceLock<Manager> = OnceLock::new();
@@ -97,8 +100,9 @@ pub fn take_manager_env() {
                 std::env::var("WATCHDOG_USEC").ok().as_deref(),
                 std::env::var("WATCHDOG_PID").ok().as_deref(),
             ),
+            fd_store: std::env::var_os("FDSTORE"),
         };
-        for var in ["NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID"] {
+        for var in ["NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID", "FDSTORE"] {
             std::env::remove_var(var);
         }
         manager
@@ -112,15 +116,28 @@ pub fn notify_socket() -> Option<std::ffi::OsString> {
     MANAGER.get().and_then(|m| m.notify_socket.clone())
 }
 
-/// Send `state` to the service manager; false when there is none or the
-/// message could not be sent.  Only what `take_manager_env` took is used.
+/// The notification socket of a service manager that keeps descriptors for
+/// this service (`FDSTORE` greater than 0, which systemd sets when the unit
+/// has `FileDescriptorStoreMax`): what is handed to it there comes back at
+/// the next start of the service.  None: nothing outlives this process but
+/// what it passes on itself.
+pub fn fd_store() -> Option<std::ffi::OsString> {
+    let m = MANAGER.get()?;
+    let n = m.fd_store.as_ref()?.to_str()?.trim().parse::<u32>().ok()?;
+    m.notify_socket.clone().filter(|s| n > 0 && !s.is_empty())
+}
+
 /// What `take_manager_env` took, for this process again after an exec of
-/// itself (a restart): `NOTIFY_SOCKET` and the watchdog, for its pid.
+/// itself (a restart): `NOTIFY_SOCKET`, `FDSTORE` and the watchdog, for its
+/// pid.
 pub fn manager_env() -> Vec<(&'static str, std::ffi::OsString)> {
     let mut env = Vec::new();
     if let Some(m) = MANAGER.get() {
         if let Some(s) = &m.notify_socket {
             env.push(("NOTIFY_SOCKET", s.clone()));
+        }
+        if let Some(n) = &m.fd_store {
+            env.push(("FDSTORE", n.clone()));
         }
         if let (Some(u), Some(_)) = (&m.watchdog_usec, m.watchdog) {
             env.push(("WATCHDOG_USEC", u.clone()));
@@ -130,6 +147,8 @@ pub fn manager_env() -> Vec<(&'static str, std::ffi::OsString)> {
     env
 }
 
+/// Send `state` to the service manager; false when there is none or the
+/// message could not be sent.  Only what `take_manager_env` took is used.
 pub fn notify(state: &str) -> bool {
     let Some(path) = MANAGER.get().and_then(|m| m.notify_socket.as_ref()) else {
         return false;
