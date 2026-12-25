@@ -170,6 +170,12 @@ impl ContainerService {
         req: &ExecRequest,
         fds: Vec<OwnedFd>,
     ) -> ContainerResult<client::ExecSession> {
+        let id = self.db.get_container(id).await?.id;
+        let id = id.as_str();
+        // (the lock of the pauses until the command is opened: a commit that
+        // holds the container paused ends first, and none that waits for it
+        // freezes the container between this look and the open)
+        let _pauses = self.pause_lock(id).await?;
         let container = self.db.get_container(id).await?;
         if container.state != RecordState::Running {
             return Err(ContainerError::NotRunning(id.to_string()));

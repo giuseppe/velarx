@@ -1396,21 +1396,24 @@ print("ready", flush=True); print(s.recv(200).decode(), flush=True)' "$WORKDIR/n
 @test "what does not work on a paused container waits for the commit that paused it" {
     local store=$XDG_DATA_HOME/velarx
     # held FUNCTION: run it while a commit of chold holds it paused (the
-    # commit waits for the lock of the store, which is let go after)
+    # commit waits for the lock of the store, which is let go after; a
+    # process of its own holds it, which the teardown of a test that failed
+    # kills)
     held () {
-        exec 8> "$store/storage.lock"
-        flock 8
-        (sh_ commit -q chold localhost/chold:1 > /dev/null 2>&1; echo "commit $?" >> "$WORKDIR/held") 8>&- &
-        sh_ wait --condition=paused chold > /dev/null 8>&-
+        coproc STORE { exec 9> "$store/storage.lock" 3>&-; flock 9; echo held; exec sleep 600; }
+        read -r _ <&"${STORE[0]}"
+        (sh_ commit -q chold localhost/chold:1 > /dev/null 2>&1; echo "commit $?" >> "$WORKDIR/held") &
+        sh_ wait --condition=paused chold > /dev/null
         "$1"
-        # (it waits; by now what was started before it does too)
-        timeout 2 "$SH" exec chold true > /dev/null 2>&1 3>&- 8>&-
-        check "exec waits" 124 $?
-        check "$1: the container stays paused" paused "$(sh_ inspect --format '{{.State.Status}}' chold 8>&-)"
-        exec 8>&-
+        # (it waits; by now what was started before it does too.  KILL: a
+        # command that a signal ends lets the calls of its engine finish)
+        timeout -s KILL 2 "$SH" exec chold true > /dev/null 2>&1 3>&-
+        check "exec waits" 137 $?
+        check "$1: the container stays paused" paused "$(sh_ inspect --format '{{.State.Status}}' chold)"
+        kill "$STORE_PID"
         wait
     }
-    bg () { (out=$(sh_ "$@" 2>&1); echo "$1 $? $out" >> "$WORKDIR/held") 8>&- & }
+    bg () { (out=$(sh_ "$@" 2>&1); echo "$1 $? $out" >> "$WORKDIR/held") & }
     others () {
         bg exec chold echo hi
         bg commit -q chold localhost/chold:2
