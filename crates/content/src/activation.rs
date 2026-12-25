@@ -1343,6 +1343,32 @@ mod tests {
         assert!(!socket.parent().unwrap().exists());
     }
 
+    /// A socket file held keeps its number while it is held: the socket
+    /// bound at the path after it was removed is another file, and a
+    /// process that names the first one by its numbers does not adopt the
+    /// second.
+    #[test]
+    fn a_held_socket_file_keeps_its_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("private/s.sock");
+        let Err(first) = connect_or_bind(&socket).unwrap() else {
+            panic!("nothing serves it yet")
+        };
+        let held = socket_file_id(&socket).unwrap();
+        assert!(held.is_at(&socket));
+        assert_eq!(SocketFile::adopt(&socket, held.id()), Some(held));
+        let held = socket_file_id(&socket).unwrap();
+        drop(first);
+        let Err(_second) = connect_or_bind(&socket).unwrap() else {
+            panic!("the first one is gone")
+        };
+        let second = socket_file_id(&socket).unwrap();
+        assert_ne!(second.id(), held.id());
+        assert!(!held.is_at(&socket));
+        assert_eq!(SocketFile::adopt(&socket, held.id()), None);
+        assert_eq!(SocketFile::adopt(&socket, second.id()), Some(second));
+    }
+
     /// A wait for the lock of the socket that outlives its directory makes
     /// nothing in its place (neither the directory, the lock nor the
     /// socket).
