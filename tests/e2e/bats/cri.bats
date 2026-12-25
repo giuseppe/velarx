@@ -61,7 +61,7 @@ gone_with_frontend () {
 # the frontend, with the options the tests of the file need (its log is appended to)
 start_frontend () {
     "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
-        --pinned-image "*/${IMAGE##*/}" --rdt-class gold --allowed-annotation io.kubernetes.cri-o.seccompNotifierAction --allowed-annotation seccomp-notifier-action.crio.io --absent-mount-source-to-reject "$WORKDIR/rejected" --blockio-config "$WORKDIR/blockio.json" --metrics-address "127.0.0.1:$METRICS_PORT" >> "$WORKDIR/cri.log" 2>&1 3>&- &
+        --pinned-image "*/${IMAGE##*/}" --rdt-class gold --allowed-annotation io.kubernetes.cri-o.seccompNotifierAction --allowed-annotation seccomp-notifier-action.crio.io --absent-mount-source-to-reject "$WORKDIR/rejected" --blockio-config "$WORKDIR/blockio.json" --metrics-address "127.0.0.1:$METRICS_PORT" --metrics-socket "$WORKDIR/metrics.sock" >> "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"
     export CRI_PID
@@ -175,6 +175,8 @@ teardown_file () {
     check_match "a call of the CRI" 'velarx_cri_calls_total{operation="Version",code="Ok"} [1-9]' \
         "$(curl -s "http://127.0.0.1:$METRICS_PORT/metrics")"
     check "another path is a 404" 404 "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$METRICS_PORT/other")"
+    check_match "the series of CRI-O, on the unix socket" 'velarx_cri_operations_total{operation="Version"} [1-9]' \
+        "$(curl -s --unix-socket "$WORKDIR/metrics.sock" http://localhost/metrics)"
 }
 
 @test "the frontend is confined" {

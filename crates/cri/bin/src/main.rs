@@ -75,11 +75,17 @@ struct Args {
     /// server: only a client whose certificate one of them signed is served
     #[arg(long, requires = "stream_tls_cert")]
     stream_tls_ca: Option<PathBuf>,
-    /// The address to serve `GET /metrics` on (the calls of the CRI by RPC
-    /// and code, and how long they took, in the text format of Prometheus);
-    /// without it there are no metrics and no listener
+    /// The address to serve `GET /metrics` on (the calls of the CRI, the
+    /// pulls, the containers killed for lack of memory..., in the text
+    /// format of Prometheus); without it or `--metrics-socket` there are no
+    /// metrics and no listener
     #[arg(long, value_name = "ADDRESS")]
     metrics_address: Option<String>,
+    /// A unix socket to serve `GET /metrics` on too (or alone); its mode is
+    /// the umask's, its directory must be there, and a stale socket is
+    /// replaced
+    #[arg(long, value_name = "PATH")]
+    metrics_socket: Option<PathBuf>,
     /// Give the series of the metrics that CRI-O has under its names
     /// (`container_runtime_crio_*`) too, besides `velarx_cri_*`: the
     /// dashboards and alerts made for CRI-O read them
@@ -310,10 +316,19 @@ fn main() -> anyhow::Result<()> {
     let tcp = std::net::TcpListener::bind(&args.stream_address)?;
     tcp.set_nonblocking(true)?;
     let stream_addr = tcp.local_addr()?.to_string();
-    let metrics = match &args.metrics_address {
+    let metrics_tcp = match &args.metrics_address {
         Some(address) => {
             let l = std::net::TcpListener::bind(address)
                 .map_err(|e| anyhow::anyhow!("--metrics-address {address}: {e}"))?;
+            l.set_nonblocking(true)?;
+            Some(l)
+        }
+        None => None,
+    };
+    let metrics_unix = match &args.metrics_socket {
+        Some(path) => {
+            let l = velarx_base::ipc::bind_unique(path, false)
+                .map_err(|e| anyhow::anyhow!("--metrics-socket {}: {e}", path.display()))?;
             l.set_nonblocking(true)?;
             Some(l)
         }
@@ -420,20 +435,31 @@ fn main() -> anyhow::Result<()> {
                 })
                 .serve(tokio::net::TcpListener::from_std(tcp)?, stream_tls.clone()),
             );
-            let metrics = match metrics {
-                Some(l) => {
-                    let mut m = velarx_cri::metrics::Metrics::default();
-                    if metrics_crio_names {
-                        m = m.with_crio_names();
-                    }
-                    let m = Arc::new(m);
+            let metrics = if metrics_tcp.is_some() || metrics_unix.is_some() {
+                let mut m = velarx_cri::metrics::Metrics::default();
+                if metrics_crio_names {
+                    m = m.with_crio_names();
+                }
+                let m = Arc::new(m);
+                if let Some(l) = metrics_tcp {
                     tokio::spawn(velarx_cri::metrics::serve(
-                        tokio::net::TcpListener::from_std(l)?,
+                        tokio_stream::wrappers::TcpListenerStream::new(
+                            tokio::net::TcpListener::from_std(l)?,
+                        ),
                         m.clone(),
                     ));
-                    Some(m)
                 }
-                None => None,
+                if let Some(l) = metrics_unix {
+                    tokio::spawn(velarx_cri::metrics::serve(
+                        tokio_stream::wrappers::UnixListenerStream::new(
+                            tokio::net::UnixListener::from_std(l)?,
+                        ),
+                        m.clone(),
+                    ));
+                }
+                Some(m)
+            } else {
+                None
             };
             let tracer = tracing_endpoint.map(|a| Arc::new(velarx_cri::tracing::Tracer::start(a)));
             let observe = velarx_cri::server::Observe {

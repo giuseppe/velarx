@@ -171,15 +171,21 @@ fn header(out: &mut String, prefix: &str, name: &str, kind: &str, help: &str) {
     );
 }
 
-/// Answer `GET /metrics` on the connections of `listener`, one task each; any
-/// other request is a 404.  A connection that sends no request in the header
-/// timeout of hyper (30 seconds) ends.
-pub async fn serve(listener: tokio::net::TcpListener, metrics: std::sync::Arc<Metrics>) {
+/// Answer `GET /metrics` on the connections of `incoming` (of a TCP or a
+/// unix socket), one task each; any other request is a 404.  A connection
+/// that sends no request in the header timeout of hyper (30 seconds) ends.
+pub async fn serve<S, IO>(incoming: S, metrics: std::sync::Arc<Metrics>)
+where
+    S: futures::Stream<Item = std::io::Result<IO>>,
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use futures::StreamExt;
     use http_body_util::Full;
     use hyper::{body::Bytes, Response, StatusCode};
-    loop {
-        let conn = match listener.accept().await {
-            Ok((conn, _)) => conn,
+    let mut incoming = std::pin::pin!(incoming);
+    while let Some(conn) = incoming.next().await {
+        let conn = match conn {
+            Ok(conn) => conn,
             Err(e) => {
                 use velarx_base::ipc::{accept_failure, AcceptFailure, ACCEPT_WAIT};
                 match accept_failure(&e) {

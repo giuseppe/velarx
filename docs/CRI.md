@@ -99,7 +99,8 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   descriptor store, docs/STORAGE.md): the kubelet does not pull an image
   that is present again, and would not bring them.
 * `--metrics-address ADDRESS` serves `GET /metrics` (Prometheus text format)
-  there; without it nothing listens.  `--metrics-crio-names` gives the series
+  there, and `--metrics-socket PATH` on a unix socket; without either
+  nothing listens.  `--metrics-crio-names` gives the series
   CRI-O has under its names too.  The series are in "Metrics" below.
 * `--allowed-annotation PATTERN` (repeat for more) is CRI-O's
   `allowed_annotations` for the whole node: the annotations of a pod whose key
@@ -575,7 +576,11 @@ skipped for it in `tests/cri/node-e2e-userns-skip.txt`.
 ## Metrics
 
 `--metrics-address ADDRESS` serves `GET /metrics` in the text format of
-Prometheus (plain HTTP; any other path is a 404).  The series:
+Prometheus (plain HTTP; any other path is a 404), and so does
+`--metrics-socket PATH` on a unix socket (CRI-O's `metrics_socket`; it may
+be the only one): its mode is the umask's, so the mode of its directory, which
+must be there, says who may scrape; a stale socket of an earlier start is
+replaced, one a running process serves is an error.  The series:
 
 | series | type | labels | what |
 |---|---|---|---|
