@@ -37,8 +37,11 @@ e2e_monitors () {
 
 # e2e_store_processes DIR: the velarx processes of the store in DIR (the
 # daemon, monitors, helpers), one "pid name" per line: those whose command
-# line names a path below DIR, and its monitors.
-e2e_store_processes () {
+# line names a path below DIR, and its monitors.  In a subshell without
+# the DEBUG trap of bats, which runs before each command of the loop over
+# the processes of the host: with it, the scan took a second.
+e2e_store_processes () (
+    trap - DEBUG
     for p in $(e2e_monitors "$1"); do
         echo "$p $(cat "/proc/$p/comm" 2> /dev/null)"
     done
@@ -56,7 +59,7 @@ e2e_store_processes () {
             awk -v d="$1/" 'index($0, d) == 1 { found = 1 } END { exit !found }' || continue
         echo "${p#/proc/} $c"
     done
-}
+)
 
 # e2e_count_processes DIR: how many there are; at the start of a script
 # (none: the store is new) and after its cleanup (none must be left).

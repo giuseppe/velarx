@@ -278,6 +278,13 @@ impl ContainerService {
             Some(_) => self.pause_for_commit(&container.id, &config).await?,
             None => None,
         };
+        // (recorded paused: what waits for the state, in any process, sees
+        // the pause that nobody looks at)
+        if held.is_some() {
+            if let Err(e) = self.inspect(&container.id).await {
+                debug!("the container {} paused for its commit: {e}", container.id);
+            }
+        }
         let result = self
             .image_service
             .commit_changes(

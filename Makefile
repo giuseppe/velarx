@@ -162,7 +162,7 @@ SYSTEM_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service velarx-p2p-overlay.s
 USER_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service) $(if $(API),,velarx-api.service velarx-api.socket) $(if $(CRI),,velarx-cri.service velarx-cri.socket),$(sort $(notdir $(wildcard systemd/user/*.service systemd/user/*.socket systemd/user/*.timer))))
 
 .DEFAULT_GOAL := all
-.PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands rustdoc-check build build-debug build-default build-engine build-kube build-quadlet build-client build-p2p \
+.PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands rustdoc-check build build-debug build-default build-engine build-shared build-registry build-kube build-quadlet build-client build-p2p \
 	build-api build-cri build-pkg man \
 	fmt fmt-check clippy check install install-files uninstall list \
 	test test-diff test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri cri-tests cri-e2e critest-root cri-kubelet test-workspace test-all \
@@ -210,7 +210,23 @@ unsetup-env: ## remove .velarx-dev.mk written by setup-env
 
 # ---- build ----
 
-build: build-engine build-kube build-quadlet build-client build-p2p build-api build-cri ## all binaries, per package (velarx, monitor, client, p2p, api, cri)
+build: build-shared build-registry build-kube build-client build-p2p build-api build-cri ## all binaries (velarx, monitor, client, p2p, api, cri)
+
+# The binaries whose packages resolve the features of every crate alike, in
+# one cargo build: the crates they share are compiled once, and none of them
+# gets a feature it would not have in a build of its own package (`cargo
+# tree -e normal -f '{p} [{f}]'` of velarx-bin alone and with the others
+# lists the same).  Not velarx-p2p (it turns on more features of futures,
+# once_cell, tokio-util and others, and the default features of velarx),
+# velarx-registry (its `net` feature, an HTTP client), velarx-kube (no
+# engine feature of velarx-config and velarx-registry), the frontends (TLS,
+# HTTP servers) and the thin client: their own builds.
+SHARED_BINS = velarx velarx-monitor velarx-dir velarx-quadlet
+build-shared: ## velarx, velarx-monitor, velarx-dir and velarx-quadlet, in one cargo build
+	$(BUILD) -p velarx-bin -p velarx-monitor-bin -p velarx-dir -p velarx-quadlet-bin $(addprefix --bin ,$(SHARED_BINS))
+
+build-registry: ## velarx-registry, the fetcher of the registries
+	$(BUILD) -p velarx-registry-bin
 
 build-debug: ## all binaries, debug profile (what the e2e tests run)
 	$(MAKE) build PROFILE=debug
@@ -396,12 +412,12 @@ test-full: ## everything, before a push to GitHub or nightly (LEAN=1 adds the Le
 	$(MAKE) clippy
 	$(MAKE) check-fuzzing
 	$(MAKE) build-debug
-	$(CARGO) build --examples $(CARGOFLAGS)
-	$(CARGO) build -p velarx-store-conformance $(CARGOFLAGS)
-	$(MAKE) e2e-bin
-	$(MAKE) e2e-man docs-commands VELARX_BINDIR=$(E2E_BINDIR)
 	$(CARGO) test --workspace --no-run $(CARGOFLAGS)
-	$(CARGO) test --features fuzzing --test integration --no-run $(CARGOFLAGS)
+	$(CARGO) build --workspace --examples $(CARGOFLAGS)
+	$(CARGO) build -p velarx-store-conformance $(CARGOFLAGS)
+	$(MAKE) e2e-bin E2E_TEST_SCOPE=--workspace
+	$(MAKE) e2e-man docs-commands VELARX_BINDIR=$(E2E_BINDIR)
+	$(CARGO) test --workspace --features velarx/fuzzing --test integration --no-run $(CARGOFLAGS)
 	@s=0; \
 	$(MAKE) -O -j test-full-cargo e2e-rootless e2e-p2p $(if $(filter 1,$(LEAN)),test-lean) VELARX_BINDIR=$(E2E_BINDIR) || s=1; \
 	$(MAKE) e2e-root VELARX_BINDIR=$(E2E_BINDIR) || s=1; \
@@ -447,9 +463,9 @@ docs-commands: ## fail when a command or option shown in the documents is not in
 	tools/check-docs --commands $(abspath $(VELARX_BINDIR))
 
 test-fuzz-corpus: ## replay and mutate the fuzz corpora without cargo-fuzz (the p2p and cri targets too)
-	$(CARGO) test --features fuzzing --test integration fuzz_corpus:: $(CARGOFLAGS)
-	$(CARGO) test -p velarx-p2p --test p2p fuzz_corpus_tests:: $(CARGOFLAGS)
-	$(CARGO) test -p velarx-cri --test cri fuzz_corpus:: $(CARGOFLAGS)
+	$(CARGO) test --workspace --features velarx/fuzzing --test integration fuzz_corpus:: $(CARGOFLAGS)
+	$(CARGO) test --workspace --test p2p fuzz_corpus_tests:: $(CARGOFLAGS)
+	$(CARGO) test --workspace --test cri fuzz_corpus:: $(CARGOFLAGS)
 
 # The tests that need a directory on a file system with fs-verity (ext4,
 # btrfs or f2fs, the feature on, blocks of 4096 bytes): they skip their
@@ -557,14 +573,16 @@ e2e-p2p: ## the p2p bats files, one at a time, holding P2P_LOCK (tools/run-bats 
 	tools/run-bats p2p $(if $(BATS_ARGS),-- $(BATS_ARGS))
 
 # merged-tree.bats runs checks of the integration tests (cargo test --test
-# integration): their binary, built here with the features of `cargo test`
-# (which then has nothing to build for it), is E2E_BINDIR/integration.
+# integration): their binary, built here with the features of the cargo
+# tests of the tier (E2E_TEST_SCOPE: `--workspace` for test-full), which
+# then have nothing to build for it, is E2E_BINDIR/integration.
+E2E_TEST_SCOPE ?=
 e2e-bin: ## copy the debug binaries, the examples and the integration test binary to E2E_BINDIR, for bats files that run while cargo builds again
 	rm -rf $(E2E_BINDIR)
 	mkdir -p $(E2E_BINDIR)
 	cp -p --reflink=auto $(wildcard $(addprefix $(DEBUGDIR)/,$(E2E_BINARIES))) $(E2E_BINDIR)/
 	$(if $(wildcard $(DEBUGDIR)/examples),cp -a --reflink=auto $(DEBUGDIR)/examples $(E2E_BINDIR)/)
-	t=$$($(CARGO) test --test integration --no-run --message-format=json $(CARGOFLAGS) | \
+	t=$$($(CARGO) test $(E2E_TEST_SCOPE) --test integration --no-run --message-format=json $(CARGOFLAGS) | \
 		python3 -I -c 'import json, sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")][-1])') && \
 		cp -p --reflink=auto "$$t" $(E2E_BINDIR)/integration
 
