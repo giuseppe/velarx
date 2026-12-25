@@ -103,30 +103,114 @@ fn hold_lock(socket: &Path, file: std::fs::File) -> io::Result<velarx_sys::flock
     take_lock(socket)
 }
 
-/// The device and inode of the socket file `socket`, for
+/// A socket file, held: a descriptor of the file itself (`O_PATH`, not
+/// followed), taken when the file is named, so that its inode is not freed
+/// and its number is not given to another file while this is held.  Its
+/// device and inode then say whether the path still leads to it: a
+/// process that bound the path again after this one's file was removed has
+/// another inode (one bound the same instant gets the number that was just
+/// freed, on ext4, and a number alone would name that other file).  For
 /// [`remove_own_socket`].
-pub fn socket_file_id(socket: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::symlink_metadata(socket)
-        .ok()
-        .map(|m| (m.dev(), m.ino()))
+pub struct SocketFile {
+    /// What keeps the inode, and so its number, this file's
+    _pin: OwnedFd,
+    dev: u64,
+    ino: u64,
+}
+
+impl SocketFile {
+    /// The file at `socket`, held; none when there is none.
+    fn at(socket: &Path) -> Option<Self> {
+        use rustix::fs::{Mode, OFlags};
+        use std::os::unix::fs::MetadataExt;
+        let pin = rustix::fs::open(
+            socket,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        // (the file held, not the path: what the path leads to meanwhile is
+        // another matter)
+        let file = std::fs::File::from(pin);
+        let meta = file.metadata().ok()?;
+        Some(Self {
+            _pin: file.into(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+
+    /// The file at `socket`, held, if it is the one `named` says (a device
+    /// and an inode another process took while it held that file, by a
+    /// listener bound at it that it passed on with the numbers: that
+    /// listener keeps the inode, so the numbers cannot name another file
+    /// while this process holds the listener).  The number is compared with
+    /// the file held, so a file bound at the path since never passes for
+    /// it.
+    pub fn adopt(socket: &Path, named: (u64, u64)) -> Option<Self> {
+        Self::at(socket).filter(|file| file.id() == named)
+    }
+
+    /// Its device and inode: a name for another process (the store of the
+    /// service manager, a restart), which holds the file by a listener
+    /// bound at it.
+    pub fn id(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+
+    /// Whether `socket` leads to this file.
+    pub fn is_at(&self, socket: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(socket).is_ok_and(|m| (m.dev(), m.ino()) == self.id())
+    }
+
+    /// Take `socket` away, under its lock, if it is still this file: a
+    /// process that ends leaves alone the socket that another one bound in
+    /// its place (it found this one gone, under the lock, and replaced the
+    /// file).
+    pub fn remove_at(&self, socket: &Path) {
+        // (checked first without the lock: a socket that is not there, or a
+        // directory removed meanwhile, is left alone, not made again for a
+        // lock)
+        if !self.is_at(socket) {
+            return;
+        }
+        let Ok(_lock) = take_lock(socket) else {
+            return;
+        };
+        if self.is_at(socket) {
+            let _ = std::fs::remove_file(socket);
+        }
+    }
+}
+
+/// Two held files are the same file when their numbers are (neither inode
+/// can be freed while it is held).
+impl PartialEq for SocketFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.id() == other.id()
+    }
+}
+
+impl Eq for SocketFile {}
+
+impl std::fmt::Debug for SocketFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SocketFile({}:{})", self.dev, self.ino)
+    }
+}
+
+/// The socket file `socket`, held ([`SocketFile`]), for
+/// [`remove_own_socket`].
+pub fn socket_file_id(socket: &Path) -> Option<SocketFile> {
+    SocketFile::at(socket)
 }
 
 /// Take `socket` away, under its lock, if it is still the file `id` (from
-/// [`socket_file_id`]) names: a process that ends leaves alone the socket
-/// that another one bound in its place (it found this one gone, under the
-/// lock, and replaced the file).
-pub fn remove_own_socket(socket: &Path, id: Option<(u64, u64)>) {
-    // (checked first without the lock: a socket that is not there, or a
-    // directory removed meanwhile, is left alone, not made again for a lock)
-    if id.is_none() || socket_file_id(socket) != id {
-        return;
-    }
-    let Ok(_lock) = take_lock(socket) else {
-        return;
-    };
-    if socket_file_id(socket) == id {
-        let _ = std::fs::remove_file(socket);
+/// [`socket_file_id`]) holds ([`SocketFile::remove_at`]).
+pub fn remove_own_socket(socket: &Path, id: Option<SocketFile>) {
+    if let Some(id) = id {
+        id.remove_at(socket);
     }
 }
 
@@ -141,7 +225,8 @@ pub fn remove_own_socket(socket: &Path, id: Option<(u64, u64)>) {
 pub struct KeptListener {
     prefix: &'static str,
     socket: PathBuf,
-    bound: Option<(u64, u64)>,
+    /// The socket file it was bound at, held while this is
+    bound: Option<SocketFile>,
     /// A copy of the listener, for [`KeptListener::hand_on`]
     copy: OwnedFd,
     stored: bool,
@@ -182,7 +267,10 @@ impl KeptListener {
         use std::os::unix::ffi::OsStrExt;
         let (listener, bound) = {
             let _lock = take_lock(socket)?;
+            // (held: the names of `kept` are compared with this very file,
+            // which keeps its number while it is held)
             let file = socket_file_id(socket);
+            let named_file = file.as_ref().map(SocketFile::id);
             let mut inherited = None;
             let mut stale = Vec::new();
             for (name, fd) in kept {
@@ -191,13 +279,13 @@ impl KeptListener {
                     continue;
                 }
                 if inherited.is_none()
-                    && file.is_some()
-                    && named == file
+                    && named_file.is_some()
+                    && named == named_file
                     && is_unix_listener(fd.as_fd())
                 {
                     rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
                     inherited = Some(std::os::unix::net::UnixListener::from(fd));
-                } else if named != file {
+                } else if named != named_file {
                     stale.push(name);
                 }
             }
@@ -209,21 +297,21 @@ impl KeptListener {
                     }
                 }
             }
-            let listener = match inherited {
-                Some(listener) => listener,
+            match inherited {
+                Some(listener) => (listener, file),
                 None => match bind(socket)? {
-                    Some(listener) => listener,
+                    Some(listener) => (listener, socket_file_id(socket)),
                     None => return Ok(None),
                 },
-            };
-            (listener, socket_file_id(socket))
+            }
         };
         let copy = listener.as_fd().try_clone_to_owned()?;
         // (stored again when it was already: the manager keeps one of the
         // same socket)
-        let stored = match (store, bound) {
+        let stored = match (store, &bound) {
             (Some(path), Some(bound)) => {
-                let name = format!("{prefix}.{}.{}", bound.0, bound.1);
+                let (dev, ino) = bound.id();
+                let name = format!("{prefix}.{dev}.{ino}");
                 match velarx_wire::sdnotify::store_fd_to(path.as_bytes(), &name, listener.as_fd()) {
                     Ok(()) => true,
                     Err(e) => {
@@ -257,14 +345,19 @@ impl KeptListener {
     /// process executes (a reload); none when its socket file was not known
     /// at the bind.
     pub fn hand_on(self) -> Option<(String, OwnedFd)> {
-        let (dev, ino) = self.bound?;
+        // (the listener keeps the socket file, and so its number, in the
+        // next engine: it is the file that name says until the listener is
+        // closed)
+        let (dev, ino) = self.bound?.id();
         Some((format!("{}.{dev}.{ino}", self.prefix), self.copy))
     }
 
     /// Take its socket away, unless another process bound the path since:
     /// what a process that keeps nothing for the next does as it ends.
     pub fn remove_socket(&self) {
-        remove_own_socket(&self.socket, self.bound);
+        if let Some(bound) = &self.bound {
+            bound.remove_at(&self.socket);
+        }
     }
 }
 
@@ -661,7 +754,8 @@ pub async fn serve_loop_refusing(
     };
     let mut drained = false;
     let started = Instant::now();
-    // (the socket file as it is now: the one taken away as this leaves)
+    // (the socket file as it is now, held: the one taken away as this
+    // leaves, not one bound at the path after it was removed)
     let bound = idle
         .as_ref()
         .and_then(|i| i.socket.as_deref())
@@ -730,7 +824,7 @@ pub async fn serve_loop_refusing(
                 Some(file) => hold_lock(&socket, file)?,
                 None => take_lock(&socket)?,
             };
-            if bound.is_some() && socket_file_id(&socket) == bound {
+            if bound.as_ref().is_some_and(|bound| bound.is_at(&socket)) {
                 std::fs::remove_file(&socket)?;
             }
             Ok::<(), io::Error>(())
