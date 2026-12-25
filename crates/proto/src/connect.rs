@@ -456,7 +456,11 @@ fn private_dir(socket: &Path) -> io::Result<()> {
 }
 
 /// The variable that names the socket file of the listener an engine is
-/// passed: `DEV:INO`, as the process that bound it saw it.
+/// passed: `DEV:INO`, as the process that bound it saw it.  The listener
+/// keeps that file (its inode, and so the number) while it is open, so the
+/// numbers name no other file for the engine that holds it; the engine
+/// takes the file at the path only if it is that one
+/// (`velarx_content::activation::SocketFile::adopt`).
 pub const LISTEN_FILE_ENV: &str = "VELARX_LISTEN_FILE";
 
 /// Start the engine for a process that no service manager activates it

@@ -656,9 +656,17 @@ async fn run_daemon(
     // (the socket file this engine serves: the one it takes away when it
     // ends, not one another engine bound in its place meanwhile; the one
     // the process that bound the listener named, else the one bound here)
+    // It is held from now on (its inode, and so its number, is no other
+    // file's while it is): a file the process before named is taken only if
+    // the one at the path is it, compared on the file held, so a socket
+    // bound at the path since is never taken for it.
     let socket_file = own_socket
         .as_deref()
-        .and_then(|path| listen_file.or_else(|| activation::socket_file_id(path)));
+        .and_then(|path| match listen_file {
+            Some(named) => activation::SocketFile::adopt(path, named),
+            None => activation::socket_file_id(path),
+        })
+        .map(Arc::new);
 
     // A signal that comes before the daemon is ready ends it, as one after
     // does (the containers go on): the start waits for the store, the
@@ -666,7 +674,7 @@ async fn run_daemon(
     // wait for them.
     let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel::<()>();
     let before_ready = tokio::spawn({
-        let (own_socket, socket_file) = (own_socket.clone(), socket_file);
+        let (own_socket, socket_file) = (own_socket.clone(), socket_file.clone());
         async move {
             tokio::select! {
                 biased;
@@ -676,8 +684,8 @@ async fn run_daemon(
             }
             eprintln!("Shutting down... (press Ctrl-C again to force)");
             sdnotify::notify("STOPPING=1\nSTATUS=Shutting down");
-            if let Some(path) = &own_socket {
-                activation::remove_own_socket(path, socket_file);
+            if let (Some(path), Some(file)) = (&own_socket, &socket_file) {
+                file.remove_at(path);
             }
             std::process::exit(0)
         }
@@ -1101,7 +1109,8 @@ async fn run_daemon(
         return Ok(Ended::Restart(
             api_fd,
             own_socket.is_some(),
-            socket_file,
+            // (by its numbers: the listener, which goes on, keeps the file)
+            socket_file.as_deref().map(activation::SocketFile::id),
             lifeline_keep,
             HandedOn {
                 holds: holds.fds()?,
@@ -1116,8 +1125,8 @@ async fn run_daemon(
             state.server_service.upgrading(),
         ));
     }
-    if let Some(path) = &own_socket {
-        activation::remove_own_socket(path, socket_file);
+    if let (Some(path), Some(file)) = (&own_socket, &socket_file) {
+        file.remove_at(path);
     }
     // (it serves until the process ends)
     if let Some((Some(thread), _)) = store_service {
