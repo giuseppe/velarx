@@ -73,7 +73,7 @@ impl BuildService {
                 .and_then(|p| p.parse::<i32>().ok());
             // A directory of a live process is in use; anything else is a
             // leftover.
-            if owner.is_some_and(|p| p as u32 != mine && process_alive(p)) {
+            if owner.is_some_and(|p| p as u32 != mine && velarx_base::process::alive(p)) {
                 continue;
             }
             let path = e.path();

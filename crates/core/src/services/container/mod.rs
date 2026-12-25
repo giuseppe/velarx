@@ -24,6 +24,7 @@ use velarx_wire::request::NetworkMode;
 use velarx_wire::request::*;
 pub use velarx_wire::wire::{ContainerStats, TopResult};
 
+mod build_steps;
 pub(crate) mod bundle;
 mod commit;
 mod cputune;

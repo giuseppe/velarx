@@ -115,21 +115,6 @@ pub(super) fn disk_usage(dir: &Path) -> std::io::Result<u64> {
     Ok(u.blocks.saturating_mul(512))
 }
 
-/// Whether the process `pid` exists (a process of another user too).
-pub(super) fn process_alive(pid: i32) -> bool {
-    // 0 and below would name a process group.
-    if pid <= 0 {
-        return false;
-    }
-    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
-        return false;
-    };
-    match rustix::process::test_kill_process(pid) {
-        Ok(()) => true,
-        Err(e) => e == rustix::io::Errno::PERM,
-    }
-}
-
 /// Create `dir` and its parents for this user only.
 pub(super) fn private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -193,13 +178,6 @@ mod tests {
         assert_eq!(s.available(), 90);
         drop(a);
         assert_eq!(s.available(), 100);
-    }
-
-    #[test]
-    fn test_live_processes() {
-        assert!(process_alive(std::process::id() as i32));
-        assert!(!process_alive(0));
-        assert!(!process_alive(-1));
     }
 
     #[test]
