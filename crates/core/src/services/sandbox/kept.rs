@@ -226,6 +226,46 @@ fn ids_of(held: &Held) -> Ids {
         .collect()
 }
 
+/// Copies of the namespaces among `held`.
+pub(super) fn namespaces_of(held: &Held) -> io::Result<Vec<(Kind, OwnedFd)>> {
+    held.iter()
+        .filter_map(|(role, fd)| match role {
+            Role::Namespace(kind) => Some(fd.try_clone().map(|fd| (*kind, fd))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A copy of the `/dev/shm` among `held`.
+pub(super) fn shm_of(held: &Held) -> Option<OwnedFd> {
+    let (_, fd) = held.iter().find(|(role, _)| *role == Role::Shm)?;
+    fd.try_clone().ok()
+}
+
+/// What the engine before kept of a sandbox, for the one that holds it
+/// again: the descriptor of the store, and the listener its `/dev/shm` was
+/// served on with the socket file it was bound at.
+pub(super) struct Restored {
+    pub(super) kept: Kept,
+    pub(super) served: Option<(OwnedFd, (u64, u64))>,
+}
+
+impl Restored {
+    /// The published ports among `held`, and the rest of what is used again.
+    pub(super) fn of(kept: Kept, held: Held) -> (Vec<OwnedFd>, Option<Self>) {
+        let mut ports = Vec::new();
+        let mut served = None;
+        for (role, fd) in held {
+            match role {
+                Role::Port => ports.push(fd),
+                Role::Served(dev, ino) => served = Some((fd, (dev, ino))),
+                _ => {}
+            }
+        }
+        (ports, Some(Self { kept, served }))
+    }
+}
+
 /// The published ports among `held`.
 pub(super) fn ports_of(held: Held) -> Vec<OwnedFd> {
     held.into_iter()
@@ -349,7 +389,13 @@ impl ContainerService {
                 let others =
                     (sandbox.others.iter()).map(|(k, fd)| (Role::Namespace(*k), fd.as_fd()));
                 let ports = ports.iter().map(|p| (Role::Port, p.as_fd()));
-                let items: Vec<_> = net.chain(others).chain(ports).collect();
+                let shm = sandbox.shm.iter().map(|fd| (Role::Shm, fd.as_fd()));
+                let served = (sandbox._served.iter())
+                    .map(|s| (Role::Served(s.file.0, s.file.1), s.listener.as_fd()));
+                let items: Vec<_> = (net.chain(others).chain(ports))
+                    .chain(shm)
+                    .chain(served)
+                    .collect();
                 let made = bundle(&items).and_then(|fd| {
                     let name = name_of(pod, &fd)?;
                     Ok(Kept { name, fd })

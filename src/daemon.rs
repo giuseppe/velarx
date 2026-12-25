@@ -1077,8 +1077,11 @@ async fn run_daemon(
     // (its thread drops the engine and the state it holds, and closes
     // their descriptors, before this process goes on)
     engine_server.ended().await;
-    // (their namespaces go with this process)
-    state.pod_service.close_memberless_sandboxes().await;
+    // (their namespaces go with this process, unless it keeps them for the
+    // next engine: in the store of the service manager, or across a reload)
+    if !restarting && sdnotify::fd_store().is_none() {
+        state.pod_service.close_memberless_sandboxes().await;
+    }
 
     if let Some(handle) = gc_handle {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
