@@ -1084,6 +1084,11 @@ impl ContainerService {
         let mut config = ContainerConfig {
             runtime,
             runtime_name,
+            runtime_flags: req
+                .runtime_flags
+                .iter()
+                .map(|f| velarx_config::runtime_flag(f))
+                .collect(),
             id: container_id.clone(),
             name: req.name.clone(),
             image: req.image.clone(),
@@ -1590,10 +1595,13 @@ impl ContainerService {
         }
 
         // The OCI hooks of the hooks.d directories that apply.
-        let hooks = crate::services::hooks::load(&crate::services::hooks::hook_dirs(
-            &self.containers_config.hooks_dir,
-        )?)
-        .map_err(ContainerError::InvalidArgument)?;
+        let hooks_dirs = if req.hooks_dirs.is_empty() {
+            &self.containers_config.hooks_dir
+        } else {
+            &req.hooks_dirs
+        };
+        let hooks = crate::services::hooks::load(&crate::services::hooks::hook_dirs(hooks_dirs)?)
+            .map_err(ContainerError::InvalidArgument)?;
         if !hooks.is_empty() {
             // The hooks that run read the environment, the arguments and the
             // annotations of the container (its state and its config.json),

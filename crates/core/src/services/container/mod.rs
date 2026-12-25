@@ -540,9 +540,14 @@ impl ContainerService {
 
     /// The OCI runtime a container was made with.
     pub(crate) fn runtime_for(&self, config: &ContainerConfig) -> Arc<OciRuntime> {
-        match &config.runtime {
+        let runtime = match &config.runtime {
             Some(path) => self.runtime_at(path, config.runtime_name.as_deref()),
             None => Arc::clone(&self.runtime),
+        };
+        if config.runtime_flags.is_empty() {
+            runtime
+        } else {
+            Arc::new(runtime.with_flags(&config.runtime_flags))
         }
     }
 

@@ -2757,7 +2757,13 @@ type BuildRun (
 	# `--userns-uid-map-user`
 	subuidname: ?string,
 	# `--userns-gid-map-group`
-	subgidname: ?string
+	subgidname: ?string,
+	# `--runtime-flag`: global flags of the OCI runtime (`debug` for
+	# `--debug`), after the engine's
+	runtime_flags: []string,
+	# `--hooks-dir`: the directories of the OCI hooks, in place of the
+	# engine's
+	hooks_dirs: []string
 )
 
 # What a container is made with: the one creation record of the command
@@ -2998,6 +3004,14 @@ type CreateContainerRequest (
 	# or the default one (none, its name or its path); never another path
 	# or a name in PATH.  A member of a pod takes the pod's
 	runtime: ?string,
+	# Global flags of the OCI runtime for this container, after the
+	# engine's (`debug` for `--debug`, as `--runtime-flag` gives them): a
+	# build's `--runtime-flag`
+	runtime_flags: []string,
+	# The directories of the OCI hooks of this container, in place of the
+	# engine's `[containers] hooks_dir` (as `--hooks-dir` gives them): a
+	# build's `--hooks-dir`
+	hooks_dirs: []string,
 	# Replace existing container with same name
 	replace: bool,
 	# Do not create /etc/hosts

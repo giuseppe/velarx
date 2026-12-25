@@ -125,6 +125,10 @@ pub struct ContainerConfig {
     pub runtime: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_name: Option<String>,
+    /// The options of the OCI runtime for this container alone, after the
+    /// others (`--debug`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_flags: Vec<String>,
     /// `--user`, else the `User` of the image
     pub user: String,
     /// `--group-add`
@@ -840,6 +844,18 @@ impl OciRuntime {
             runtime_path,
             state_dir: self.state_dir.clone(),
             own_args: own_args_of(name),
+        }
+    }
+
+    /// This runtime with `flags` after its own options (those of a
+    /// container).
+    pub fn with_flags(&self, flags: &[String]) -> Self {
+        let mut own_args = self.own_args.clone();
+        own_args.extend(flags.iter().cloned());
+        Self {
+            runtime_path: self.runtime_path.clone(),
+            state_dir: self.state_dir.clone(),
+            own_args,
         }
     }
 
@@ -2156,6 +2172,11 @@ mod tests {
             );
             // (a path names no table)
             assert_eq!(default.with_runtime(runsc, None).args(), ["--debug"]);
+            // the flags of a container come last
+            assert_eq!(
+                kvm.with_flags(&["--log-format=json".into()]).args(),
+                ["--debug", "--platform=kvm", "--log-format=json"]
+            );
         });
     }
 

@@ -482,6 +482,16 @@ pub struct CreateContainerRequest {
     /// or a name in PATH.  A member of a pod takes the pod's
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
+    /// Global flags of the OCI runtime for this container, after the
+    /// engine's (`debug` for `--debug`, as `--runtime-flag` gives them): a
+    /// build's `--runtime-flag`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_flags: Vec<String>,
+    /// The directories of the OCI hooks of this container, in place of the
+    /// engine's `[containers] hooks_dir` (as `--hooks-dir` gives them): a
+    /// build's `--hooks-dir`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks_dirs: Vec<String>,
     /// Replace existing container with same name
     #[serde(default)]
     pub replace: bool,
@@ -1046,6 +1056,12 @@ pub struct BuildRun {
     pub subuidname: Option<String>,
     /// `--userns-gid-map-group`
     pub subgidname: Option<String>,
+    /// `--runtime-flag`: global flags of the OCI runtime (`debug` for
+    /// `--debug`), after the engine's
+    pub runtime_flags: Vec<String>,
+    /// `--hooks-dir`: the directories of the OCI hooks, in place of the
+    /// engine's
+    pub hooks_dirs: Vec<String>,
 }
 
 /// Ulimit configuration

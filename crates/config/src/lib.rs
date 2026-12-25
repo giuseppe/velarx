@@ -921,6 +921,14 @@ pub const ENV_CGROUP_MANAGER: &str = "VELARX_CGROUP_MANAGER";
 /// The flags of `--runtime-flag`, separated by U+001F.
 pub const ENV_RUNTIME_FLAGS: &str = "VELARX_RUNTIME_FLAGS";
 pub const ENV_RUNTIME: &str = "VELARX_RUNTIME";
+
+/// The option of the OCI runtime that `--runtime-flag FLAG` gives:
+/// `--FLAG` (`debug` is `--debug`, `log-format=json` is
+/// `--log-format=json`).
+pub fn runtime_flag(flag: &str) -> String {
+    format!("--{flag}")
+}
+
 pub const ENV_HOOKS_DIR: &str = "VELARX_HOOKS_DIR";
 /// The signature policy file of `--signature-policy`.
 pub const ENV_SIGNATURE_POLICY: &str = "VELARX_SIGNATURE_POLICY";
@@ -1933,7 +1941,7 @@ impl Config {
                     .to_string_lossy()
                     .split('\u{1f}')
                     .filter(|f| !f.is_empty())
-                    .map(|f| format!("--{f}")),
+                    .map(runtime_flag),
             );
         }
         Ok(())
