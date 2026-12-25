@@ -145,6 +145,19 @@ pub struct PodCreate {
     /// The limits of the cgroup of the pod, the parent of the cgroups of all
     /// its containers (the sandbox's resources plus its overhead)
     pub resources: Resources,
+    /// The CPUs of the infra container and of the monitors (a workload's)
+    pub infra_cpu: InfraCpu,
+}
+
+/// The CPUs of the infra container of a pod of a workload, and of the
+/// monitors of its containers; unset: the engine's `[cpu]`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InfraCpu {
+    pub cpuset: Option<String>,
+    pub shares: Option<u64>,
+    pub quota: Option<i64>,
+    pub period: Option<u64>,
+    pub monitor_cpuset: Option<String>,
 }
 
 /// The security context and the OOM score of a pod's infra container.

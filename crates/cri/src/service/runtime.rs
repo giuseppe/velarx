@@ -374,7 +374,16 @@ impl<E: Engine> Cri<E> {
                     }
                 })?;
         }
-        let allowed = self.allowed_annotations_of(&sm.runtime_handler).await?;
+        let allowed = self
+            .allowed_annotations_of(&sm.runtime_handler, &sm.annotations)
+            .await?;
+        let ctr_name = cfg
+            .metadata
+            .as_ref()
+            .map(|m| m.name.as_str())
+            .unwrap_or_default();
+        self.tune_cpus_of(&mut spec, ctr_name, &pod, &sm, &allowed)
+            .await?;
         // (only a class the node names: the name is written in the path of a
         // group of resctrl, so no request makes it)
         spec.rdt_class = class_of(RDT_ANNOTATION).cloned();
@@ -603,6 +612,44 @@ impl<E: Engine> Cri<E> {
     async fn sandbox_id(&self, pod: &str) -> String {
         let found = self.engine.pod_inspect(pod).await;
         found.map_or_else(|_| pod.to_string(), |p| p.id)
+    }
+
+    /// The CPUs of the container of `spec` in the pod `pod`: the resources
+    /// of the pod's workload, the tuning its annotations ask for (CRI-O's
+    /// high-performance hooks), the CPU of its execs, the CPUs of its
+    /// monitor.
+    async fn tune_cpus_of(
+        &self,
+        spec: &mut velarx_proto::request::CreateContainerRequest,
+        ctr: &str,
+        pod: &velarx_proto::workload::PodRecord,
+        sm: &meta::SandboxMeta,
+        allowed: &[String],
+    ) -> Result<(), Status> {
+        use crate::service::cputune;
+        let h = self.handlers().await?;
+        if let Some(w) = cputune::workload_of(&h.workloads, &sm.annotations) {
+            let res = cputune::workload_resources(w, &sm.annotations, ctr)
+                .map_err(Status::invalid_argument)?;
+            cputune::apply_workload(&res, spec.resources.get_or_insert_with(Default::default));
+            let pod_res = cputune::workload_resources(w, &sm.annotations, cputune::POD)
+                .map_err(Status::invalid_argument)?;
+            spec.monitor_cpuset = Some(pod_res.cpuset).filter(|c| !c.is_empty());
+        }
+        let exec_first = h
+            .by_name
+            .get(&sm.runtime_handler)
+            .is_some_and(|s| s.exec_cpu_affinity == "first");
+        spec.cpu_tuning = cputune::tuning_of(
+            &sm.annotations,
+            pod.spec.cgroup_parent.as_deref().unwrap_or_default(),
+            ctr,
+            spec.resources.as_ref(),
+            allowed,
+            exec_first,
+        )
+        .map_err(Status::invalid_argument)?;
+        Ok(())
     }
 
     async fn sandbox_meta(
@@ -975,8 +1022,31 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         spec.infra_image = self.sandbox_image.clone();
         spec.infra_annotations = allowed_pod_annotations(
             &sm.annotations,
-            &self.allowed_annotations_of(&r.runtime_handler).await?,
+            &self
+                .allowed_annotations_of(&r.runtime_handler, &sm.annotations)
+                .await?,
         );
+        // (a pod of a workload: its infra container and the monitors of its
+        // containers on the CPUs of the workload's `POD`)
+        let handlers = self.handlers().await?;
+        if let Some(w) = crate::service::cputune::workload_of(&handlers.workloads, &sm.annotations)
+        {
+            let res = crate::service::cputune::workload_resources(
+                w,
+                &sm.annotations,
+                crate::service::cputune::POD,
+            )
+            .map_err(Status::invalid_argument)?;
+            let mut limits = velarx_proto::request::ResourceLimits::default();
+            crate::service::cputune::apply_workload(&res, &mut limits);
+            spec.infra_cpu = crate::engine::InfraCpu {
+                cpuset: limits.cpuset_cpus.clone(),
+                shares: limits.cpu_shares,
+                quota: limits.cpu_quota,
+                period: limits.cpu_period,
+                monitor_cpuset: limits.cpuset_cpus,
+            };
+        }
         if spec.net == crate::engine::NsMode::Host && self.hostnetwork_disable_selinux {
             spec.infra
                 .security_opts

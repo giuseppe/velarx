@@ -2,6 +2,7 @@
 //! The CRI services: each RPC is a mapping to calls of `Engine`.
 
 pub(crate) mod convert;
+pub(crate) mod cputune;
 pub use convert::host_name;
 use velarx_base::sync::Locked;
 mod creation;
@@ -19,6 +20,14 @@ pub use convert::run_state;
 pub const CRI_API_VERSION: &str = "v1";
 /// The version the kubelet is told (`VersionResponse.version`).
 pub const KUBE_RUNTIME_API: &str = "0.1.0";
+
+/// What the engine has of the runtime handlers (by name; the default
+/// runtime is also under the empty name) and the workloads of the node.
+pub(crate) struct Handlers {
+    pub(crate) by_name:
+        std::collections::HashMap<String, velarx_proto::engine::RuntimeHandlerSupport>,
+    pub(crate) workloads: Vec<velarx_proto::engine::Workload>,
+}
 
 pub struct Cri<E: Engine> {
     pub(crate) engine: Arc<E>,
@@ -65,11 +74,9 @@ pub struct Cri<E: Engine> {
     /// The pod CIDR the kubelet gave with `UpdateRuntimeConfig`: the subnets
     /// (one for each address family) of the pods of this node
     pub(crate) pod_cidr: Mutex<Vec<String>>,
-    /// The patterns of the pod annotations each runtime handler allows (its
-    /// `allowed_annotations` in `[runtimes]`), once asked; the default
-    /// runtime is also under the empty name
-    pub(crate) handler_annotations:
-        tokio::sync::OnceCell<std::collections::HashMap<String, Vec<String>>>,
+    /// What the engine has of each runtime handler (its settings in
+    /// `[runtimes]`) and the workloads of the node, once asked
+    pub(crate) handlers: tokio::sync::OnceCell<Handlers>,
     /// The cgroup controllers of the containers of the engine, once asked
     pub(crate) controllers: tokio::sync::OnceCell<Vec<String>>,
     /// The infra image of the engine (its configuration), once asked
@@ -102,7 +109,7 @@ impl<E: Engine> Cri<E> {
             blockio_classes: Default::default(),
             rdt_classes: Vec::new(),
             pod_cidr: Mutex::default(),
-            handler_annotations: tokio::sync::OnceCell::new(),
+            handlers: tokio::sync::OnceCell::new(),
             controllers: tokio::sync::OnceCell::new(),
             engine_infra_image: tokio::sync::OnceCell::new(),
             creations: Default::default(),
@@ -126,28 +133,42 @@ impl<E: Engine> Cri<E> {
         Ok(list.iter().any(|c| c == name))
     }
 
+    /// What the engine has of the runtime handlers and the workloads.
+    pub(crate) async fn handlers(&self) -> Result<&Handlers, tonic::Status> {
+        self.handlers
+            .get_or_try_init(|| async {
+                let v = self.engine.version().await.map_err(status)?;
+                let mut by_name = std::collections::HashMap::new();
+                for h in v.handler_support {
+                    if h.name == v.oci_runtime {
+                        by_name.insert(String::new(), h.clone());
+                    }
+                    by_name.insert(h.name.clone(), h);
+                }
+                Ok::<_, tonic::Status>(Handlers {
+                    by_name,
+                    workloads: v.workloads,
+                })
+            })
+            .await
+    }
+
     /// The patterns of the pod annotations that go to the containers of a
-    /// pod of the runtime handler `handler`: the node's and the handler's.
+    /// pod of the runtime handler `handler`: the node's and the handler's,
+    /// and those of the workload of the pod with the annotations `pod`.
     pub(crate) async fn allowed_annotations_of(
         &self,
         handler: &str,
+        pod: &std::collections::BTreeMap<String, String>,
     ) -> Result<Vec<String>, tonic::Status> {
-        let by_handler = self
-            .handler_annotations
-            .get_or_try_init(|| async {
-                let v = self.engine.version().await.map_err(status)?;
-                let mut by_handler = std::collections::HashMap::new();
-                for h in v.handler_support {
-                    if h.name == v.oci_runtime {
-                        by_handler.insert(String::new(), h.allowed_annotations.clone());
-                    }
-                    by_handler.insert(h.name, h.allowed_annotations);
-                }
-                Ok::<_, tonic::Status>(by_handler)
-            })
-            .await?;
+        let h = self.handlers().await?;
         let mut patterns = self.allowed_annotations.clone();
-        patterns.extend(by_handler.get(handler).cloned().unwrap_or_default());
+        if let Some(support) = h.by_name.get(handler) {
+            patterns.extend(support.allowed_annotations.iter().cloned());
+        }
+        if let Some(w) = cputune::workload_of(&h.workloads, pod) {
+            patterns.extend(w.allowed_annotations.iter().cloned());
+        }
         Ok(patterns)
     }
 

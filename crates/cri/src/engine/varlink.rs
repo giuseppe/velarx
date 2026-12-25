@@ -468,6 +468,11 @@ pub fn pod_spec(s: &PodCreate) -> Result<PodSpec> {
         infra_image_no_pull: s.infra_image_no_pull,
         security_opts: s.infra.security_opts.clone(),
         infra_oom_score_adj: s.infra.oom_score_adj,
+        infra_cpuset: s.infra_cpu.cpuset.clone(),
+        infra_cpu_shares: s.infra_cpu.shares,
+        infra_cpu_quota: s.infra_cpu.quota,
+        infra_cpu_period: s.infra_cpu.period,
+        monitor_cpuset: s.infra_cpu.monitor_cpuset.clone(),
         infra_read_only: s.infra.read_only_rootfs,
         infra_privileged: s.infra.privileged,
         ..PodSpec::default()
