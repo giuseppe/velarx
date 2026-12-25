@@ -212,9 +212,9 @@ for f in MARKDOWN:
                     problem(f"{f}:{n}", f"make {target}: no such target")
 
 
-# Commands that exist but are internal (the engine and the monitor start
-# them) and flags that are accepted and hidden from --help.
-INTERNAL = {"pull-complete", "pull-job", "pull-worker", "netns-holder", "fetcher", "cleanup", "store-service"}
+# Commands that exist but are internal (the engine, the monitor and the
+# builder start them) and flags that are accepted and hidden from --help.
+INTERNAL = {"pull-complete", "pull-job", "pull-worker", "netns-holder", "fetcher", "cleanup", "store-service", "build-worker", "git-clone"}
 HIDDEN_FLAGS = {
     "--listen-fd", "--lifeline-fd", "--config-fd", "--keep-socket",
     "--self-test", "--service", "--all-tags", "--signature-policy",

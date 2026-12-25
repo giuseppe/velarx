@@ -46,7 +46,7 @@ limit, not a guarantee.
 | the user of a rootless engine | the engine of that user | the engine runs as that user; `SO_PEERCRED` checks (below) |
 | the configuration files (`config.toml`, `registries.conf`, `policy.json`, hooks, credential helpers, runtime path) | all of it | they name programs the engine runs with its privileges; they are the administrator's, and are read as such |
 | the OCI runtime (`crun`) and the kernel | the isolation of containers | velarx sets up the specification; the runtime and the kernel enforce it |
-| the processes of velarx of the same user (daemon, monitors, fetchers, the peer-to-peer service) | each other, through private sockets | a socket directory of mode 0700 and `SO_PEERCRED` of both ends: `crates/base/src/ipc.rs`, `crates/proto/src/serving.rs` |
+| the processes of velarx of the same user (daemon, monitors, fetchers, the builder `velarx-build`, the peer-to-peer service) | each other, through private sockets | a socket directory of mode 0700 and `SO_PEERCRED` of both ends: `crates/base/src/ipc.rs`, `crates/proto/src/serving.rs` |
 | the members of the peer-to-peer swarm (the holders of the swarm key, or the nodes with a certificate of the authority) | to ask only for what it needs and not to misbehave: it is served any object whose digest it names, and there is no defence against a member that floods, hoards or claims what it does not have | admission is the boundary ("The peer-to-peer swarm"); what a member sends is still checked by digest, and a member is removed by revocation or a new key |
 
 Not trusted: images (content, configuration, labels, annotations), registries
@@ -203,6 +203,26 @@ lengths before allocating and verifies every digest.
   `rt_tgsigqueueinfo`. On a kernel before 6.12, older than the one Velarx
   needs, a thread taken over first could signal any process the monitor
   may.
+* **A malicious Containerfile or build context** is read by `velarx-build`,
+  not by the engine: the builder parses the Containerfile, its confined
+  workers (Landlock and seccomp, `velarx-build build-worker`,
+  `velarx-build git-clone`) copy the files of COPY and ADD and clone the
+  git contexts, and the RUN steps are containers the engine creates as it
+  creates any other (with the build's `--runtime-flag` and `--hooks-dir`,
+  which any client of the engine may give a container it creates: the
+  hooks of that directory run as the engine's own do).  The builder is a
+  client of the engine's socket (the same user, `SO_PEERCRED`), links none
+  of the store's code (no database, storage driver, FUSE or registry
+  client: `velarx-files`, `velarx-archive` and `velarx-activation` hold
+  what it shares with the engine), and reaches the store only through its
+  typed methods: the layers it hands over (`ImageCommitDir`,
+  `ContainerCommitWritable`) are hashed by the engine, the images it holds
+  for a build (`ImageHold`) are held only while the descriptor of the
+  hold is open, and what it tells (`EventEmit`) is only the `build` or
+  `remove` event of an image id, recorded as the engine records its own.  Its service (`org.velarx.Builder`,
+  `build.sock` of the services directory, mode 0700) accepts only its user
+  and root, as every socket of velarx does; whoever can reach it can make
+  the engine build, as whoever can reach the engine.
 * **Connections to UNIX sockets by path** are confined by Landlock ABI 9
   (Linux 7.1), which every confined process asks for where the kernel has
   it; on an earlier kernel a confined process may connect to any UNIX

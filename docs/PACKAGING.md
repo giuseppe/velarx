@@ -53,9 +53,10 @@ of ciphers instead of following the system's crypto policy.
 
 | Package | Carries |
 | --- | --- |
-| `velarx` (recommends `passt`, `catatonit` for the pause container and `--init`, `xz`, `bzip2`) | `velarx`, `velarx-monitor`, `velarx-registry`, `velarx-dir`, the units of the engine, the pulls, the store and the auto-update (system and user), the tmpfiles.d file, `config.toml.example`, the man pages, the completions |
+| `velarx` (recommends `passt`, `catatonit` for the pause container and `--init`, `xz`, `bzip2`, `velarx-build`) | `velarx`, `velarx-monitor`, `velarx-registry`, `velarx-dir`, the units of the engine, the pulls, the store and the auto-update (system and user), the tmpfiles.d file, `config.toml.example`, the man pages, the completions |
 | `velarx-client` | the thin client |
 | `velarx-kube` | `velarx-kube` |
+| `velarx-build` (recommended by `velarx`) | `velarx-build` (`velarx build`, the builds of `velarx-api` and `velarx-kube`, BuildKit's API for buildx: needs `protobuf-compiler` to build) and its socket and service units |
 | `velarx-quadlet` | `velarx-quadlet`, the system and user Quadlet generators (links to it) and its man page |
 | `velarx-api` | `velarx-api` and its socket and service units |
 | `velarx-cri` | with `--with cri` (`RPM_ARGS="--with cri"`): the CRI frontend, needs `protobuf-compiler` |
