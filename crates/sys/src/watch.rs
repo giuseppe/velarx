@@ -318,19 +318,29 @@ impl Drop for Watch {
     }
 }
 
-/// Wait until `path` is gone, at most `limit` (an upper bound): the removal
-/// of a directory is an event.  Whether it is gone; an error when it cannot
-/// be watched.
+/// A watch that wakes when `path` goes: the removal is an event of its
+/// parent (the kernel tells no DELETE_SELF of a cgroup).
+fn removal_of(path: &Path) -> io::Result<Watch> {
+    let parent = match path.parent().ok_or(io::ErrorKind::InvalidInput)? {
+        p if p.as_os_str().is_empty() => Path::new("."),
+        p => p,
+    };
+    let watch = Watch::new()?;
+    watch.add(parent, WatchFlags::DELETE | WatchFlags::MOVED_FROM)?;
+    Ok(watch)
+}
+
+/// Wait until `path` is gone, at most `limit` (an upper bound).  Whether it
+/// is gone; an error when it cannot be watched.
 pub fn wait_removed(path: &Path, limit: Duration) -> io::Result<bool> {
     let start = std::time::Instant::now();
-    let watch = Watch::new()?;
     // (watched before it is looked at: no removal falls between)
-    match watch.changes_of(path) {
-        Ok(()) => {}
-        // (nothing to watch: it is gone)
+    let watch = match removal_of(path) {
+        Ok(watch) => watch,
+        // (no parent to watch: it is gone)
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e),
-    }
+    };
     while path.exists() {
         let Some(left) = limit.checked_sub(start.elapsed()) else {
             return Ok(false);
@@ -375,6 +385,34 @@ mod sync_tests {
         assert!(!watch.wait(Duration::from_millis(20)).unwrap());
         std::fs::write(&file, "populated 0\n").unwrap();
         assert!(watch.wait(Duration::from_secs(60)).unwrap());
+    }
+
+    /// The removal of a cgroup is an event too.  Needs a cgroup the user can
+    /// write.
+    #[test]
+    fn the_removal_of_a_cgroup_is_an_event() {
+        let own = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let Some(own) = own.lines().find_map(|l| l.strip_prefix("0::/")) else {
+            return;
+        };
+        let cgroup = Path::new("/sys/fs/cgroup")
+            .join(own)
+            .join(format!("velarx-watch-{}", std::process::id()));
+        if std::fs::create_dir(&cgroup).is_err() {
+            eprintln!("skipped: no cgroup can be made in /{own}");
+            return;
+        }
+        let watch = removal_of(&cgroup).unwrap();
+        std::fs::remove_dir(&cgroup).unwrap();
+        assert!(watch.wait(Duration::from_secs(10)).unwrap());
+        assert!(wait_removed(&cgroup, Duration::ZERO).unwrap());
+    }
+
+    /// A name with no directory is one of the current directory.
+    #[test]
+    fn a_relative_name_that_is_there_is_not_gone() {
+        // (the tests of a package run in its directory)
+        assert!(!wait_removed(Path::new("Cargo.toml"), Duration::ZERO).unwrap());
     }
 
     fn instances() -> usize {
