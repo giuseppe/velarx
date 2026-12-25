@@ -20,6 +20,22 @@ const BOUNDS: [f64; 12] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 60.0,
 ];
 
+/// The upper bounds of the buckets of the size of a layer, in bytes
+/// (CRI-O's).
+const LAYER_BOUNDS: [u64; 11] = [
+    1_000,
+    1_000_000,
+    10_000_000,
+    50_000_000,
+    100_000_000,
+    200_000_000,
+    300_000_000,
+    400_000_000,
+    500_000_000,
+    1_000_000_000,
+    10_000_000_000,
+];
+
 /// The prefix of the series of velarx, and the one of CRI-O's.
 const PREFIX: &str = "velarx_cri_";
 const CRIO_PREFIX: &str = "container_runtime_crio_";
@@ -48,6 +64,11 @@ struct Pulls {
     skipped_bytes: u64,
     /// The layers the store had already
     layers_reused: u64,
+    /// The layers fetched, up to each bound of their size (not
+    /// cumulative), then the rest
+    layer_sizes: [u64; LAYER_BOUNDS.len() + 1],
+    layer_bytes: u64,
+    layers: u64,
 }
 
 /// What happened to the containers of the CRI.
@@ -117,6 +138,15 @@ impl Metrics {
         p.bytes += fetched;
         p.skipped_bytes += store;
         p.layers_reused += stats.layers_cached;
+        for size in &stats.layer_sizes {
+            let slot = LAYER_BOUNDS
+                .iter()
+                .position(|b| size <= b)
+                .unwrap_or(LAYER_BOUNDS.len());
+            p.layer_sizes[slot] += 1;
+            p.layer_bytes += size;
+            p.layers += 1;
+        }
     }
 
     /// A pull of `PullImage` failed with `code`.
@@ -289,6 +319,28 @@ impl Metrics {
             "image_layer_reuse_total",
             "Layers of the pulls of PullImage that the store had already.",
             p.layers_reused,
+        );
+        header(
+            out,
+            prefix,
+            "image_pulls_layer_size",
+            "histogram",
+            "Sizes of the layers the pulls of PullImage fetched, in bytes.",
+        );
+        let mut seen = 0;
+        for (bound, n) in LAYER_BOUNDS.iter().zip(&p.layer_sizes) {
+            seen += n;
+            let _ = writeln!(
+                out,
+                "{prefix}image_pulls_layer_size_bucket{{le=\"{bound}\"}} {seen}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "{prefix}image_pulls_layer_size_bucket{{le=\"+Inf\"}} {}\n\
+             {prefix}image_pulls_layer_size_sum {}\n\
+             {prefix}image_pulls_layer_size_count {}",
+            p.layers, p.layer_bytes, p.layers
         );
         drop(p);
         let c = self.containers.locked();
@@ -511,6 +563,20 @@ mod tests {
                 "velarx_cri_image_pulls_bytes_total 0",
                 "velarx_cri_image_pulls_skipped_bytes_total 0",
                 "velarx_cri_image_layer_reuse_total 0",
+                r#"velarx_cri_image_pulls_layer_size_bucket{le="1000"} 0"#,
+                r#"velarx_cri_image_pulls_layer_size_bucket{le="1000000"} 0"#,
+                r#"velarx_cri_image_pulls_layer_size_bucket{le="10000000"} 0"#,
+                r#"velarx_cri_image_pulls_layer_size_bucket{le="50000000"} 0"#,
+                r#"velarx_cri_image_pulls_layer_size_bucket{le="100000000"} 0"#,
+                r#"velarx_cri_image_pulls_layer_size_bucket{le="200000000"} 0"#,
+                r#"velarx_cri_image_pulls_layer_size_bucket{le="300000000"} 0"#,
+                r#"velarx_cri_image_pulls_layer_size_bucket{le="400000000"} 0"#,
+                r#"velarx_cri_image_pulls_layer_size_bucket{le="500000000"} 0"#,
+                r#"velarx_cri_image_pulls_layer_size_bucket{le="1000000000"} 0"#,
+                r#"velarx_cri_image_pulls_layer_size_bucket{le="10000000000"} 0"#,
+                r#"velarx_cri_image_pulls_layer_size_bucket{le="+Inf"} 0"#,
+                "velarx_cri_image_pulls_layer_size_sum 0",
+                "velarx_cri_image_pulls_layer_size_count 0",
             ]
         );
         let source = |name: &str, bytes| BySource {
@@ -526,7 +592,7 @@ mod tests {
             ],
             layers_cached: 2,
             duration_ms: 5,
-            layer_sizes: Vec::new(),
+            layer_sizes: vec![999, 1000, 1001, 50_000_000, 20_000_000_000],
         });
         m.pulled(&TransferStats {
             by_source: vec![source("registry", 5)],
@@ -543,6 +609,20 @@ mod tests {
             "velarx_cri_image_pulls_bytes_total 1025",
             "velarx_cri_image_pulls_skipped_bytes_total 300",
             "velarx_cri_image_layer_reuse_total 2",
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="1000"} 2"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="1000000"} 3"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="10000000"} 3"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="50000000"} 4"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="100000000"} 4"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="200000000"} 4"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="300000000"} 4"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="400000000"} 4"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="500000000"} 4"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="1000000000"} 4"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="10000000000"} 4"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="+Inf"} 5"#,
+            "velarx_cri_image_pulls_layer_size_sum 20050003000",
+            "velarx_cri_image_pulls_layer_size_count 5",
         ];
         assert_eq!(lines_of(&text, "velarx_cri_image_"), lines);
         let crio: Vec<String> = lines
@@ -554,6 +634,7 @@ mod tests {
             "# HELP velarx_cri_image_pulls_success_total Pulls of PullImage that gave an image.\n\
              # TYPE velarx_cri_image_pulls_success_total counter\n"
         ));
+        assert!(text.contains("# TYPE velarx_cri_image_pulls_layer_size histogram\n"));
     }
 
     #[test]

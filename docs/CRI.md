@@ -594,6 +594,7 @@ replaced, one a running process serves is an error.  The series:
 | `velarx_cri_image_pulls_bytes_total` | counter | | the bytes the pulls fetched (from the registry and the other sources of the engine; a lazy pull: what it fetched before `PullImage` answered) |
 | `velarx_cri_image_pulls_skipped_bytes_total` | counter | | the bytes of the pulls that the store had already (whole layers, and the files of the other layers it has) |
 | `velarx_cri_image_layer_reuse_total` | counter | | the layers of the pulls that the store had already |
+| `velarx_cri_image_pulls_layer_size` | histogram | | the sizes of the layers the pulls fetched, as their manifest gives them (CRI-O's buckets, 1 kB to 10 GB) |
 | `velarx_cri_containers_oom_total` | counter | | the containers of the CRI the kernel killed for lack of memory (their exit, as the events of the engine tell it) |
 | `velarx_cri_containers_oom_count_total` | counter | `name` | the same by the name of the container (`k8s_...`); the series goes with the container |
 | `velarx_cri_containers_stopped_monitor_count` | counter | `name` | the monitors (`velarx-monitor`) that were gone while their container ran, by the name of the container; the engine follows such a container to its end.  The series goes with the container |

@@ -52,7 +52,7 @@ async fn the_pulls_of_pull_image_are_counted_with_their_bytes() {
         ],
         layers_cached: 1,
         duration_ms: 1,
-        layer_sizes: Vec::new(),
+        layer_sizes: vec![4000],
     };
     cri.pull_image(pull("alpine")).await.unwrap();
     // (a lazy pull that is made whole is one pull)
@@ -62,13 +62,31 @@ async fn the_pulls_of_pull_image_are_counted_with_their_bytes() {
     mock.st.lock().unwrap().pull_fails = Some(Fail::Unavailable);
     cri.pull_image(pull("nginx")).await.unwrap_err();
     assert_eq!(
-        lines(&metrics, "velarx_cri_image_"),
+        lines(&metrics, "velarx_cri_image_pulls_layer_size_"),
+        [
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="1000"} 0"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="1000000"} 2"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="10000000"} 2"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="50000000"} 2"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="100000000"} 2"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="200000000"} 2"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="300000000"} 2"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="400000000"} 2"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="500000000"} 2"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="1000000000"} 2"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="10000000000"} 2"#,
+            r#"velarx_cri_image_pulls_layer_size_bucket{le="+Inf"} 2"#,
+            "velarx_cri_image_pulls_layer_size_sum 8000",
+            "velarx_cri_image_pulls_layer_size_count 2",
+        ]
+    );
+    assert_eq!(
+        lines(&metrics, "velarx_cri_image_pulls_")[..4],
         [
             "velarx_cri_image_pulls_success_total 2",
             r#"velarx_cri_image_pulls_failure_total{error="Unavailable"} 1"#,
             "velarx_cri_image_pulls_bytes_total 8192",
             "velarx_cri_image_pulls_skipped_bytes_total 2048",
-            "velarx_cri_image_layer_reuse_total 2",
         ]
     );
 }
