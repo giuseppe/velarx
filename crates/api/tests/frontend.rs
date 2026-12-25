@@ -554,14 +554,21 @@ mod service {
                     name: "c1".into(),
                     ..Default::default()
                 }),
+                missed: None,
             };
             let mut replies = Vec::new();
             if follow {
-                replies.push(EventListed { event: None });
+                replies.push(EventListed {
+                    event: None,
+                    missed: None,
+                });
             }
             replies.push(event("died", EventKind::Container));
             replies.push(event("complete", EventKind::Image));
-            replies.push(EventListed { event: None });
+            replies.push(EventListed {
+                event: None,
+                missed: None,
+            });
             let last = replies.len() - 1;
             futures::stream::iter(
                 replies.into_iter().enumerate().map(move |(i, r)| {

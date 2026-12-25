@@ -606,8 +606,9 @@ impl Engine {
     /// (none: for ever) when `follow`, else those kept, and the last
     /// reply without one.  A follow is answered first with a reply
     /// without an event once the engine took it: the events after that
-    /// reply are sent.  A follow ends when the client closes the
-    /// connection.
+    /// reply are sent.  A follow that is too slow to read them misses
+    /// some: a reply without an event says how many (`missed`).  A follow
+    /// ends when the client closes the connection.
     #[zlink(more)]
     async fn event_list(
         &self,

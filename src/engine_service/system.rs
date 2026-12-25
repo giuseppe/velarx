@@ -101,22 +101,25 @@ pub(super) async fn event_list(
             let _ = fail.send(e);
         }
     });
-    let reply = |event: Option<EventRecord>,
-                 continues: bool|
-     -> Result<zlink::Reply<EventListed>, EngineError> {
-        Ok(zlink::Reply::new(Some(EventListed { event })).set_continues(Some(continues)))
+    let reply =
+        |listed: EventListed, continues: bool| -> Result<zlink::Reply<EventListed>, EngineError> {
+            Ok(zlink::Reply::new(Some(listed)).set_continues(Some(continues)))
+        };
+    let none = || EventListed {
+        event: None,
+        missed: None,
     };
     // a follow is answered at once without an event: the call was
     // taken, what happens after it is sent
-    let taken = futures::stream::iter(follow.then(|| reply(None, true)));
+    let taken = futures::stream::iter(follow.then(|| reply(none(), true)));
     let events = futures::stream::unfold(rx, move |mut rx| async move {
-        let event = rx.recv().await?;
-        Some((reply(Some(event), true), rx))
+        let listed = rx.recv().await?;
+        Some((reply(listed, true), rx))
     });
     let end = futures::stream::once(async move {
         match failed_with.await {
             Ok(e) => Err(api_error(e, ErrorKind::None)),
-            Err(_) => reply(None, false),
+            Err(_) => reply(none(), false),
         }
     });
     Box::pin(taken.chain(events).chain(end))

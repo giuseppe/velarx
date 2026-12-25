@@ -534,7 +534,10 @@ async fn the_service_answers_a_frontend_over_a_socket() {
             .await
             .unwrap()
             .unwrap();
-            assert_eq!(listed.last(), Some(&EventListed { event: None }));
+            assert_eq!(listed.last(), Some(&EventListed {
+                event: None,
+                missed: None,
+            }));
             let nonsense = Filter {
                 key: "nonsense".into(),
                 values: vec![],
