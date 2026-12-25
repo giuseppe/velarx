@@ -426,6 +426,7 @@ fn is_kept(name: &str) -> bool {
     services::StoredAccess::number_of(name).is_some()
         || velarx_core::image_fetch::is_stored(name)
         || velarx_core::store_service::is_stored(name)
+        || services::sandbox::kept::pod_of(name).is_some()
 }
 
 /// What the engine before this one kept, by name: from the store of the
@@ -693,6 +694,9 @@ async fn run_daemon(
     // The credentials of the lazy pulls the last engine kept, before a file
     // of theirs is fetched; kept for the next one from now on
     let (kept_access, kept) = take_kept_access(handed.kept);
+    let (kept_pods, kept): (Vec<_>, Vec<_>) = kept
+        .into_iter()
+        .partition(|(name, _)| services::sandbox::kept::pod_of(name).is_some());
     let (kept_fetch, kept_store): (Vec<_>, Vec<_>) = kept
         .into_iter()
         .partition(|(name, _)| velarx_core::image_fetch::is_stored(name));
@@ -741,6 +745,11 @@ async fn run_daemon(
             }
         });
     }
+    // (what the last engine kept of the sandboxes of the pods, before they
+    // are held again; kept for the next one from now on)
+    container_service
+        .keep_sandboxes_in(sdnotify::fd_store(), kept_pods)
+        .await;
     // Find the monitors of the containers that outlived the previous
     // daemon (once the notices are followed: the exits found are events)
     if let Err(e) = container_service.adopt_containers().await {
@@ -1098,6 +1107,7 @@ async fn run_daemon(
                     .into_iter()
                     .chain(image_fetch.and_then(velarx_core::image_fetch::Proxy::hand_on))
                     .chain(store_service.and_then(|(_, listener)| listener.hand_on()))
+                    .chain(state.container_service.sandboxes_passed_on())
                     .collect(),
             },
             state.server_service.upgrading(),

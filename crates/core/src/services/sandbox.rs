@@ -24,6 +24,8 @@ use velarx_netkernel::netns::Netns;
 use velarx_nsid::{Kind, NamespaceId};
 use velarx_wire::request::IdMapping;
 
+pub mod kept;
+
 /// Whether the sysctl `key` is one of the IPC namespace.
 pub(in crate::services) fn of_ipc(key: &str) -> bool {
     let key = key.replace('/', ".");
@@ -143,6 +145,8 @@ pub struct Sandbox {
     shm: Option<Arc<OwnedFd>>,
     /// The socket the engine service serves it on
     _served: Option<Served>,
+    /// What the engine service keeps of it for the next engine
+    stored: Mutex<Option<kept::Kept>>,
 }
 
 /// The socket an engine service serves the `/dev/shm` of a sandbox on,
@@ -188,6 +192,7 @@ impl Drop for Sandbox {
             return;
         }
         drop(std::mem::take(&mut *self.ports.locked()));
+        drop(self.stored.locked().take());
         drop((
             self.net.take(),
             std::mem::take(&mut self.others),
@@ -233,6 +238,7 @@ impl Sandbox {
             kept: false,
             shm: None,
             _served: None,
+            stored: Mutex::new(None),
         })
     }
 
@@ -251,12 +257,20 @@ pub(crate) struct Sandboxes {
     /// with the namespaces recorded for their pods: its rules may still
     /// send what comes to them to the pod's address.  Kept until those
     /// records go, with the network ([`ContainerService::sandbox_drop`]).
-    stranded: Mutex<Vec<(String, Ids, Vec<OwnedFd>)>>,
+    /// With what is kept of them for the next engine.
+    stranded: Mutex<Vec<Stranded>>,
     /// The changes of the records when they were looked at last
     seen: Mutex<Option<i64>>,
+    /// Where the engine service keeps them for the next engine
+    keeper: std::sync::OnceLock<kept::Keeper>,
 }
 
 type Ids = Vec<(Kind, NamespaceId)>;
+
+/// The published ports of a sandbox let go whose network is not released:
+/// its pod, the namespaces recorded for it, and what is kept of it for the
+/// next engine.
+type Stranded = (String, Ids, Vec<OwnedFd>, Option<kept::Kept>);
 
 /// The namespaces to make for a sandbox and what is set in them.
 struct Wanted {
@@ -629,7 +643,7 @@ impl ContainerService {
                     .map_err(|e| failed("the sysctls", e))?;
             }
         }
-        self.sandbox_keep(pod, net, others, ports, shm).await
+        self.sandbox_keep(pod, net, others, ports, shm, None).await
     }
 
     /// The published ports of the sandbox of `pod`, bound.  Only the engine
@@ -662,7 +676,8 @@ impl ContainerService {
     /// Hold the namespaces `net` and `others` of the sandbox of `pod` and
     /// what goes with them, its published ports `ports` among them (taken
     /// once it is held: the caller keeps them when it is not), and record
-    /// this process as their holder.
+    /// this process as their holder.  It is kept for the next engine as
+    /// `kept`, what the engine before kept of it, else as what it holds.
     async fn sandbox_keep(
         &self,
         pod: &str,
@@ -670,6 +685,7 @@ impl ContainerService {
         others: Vec<(Kind, Arc<OwnedFd>)>,
         ports: &mut Vec<OwnedFd>,
         shm: Option<Arc<OwnedFd>>,
+        kept: Option<kept::Kept>,
     ) -> ContainerResult<()> {
         let extra = self.network.for_monitor(pod).await?;
         let mut sandbox = Sandbox::new(net, others, extra.bridge_netns, Vec::new())?;
@@ -692,6 +708,7 @@ impl ContainerService {
             records.add_pod_holder(&owned, std::process::id() as i32, &numbers, "engine")
         })
         .await?;
+        self.sandbox_store(pod, &sandbox, ports, kept);
         sandbox.ports = Mutex::new(std::mem::take(ports));
         self.sandboxes
             .held
@@ -766,9 +783,13 @@ impl ContainerService {
                 self.network.watch_again(pod, net).await?;
             }
         }
-        let mut ports = self.sandbox_hold_ports(pod).await?;
+        // (the ports the engine before kept, never let go of since)
+        let (mut ports, kept) = match self.sandbox_restored(pod).await {
+            Some((kept, held)) => (kept::ports_of(held), Some(kept)),
+            None => (self.sandbox_hold_ports(pod).await?, None),
+        };
         match self
-            .sandbox_keep(pod, net, others, &mut ports, shm.map(Arc::new))
+            .sandbox_keep(pod, net, others, &mut ports, shm.map(Arc::new), kept)
             .await
         {
             Ok(()) => Ok(true),
@@ -828,7 +849,7 @@ impl ContainerService {
             Some(Err(e)) => warn!("The network namespace of the pod {pod} is not kept: {e}"),
             None => {}
         }
-        let stranded = (pod.to_string(), namespaces, ports);
+        let stranded = (pod.to_string(), namespaces, ports, None);
         self.sandboxes.stranded.locked().push(stranded);
     }
 
@@ -1026,12 +1047,16 @@ impl ContainerService {
         if all.get(pod).is_some_and(|c| Arc::ptr_eq(c, held)) {
             all.remove(pod);
             self.network.let_go(pod);
-            if let Some(ids) = kept {
-                let ports = std::mem::take(&mut *held.ports.locked());
-                self.sandboxes
-                    .stranded
-                    .locked()
-                    .push((pod.into(), ids, ports));
+            let stored = held.stored.locked().take();
+            match kept {
+                Some(ids) => {
+                    let ports = std::mem::take(&mut *held.ports.locked());
+                    self.sandboxes
+                        .stranded
+                        .locked()
+                        .push((pod.into(), ids, ports, stored));
+                }
+                None => self.sandbox_unstore(stored),
             }
         }
     }
@@ -1069,7 +1094,7 @@ impl ContainerService {
             .map(|(pod, s)| (pod.clone(), Arc::clone(s), s.ids.clone()))
             .collect();
         let stranded: Vec<_> = (self.sandboxes.stranded.locked().iter())
-            .map(|(pod, ids, _)| (pod.clone(), ids.clone()))
+            .map(|(pod, ids, _, _)| (pod.clone(), ids.clone()))
             .collect();
         if kept.is_empty() && stranded.is_empty() {
             return;
@@ -1104,10 +1129,17 @@ impl ContainerService {
             .filter(|(_, same)| !**same)
             .map(|(stranded, _)| stranded)
             .collect();
-        self.sandboxes
-            .stranded
-            .locked()
-            .retain(|(pod, ids, _)| !gone.iter().any(|(p, i)| p == pod && i == ids));
+        let released: Vec<_> = {
+            let mut all = self.sandboxes.stranded.locked();
+            let (released, kept) = std::mem::take(&mut *all)
+                .into_iter()
+                .partition(|(pod, ids, _, _)| gone.iter().any(|(p, i)| p == pod && i == ids));
+            *all = kept;
+            released
+        };
+        for (_, _, _, stored) in released {
+            self.sandbox_unstore(stored);
+        }
     }
 
     /// In the engine service: let go of the published ports of a sandbox
@@ -1223,7 +1255,10 @@ impl ContainerService {
     /// `pod`, in this process and (once its pod is gone, or its records
     /// changed) in the engine service.
     pub(crate) fn sandbox_let_go(&self, pod: &str) {
-        self.sandboxes.held.locked().remove(pod);
+        let held = self.sandboxes.held.locked().remove(pod);
+        if let Some(held) = held {
+            self.sandbox_unstore(held.stored.locked().take());
+        }
         self.network.let_go(pod);
         // (an engine service holds its published ports until it sees this)
         self.db.announce_change();
