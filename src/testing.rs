@@ -1035,6 +1035,59 @@ mod tests {
         );
     }
 
+    /// The build reaches the engine only through `BuildBackend`
+    /// (`crates/core/src/services/build/backend.rs`), so that it can become
+    /// a client of the engine: its code names none of the engine's
+    /// services, its database, storage driver, FUSE trees, store locks,
+    /// holds, attach sessions, state directory or URL fetcher.
+    #[test]
+    fn the_build_reaches_the_engine_only_through_its_backend() {
+        const ENGINE: [&str; 22] = [
+            "ImageService",
+            "ContainerService",
+            "EngineBackend",
+            "velarx_db",
+            "velarx_fuse",
+            "velarx_graph",
+            "velarx_composefs",
+            "storage_driver",
+            "Database",
+            "MergedTree",
+            "layer_tocs",
+            "lock_store",
+            "StoreHeld",
+            "holds::",
+            "cpview",
+            "imagecopy",
+            "WritableDiff",
+            "AttachStream",
+            "AttachEvent",
+            "state_dir",
+            "url_fetcher",
+            "OriginUrls",
+        ];
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        sources(&root.join("crates/core/src/services/build"), &mut files);
+        assert!(files.len() > 20, "the build module moved: {files:?}");
+        let mut found = Vec::new();
+        for f in files {
+            let rel = f.strip_prefix(root).unwrap().display().to_string();
+            let text = std::fs::read_to_string(&f).unwrap();
+            for (n, line) in non_test_lines(&text) {
+                if let Some(name) = ENGINE.iter().find(|name| line.contains(*name)) {
+                    found.push(format!("{rel}:{n}: {name}: {}", line.trim()));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "the build asks the engine through BuildBackend (a method of it, \
+             made by EngineBackend):\n{}",
+            found.join("\n")
+        );
+    }
+
     /// The crates of the peers (libp2p, QUIC) are in the dependency graph of
     /// `velarx-p2p` only: `cargo metadata` of the workspace, with every
     /// feature, for each package.
