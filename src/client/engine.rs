@@ -7,11 +7,10 @@
 //! build the lines of its events.
 
 use super::*;
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use velarx_base::sync::Locked;
 use velarx_proto::build::MAX_FRAME;
-use velarx_proto::buildspec::{BuildEvent as BuildEventRecord, BuildEventKind, BuildStream};
 use velarx_proto::engine::{
     ArtifactAddSpec, AttachOptions, ChangeKind, CheckpointFlags, CommitSpec, Compression,
     Condition, DiffType, EngineError, EngineProxy, Filter, ImportSpec, InstanceSpec,
@@ -1219,20 +1218,6 @@ impl EngineClient {
             ..Default::default()
         })
     }
-
-    /// Answer the question of a build for credentials.
-    fn answer_build(
-        &self,
-        ask_id: &str,
-        answer: &std::collections::BTreeMap<String, velarx_registry::Credentials>,
-    ) -> ClientResult<()> {
-        let body = zeroize::Zeroizing::new(serde_json::to_vec(answer)?);
-        self.typed("ImageBuildAnswer", |conn| {
-            let file = sealed(&body).map_err(|e| CallError::Protocol(e.to_string()))?;
-            ask(conn.image_build_answer(ask_id, 0, vec![file]))
-        })
-        .map(|_| ())
-    }
 }
 
 /// `OS[/ARCH[/VARIANT]]` as the parts the engine takes (an empty text is no
@@ -1843,120 +1828,6 @@ impl EngineClient {
     pub fn prune_build_cache(&self) -> ClientResult<u64> {
         let reclaimed = self.typed("BuildCachePrune", |conn| ask(conn.build_cache_prune()))?;
         Ok(reclaimed.space)
-    }
-
-    /// Build the context `context` writes (a tar): the ID of the image.
-    /// `auth` is the auth file of the command: the build asks for the
-    /// entries of the endpoints of each reference it pulls, and only those
-    /// leave the client.  `agents`: the sockets of the ssh agents of
-    /// `req.ssh`, in its order: each connection of a RUN step to one is a
-    /// new connection of the client.
-    pub fn build_image(
-        &self,
-        req: &BuildImageRequest,
-        context: Upload,
-        auth: Option<&velarx_registry::AuthConfig>,
-        agents: &[std::path::PathBuf],
-        on: &mut dyn FnMut(BuildEvent),
-    ) -> ClientResult<String> {
-        let mut req = req.clone();
-        req.ask_credentials = auth.is_some();
-        if let Some(p) = req.pull.as_deref().filter(|p| !p.is_empty()) {
-            if velarx_proto::buildspec::BuildPull::parse(p).is_none() {
-                return Err(ClientError::api(400, format!("invalid pull policy `{p}`")));
-            }
-        }
-        // the engine asks for each connection to an agent through the
-        // broker; the thread ends when the engine closes its end
-        let mut own: Vec<OwnedFd> = Vec::new();
-        if !agents.is_empty() {
-            let (engine_end, ours) = std::os::unix::net::UnixStream::pair()
-                .map_err(|e| ClientError::Request(format!("the agent broker: {e}")))?;
-            let agents = agents.to_vec();
-            std::thread::Builder::new()
-                .name("ssh-broker".into())
-                .spawn(move || velarx_wire::buildopts::serve_broker(ours, &agents))
-                .map_err(|e| ClientError::Request(format!("the agent broker: {e}")))?;
-            own.push(OwnedFd::from(engine_end));
-        }
-        // the pipes of the call: the spec, the credentials, the context, the
-        // broker of the agents
-        let spec = serde_json::to_vec(&req.to_spec())?;
-        let (spec_read, spec_write) = pipe()?;
-        let mut before = vec![spec_read];
-        let writers = vec![std::thread::spawn({
-            let spec = spec.clone();
-            move || std::fs::File::from(spec_write).write_all(&spec)
-        })];
-        // (the credentials: a sealed memory file, the second descriptor)
-        let (access, credentials) = sealed_access(&req.access)?;
-        let access = access.map(|_| 1);
-        before.extend(credentials);
-        // (the context is the next one; then the broker and the standard input)
-        let mut after = own;
-        // (the descriptor itself: the engine reads it)
-        if req.stdin {
-            after.push(
-                rustix::io::dup(rustix::stdio::stdin())
-                    .map_err(|e| ClientError::Request(format!("the standard input: {e}")))?,
-            );
-        }
-        let sent = self.typed_upload("ImageBuild", context, |conn, context| {
-            let mut pipes = before;
-            // (the spec is the first descriptor, the credentials the second
-            // when there are any, the context the next)
-            let at = pipes.len() as u32;
-            pipes.extend(context);
-            pipes.extend(after);
-            ask_fds(conn.image_build(0, Some(at), false, access, pipes))
-        });
-        for w in writers {
-            let _ = w.join();
-        }
-        let (_, mut pipes) = sent?;
-        let events = std::fs::File::from(take_pipe(&mut pipes, 0)?);
-        let mut image_id = None;
-        for line in std::io::BufReader::new(events).lines() {
-            let line = line.map_err(|e| ClientError::Request(e.to_string()))?;
-            let event: BuildEventRecord = serde_json::from_str(&line)?;
-            match event.kind {
-                BuildEventKind::Credentials => {
-                    let answer = match auth {
-                        Some(a) => a.export_for(&event.scopes).map_err(|e| {
-                            ClientError::Request(format!("the credentials of the build: {e}"))
-                        })?,
-                        None => Default::default(),
-                    };
-                    self.answer_build(&event.ask, &answer)?;
-                }
-                BuildEventKind::Progress => {
-                    if let Some(p) = event.progress {
-                        on(BuildEvent::Progress(p));
-                    }
-                }
-                BuildEventKind::Step => on(BuildEvent::Step(event.text)),
-                BuildEventKind::Platform => on(BuildEvent::Platform(event.text)),
-                BuildEventKind::Output => {
-                    let output = event.text;
-                    on(match event.stream {
-                        BuildStream::Stdout => BuildEvent::Run {
-                            stderr: false,
-                            output,
-                        },
-                        BuildStream::Stderr => BuildEvent::Run {
-                            stderr: true,
-                            output,
-                        },
-                        BuildStream::Report => BuildEvent::Report(output),
-                        BuildStream::Step => BuildEvent::Output(output),
-                    });
-                }
-                BuildEventKind::Complete => image_id = Some(event.text),
-                BuildEventKind::Error => return Err(ClientError::api(500, event.text)),
-                BuildEventKind::Started => {}
-            }
-        }
-        image_id.ok_or_else(|| ClientError::Request("the build ended without an image".into()))
     }
 
     // Container operations

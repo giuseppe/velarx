@@ -83,11 +83,6 @@ impl Here {
     }
 }
 
-fn setns(fd: &OwnedFd, kind: rustix::thread::LinkNameSpaceType, what: &str) -> io::Result<()> {
-    rustix::thread::move_into_link_name_space(fd.as_fd(), Some(kind))
-        .map_err(|e| context(&format!("cannot join the {what} namespace"), e.into()))
-}
-
 /// Make the mounts of this namespace slaves (`mount --make-rslave /`): the
 /// mounts and unmounts of the host reach the namespace (a disk mounted
 /// under /mnt after the namespace was made, an automounted home), what the
@@ -189,18 +184,13 @@ fn make_mount_namespace() -> io::Result<()> {
 /// a process may not join its own, `EINVAL`) and, when given, the mount
 /// namespace `mnt` of it, else a new one.
 fn enter_namespaces(user: &OwnedFd, mnt: Option<&OwnedFd>) -> io::Result<()> {
-    if !in_namespace(user)? {
-        setns(user, rustix::thread::LinkNameSpaceType::User, "user")?;
-    }
     match mnt {
-        Some(mnt) => setns(mnt, rustix::thread::LinkNameSpaceType::Mount, "mount"),
-        None => make_mount_namespace(),
+        Some(mnt) => velarx_nsid::join_user_and_mount(user.as_fd(), mnt.as_fd()),
+        None => {
+            velarx_nsid::join_user(user.as_fd())?;
+            make_mount_namespace()
+        }
     }
-}
-
-/// Whether this process is in the user namespace `user`.
-fn in_namespace(user: &OwnedFd) -> io::Result<bool> {
-    Ok(velarx_nsid::id_of(user.as_fd())?.is_same(&own(Kind::User)?))
 }
 
 /// The namespaces of the recorded pair, opened: by their handles, else
@@ -535,6 +525,20 @@ pub fn join(run: &Path) -> io::Result<()> {
     debug!("the namespaces of the rootless user: {way:?}");
     super::rootless::set_joined();
     Ok(())
+}
+
+/// The user and mount namespaces of the rootless user of the store whose
+/// run directory is `run`, opened as [`join`] opens them (by their handles,
+/// else through the pause process), for a process that joins them through
+/// one that is in them (velarx-build, through the engine, with
+/// `velarx_nsid::join_user_and_mount`): none when no pair is recorded (the
+/// store of root).
+pub fn namespaces(run: &Path) -> io::Result<Option<(OwnedFd, OwnedFd)>> {
+    let dir = state::dir(run);
+    let _shared = state::lock_shared(&dir)?;
+    state::read(&dir)?
+        .map(|pair| open_recorded(&pair))
+        .transpose()
 }
 
 /// This process is in the namespaces of the rootless user (it was started

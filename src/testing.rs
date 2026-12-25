@@ -381,34 +381,24 @@ mod tests {
             "`save` shows no progress: an archive is written by the pusher to the file it was handed",
         ),
         (
-            "commands/image.rs",
+            "../../crates/build/src/cli/build.rs",
             "compression_level",
             "a build stores its layers uncompressed, as the build route of the API",
         ),
         (
-            "commands/image.rs",
+            "../../crates/build/src/cli/build.rs",
             "disable_compression",
             "a build stores its layers uncompressed, as the build route of the API",
         ),
         (
-            "commands/image.rs",
+            "../../crates/build/src/cli/build.rs",
             "load",
             "`buildx build --load`: the image is in the store of the engine anyway",
         ),
         (
-            "commands/image.rs",
+            "../../crates/build/src/cli/build.rs",
             "progress",
             "`buildx build --progress`: given and ignored, as podman's",
-        ),
-        (
-            "commands/image.rs",
-            "runtime_flag",
-            "taken as the global --runtime-flag (src/cli/mod.rs)",
-        ),
-        (
-            "commands/image.rs",
-            "hooks_dir",
-            "taken as the global --hooks-dir (src/cli/mod.rs)",
         ),
         ("commands/pod.rs", "all", "`pod list` lists all the pods"),
         (
@@ -427,12 +417,12 @@ mod tests {
             "an archive holds all its images",
         ),
         (
-            "commands/image.rs",
+            "../../crates/build/src/cli/build.rs",
             "force_rm",
             "the containers of a build are always removed",
         ),
         (
-            "commands/image.rs",
+            "../../crates/build/src/cli/build.rs",
             "compress",
             "no effect in podman's build either",
         ),
@@ -444,7 +434,17 @@ mod tests {
         (
             "commands/image.rs",
             "force_compression",
-            "a push compresses as asked: velarx knows of no other variant of a layer to take; a build stores its layers uncompressed",
+            "a push compresses as asked: velarx knows of no other variant of a layer to take",
+        ),
+        (
+            "../../crates/build/src/cli/build.rs",
+            "force_compression",
+            "a build stores its layers uncompressed",
+        ),
+        (
+            "../../crates/build/src/cli/build.rs",
+            "disable_content_trust",
+            "no effect in podman's build either (Docker's content trust)",
         ),
         (
             "commands/image.rs",
@@ -493,19 +493,30 @@ mod tests {
         ),
     ];
 
+    /// `path` relative to `base`, both below the root of the repository.
+    fn pathdiff(path: &Path, base: &Path) -> String {
+        match path.strip_prefix(base) {
+            Ok(rel) => rel.to_string_lossy().into_owned(),
+            Err(_) => {
+                let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+                let up = base.strip_prefix(root).unwrap().components().count();
+                let rel = path.strip_prefix(root).unwrap();
+                format!("{}{}", "../".repeat(up), rel.to_string_lossy())
+            }
+        }
+    }
+
     #[test]
     fn no_option_of_the_command_line_is_taken_and_dropped() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
         sources(&root.join("src/cli"), &mut files);
+        // (and the command line of `velarx build`, velarx-build's)
+        sources(&root.join("crates/build/src/cli"), &mut files);
         let mut found = Vec::new();
         let mut used = std::collections::HashSet::new();
         for f in files {
-            let rel = f
-                .strip_prefix(root.join("src/cli"))
-                .unwrap()
-                .to_string_lossy()
-                .to_string();
+            let rel = pathdiff(&f, &root.join("src/cli"));
             let text = std::fs::read_to_string(&f).unwrap();
             for (n, line) in text.lines().enumerate() {
                 for (at, _) in line.match_indices(": _") {
@@ -1035,17 +1046,19 @@ mod tests {
         );
     }
 
-    /// The build reaches the engine only through `BuildBackend`
-    /// (`crates/core/src/services/build/backend.rs`), so that it can become
-    /// a client of the engine: its code names none of the engine's
-    /// services, its database, storage driver, FUSE trees, store locks,
-    /// holds, attach sessions, state directory or URL fetcher.
+    /// The build is a client of the engine: `velarx-build` reaches it only
+    /// through `org.velarx.Engine` (its `BuildBackend` is
+    /// `crates/build/src/varlink.rs`), so its code names none of the
+    /// engine's services, its database, storage driver, FUSE trees, store
+    /// locks, the pins of its holds or attach sessions (a hold is a locked
+    /// directory: the builder's work directory is one of its own), and it
+    /// links no package of the store.
     #[test]
-    fn the_build_reaches_the_engine_only_through_its_backend() {
-        const ENGINE: [&str; 22] = [
+    fn the_build_reaches_the_engine_only_through_its_interface() {
+        const ENGINE: [&str; 20] = [
             "ImageService",
             "ContainerService",
-            "EngineBackend",
+            "velarx_core",
             "velarx_db",
             "velarx_fuse",
             "velarx_graph",
@@ -1056,20 +1069,18 @@ mod tests {
             "layer_tocs",
             "lock_store",
             "StoreHeld",
-            "holds::",
+            "holds::pin",
+            "holds::IMAGE",
             "cpview",
             "imagecopy",
             "WritableDiff",
             "AttachStream",
-            "AttachEvent",
-            "state_dir",
-            "url_fetcher",
             "OriginUrls",
         ];
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
-        sources(&root.join("crates/core/src/services/build"), &mut files);
-        assert!(files.len() > 20, "the build module moved: {files:?}");
+        sources(&root.join("crates/build/src"), &mut files);
+        assert!(files.len() > 20, "the build moved: {files:?}");
         let mut found = Vec::new();
         for f in files {
             let rel = f.strip_prefix(root).unwrap().display().to_string();
@@ -1082,10 +1093,146 @@ mod tests {
         }
         assert!(
             found.is_empty(),
-            "the build asks the engine through BuildBackend (a method of it, \
-             made by EngineBackend):\n{}",
+            "the build asks the engine through org.velarx.Engine:\n{}",
             found.join("\n")
         );
+        let graph = DependencyGraph::of_workspace();
+        let build = graph.reached_from("velarx-build-bin");
+        assert!(build.contains("velarx-build"), "{build:?}");
+        // (nor what holds the store: its database (SQLite too), its files,
+        // its trees; with the features velarx-build is built with, which the graph
+        // of the whole workspace has not)
+        let out = std::process::Command::new(std::env::var_os("CARGO").unwrap_or("cargo".into()))
+            .args([
+                "tree",
+                "-p",
+                "velarx-build-bin",
+                "--all-features",
+                "-e",
+                "normal",
+            ])
+            .args(["--prefix", "none", "--locked", "--offline"])
+            .current_dir(root)
+            .output()
+            .expect("cargo tree");
+        assert!(
+            out.status.success(),
+            "cargo tree: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let linked: std::collections::HashSet<&str> = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        assert!(linked.contains("velarx-build"), "{linked:?}");
+        for store in [
+            "velarx-content",
+            "velarx-storage",
+            "velarx-db",
+            "velarx-fuse",
+            "velarx-graph",
+            "velarx-runtime",
+            "velarx-registry-lib",
+            "rusqlite",
+        ] {
+            assert!(!linked.contains(store), "velarx-build links {store}");
+        }
+        for engine in ["velarx", "velarx-core"] {
+            assert!(!build.contains(engine), "velarx-build links {engine}");
+            assert!(
+                !graph.reached_from(engine).contains("velarx-build"),
+                "{engine} links velarx-build"
+            );
+        }
+    }
+
+    /// The packages of the workspace and what each depends on (`cargo
+    /// metadata`, with every feature).
+    struct DependencyGraph {
+        meta: serde_json::Value,
+    }
+
+    impl DependencyGraph {
+        fn of_workspace() -> Self {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let out =
+                std::process::Command::new(std::env::var_os("CARGO").unwrap_or("cargo".into()))
+                    .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+                    .current_dir(root)
+                    .output()
+                    .expect("cargo metadata");
+            assert!(
+                out.status.success(),
+                "cargo metadata: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Self {
+                meta: serde_json::from_slice(&out.stdout).unwrap(),
+            }
+        }
+
+        fn names(&self) -> std::collections::HashMap<&str, &str> {
+            self.meta["packages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| (p["id"].as_str().unwrap(), p["name"].as_str().unwrap()))
+                .collect()
+        }
+
+        fn nodes(&self) -> std::collections::HashMap<&str, Vec<&str>> {
+            self.meta["resolve"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| {
+                    (
+                        n["id"].as_str().unwrap(),
+                        n["dependencies"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|d| d.as_str().unwrap())
+                            .collect(),
+                    )
+                })
+                .collect()
+        }
+
+        fn members(&self) -> Vec<&str> {
+            self.meta["workspace_members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m.as_str().unwrap())
+                .collect()
+        }
+
+        /// The names of the packages the ids `from` depend on, theirs too.
+        fn closure(&self, from: Vec<&str>) -> std::collections::HashSet<String> {
+            let (names, nodes) = (self.names(), self.nodes());
+            let mut seen = std::collections::HashSet::new();
+            let mut todo = from;
+            while let Some(id) = todo.pop() {
+                if seen.insert(id) {
+                    todo.extend(nodes[id].iter().copied());
+                }
+            }
+            seen.into_iter().map(|id| names[id].to_string()).collect()
+        }
+
+        /// The names of the packages the member `name` depends on (and its own).
+        fn reached_from(&self, name: &str) -> std::collections::HashSet<String> {
+            let names = self.names();
+            let member: Vec<&str> = self
+                .members()
+                .into_iter()
+                .filter(|m| names[m] == name)
+                .collect();
+            assert_eq!(member.len(), 1, "no member {name}");
+            self.closure(member)
+        }
     }
 
     /// The crates of the peers (libp2p, QUIC) are in the dependency graph of
@@ -1094,58 +1241,20 @@ mod tests {
     #[test]
     fn only_the_p2p_package_links_the_network_of_peers() {
         const OF_PEERS: [&str; 2] = ["libp2p", "quinn"];
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let out = std::process::Command::new(std::env::var_os("CARGO").unwrap_or("cargo".into()))
-            .args(["metadata", "--format-version", "1", "--locked", "--offline"])
-            .current_dir(root)
-            .output()
-            .expect("cargo metadata");
-        assert!(
-            out.status.success(),
-            "cargo metadata: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let meta: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        let mut name_of = std::collections::HashMap::new();
-        for p in meta["packages"].as_array().unwrap() {
-            name_of.insert(p["id"].as_str().unwrap(), p["name"].as_str().unwrap());
-        }
-        let nodes: std::collections::HashMap<&str, Vec<&str>> = meta["resolve"]["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|n| {
-                (
-                    n["id"].as_str().unwrap(),
-                    n["dependencies"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|d| d.as_str().unwrap())
-                        .collect(),
-                )
-            })
-            .collect();
+        let graph = DependencyGraph::of_workspace();
+        let names = graph.names();
         let mut leaks = Vec::new();
         let mut service_links = false;
-        for member in meta["workspace_members"].as_array().unwrap() {
-            let member = member.as_str().unwrap();
-            let is_service = name_of[member].starts_with("velarx-p2p");
-            let mut seen = std::collections::HashSet::new();
-            let mut todo = vec![member];
-            while let Some(id) = todo.pop() {
-                if !seen.insert(id) {
-                    continue;
-                }
-                let name = name_of[id];
+        for member in graph.members() {
+            let is_service = names[member].starts_with("velarx-p2p");
+            for name in graph.closure(vec![member]) {
                 if OF_PEERS.iter().any(|p| name.starts_with(p)) {
                     if is_service {
                         service_links = true;
                     } else {
-                        leaks.push(format!("{} links {name}", name_of[member]));
+                        leaks.push(format!("{} links {name}", names[member]));
                     }
                 }
-                todo.extend(nodes[id].iter().copied());
             }
         }
         assert!(

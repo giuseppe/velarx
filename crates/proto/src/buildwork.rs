@@ -7,6 +7,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
+/// What `GetNamespaces` answers: each namespace by its name in
+/// `/proc/PID/ns` (`user`, `mnt`), as the index of its descriptor in the
+/// reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "proxy", derive(zlink::introspect::Type))]
+pub struct Namespaces {
+    pub namespaces: BTreeMap<String, u32>,
+}
+
 /// What `ImageHold` answers: the name of the hold the images of a build
 /// are pinned in, and the descriptor of the reply that is its directory,
 /// locked.
@@ -83,6 +92,10 @@ pub struct UrlFetched {
 /// The `cause` of the error of `UrlFetch` for a body larger than its
 /// limit.
 pub const TOO_LARGE: &str = "too large";
+
+/// The label of the images a build makes that names the builder: the
+/// version of velarx (`--identity-label`).
+pub const IDENTITY_LABEL: &str = "io.velarx.version";
 
 /// An edit of the `config` object of an image configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -12,40 +12,13 @@
 load ../helpers
 load ../api_helpers
 
-# velarx-api relays the builds to the builder of the file, and tells the
-# clients that BuildKit is its builder.
+# velarx-api tells the clients that BuildKit is its builder; the builder
+# is the velarx-build service it starts with the engine (next to it).
 api_config_tail () {
     cat <<EOT
 [api]
-build_socket = "$WORKDIR/build.sock"
 builder_version = 2
 EOT
-}
-
-setup_file () {
-    api_setup_file
-    [ -z "${NO_PODMAN:-}" ] || return 0
-    [ -x "$BIN/velarx-build" ] || return 0
-    # (VELARX_BUILD_ARGS: the command line of velarx-build, when its
-    # socket is not given this way)
-    setsid "$BIN/velarx-build" ${VELARX_BUILD_ARGS:---config "$XDG_CONFIG_HOME/velarx/config.toml" --socket "$WORKDIR/build.sock"} > "$WORKDIR/build.log" 2>&1 3>&- &
-    echo $! > "$WORKDIR/build.pgid"
-    e2e_wait_path "$WORKDIR/build.sock" 10 || {
-        echo "velarx-build did not start" >&2
-        cat "$WORKDIR/build.log" >&2
-        exit 1
-    }
-}
-
-teardown_file () {
-    local pgid
-    pgid=$(cat "$WORKDIR/build.pgid" 2> /dev/null)
-    if [ -n "$pgid" ]; then
-        kill -TERM -- "-$pgid" 2> /dev/null
-        e2e_wait_group "$pgid" 10
-        kill -KILL -- "-$pgid" 2> /dev/null
-    fi
-    api_teardown_file
 }
 
 setup () {

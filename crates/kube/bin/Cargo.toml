@@ -22,6 +22,7 @@ path = "src/main.rs"
 [dependencies]
 velarx-kube = { path = ".." }
 velarx-base = { path = "../../base" }
+velarx-config = { path = "../../config" }
 velarx-proto = { path = "../../proto" }
 velarx-sandbox = { path = "../../sandbox" }
 velarx-sys = { path = "../../sys" }

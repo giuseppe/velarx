@@ -10,6 +10,7 @@ pub mod buildopts;
 pub mod chain;
 pub mod cp;
 pub mod events;
+pub mod flags;
 pub mod fsserve;
 #[cfg(any(test, feature = "test-support"))]
 pub mod logcapture;
@@ -18,6 +19,8 @@ pub mod monitor;
 pub mod options;
 pub mod parse;
 pub mod proctitle;
+#[cfg(feature = "progress")]
+pub mod progress;
 pub mod redact;
 pub mod request;
 pub mod sbom;

@@ -38,6 +38,7 @@ const EXEMPT: &[(&str, &str)] = &[
         "ContainerChanges",
         "velarx-build, not this frontend, calls it",
     ),
+    ("EventEmit", "velarx-build, not this frontend, calls it"),
     // the command line's: podman's REST API mounts no volume
     (
         "VolumeMount",
@@ -117,10 +118,6 @@ const EXEMPT: &[(&str, &str)] = &[
     (
         "ContainerRequest",
         "a client of the engine, not this frontend, calls it",
-    ),
-    (
-        "ImageBuildAnswer",
-        "the command line answers its build, not a frontend",
     ),
 ];
 

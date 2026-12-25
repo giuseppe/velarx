@@ -123,10 +123,6 @@ pub enum BindPropagation {
 }
 
 impl BindPropagation {
-    pub(crate) fn parse(s: &str) -> Option<Self> {
-        velarx_volspec_core::propagation(s.as_bytes()).map(Self::from)
-    }
-
     pub(super) fn as_str(&self) -> &'static str {
         match self {
             Self::Private => "private",

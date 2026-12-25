@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The interface org.velarx.Builder: the builds of images, served by
+# `velarx-build service` on services/build.sock to the frontends
+# (velarx-api, velarx-kube).  Generated from the Rust types
+# (crates/build/src/builder.rs) by the test
+# `builder::tests::the_interface_file_is_current`:
+# VELARX_WRITE_INTERFACES=1 cargo test -p velarx-build --lib builder writes it.
+#
+# The builder is a client of org.velarx.Engine: what a build makes
+# (images, containers, the build cache) is the engine's.  Descriptors
+# cross in the SCM_RIGHTS of a message, named in the JSON by their
+# position.  Who may call: a peer of the same user or root
+# (SO_PEERCRED).
+
+interface org.velarx.Builder
+
+# Serve `endpoint` (`session` or `grpc`, BuildKit's) on the
+# descriptor `conn` names (a connected stream socket, the
+# connection the client upgraded, relayed); `headers` are those of
+# the client's request that the endpoint reads, by their names in
+# lower case.  The reply comes once the builder took the
+# connection; it then serves it until either end closes it.
+method Connect(endpoint: string, headers: [string][]string, conn: int) -> ()
+
+# Build an image from the spec (`BuildSpec`, JSON) that the
+# descriptor `spec` names (the read end of a pipe) holds, with the
+# context the descriptor `context` names: a pipe of frames (a tar,
+# or with `sections` the sections of a multipart body), or a
+# directory read in place; none when the spec names a remote
+# context or a directory of the host.  After the pipes the call
+# names comes the socket of the broker of the ssh agents when the
+# spec names agents; `access` names the credentials (a sealed
+# memory file).  The reply is the progress as a stream: a
+# `BuildEvent` as JSON each line, the last one `complete` or
+# `error`.  The build stops when the reader of the stream closes
+# it.
+method ImageBuild(spec: int, context: ?int, sections: bool, access: ?int) -> (
+	# With `ContainerLogs`: the container has a terminal (the pipe has
+	# multiplexed frames all the same).  False for the other methods
+	tty: bool
+)
+
+# Answer the question of a build for credentials (a `BuildEvent`
+# of the kind `credentials` with this `ask`).  `answer` is one
+# descriptor, the sealed memory file with the answer (JSON: the
+# credentials by `REGISTRY` or `REGISTRY/REPOSITORY`).
+# `NoSuchObject` when no build asks it.
+method ImageBuildAnswer(ask: string, answer: int) -> ()
+
+# The container is not there
+error NoSuchContainer (cause: string, message: string)
+
+# The image is not there
+error NoSuchImage (cause: string, message: string)
+
+# The pod is not there
+error NoSuchPod (cause: string, message: string)
+
+# The network is not there
+error NoSuchNetwork (cause: string, message: string)
+
+# The volume is not there
+error NoSuchVolume (cause: string, message: string)
+
+# The secret is not there
+error NoSuchSecret (cause: string, message: string)
+
+# The exec session is not there
+error NoSuchExecSession (cause: string, message: string)
+
+# Another object is not there (an artifact, a manifest list)
+error NoSuchObject (cause: string, message: string)
+
+# The name is taken: the object exists already
+error Conflict (cause: string, message: string)
+
+# The object is in a state that does not allow this (running, paused,
+# in use, has dependents)
+error InvalidState (cause: string, message: string)
+
+# The container has no checkpoint to restore
+error NoCheckpoint (cause: string, message: string)
+
+# An image reference the engine refuses before it looks for the image
+# (a capital in the repository, an id of the wrong length)
+error InvalidReference (cause: string, message: string)
+
+# The image has several names: removing it by its ID needs `force`
+error NeedsForce (cause: string, message: string)
+
+# An argument, a descriptor or the content of a pipe the engine does
+# not take
+error InvalidArgument (cause: string, message: string)
+
+# The name given to an object (a volume) is not one the engine takes
+error InvalidName (cause: string, message: string)
+
+# The bytes of an upload are not a tar archive (or a compressed one)
+error InvalidArchive (cause: string, message: string)
+
+# An argument, an upload or a document over its limit
+error TooLarge (cause: string, message: string)
+
+# The engine or a registry refused the caller
+error PermissionDenied (cause: string, message: string)
+
+# A registry wants credentials, or refused those it was given
+error Unauthorized (cause: string, message: string)
+
+# The engine does not do this
+error NotSupported (cause: string, message: string)
+
+# The storage or a quota is full
+error NoSpace (cause: string, message: string)
+
+# A connection the engine made for the call failed (to a port of a
+# container)
+error Unreachable (cause: string, message: string)
+
+# The engine cannot answer now (too many connections, stopping)
+error Unavailable (cause: string, message: string)
+
+# The container could not be started: the runtime refused it, or what
+# it runs with (its user, its working directory) is not there
+error NotStarted (cause: string, message: string)
+
+# The container could not be started: the command it runs is not there
+error CommandNotFound (cause: string, message: string)
+
+# A rootless container needs pasta for its network, and the engine
+# finds none, or none of the release needed (`--network none` needs no pasta)
+error NoPasta (cause: string, message: string)
+
+# The content a party gave is not what it claims (a digest, a size, a
+# table of contents): `party` is the fetcher, pusher or transport that
+# gave it, `object` the digest or key; nothing else was asked
+error InvalidContent (cause: string, message: string, party: string, object: string)
+
+# No source could give what the call needs: `party` the last one asked;
+# `transient`: the call may succeed if made again
+error SourceUnavailable (cause: string, message: string, party: string, transient: bool)
+
+# `lazy` was asked for an image that the list of fetchers of the pull cannot serve
+# lazily: its `layers` and why.  Nothing was created.
+error ImageNotLazy (cause: string, message: string, image: string, layers: []NotLazyLayer)
+
+# A layer is refused because its table of contents contradicts its
+# tar stream: trying again gives the same
+error Contradicted (cause: string, message: string)
+
+# Anything else: the engine tried and failed
+error Failed (cause: string, message: string)

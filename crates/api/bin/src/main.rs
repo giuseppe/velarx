@@ -313,6 +313,28 @@ fn main() -> anyhow::Result<()> {
     let started_engine = engine_kept
         .as_ref()
         .is_some_and(|kept| kept.started.is_some());
+    // The builder (`velarx-build service`, of the package velarx-build)
+    // likewise, when it is installed: without it the builds answer 501.
+    let builder = std::env::current_exe()?
+        .parent()
+        .map(|d| d.join("velarx-build"))
+        .filter(|p| start_engine && p.is_file());
+    let _builder_kept = match builder {
+        Some(exe) => {
+            let command = || {
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.arg("--config")
+                    .arg(&args.config)
+                    .args(["service", "--listen-fd", "3"]);
+                cmd
+            };
+            Some(
+                connect::keep_engine(&config.build_socket, command)
+                    .map_err(|e| anyhow::anyhow!("cannot start the builder: {e}"))?,
+            )
+        }
+        None => None,
+    };
 
     // (podman's spec of its API is a file it reads after)
     velarx_api::podman::system::open_swagger();

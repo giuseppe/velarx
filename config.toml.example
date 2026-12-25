@@ -191,9 +191,11 @@ shutdown_timeout_secs = 30
 # resolved as the libpod API resolves them
 # compat_api_enforce_docker_hub = true
 # The socket of the builder (`velarx-build service`, the package
-# velarx-build) that the BuildKit routes of buildx, POST /session and POST
-# /grpc, are relayed to; without a builder they answer 501.  Default:
-# build.sock in the services directory (services/ next to [server] socket)
+# velarx-build) that the builds go to: POST /build, and the BuildKit routes
+# of buildx, POST /session and POST /grpc, relayed; without a builder they
+# answer 501.  When velarx-api starts the engine it starts the velarx-build
+# next to it on this socket too.  Default: build.sock in the services
+# directory (services/ next to [server] socket)
 # build_socket = "/run/velarx/services/build.sock"
 # The Builder-Version that GET /_ping answers: 1, Docker's classic builder
 # (POST /build), or 2, BuildKit: `docker build` then runs buildx, which builds
@@ -598,6 +600,18 @@ digest = "sha256"
 # --security-opt, --pid, --ipc, --uts, --userns, ...): those are the client's
 # choice, as for `run`, and apply to every RUN step.
 insecure_entitlements = []
+# BuildKit's API (`docker buildx build` through velarx-api, served by
+# `velarx-build service`): how long a build waits for the session of its
+# client, and a call of the gateway for its build, to show up, in seconds
+session_wait_secs = 30
+# BuildKit's API: the most a build takes of the files of its client's session
+# (the context, the Dockerfile and the named contexts together), in GiB
+max_session_context_gib = 16
+# `velarx-build service` that systemd started (velarx-build.socket), or one
+# started by hand, leaves after this many seconds with no connection and no
+# build, and the next connection starts it again; 0: never.  One that a
+# frontend started (velarx-api, velarx-kube) lives as long as that frontend.
+service_idle_secs = 60
 
 # The OCI runtimes a container can be made with besides the default one ([server]
 # runtime, --runtime): a name and the path of the runtime, or a list of paths

@@ -155,9 +155,10 @@ ${#mark}
     check "not in the layers, the config or the manifest" 0 "$hits"
     check "not in the history" 0 "$("$CLI" image history --no-trunc localhost/bm:secret 2>&1 | grep -c "$mark")"
     check "not in the output of the build (trace)" 0 "$(printf '%s\n' "$out" | grep -c "$mark")"
-    # the engine of the command, in its process, logs to its standard error
+    # velarx-build and the engine it starts for the command log to its
+    # standard error (the socket of that engine is in a directory of its user)
     local t=$WORKDIR/tracestore
-    mkdir -p "$t"
+    mkdir -p -m 700 "$t"
     cat > "$t/config.toml" <<EOT
 storage.root = "$t/store"
 $(e2e_bridge_toml)
@@ -463,11 +464,11 @@ EOT
     http_proxy=http://proxy.invalid:3128 "$CLI" image build --tls-verify=false -q --no-cache --http-proxy=false -t localhost/bm:proxy "$c" > /dev/null 2>&1
     check "--http-proxy=false" "none" "$("$CLI" run --rm --network none localhost/bm:proxy cat /proxy 2>&1)"
 
-    # (an engine of the command's own: the service has its own settings)
+    # (the RUN steps run in the engine, with its settings)
     out=$(VELARX_SOCKET= "$CLI" image build --tls-verify=false -q --no-cache --runtime-flag=debug "$c" 2>&1)
-    check_match "--runtime-flag" "^[0-9a-f]{64}$" "$out"
+    check_match "--runtime-flag" "--runtime-flag and --hooks-dir are the engine's: its \\[server\\] runtime_args" "$out"
     out=$("$CLI" image build --tls-verify=false --runtime-flag=debug "$c" 2>&1)
-    check_match "--runtime-flag with the engine service" "settings of its own configuration" "$out"
+    check_match "--runtime-flag with the engine service" "--runtime-flag and --hooks-dir are the engine's" "$out"
 
     # podman: the annotations, and a Containerfile outside of the context
     mkdir -p "$WORKDIR/elsewhere"

@@ -4617,7 +4617,6 @@ dependencies = [
  "hex",
  "hyper",
  "hyper-util",
- "indicatif",
  "libc",
  "oci-spec",
  "openssl",
@@ -4810,6 +4809,75 @@ name = "velarx-broadcast-core"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-build"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "chrono",
+ "clap",
+ "clap_mangen",
+ "flate2",
+ "futures",
+ "hex",
+ "landlock",
+ "libc",
+ "percent-encoding",
+ "rustix",
+ "seccompiler",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tracing",
+ "velarx-activation",
+ "velarx-archive",
+ "velarx-base",
+ "velarx-buildkit",
+ "velarx-config",
+ "velarx-files",
+ "velarx-imgpath-core",
+ "velarx-mcs-core",
+ "velarx-nsid",
+ "velarx-proto",
+ "velarx-registry",
+ "velarx-sandbox",
+ "velarx-shape",
+ "velarx-stage-core",
+ "velarx-sys",
+ "velarx-tarsplit",
+ "velarx-types",
+ "velarx-volspec-core",
+ "velarx-wire",
+ "xattr",
+ "zeroize",
+ "zlink",
+]
+
+[[package]]
+name = "velarx-build-bin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "rustix",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tokio",
+ "velarx-base",
+ "velarx-build",
+ "velarx-sys",
+ "xattr",
+]
+
+[[package]]
 name = "velarx-buildkit"
 version = "0.1.0"
 dependencies = [
@@ -4960,7 +5028,6 @@ dependencies = [
  "hex",
  "landlock",
  "libc",
- "percent-encoding",
  "rayon",
  "regex-lite",
  "rusqlite",
@@ -4984,7 +5051,6 @@ dependencies = [
  "velarx-db",
  "velarx-fuse",
  "velarx-graph",
- "velarx-imgpath-core",
  "velarx-lazy-core",
  "velarx-lazy-policy-core",
  "velarx-limit-core",
@@ -5001,9 +5067,7 @@ dependencies = [
  "velarx-reconcile-core",
  "velarx-registry",
  "velarx-runtime",
- "velarx-sandbox",
  "velarx-signature",
- "velarx-stage-core",
  "velarx-storage",
  "velarx-sys",
  "velarx-types",
@@ -5278,6 +5342,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "velarx-base",
+ "velarx-config",
  "velarx-kube",
  "velarx-proto",
  "velarx-registry",
@@ -5960,6 +6025,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "flate2",
+ "indicatif",
  "libc",
  "oci-spec",
  "rustix",
@@ -5976,6 +6042,7 @@ dependencies = [
  "velarx-path",
  "velarx-proto",
  "velarx-registry",
+ "velarx-shape",
  "velarx-sys",
  "zlink-core",
 ]

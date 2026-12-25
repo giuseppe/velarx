@@ -22,7 +22,7 @@
 //!   (`document_of_bytes`).
 
 use crate::api::podman::error::{ApiError, Kind as ErrorKind};
-use crate::api::podman::stream::{JsonLines, PipeSink};
+use crate::api::podman::stream::PipeSink;
 use crate::api::podman::{self, ContainerListQuery, Filters};
 use crate::api::AppState;
 use serde_json::Value;
@@ -34,7 +34,6 @@ use std::sync::Arc;
 use tracing::{debug, warn};
 use velarx_base::sync::Locked;
 use velarx_content::activation::{self, Activity, IdleExit};
-use velarx_core::services::build::front;
 use velarx_proto::build::MAX_FRAME;
 use velarx_proto::buildspec::{
     BuildClient, BuildContextKind, BuildContextSpec, BuildEntitlement, BuildEvent, BuildEventKind,
@@ -42,8 +41,8 @@ use velarx_proto::buildspec::{
     BuildSecretSpec, BuildSpec, BuildStream, SbomFlags,
 };
 use velarx_proto::buildwork::{
-    BuildHeld, ChangesOpened, DigestAlgorithm, LayerCommit, MaybeImage, Qualified, UrlFetched,
-    MAX_LAYER_COMMIT,
+    BuildHeld, ChangesOpened, DigestAlgorithm, LayerCommit, MaybeImage, Namespaces, Qualified,
+    UrlFetched, MAX_LAYER_COMMIT,
 };
 use velarx_proto::descriptors::Descriptors;
 use velarx_proto::engine::{
@@ -592,7 +591,7 @@ impl Engine {
         let _guard = self.runtime.enter();
         let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(fd)
             .map_err(|e| bad(format!("{what}: {e}")))?;
-        Ok(front::PipeSource(Some(pipe)).into_stream(what.to_string()))
+        Ok(upload_frames(pipe, what.to_string()))
     }
 
     /// The replies of an exec start: those of its session, one (the last)
@@ -723,49 +722,7 @@ fn with_fds<T>(
     }
 }
 
-/// The most bytes of the answer of a build to a question for credentials.
-const MAX_BUILD_ANSWER: usize = 1 << 20;
-
 impl Engine {
-    /// A build of the command line: its progress is lines of events.
-    /// The build goes on if the reader goes away.
-    async fn cli_build(
-        &self,
-        spec: velarx_proto::buildspec::BuildSpec,
-        access: velarx_registry::auth::RegistryAccess,
-        context: front::PipeSource,
-        broker: Option<OwnedFd>,
-        stdin: Option<OwnedFd>,
-    ) -> Result<(Stream, Vec<OwnedFd>), EngineError> {
-        let state = self.state.clone();
-        let request = velarx_wire::buildopts::BuildImageRequest::from_spec(spec, access)
-            .map_err(EngineError::invalid)?;
-        let upload = context.into_stream("the build context".into());
-        let mut build = front::prepare_build(&state.build, request, upload)
-            .await
-            .map_err(|e| op_error(ErrorKind::Image, e.into()))?;
-        if let Some(broker) = broker {
-            let ids = build.ssh.clone();
-            build = build.with_agents(Arc::new(front::BrokerAgents {
-                ids,
-                broker: Arc::new(tokio::sync::Mutex::new(broker)),
-            }));
-        }
-        if let Some(stdin) = stdin {
-            build = build.with_stdin(stdin);
-        }
-        let events = front::cli_events(state.build.clone(), build);
-        self.open_stream(false, move |w| write_events(events, w))
-    }
-
-    /// The events of a build of a frontend, on a stream.
-    fn build_stream(&self, run: front::BuildRun) -> Result<(Stream, Vec<OwnedFd>), EngineError> {
-        let host = BuildHost(self.state.clone());
-        self.open_stream(false, move |w| async move {
-            run.run(&host, JsonLines::new(w)).await
-        })
-    }
-
     /// A pipe the engine writes an answer to (it counts as busy while it
     /// does), and the read end for the reply.
     fn reply_pipe(&self) -> Result<(PipeSink, OwnedFd), EngineError> {
@@ -776,28 +733,6 @@ impl Engine {
         let _guard = self.runtime.enter();
         let sink = PipeSink::new(write, self.holds.busy()).map_err(|e| failed(&e))?;
         Ok((sink, read))
-    }
-}
-
-/// What the builds have of the engine: its events, the export of a
-/// container.
-struct BuildHost(Arc<AppState>);
-
-#[async_trait::async_trait]
-impl front::Host for BuildHost {
-    fn image_event(&self, action: &str, id: &str) {
-        self.0.podman.events.emit(podman::events::Event::new(
-            velarx_proto::workload::EventKind::Image,
-            action,
-            id,
-            "",
-        ));
-    }
-
-    async fn export(&self, id: &str) -> Result<velarx_core::services::ByteStream, String> {
-        podman::archive::export_of(&self.0, id)
-            .await
-            .map_err(|e| e.message)
     }
 }
 

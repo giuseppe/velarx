@@ -121,7 +121,6 @@ pub struct SearchRequest {
 }
 
 pub use velarx_proto::engine::SearchHit;
-pub use velarx_wire::buildopts::BuildImageRequest;
 
 #[derive(Debug, Clone, Default)]
 pub struct CommitContainerRequest {

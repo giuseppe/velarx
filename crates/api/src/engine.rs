@@ -415,22 +415,16 @@ impl Engine {
         self.builder.as_ref().map_or(1, |b| b.version)
     }
 
-    /// Hand the builder a connection for `endpoint` (`Builder.Connect`):
-    /// the end of a socket pair that is returned is what the client's
-    /// upgraded connection is relayed to.  501 when no builder listens.
-    pub async fn builder_connect(
-        &self,
-        endpoint: &str,
-        headers: &BTreeMap<String, Vec<String>>,
-    ) -> ApiResult<tokio::net::UnixStream> {
-        use velarx_proto::builder::BuilderProxy;
+    /// A connection to the builder (`velarx-build service`), checked: 501
+    /// when none listens, 503 when it does not answer or is not the
+    /// engine's user.
+    async fn builder_conn(&self) -> ApiResult<zlink::Connection<zlink::tokio::unix::Stream>> {
         let absent = |why: &dyn std::fmt::Display| {
             ApiError::not_implemented(format!(
-                "BuildKit (buildx) needs the builder, `velarx-build service` of the package \
+                "builds need the builder, `velarx-build service` of the package \
                  velarx-build: {why}"
             ))
         };
-        check_args("builder_connect", &(endpoint, headers))?;
         let Some(builder) = &self.builder else {
             return Err(absent(&"no builder is configured"));
         };
@@ -454,11 +448,24 @@ impl Engine {
                 format!("the builder on {} is served by uid {uid}", socket.display()),
             ));
         }
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair()
-            .map_err(|e| ApiError::internal(format!("a socket pair: {e}")))?;
         let stream = zlink::tokio::unix::Stream::try_from(stream)
             .map_err(|e| ApiError::internal(format!("the builder: {e}")))?;
-        let mut conn = zlink::Connection::new(stream);
+        Ok(zlink::Connection::new(stream))
+    }
+
+    /// Hand the builder a connection for `endpoint` (`Builder.Connect`):
+    /// the end of a socket pair that is returned is what the client's
+    /// upgraded connection is relayed to.  501 when no builder listens.
+    pub async fn builder_connect(
+        &self,
+        endpoint: &str,
+        headers: &BTreeMap<String, Vec<String>>,
+    ) -> ApiResult<tokio::net::UnixStream> {
+        use velarx_proto::builder::BuilderProxy;
+        check_args("builder_connect", &(endpoint, headers))?;
+        let mut conn = self.builder_conn().await?;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair()
+            .map_err(|e| ApiError::internal(format!("a socket pair: {e}")))?;
         conn.connect(endpoint, headers, 0, vec![theirs.into()])
             .await
             .map_err(|e| ApiError::internal(format!("the builder: {e}")))?
@@ -843,9 +850,9 @@ impl Engine {
 
     /// Build an image from `spec` and the context (the body of the request,
     /// streamed through a pipe as it arrives, never held; none when the spec
-    /// names a remote one, or a directory of the host).  The answer is the
-    /// progress as a stream; the errors of the request and of the context
-    /// come before it.
+    /// names a remote one, or a directory of the host), through the builder
+    /// (`Builder.ImageBuild`).  The answer is the progress as a stream; the
+    /// errors of the request and of the context come before it.
     pub async fn image_build(
         &self,
         spec: &BuildSpec,
@@ -876,13 +883,12 @@ impl Engine {
             }
             None => {}
         }
-        let mut conn = self.conn().await?;
+        use velarx_proto::builder::BuilderProxy;
+        let mut conn = self.builder_conn().await?;
         let reply = conn
             .image_build(0, context_at, sections, access, pipes)
             .await;
         if !matches!(reply, Ok((Ok(_), _))) {
-            // (its connection to the engine is one of a bounded pool: free
-            // for other requests while this one waits for its client)
             drop(conn);
             // A refusal that does not read the context: the client that is
             // still uploading it gets the answer once the upload is over (up

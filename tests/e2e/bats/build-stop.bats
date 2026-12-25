@@ -110,6 +110,7 @@ post_build () {
     printf '[build]\nmax_concurrent = 1\nmax_pending = 2\n' >> "$XDG_CONFIG_HOME/velarx/config.toml"
     e2e_start_daemon
     e2e_start_api
+    e2e_start_builder
     tar -C "$CTX" -cf "$WORKDIR/ctx.tar" .
     local a b code i pid
     post_build > "$WORKDIR/rest-a.log" &

@@ -54,7 +54,7 @@
 )]
 
 use crate::buildwork::{
-    BuildHeld, ChangesOpened, DigestAlgorithm, MaybeImage, Qualified, UrlFetched,
+    BuildHeld, ChangesOpened, DigestAlgorithm, MaybeImage, Namespaces, Qualified, UrlFetched,
 };
 use crate::health::OnFailure;
 use crate::hides;
@@ -2398,54 +2398,16 @@ pub trait EngineProxy {
         width: i64,
     ) -> zlink::Result<Result<Ack, EngineError>>;
 
-    /// Build an image from the spec ([`crate::buildspec::BuildSpec`], JSON)
-    /// that the descriptor `spec` names (the read end of a pipe) holds: the engine reads it to its end, at
-    /// most `MAX_BUILD_SPEC` bytes.  `context`: the build context, as
-    /// the descriptor the client opened: a pipe, a tar in frames the
-    /// frontend streams from its client (never held in memory; the call
-    /// ends when it was all read and unpacked), or a directory, which the build
-    /// reads in place, through the descriptor (nothing is copied: COPY and
-    /// ADD, the digests their steps are cached under, the Containerfile and
-    /// the ignore files are looked up below it, no link followed out of it;
-    /// a file that changes meanwhile is read as it is when a step reads it).
-    /// A source of `RUN --mount` from it, and the context an SBOM scanner
-    /// mounts, is a copy that the confined worker makes for the step (the
-    /// kernel does not clone a mount of the client's mount namespace for the
-    /// runtime);
-    /// absent the spec names where the context is: a
-    /// `remote` one, or `local_dir`, a directory of the host of the engine
-    /// (podman's local route).  After
-    /// the pipes the call names come, in this order, the socket of the
-    /// broker of the ssh agents when the spec names agents, and the standard
-    /// input of the client when the spec has `stdin`; `access` names the
-    /// credentials (a sealed memory file).  With `sections` the context pipe
-    /// carries the main context and the named contexts of a multipart body,
-    /// each as its name, its content in frames and the empty frame (see
-    /// `crate::build`).  The reply is the progress as a stream: a
-    /// `BuildEvent` as JSON each line, the last one `complete` or `error`
-    /// (the frontends lay them out for podman's and Docker's clients).  The
-    /// build stops when the reader of the stream closes it, except for the
-    /// command line's (the `client` of the spec), which goes on.
-    #[zlink(return_fds)]
-    async fn image_build(
+    /// Record the event `action` of the image `id` (`build`, `remove`), as
+    /// the engine records its own: `velarx events` and the event routes of
+    /// the API show it.  A client that changes the store through the engine
+    /// (velarx-build) tells what it did in its own words; only events of
+    /// images are taken.
+    async fn event_emit(
         &mut self,
-        spec: u32,
-        context: Option<u32>,
-        sections: bool,
-        access: Option<u32>,
-        #[zlink(fds)] pipes: Vec<OwnedFd>,
-    ) -> zlink::Result<(Result<Stream, EngineError>, Vec<OwnedFd>)>;
-
-    /// Answer the question of a build for credentials (a `BuildEvent` of the
-    /// kind `credentials` with this `ask`).  `answer` is one descriptor, the sealed memory
-    /// file with the answer (JSON: the credentials by `REGISTRY` or
-    /// `REGISTRY/REPOSITORY`, the object `auths` of a `RegistryAccess`).
-    /// `NoSuchObject` when no build asks it.
-    async fn image_build_answer(
-        &mut self,
-        ask: &str,
-        answer: u32,
-        #[zlink(fds)] fds: Vec<OwnedFd>,
+        kind: crate::workload::EventKind,
+        action: &str,
+        id: &str,
     ) -> zlink::Result<Result<Ack, EngineError>>;
 
     /// Remove the build cache nothing uses (the images of its steps, the
@@ -3154,6 +3116,17 @@ pub trait EngineProxy {
     >;
 
     // What a build asks of the engine (velarx-build).
+
+    /// The user and mount namespaces of the rootless user of the store
+    /// (those the engine runs in, kept by their pause process), as
+    /// descriptors (`user`, `mnt`: the index of each in the reply), which
+    /// a client that writes files for the store (velarx-build) joins, the
+    /// user one first, before it starts any thread.  None for the store of
+    /// root.
+    #[zlink(return_fds)]
+    async fn get_namespaces(
+        &mut self,
+    ) -> zlink::Result<(Result<Namespaces, EngineError>, Vec<OwnedFd>)>;
 
     /// A new hold of a build: the images pinned in it (`ImagePin`, a pull
     /// or a commit that names it, `BuildCacheGet`) stay in the store while

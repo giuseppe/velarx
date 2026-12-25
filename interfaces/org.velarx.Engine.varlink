@@ -3013,8 +3013,9 @@ type CreateContainerRequest (
 	# Set by the engine, never by a client: the ids of those secrets, of
 	# which the container is recorded a user with its row
 	secret_ids: []string,
-	# Set by the engine, never by a client: the variables the API added for
-	# the secrets (the request kept in the bundle has none)
+	# The variables of `env` that are the values of secrets (those the
+	# API added for the secrets, those of a build's RUN step): never
+	# recorded (the request kept in the bundle has none, nor this list)
 	secret_env: []string,
 	# The SELinux level wanted (a restored container's: its processes
 	# keep their labels), taken only when no container's level overlaps
@@ -3735,40 +3736,12 @@ method SessionDetach(session: string) -> ()
 # characters.
 method ContainerResize(name: string, height: int, width: int) -> ()
 
-# Build an image from the spec the descriptor `spec` names (the read end
-# of a pipe) holds, read to its end.  `context`: the build context, the descriptor the
-# client opened: a pipe, a tar in frames (with `sections`, the
-# sections of a multipart body: the main context and the named
-# ones), or a directory, which the build
-# reads in place, through the descriptor (nothing is copied: COPY and
-# ADD, the digests their steps are cached under, the Containerfile and
-# the ignore files are looked up below it, no link followed out of it;
-# a file that changes meanwhile is read as it is when a step reads it).
-# A source of `RUN --mount` from it, and the context an SBOM scanner
-# mounts, is a copy that the confined worker makes for the step (the
-# kernel does not clone a mount of the client's mount namespace for the
-# runtime); a directory carries no `sections`, agent or input;
-# absent, the spec says where it is: `remote`, or `local_dir`, a
-# directory of the host of the engine (podman's local route), which
-# the engine opens as its own user.  After the pipes the call names come the socket of the
-# broker of the ssh agents when the spec names agents, and the
-# standard input of the client when the spec has `stdin`; the
-# credentials are the sealed memory file `access` names.
-# The reply carries the read end of a pipe: the progress, a
-# `BuildEvent` each line.
-method ImageBuild(spec: int, context: ?int, sections: bool, access: ?int) -> (
-	# With `ContainerLogs`: the container has a terminal (the pipe has
-	# multiplexed frames all the same).  False for the other methods
-	tty: bool
-)
-
-# Answer the question of a build for credentials (its event
-# `credentials` with this `ask`).  `answer` names one descriptor, the sealed memory
-# file with the answer (JSON: the credentials by `REGISTRY` or
-# `REGISTRY/REPOSITORY`).
-# `NoSuchObject` when no build waits for that answer (it was
-# answered, or the build ended).
-method ImageBuildAnswer(ask: string, answer: int) -> ()
+# Record the event `action` of the image `id` (`build`, `remove`), as
+# the engine records its own: `velarx events` and the event routes of
+# the API show it.  A client that changes the store through the engine
+# (velarx-build) tells what it did in its own words; only events of
+# images are taken.
+method EventEmit(kind: EventKind, action: string, id: string) -> ()
 
 # The build cache nothing uses is removed: the ids of the images
 # and the bytes freed.
@@ -4329,6 +4302,14 @@ method ImagePush(spec: PushSpec, access: ?int) -> (destination: ?string, progres
 
 # The containers whose root is mounted.
 method ContainerMountList() -> (mounts: [string]string)
+
+# The user and mount namespaces of the rootless user of the store
+# (those the engine runs in, kept by their pause process), as
+# descriptors (`user`, `mnt`: the index of each in the reply), which
+# a client that writes files for the store (velarx-build) joins, the
+# user one first, before it starts any thread.  None for the store of
+# root.
+method GetNamespaces() -> (namespaces: [string]int)
 
 # A new hold of a build: the images pinned in it (`ImagePin`, a pull
 # or a commit that names it, `BuildCacheGet`) stay in the store while

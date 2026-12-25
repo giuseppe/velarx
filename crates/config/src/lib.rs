@@ -116,7 +116,7 @@ pub struct ApiConfig {
     /// (false: they are resolved as the libpod API resolves them)
     pub compat_api_enforce_docker_hub: bool,
     /// The socket of the builder, `velarx-build service` (default:
-    /// `build.sock` in the services directory)
+    /// `build.sock` in the services directory); see [`Config::build_socket`]
     pub build_socket: Option<PathBuf>,
     /// The `Builder-Version` of velarx-api's `GET /_ping` (1 or 2)
     pub builder_version: Option<u32>,
@@ -369,6 +369,16 @@ pub struct BuildConfig {
     /// of its container.
     #[serde(deserialize_with = "creation_algorithm")]
     pub digest: velarx_types::digest::Algorithm,
+    /// BuildKit's API (buildx through velarx-api): how long a build waits
+    /// for the session of its client, and a call of the gateway for its
+    /// build, to show up
+    pub session_wait_secs: u64,
+    /// BuildKit's API: the most a build takes of the files of its session
+    /// (the context, the Dockerfile and the named contexts together), in GiB
+    pub max_session_context_gib: u64,
+    /// `velarx-build service` that a frontend started leaves after this
+    /// long with no connection and no build (0: never)
+    pub service_idle_secs: u64,
 }
 
 /// `sha256` or `sha512` (the algorithms an image is made with), else the
@@ -393,6 +403,9 @@ impl Default for BuildConfig {
             max_scratch_gib: 100,
             insecure_entitlements: Vec::new(),
             digest: velarx_types::digest::Algorithm::Sha256,
+            session_wait_secs: 30,
+            max_session_context_gib: 16,
+            service_idle_secs: 60,
         }
     }
 }
@@ -1797,6 +1810,16 @@ impl Config {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("services")
+    }
+
+    /// Socket of the builder, `velarx-build service`
+    /// (`org.velarx.Builder`): `[api] build_socket`, else `build.sock` of
+    /// the services directory
+    pub fn build_socket(&self) -> PathBuf {
+        self.api
+            .build_socket
+            .clone()
+            .unwrap_or_else(|| self.services_dir().join("build.sock"))
     }
 
     /// Socket of the engine service (`org.velarx.Engine`)

@@ -687,52 +687,18 @@ impl Engine {
         containers::resize(self, name, height, width).await
     }
 
-    /// Build an image from the spec the descriptor `spec` names (the read end
-    /// of a pipe) holds, read to its end.  `context`: the build context, the descriptor the
-    /// client opened: a pipe, a tar in frames (with `sections`, the
-    /// sections of a multipart body: the main context and the named
-    /// ones), or a directory, which the build
-    /// reads in place, through the descriptor (nothing is copied: COPY and
-    /// ADD, the digests their steps are cached under, the Containerfile and
-    /// the ignore files are looked up below it, no link followed out of it;
-    /// a file that changes meanwhile is read as it is when a step reads it).
-    /// A source of `RUN --mount` from it, and the context an SBOM scanner
-    /// mounts, is a copy that the confined worker makes for the step (the
-    /// kernel does not clone a mount of the client's mount namespace for the
-    /// runtime); a directory carries no `sections`, agent or input;
-    /// absent, the spec says where it is: `remote`, or `local_dir`, a
-    /// directory of the host of the engine (podman's local route), which
-    /// the engine opens as its own user.  After the pipes the call names come the socket of the
-    /// broker of the ssh agents when the spec names agents, and the
-    /// standard input of the client when the spec has `stdin`; the
-    /// credentials are the sealed memory file `access` names.
-    /// The reply carries the read end of a pipe: the progress, a
-    /// `BuildEvent` each line.
-    #[zlink(return_fds)]
-    async fn image_build(
+    /// Record the event `action` of the image `id` (`build`, `remove`), as
+    /// the engine records its own: `velarx events` and the event routes of
+    /// the API show it.  A client that changes the store through the engine
+    /// (velarx-build) tells what it did in its own words; only events of
+    /// images are taken.
+    async fn event_emit(
         &self,
-        spec: u32,
-        context: Option<u32>,
-        sections: bool,
-        access: Option<u32>,
-        #[zlink(fds)] pipes: Vec<OwnedFd>,
-    ) -> (Result<Stream, EngineError>, Vec<OwnedFd>) {
-        images::build(self, spec, context, sections, access, pipes).await
-    }
-
-    /// Answer the question of a build for credentials (its event
-    /// `credentials` with this `ask`).  `answer` names one descriptor, the sealed memory
-    /// file with the answer (JSON: the credentials by `REGISTRY` or
-    /// `REGISTRY/REPOSITORY`).
-    /// `NoSuchObject` when no build waits for that answer (it was
-    /// answered, or the build ended).
-    async fn image_build_answer(
-        &self,
-        ask: String,
-        answer: u32,
-        #[zlink(fds)] fds: Vec<OwnedFd>,
+        kind: EventKind,
+        action: String,
+        id: String,
     ) -> Result<Ack, EngineError> {
-        images::build_answer(self, ask, answer, fds).await
+        images::event_emit(self, kind, action, id).await
     }
 
     /// The build cache nothing uses is removed: the ids of the images
@@ -1620,6 +1586,17 @@ impl Engine {
     /// The containers whose root is mounted.
     async fn container_mount_list(&self) -> Result<MountedList, EngineError> {
         containers::mount_list(self).await
+    }
+
+    /// The user and mount namespaces of the rootless user of the store
+    /// (those the engine runs in, kept by their pause process), as
+    /// descriptors (`user`, `mnt`: the index of each in the reply), which
+    /// a client that writes files for the store (velarx-build) joins, the
+    /// user one first, before it starts any thread.  None for the store of
+    /// root.
+    #[zlink(return_fds)]
+    async fn get_namespaces(&self) -> (Result<Namespaces, EngineError>, Vec<OwnedFd>) {
+        builds::namespaces(self).await
     }
 
     /// A new hold of a build: the images pinned in it (`ImagePin`, a pull

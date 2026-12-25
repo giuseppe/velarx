@@ -4,6 +4,28 @@
 
 use super::*;
 
+/// The user and mount namespaces of the rootless user of the store
+/// (`velarx_runtime::userns::pair`): none for the store of root.
+pub(super) async fn namespaces(engine: &Engine) -> (Result<Namespaces, EngineError>, Vec<OwnedFd>) {
+    let run = engine.state.config.server.state_dir.clone();
+    let opened =
+        tokio::task::spawn_blocking(move || velarx_runtime::userns::pair::namespaces(&run)).await;
+    match opened {
+        Ok(Ok(Some((user, mnt)))) => {
+            let namespaces = [("user".to_string(), 0), ("mnt".to_string(), 1)].into();
+            (Ok(Namespaces { namespaces }), vec![user, mnt])
+        }
+        Ok(Ok(None)) => (Ok(Namespaces::default()), Vec::new()),
+        Ok(Err(e)) => (
+            Err(EngineError::failed(format!(
+                "the namespaces of the store: {e}"
+            ))),
+            Vec::new(),
+        ),
+        Err(e) => (Err(EngineError::failed(e.to_string())), Vec::new()),
+    }
+}
+
 /// A new hold of a build, handed over to the build: its directory,
 /// locked, is the one descriptor of the reply.  The engine keeps nothing of
 /// it (`Hold::hand_over`): the hold lives as long as the build keeps it,

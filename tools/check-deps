@@ -7,8 +7,9 @@
 # normal dependencies; the light registry package (without its `net` feature),
 # the sandbox and the directory fetcher are held to the same, and so are the
 # monitor, the thin client (`velarx-bin --no-default-features`), the FUSE
-# file system, the storage library and what the engine shares with
-# velarx-build (velarx-files, velarx-archive, velarx-activation).
+# file system, the storage library, the builder (velarx-build, but its
+# BuildKit API) and what the engine shares with it (velarx-files,
+# velarx-archive, velarx-activation).
 #   tools/check-deps
 import os
 import subprocess
@@ -33,6 +34,8 @@ PACKAGES = (
     ("velarx-files", []),
     ("velarx-archive", []),
     ("velarx-activation", []),
+    # (without BuildKit's API, whose gRPC is hyper's)
+    ("velarx-build-bin", []),
 )
 FORBIDDEN = {
     "reqwest",

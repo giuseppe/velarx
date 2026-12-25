@@ -111,6 +111,7 @@ impl CreateContainerRequest {
         // is shown to the plugins again)
         r.nri = None;
         r.env.retain(|e| !self.secret_env.contains(e));
+        r.secret_env.clear();
         r.mounts
             .retain(|m| !std::path::Path::new(&m.source).starts_with(secrets_dir));
         r
@@ -502,9 +503,10 @@ pub struct CreateContainerRequest {
     /// which the container is recorded a user with its row
     #[serde(skip)]
     pub secret_ids: Vec<String>,
-    /// Set by the engine, never by a client: the variables the API added for
-    /// the secrets (the request kept in the bundle has none)
-    #[serde(skip)]
+    /// The variables of `env` that are the values of secrets (those the
+    /// API added for the secrets, those of a build's RUN step): never
+    /// recorded (the request kept in the bundle has none, nor this list)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_env: Vec<String>,
     /// The SELinux level wanted (a restored container's: its processes
     /// keep their labels), taken only when no container's level overlaps
@@ -1899,6 +1901,23 @@ mod namespace_tests {
             }),
             None
         );
+    }
+
+    /// The variables of secrets reach the engine (a build's RUN step is a
+    /// client), and the request kept has neither them nor their list.
+    #[test]
+    fn the_request_kept_has_no_variables_of_secrets() {
+        let r = CreateContainerRequest {
+            env: vec!["A=1".into(), "TOKEN=s3cret".into()],
+            secret_env: vec!["TOKEN=s3cret".into()],
+            ..Default::default()
+        };
+        let sent: CreateContainerRequest =
+            serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(sent.secret_env, r.secret_env);
+        let kept = sent.without_secret_values(std::path::Path::new("/secrets"));
+        assert!(!serde_json::to_string(&kept).unwrap().contains("s3cret"));
+        assert_eq!(kept.env, ["A=1"]);
     }
 
     /// The answers of the NRI plugins are for one create: the request kept

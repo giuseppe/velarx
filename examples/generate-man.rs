@@ -10,7 +10,8 @@
 //! takes the same command line and leaves the engine's part of it to
 //! `velarx`.  The pages of the commands of a binary of its own are written
 //! by an example of that binary's package (the peers service's, in
-//! section 8).
+//! section 8; velarx-build's, which `velarx build` and `velarx image
+//! build` run).
 
 use std::path::{Path, PathBuf};
 
@@ -46,10 +47,12 @@ fn main() -> std::io::Result<()> {
 /// engine's command line, the binary's for the thin client's copy of it.
 fn write(dir: &Path, cmd: &clap::Command, binary: Option<&'static str>) -> std::io::Result<()> {
     let name = cmd.get_name().to_owned();
-    // (`velarx kube` is velarx-kube, whose page is man/velarx-kube.1)
+    // (`velarx kube` is velarx-kube, whose page is man/velarx-kube.1;
+    // `velarx build` and `velarx image build` are `velarx-build build`,
+    // whose pages crates/build/examples/generate-man-build.rs writes)
     for sub in cmd
         .get_subcommands()
-        .filter(|s| !s.is_hide_set() && s.get_name() != "kube")
+        .filter(|s| !s.is_hide_set() && !matches!(s.get_name(), "kube" | "build"))
     {
         write(dir, sub, binary)?;
     }

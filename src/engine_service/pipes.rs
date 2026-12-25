@@ -7,12 +7,6 @@ use super::*;
 /// The most bytes of the credentials of a call (certificates included).
 pub(super) const MAX_ACCESS: usize = 1 << 20;
 
-/// Whether the descriptor is a directory.
-pub(super) fn is_directory(fd: &OwnedFd) -> std::io::Result<bool> {
-    let st = rustix::fs::fstat(fd)?;
-    Ok(rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Directory)
-}
-
 /// The bytes of the secret a call names by the position `at` among its
 /// descriptors, a sealed memory file of at most `max` bytes: a pipe, or a
 /// file that can still change, is refused.  The error says nothing of what
@@ -185,35 +179,88 @@ pub(super) async fn write_frames(mut stream: crate::api::ops::ByteStream, mut si
     }
 }
 
-/// The events of an operation as text, until they end or the reader goes.
-pub(super) async fn write_events(
-    mut events: tokio::sync::mpsc::Receiver<String>,
-    mut sink: PipeSink,
-) {
-    use podman::stream::Sink;
-    use tokio::io::AsyncWriteExt;
-    loop {
-        let next = tokio::select! {
-            next = events.recv() => next,
-            () = sink.gone() => return,
-        };
-        match next {
-            Some(text) => {
-                if sink.write_all(text.as_bytes()).await.is_err() {
-                    return;
-                }
+/// The upload a pipe carries, in the frames the frontends write
+/// ([`velarx_proto::build::MAX_CONTEXT_FRAME`]): no time limit as such, but
+/// nothing for [`velarx_proto::build::CONTEXT_STALL`] gives it up, and a
+/// pipe that ends before the end frame is an upload the client did not
+/// finish (an error, not a shorter upload).  `what` names it in the errors.
+pub(super) fn upload_frames(
+    pipe: tokio::net::unix::pipe::Receiver,
+    what: String,
+) -> crate::api::ops::ByteStream {
+    Box::pin(futures::stream::unfold(Some(pipe), move |pipe| {
+        let what = what.clone();
+        async move {
+            let mut pipe = pipe?;
+            match next_frame(&mut pipe, &what).await {
+                Ok(Some(chunk)) => Some((Ok(chunk), Some(pipe))),
+                Ok(None) => None,
+                Err(e) => Some((Err(e), None)),
             }
-            None => return,
         }
-    }
+    }))
 }
 
-/// The spec of a build, from the pipe `fd` of the call, read to its end.
-pub(super) async fn build_spec(
-    fd: OwnedFd,
-) -> Result<velarx_proto::buildspec::BuildSpec, EngineError> {
-    let bytes = read_pipe(fd, velarx_proto::build::MAX_BUILD_SPEC, "a build spec").await?;
-    serde_json::from_slice(&bytes).map_err(|e| EngineError::invalid(format!("a build spec: {e}")))
+/// The next frame of an upload, none at the empty one.  A frame of the
+/// length `FRAME_ABORT` is the frontend giving the upload up, with its
+/// reason.
+async fn next_frame(
+    pipe: &mut tokio::net::unix::pipe::Receiver,
+    what: &str,
+) -> std::io::Result<Option<bytes::Bytes>> {
+    use velarx_proto::build::{FRAME_ABORT, MAX_ABORT_REASON, MAX_CONTEXT_FRAME};
+    let mut head = [0u8; 4];
+    fill(pipe, &mut head, what).await?;
+    let n = u32::from_be_bytes(head);
+    if n == FRAME_ABORT {
+        fill(pipe, &mut head, what).await?;
+        let len = (u32::from_be_bytes(head) as usize).min(MAX_ABORT_REASON);
+        let mut reason = vec![0u8; len];
+        fill(pipe, &mut reason, what).await?;
+        return Err(std::io::Error::other(
+            String::from_utf8_lossy(&reason).into_owned(),
+        ));
+    }
+    let n = n as usize;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n > MAX_CONTEXT_FRAME {
+        return Err(std::io::Error::other(format!(
+            "a frame of {what} is {n} bytes"
+        )));
+    }
+    let mut buf = bytes::BytesMut::zeroed(n);
+    fill(pipe, &mut buf, what).await?;
+    Ok(Some(buf.freeze()))
+}
+
+async fn fill(
+    pipe: &mut tokio::net::unix::pipe::Receiver,
+    buf: &mut [u8],
+    what: &str,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let stall = velarx_proto::build::CONTEXT_STALL;
+    let mut done = 0;
+    while done < buf.len() {
+        let n = tokio::time::timeout(stall, pipe.read(&mut buf[done..]))
+            .await
+            .map_err(|_| {
+                std::io::Error::other(format!(
+                    "{what} stalled: nothing came for {} s",
+                    stall.as_secs()
+                ))
+            })?
+            .map_err(|e| std::io::Error::other(format!("read {what}: {e}")))?;
+        if n == 0 {
+            return Err(std::io::Error::other(format!(
+                "{what} ended early: the upload was not finished"
+            )));
+        }
+        done += n;
+    }
+    Ok(())
 }
 
 /// The most seconds the content of a pipe a call carries takes to arrive.
