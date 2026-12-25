@@ -507,7 +507,8 @@ is an error, not a file reported as linked.
 
 The properties above are exercised by the unit and integration tests of the
 packages named, the end-to-end scripts under `tests/e2e` (confinement of the
-fetcher, the pull workers, the user namespace tree), and the fuzz targets in
+fetcher, the pull workers, the user namespaces of the rootless user and their
+pause process), and the fuzz targets in
 `fuzz/`.  The lint tests in `src/testing.rs` check the rules about `unsafe`.
 This document is reviewed with every change to a privileged path of the table
 above.
