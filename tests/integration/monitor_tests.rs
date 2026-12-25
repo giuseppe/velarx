@@ -124,10 +124,26 @@ fn the_start_of_a_command_is_an_event_not_a_poll() {
         velarx_wire::monitor::iface::SessionPhase::Started
     );
     let took = t.elapsed();
+    let told = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
     let woke = context_switches(m.child.id()) - before;
-    eprintln!("start told after {} ms, {woke} wake-ups", took.as_millis());
+    // (from the moment the runtime started the command: the second of the
+    // delay and the start of the runtime, slow on a loaded machine, are not
+    // the monitor's)
+    let started: u64 = std::fs::read_to_string(fx.root.join("exec.started"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let after = told.saturating_sub(std::time::Duration::from_nanos(started));
+    eprintln!(
+        "start told after {} ms, {} ms after the runtime started it, {woke} wake-ups",
+        took.as_millis(),
+        after.as_millis()
+    );
     assert!(took >= std::time::Duration::from_millis(1000));
-    assert!(took < std::time::Duration::from_millis(1250), "{took:?}");
+    assert!(after < std::time::Duration::from_millis(250), "{after:?}");
     // (the poll of 5 ms was 200 of them in that second)
     assert!(woke < 40, "{woke} wake-ups for a second of waiting");
     drop(conn);

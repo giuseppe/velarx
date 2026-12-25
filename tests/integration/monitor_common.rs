@@ -212,6 +212,8 @@ print("cwd=" + shlex.quote(p.get("cwd", "")))' "$process")"
             python3 -I -c 'import os, select, sys
 select.select([os.pidfd_open(int(sys.argv[1]))], [], [])' "$(cat "$pidfile.tmp")" 2> /dev/null || :
         fi
+        # (when a delayed start is told: the event a test times the monitor from)
+        [ ! -f "$root/exec.delay" ] || date +%s%N > "$root/exec.started"
         mv "$pidfile.tmp" "$pidfile"
         exit 0
         ;;
