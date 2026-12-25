@@ -398,7 +398,24 @@ impl From<crate::meta::MetaError> for Status {
 fn count_event(m: &crate::metrics::Metrics, ev: &crate::engine::EngineEvent) {
     match ev.action.as_str() {
         "died" if ev.attributes.get("oomKilled").is_some_and(|v| v == "true") => {
+            tracing::info!(
+                "the kernel killed the container {} for lack of memory",
+                ev.name
+            );
             m.oom_killed(&ev.name)
+        }
+        "seccomp_notified" => {
+            let (Some(syscall), Some(times)) = (
+                ev.attributes.get("syscall"),
+                ev.attributes.get("times").and_then(|t| t.parse().ok()),
+            ) else {
+                return;
+            };
+            tracing::info!(
+                "the seccomp notifier of the container {} answered {syscall}: {times} time(s)",
+                ev.name
+            );
+            m.seccomp_notified(&ev.name, syscall, times)
         }
         "monitor_lost" => {
             tracing::warn!(

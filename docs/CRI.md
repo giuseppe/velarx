@@ -598,6 +598,7 @@ replaced, one a running process serves is an error.  The series:
 | `velarx_cri_containers_oom_total` | counter | | the containers of the CRI the kernel killed for lack of memory (their exit, as the events of the engine tell it) |
 | `velarx_cri_containers_oom_count_total` | counter | `name` | the same by the name of the container (`k8s_...`); the series goes with the container |
 | `velarx_cri_containers_stopped_monitor_count` | counter | `name` | the monitors (`velarx-monitor`) that were gone while their container ran, by the name of the container; the engine follows such a container to its end.  The series goes with the container |
+| `velarx_cri_containers_seccomp_notifier_count_total` | counter | `name`, `syscall` | the calls the seccomp notifier (`io.kubernetes.cri-o.seccompNotifierAction`) answered, by the name of the container and the call: the monitor tells the engine the first and then each power of two (1, 2, 4, 8...), so the count is that of the last it told, which is at least half of the calls made.  The series go with the container |
 | `velarx_cri_containers_events_dropped_total` | counter | | the events of the engine that a follow of velarx-cri (the kubelet's `GetContainerEvents`, its own) was too slow to read: the engine says how many it missed (of any kind) |
 
 What happens to the containers is counted from the events of the engine,

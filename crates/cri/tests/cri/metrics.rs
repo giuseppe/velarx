@@ -147,6 +147,20 @@ async fn what_happens_to_the_containers_is_counted_from_the_events() {
             Followed::Missed(7),
             event("died", "k8s_db_p_ns_u_0", true, &oom).into(),
             event("monitor_lost", "k8s_db_p_ns_u_0", true, &[]).into(),
+            event(
+                "seccomp_notified",
+                "k8s_web_p_ns_u_0",
+                true,
+                &[("syscall", "mkdir"), ("times", "1")],
+            )
+            .into(),
+            event(
+                "seccomp_notified",
+                "k8s_web_p_ns_u_0",
+                true,
+                &[("syscall", "mkdir"), ("times", "2")],
+            )
+            .into(),
             event("monitor_lost", "k8s_web_p_ns_u_1", true, &[]).into(),
             event("remove", "k8s_db_p_ns_u_0", true, &[]).into(),
             // (a container the CRI did not make)
@@ -162,6 +176,7 @@ async fn what_happens_to_the_containers_is_counted_from_the_events() {
             r#"velarx_cri_containers_oom_count_total{name="k8s_web_p_ns_u_1"} 1"#,
             "velarx_cri_containers_events_dropped_total 7",
             r#"velarx_cri_containers_stopped_monitor_count{name="k8s_web_p_ns_u_1"} 1"#,
+            r#"velarx_cri_containers_seccomp_notifier_count_total{name="k8s_web_p_ns_u_0",syscall="mkdir"} 2"#,
         ]
     );
 }

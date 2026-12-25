@@ -604,6 +604,11 @@ JSON
     check "the call failed (the exit status of mkdir) as the profile says" 1 "$(cc exec -s "$logger" cat /tmp/after)"
     check_match "with the error of the rule, EPERM" "Operation not permitted" "$(cc exec -s "$logger" cat /tmp/err)"
     check_match "and the engine logged the call" "seccomp notifier of .*mkdir, which the profile denies, has been called 1 time" "$(cat "$WORKDIR/daemon.log")"
+    # (velarx-cri logs what it counted)
+    e2e_wait_line "$WORKDIR/cri.log" "the seccomp notifier of the container k8s_n2_notifier_[^ ]* answered mkdir: 1 time" 20
+    check_match "the metrics count the call by container and name" \
+        'velarx_cri_containers_seccomp_notifier_count_total\{name="k8s_n2_notifier_[^"]*",syscall="mkdir"\} 1' \
+        "$(curl -s --unix-socket "$WORKDIR/metrics.sock" http://localhost/metrics)"
     cc stopp "$pod" > /dev/null
     cc rmp "$pod" > /dev/null
     check "the sockets of the notifiers are gone with the containers" 0 "$(ls "$XDG_RUNTIME_DIR"/velarx*/sn-*.sock 2> /dev/null | wc -l)"

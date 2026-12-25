@@ -83,6 +83,17 @@ struct Containers {
     /// The monitors that were gone while their container ran, by the name
     /// of the container, while it is there
     monitors_lost: BTreeMap<String, u64>,
+    /// The calls the seccomp notifier answered, by the name of the
+    /// container and the call, while it is there
+    seccomp: BTreeMap<(String, String), Notified>,
+}
+
+/// The calls of one name the seccomp notifier of a container answered.
+#[derive(Default)]
+struct Notified {
+    /// The count its monitor told last
+    told: u64,
+    total: u64,
 }
 
 #[derive(Default)]
@@ -181,11 +192,29 @@ impl Metrics {
             .or_default() += 1;
     }
 
+    /// The seccomp notifier of the container `name` answered the call
+    /// `syscall`, `times` times so far as its monitor counts (a count lower
+    /// than the last one told is of a new monitor, which counts from 1).
+    pub fn seccomp_notified(&self, name: &str, syscall: &str, times: u64) {
+        let mut c = self.containers.locked();
+        let n = c
+            .seccomp
+            .entry((name.to_string(), syscall.to_string()))
+            .or_default();
+        n.total += if times > n.told {
+            times - n.told
+        } else {
+            times
+        };
+        n.told = times;
+    }
+
     /// The container `name` was removed: its series go.
     pub fn forget(&self, name: &str) {
         let mut c = self.containers.locked();
         c.oom_by_name.remove(name);
         c.monitors_lost.remove(name);
+        c.seccomp.retain(|(n, _), _| n != name);
     }
 
     /// The metrics as Prometheus reads them.
@@ -384,6 +413,22 @@ impl Metrics {
                 out,
                 "{prefix}containers_stopped_monitor_count{{name=\"{}\"}} {n}",
                 escaped(name)
+            );
+        }
+        header(
+            out,
+            prefix,
+            "containers_seccomp_notifier_count_total",
+            "counter",
+            "Calls the seccomp notifier answered (the profile denies them), by the name of the container and the call.",
+        );
+        for ((name, syscall), n) in &c.seccomp {
+            let _ = writeln!(
+                out,
+                "{prefix}containers_seccomp_notifier_count_total{{name=\"{}\",syscall=\"{}\"}} {}",
+                escaped(name),
+                escaped(syscall),
+                n.total
             );
         }
     }
@@ -649,6 +694,13 @@ mod tests {
         m.monitor_lost("k8s_web_p_ns_uid_0");
         m.monitor_lost("k8s_db_p_ns_uid_1");
         m.monitor_lost("k8s_web_p_ns_uid_0");
+        // (the monitor tells the first call and each power of two; a new
+        // monitor counts from 1 again)
+        for times in [1, 2, 4, 8, 1, 2] {
+            m.seccomp_notified("k8s_web_p_ns_uid_0", "mkdir", times);
+        }
+        m.seccomp_notified("k8s_web_p_ns_uid_0", "syscall 999", 1);
+        m.seccomp_notified("k8s_db_p_ns_uid_1", "mkdir", 1);
         let text = m.render();
         let lines = [
             "velarx_cri_containers_oom_total 4",
@@ -658,6 +710,9 @@ mod tests {
             "velarx_cri_containers_events_dropped_total 5",
             r#"velarx_cri_containers_stopped_monitor_count{name="k8s_db_p_ns_uid_1"} 1"#,
             r#"velarx_cri_containers_stopped_monitor_count{name="k8s_web_p_ns_uid_0"} 2"#,
+            r#"velarx_cri_containers_seccomp_notifier_count_total{name="k8s_db_p_ns_uid_1",syscall="mkdir"} 1"#,
+            r#"velarx_cri_containers_seccomp_notifier_count_total{name="k8s_web_p_ns_uid_0",syscall="mkdir"} 10"#,
+            r#"velarx_cri_containers_seccomp_notifier_count_total{name="k8s_web_p_ns_uid_0",syscall="syscall 999"} 1"#,
         ];
         assert_eq!(lines_of(&text, "velarx_cri_containers_"), lines);
         let crio: Vec<String> = lines
@@ -675,6 +730,7 @@ mod tests {
                 r#"velarx_cri_containers_oom_count_total{name="k8s_db_p_ns_uid_1"} 1"#,
                 "velarx_cri_containers_events_dropped_total 5",
                 r#"velarx_cri_containers_stopped_monitor_count{name="k8s_db_p_ns_uid_1"} 1"#,
+                r#"velarx_cri_containers_seccomp_notifier_count_total{name="k8s_db_p_ns_uid_1",syscall="mkdir"} 1"#,
             ]
         );
     }
