@@ -271,7 +271,9 @@ impl Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        let Some(conn) = self.conn.take().filter(|_| self.file) else {
+        // (one that was closed has nothing of the store left to close)
+        let closed = self.closed.load(std::sync::atomic::Ordering::Acquire);
+        let Some(conn) = self.conn.take().filter(|_| self.file && !closed) else {
             return;
         };
         // (a thread: this may be a task of a runtime, which cannot wait for
