@@ -4769,6 +4769,34 @@ name = "velarx-broadcast-core"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-buildkit"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "hex",
+ "http",
+ "hyper",
+ "hyper-util",
+ "prost",
+ "prost-types",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tracing",
+ "velarx-proto",
+ "velarx-registry",
+ "velarx-sys",
+]
+
+[[package]]
 name = "velarx-caps-core"
 version = "0.1.0"
 

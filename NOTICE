@@ -135,3 +135,23 @@ crates/cri/src/spdy_dictionary.bin
     SPDY/3 specification defines), taken from the table of
     github.com/moby/spdystream (spdy/dictionary.go, Copyright 2013 The Go
     Authors, BSD-3-Clause license).
+
+crates/buildkit/proto/github.com/moby/buildkit
+    The protobuf definitions of BuildKit's control API, its gateway, its
+    sessions (file sync, secrets, ssh forwarding, auth) and the types they
+    use, from moby/buildkit v0.35.2 (https://github.com/moby/buildkit),
+    unchanged but for a comment that names their origin.  Copyright The
+    BuildKit Authors.  License: Apache-2.0.  The gRPC code that
+    `velarx-buildkit` generates from them carries the same license.
+
+crates/buildkit/proto/github.com/tonistiigi/fsutil
+    The protobuf definitions of the file sync protocol (types/stat.proto,
+    types/wire.proto) of tonistiigi/fsutil
+    (https://github.com/tonistiigi/fsutil), without the import and options
+    of vtprotobuf and with a comment that names their origin.  Copyright
+    2017 Tõnis Tiigi.  License: MIT (its text is next to them, in LICENSE).
+
+crates/buildkit/proto/google/rpc/status.proto
+    google.rpc.Status of googleapis (https://github.com/googleapis/googleapis),
+    unchanged but for a comment that names its origin.  Copyright 2026
+    Google LLC.  License: Apache-2.0.

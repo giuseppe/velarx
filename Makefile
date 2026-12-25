@@ -165,7 +165,7 @@ USER_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service) $(if $(API),,velarx-a
 .PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands rustdoc-check build build-debug build-default build-engine build-shared build-registry build-kube build-quadlet build-client build-p2p \
 	build-api build-cri build-pkg man \
 	fmt fmt-check clippy check install install-files uninstall list \
-	test test-diff test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri cri-tests cri-e2e critest-root cri-kubelet test-workspace test-all \
+	test test-diff test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri test-buildkit cri-tests cri-e2e critest-root cri-kubelet test-workspace test-all \
 	test-fuzz-corpus e2e e2e-bin e2e-rootless e2e-root e2e-p2p p2p-rig e2e-list fuzz fuzz-list fuzz-all \
 	coverage \
 	check-dco audit licenses ci bench-startup perf-compare test-perf-compare dist srpm rpm clean setup-env unsetup-env
@@ -509,6 +509,11 @@ test-api: ## the REST API frontend (crates/api)
 # protoc. tests/e2e/bats/cri.bats runs it with crictl against a daemon.
 test-cri: ## the CRI frontend (crates/cri), needs protoc
 	$(CARGO) test -p velarx-cri $(CARGOFLAGS) $(TESTARGS)
+
+# BuildKit's API for buildx (crates/buildkit): a build in memory, with a
+# fake buildx and a fake builder; needs protoc.
+test-buildkit: ## BuildKit's API for buildx (crates/buildkit), needs protoc
+	$(CARGO) test -p velarx-buildkit $(CARGOFLAGS) $(TESTARGS)
 
 # Every CRI test in one idempotent command (tests/cri/run-all.sh --help): the build,
 # the mapping tests, the bats files, the images of critest, critest and a kubelet,

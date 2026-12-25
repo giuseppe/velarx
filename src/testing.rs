@@ -1313,7 +1313,7 @@ mod tests {
     /// Types that `types_that_hold_secrets_do_not_derive_debug` would stop
     /// and that may be printed with `{:?}`: the type and why it holds no
     /// secret.
-    const DEBUG_HOLDS_NO_SECRET: [(&str, &str); 18] = [
+    const DEBUG_HOLDS_NO_SECRET: [(&str, &str); 19] = [
         ("AuthConfig", "the paths of the auth files"),
         ("AuthFile", "the path of an auth file"),
         (
@@ -1356,6 +1356,10 @@ mod tests {
         ("PolicyRequirement", "public keys and certificates"),
         ("RegistriesConfig", "the names of the credential helpers"),
         ("ConfFile", "the names of the credential helpers"),
+        (
+            "Mounts",
+            "the ids of the secrets and of the ssh agents a Dockerfile mounts, not their values",
+        ),
     ];
 
     /// A field named for a secret.

@@ -1,0 +1,24 @@
+// From github.com/moby/buildkit v0.35.2 (17bd46fa), session/sshforward/ssh.proto, unchanged but
+// for this comment.  Copyright The BuildKit Authors.  License: Apache-2.0.
+syntax = "proto3";
+
+package moby.sshforward.v1;
+
+option go_package = "github.com/moby/buildkit/session/sshforward";
+
+service SSH {
+	rpc CheckAgent(CheckAgentRequest) returns (CheckAgentResponse);
+	rpc ForwardAgent(stream BytesMessage) returns (stream BytesMessage);
+}
+
+// BytesMessage contains a chunk of byte data
+message BytesMessage{
+	bytes data = 1;
+}
+
+message CheckAgentRequest {
+	string ID = 1;
+}
+
+message CheckAgentResponse {
+}
