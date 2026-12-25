@@ -15,6 +15,10 @@ theorem rows_false {n : Nat} (w : W n) : w.rows = false ↔ ∀ j, w.row j ≠ t
 theorem pinned_false {n : Nat} (w : W n) : w.pinned = false ↔ ∀ j, w.pin j ≠ true := by
   classical simp [W.pinned]
 
+/-- `W.held` is false exactly when no build pins the image. -/
+theorem held_false {n : Nat} (w : W n) : w.held = false ↔ ∀ j, w.hold j ≠ true := by
+  classical simp [W.held]
+
 /-- A `TryLock` is answered yes exactly when no other actor holds the lock it asks for. -/
 theorem free_iff {n : Nat} (g : G n) (i : Fin n) :
     (g.obs i).free = true ↔ ∀ j, j ≠ i → holds (g.pc j) (tried (g.pc i)) = Hold.No := by
@@ -71,39 +75,44 @@ structure Inv {n : Nat} (g : G n) : Prop where
   /-- A collection about to remove the layer finds it free: no image, no container row, no pin. -/
   removing : ∀ j, g.pc j = store.Pc.GcRemoving →
     g.w.layer = true ∧ g.w.image = false ∧ (∀ k, g.w.row k ≠ true) ∧ (∀ k, g.w.pin k ≠ true)
+  /-- The pin of a build is exactly a build between its pin and the end of its hold. -/
+  hold_is_building : ∀ j, g.w.hold j = true ↔ Building (g.pc j)
 
 theorem inv_init {n : Nat} (g : G n) (h : Init g) : Inv g := by
-  obtain ⟨hs, hli, hri, hp⟩ := h
+  obtain ⟨hs, hli, hri, hp, hh⟩ := h
   have hr : ∀ i, holds (g.pc i) store.Lock.Lease = Hold.No ∧ holds (g.pc i) store.Lock.Store = Hold.No ∧
       ¬ Pinning (g.pc i) ∧ ¬ Found (g.pc i) ∧ g.pc i ≠ store.Pc.CreateBundled ∧
       g.pc i ≠ store.Pc.CreateRowed ∧ ¬ Naming (g.pc i) ∧ ¬ Recorded (g.pc i) ∧
-      g.pc i ≠ store.Pc.GcRemoving ∧ (∀ b, g.pc i ≠ store.Pc.PullLayered b) := by
+      g.pc i ≠ store.Pc.GcRemoving ∧ (∀ b, g.pc i ≠ store.Pc.PullLayered b) ∧
+      ¬ Building (g.pc i) := by
     intro i
     have := hs i
     revert this
     cases g.pc i <;> (try (rename_i s; cases s)) <;>
-      simp [AtStart, holds, store.held, Pinning, Found, Naming, Recorded]
-  refine ⟨?_, hli, hri, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      simp [AtStart, holds, store.held, Pinning, Found, Naming, Recorded, Building]
+  refine ⟨?_, hli, hri, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro i j _ l h; have := hr i; cases l <;> simp_all
   · intro j; simp [hp j, (hr j).2.2.1]
   · intro j h; exact absurd h (hr j).2.2.2.1
-  · intro j b h; exact absurd h ((hr j).2.2.2.2.2.2.2.2.2 b)
+  · intro j b h; exact absurd h ((hr j).2.2.2.2.2.2.2.2.2.1 b)
   · intro j h; exact absurd h (hr j).2.2.2.2.1
   · intro j h; exact absurd h (hr j).2.2.2.2.2.1
   · intro j h; exact absurd h (hr j).2.2.2.2.2.2.1
   · intro j h; exact absurd h (hr j).2.2.2.2.2.2.2.1
   · intro j h; exact absurd h (hr j).2.2.2.2.2.2.2.2.1
+  · intro j; simp [hh j, (hr j).2.2.2.2.2.2.2.2.2.2]
 
 
-set_option maxHeartbeats 4000000 in
+set_option maxHeartbeats 8000000 in
 theorem inv_move {n : Nat} {g g' : G n} (hI : Inv g) (hm : Move g g') : Inv g' := by
   obtain ⟨i, r, hne, hs, hgr⟩ := hm
   have ⟨hT, hY, hU, hK⟩ := held_is_taken _ _ _ hs
   have hC := changes_need_the_lock _ _ _ hs
   obtain ⟨sPinOp, sUnpin, sPinningNext, sPinningStays, sFoundNext, sLayeredNext, sStoreImage,
     sRecordedNext, sNamingNext, sBundledNext, sRowedNext, sMakeDir, sStoreRow, sOwn, sDeleteImage,
-    sDeleteNext, sRemoveLayer, sRemovingNext, sRemovingEnds⟩ := shape _ _ _ hs
-  obtain ⟨hex, hli, hri, hpp, hfk, hlk, hbd, hrw, hnm, hrc, hrm⟩ := hI
+    sDeleteNext, sRemoveLayer, sRemovingNext, sRemovingEnds, sPinImage, sUnpinImage,
+    sBuildingNext, sBuildingStays⟩ := shape _ _ _ hs
+  obtain ⟨hex, hli, hri, hpp, hfk, hlk, hbd, hrw, hnm, hrc, hrm, hhb⟩ := hI
   have hpc : ∀ j, (g.after i r).pc j = if j = i then r.next else g.pc j := fun _ => rfl
   have hw : (g.after i r).w = g.w.apply i r.op := rfl
   have hof := fun j => holds_of_pc (g.pc j)
@@ -119,10 +128,10 @@ theorem inv_move {n : Nat} {g g' : G n} (hI : Inv g) (hm : Move g g') : Inv g' :
     have := hex j i hj store.Lock.Store (by simp [hg, holds, store.held])
     exact hh this
   simp only [TakesWhatItAsks, TriesWhatItAsks, LetsGoWhatItUnlocks, KeepsTheRest] at hT hY hU hK
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro a b hab l ha
     simp only [hpc] at ha ⊢
-    rcases hop : r.op with _ | ⟨l', m⟩ | ⟨l', m⟩ | l' | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _
+    rcases hop : r.op with _ | ⟨l', m⟩ | ⟨l', m⟩ | l' | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _
     · have hk := hK (by simp [hop]) (by simp [hop]) (by simp [hop]); grind
     · obtain ⟨h0, h1, h2⟩ := hT l' m hop
       have hg := hgr l' m hop
@@ -168,6 +177,9 @@ theorem inv_move {n : Nat} {g g' : G n} (hI : Inv g) (hm : Move g g') : Inv g' :
   · intro j hj
     rw [hpc] at hj
     rw [hw]
+    cases hop : r.op <;> simp only [W.apply, hop] at * <;> grind
+  · intro j
+    simp only [hpc, hw]
     cases hop : r.op <;> simp only [W.apply, hop] at * <;> grind
 
 theorem reach_inv {n : Nat} {g : G n} (h : Reach g) : Inv g := by

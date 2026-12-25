@@ -11,21 +11,22 @@ import LockCore.StoreModel
 open Aeneas Aeneas.Std Result velarx_lock_core
 namespace LockCore.Store
 
+set_option maxHeartbeats 8000000 in
 /-- Every step returns, for every actor and every world. -/
 theorem step_returns (pc : store.Pc) (obs : store.Obs) : ∃ r, store.step pc obs = ok r := by
-  rcases obs with ⟨image, layer, rows, pinned, free⟩
-  cases pc <;> (try (rename_i s; cases s)) <;> cases image <;> cases layer <;> cases rows <;> cases pinned <;> cases free <;>
+  rcases obs with ⟨image, layer, rows, pinned, free, ipinned⟩
+  cases pc <;> (try (rename_i s; cases s)) <;> cases image <;> cases layer <;> cases rows <;> cases pinned <;> cases free <;> cases ipinned <;>
     simp [store.step, store.go, store.pull_finds, store.create_verdict, store.image_verdict,
       store.layer_verdict, store.store_mode]
 
-set_option maxHeartbeats 4000000 in
+set_option maxHeartbeats 8000000 in
 /-- What an actor holds is what its steps took and let go. -/
 theorem held_is_taken (pc : store.Pc) (obs : store.Obs) (r : store.Step)
     (h : store.step pc obs = ok r) :
     TakesWhatItAsks pc r ∧ TriesWhatItAsks pc obs r ∧ LetsGoWhatItUnlocks pc r ∧
       KeepsTheRest pc r := by
-  rcases obs with ⟨image, layer, rows, pinned, free⟩
-  cases pc <;> (try (rename_i s; cases s)) <;> cases image <;> cases layer <;> cases rows <;> cases pinned <;> cases free <;>
+  rcases obs with ⟨image, layer, rows, pinned, free, ipinned⟩
+  cases pc <;> (try (rename_i s; cases s)) <;> cases image <;> cases layer <;> cases rows <;> cases pinned <;> cases free <;> cases ipinned <;>
     simp [store.step, store.go, store.pull_finds, store.create_verdict, store.image_verdict,
       store.layer_verdict, store.store_mode] at h <;>
     subst h <;>
@@ -33,31 +34,34 @@ theorem held_is_taken (pc : store.Pc) (obs : store.Obs) (r : store.Step)
       Hold.ofMode, tried] <;>
     (try intro l) <;> (try cases l) <;> simp
 
+set_option maxHeartbeats 8000000 in
 /-- The order of the locks: an actor asks for a lock it does not hold; it waits for the lease
 only while it holds no store (the store is waited for with the lease held, never the other way),
 so the locks wait for each other in one direction only. -/
 theorem lock_order (pc : store.Pc) (obs : store.Obs) (r : store.Step)
     (h : store.step pc obs = ok r) (l : store.Lock) (m : Mode) (hl : r.op = store.Op.Lock l m) :
     holds pc l = Hold.No ∧ (l = store.Lock.Lease → holds pc store.Lock.Store = Hold.No) := by
-  rcases obs with ⟨image, layer, rows, pinned, free⟩
-  cases pc <;> (try (rename_i s; cases s)) <;> cases image <;> cases layer <;> cases rows <;> cases pinned <;> cases free <;>
+  rcases obs with ⟨image, layer, rows, pinned, free, ipinned⟩
+  cases pc <;> (try (rename_i s; cases s)) <;> cases image <;> cases layer <;> cases rows <;> cases pinned <;> cases free <;> cases ipinned <;>
     simp [store.step, store.go, store.pull_finds, store.create_verdict, store.image_verdict,
       store.layer_verdict, store.store_mode] at h <;>
     subst h <;> simp at hl <;> (try obtain ⟨rfl, rfl⟩ := hl) <;> simp [holds, store.held]
 
-/-- Who changes the world: the pin, the layer, the image, a bundle directory and a container row
-are written only by an actor that holds the store (shared is enough); the image, the layer and the
-directories of others are taken away only by one that holds it exclusive. -/
+set_option maxHeartbeats 8000000 in
+/-- Who changes the world: the pin, the layer, the image, a bundle directory, a container row and
+the pin of a build are written only by an actor that holds the store (shared is enough); the image,
+the layer and the directories of others are taken away only by one that holds it exclusive.  (The
+end of the hold of a build needs no lock: it only lets go.) -/
 theorem changes_need_the_lock (pc : store.Pc) (obs : store.Obs) (r : store.Step)
     (h : store.step pc obs = ok r) :
     (r.op = store.Op.Pin ∨ r.op = store.Op.Unpin ∨ r.op = store.Op.StoreLayer ∨
         r.op = store.Op.StoreImage ∨ r.op = store.Op.MakeDir ∨ r.op = store.Op.StoreRow ∨
-        r.op = store.Op.RemoveDir ∨ r.op = store.Op.DeleteRow →
+        r.op = store.Op.RemoveDir ∨ r.op = store.Op.DeleteRow ∨ r.op = store.Op.PinImage →
       holds pc store.Lock.Store ≠ Hold.No) ∧
     (r.op = store.Op.DeleteImage ∨ r.op = store.Op.RemoveLayer ∨ r.op = store.Op.RemoveOrphans →
       holds pc store.Lock.Store = Hold.Exclusive) := by
-  rcases obs with ⟨image, layer, rows, pinned, free⟩
-  cases pc <;> (try (rename_i s; cases s)) <;> cases image <;> cases layer <;> cases rows <;> cases pinned <;> cases free <;>
+  rcases obs with ⟨image, layer, rows, pinned, free, ipinned⟩
+  cases pc <;> (try (rename_i s; cases s)) <;> cases image <;> cases layer <;> cases rows <;> cases pinned <;> cases free <;> cases ipinned <;>
     simp [store.step, store.go, store.pull_finds, store.create_verdict, store.image_verdict,
       store.layer_verdict, store.store_mode] at h <;>
     subst h <;> simp [holds, store.held]
@@ -79,22 +83,28 @@ structure Shape (pc : store.Pc) (obs : store.Obs) (r : store.Step) : Prop where
   store_row : r.op = store.Op.StoreRow → pc = store.Pc.CreateBundled
   own_ops : r.op = store.Op.RemoveDir ∨ r.op = store.Op.DeleteRow →
     pc ≠ store.Pc.CreateBundled ∧ pc ≠ store.Pc.CreateRowed
-  delete_image : r.op = store.Op.DeleteImage → obs.image = true ∧ obs.rows = false
+  delete_image : r.op = store.Op.DeleteImage → obs.image = true ∧ obs.rows = false ∧
+    (obs.image_pinned = false ∨ pc = store.Pc.RmLooks true)
   delete_next : r.op = store.Op.DeleteImage →
     ¬ Naming r.next ∧ ¬ Recorded r.next ∧ r.next ≠ store.Pc.CreateBundled
   remove_layer : r.op = store.Op.RemoveLayer → pc = store.Pc.GcRemoving
   removing_next : r.next = store.Pc.GcRemoving →
     pc = store.Pc.GcLooks ∧ obs.layer = true ∧ obs.image = false ∧ obs.rows = false ∧ obs.pinned = false
   removing_ends : pc = store.Pc.GcRemoving → r.next ≠ store.Pc.GcRemoving
+  pin_image : r.op = store.Op.PinImage →
+    pc = store.Pc.BuildLooks ∧ obs.image = true ∧ Building r.next
+  unpin_image : r.op = store.Op.UnpinImage → Building pc ∧ ¬ Building r.next
+  building_next : Building r.next → Building pc ∨ r.op = store.Op.PinImage
+  building_stays : Building pc → Building r.next ∨ r.op = store.Op.UnpinImage
 
-set_option maxHeartbeats 4000000 in
+set_option maxHeartbeats 8000000 in
 theorem shape (pc : store.Pc) (obs : store.Obs) (r : store.Step)
     (h : store.step pc obs = ok r) : Shape pc obs r := by
-  rcases obs with ⟨image, layer, rows, pinned, free⟩
+  rcases obs with ⟨image, layer, rows, pinned, free, ipinned⟩
   cases pc <;> (try (rename_i s; cases s)) <;> cases image <;> cases layer <;> cases rows <;>
-    cases pinned <;> cases free <;>
+    cases pinned <;> cases free <;> cases ipinned <;>
     simp [store.step, store.go, store.pull_finds, store.create_verdict, store.image_verdict,
       store.layer_verdict, store.store_mode] at h <;>
-    subst h <;> constructor <;> simp [Pinning, Found, Recorded, Naming]
+    subst h <;> constructor <;> simp [Pinning, Found, Recorded, Naming, Building]
 
 end LockCore.Store

@@ -370,8 +370,8 @@ theorem the_verdict_of_a_layer : TheVerdictOfALayer := by
   cases a <;> cases b <;> cases c <;> cases d <;> simp [store.layer_verdict]
 
 theorem the_verdict_of_an_image : TheVerdictOfAnImage := by
-  intro present used
-  cases present <;> cases used <;> simp [store.image_verdict]
+  intro present used pinned force
+  cases present <;> cases used <;> cases pinned <;> cases force <;> simp [store.image_verdict]
 
 theorem the_verdict_of_a_create : TheVerdictOfACreate := by
   intro image
@@ -413,7 +413,7 @@ theorem an_image_goes_only_when_no_container_uses_it : AnImageGoesOnlyWhenNoCont
   intro n g h i r hs hop
   have hsh := (Store.shape _ _ _ hs).delete_image hop
   refine ⟨hsh.1, ?_⟩
-  exact (Store.rows_false g.w).1 hsh.2
+  exact (Store.rows_false g.w).1 hsh.2.1
 
 theorem an_image_keeps_its_layer : AnImageKeepsItsLayer :=
   fun _ _ h => (Store.reach_inv h).layer_of_image
@@ -465,5 +465,25 @@ theorem a_staging_is_removed_only_under_its_lease : AStagingIsRemovedOnlyUnderIt
 
 theorem the_store_has_no_deadlock : TheStoreHasNoDeadlock :=
   fun _ g _ => Store.no_deadlock g
+
+theorem a_build_pins_only_an_image_that_is_there : ABuildPinsOnlyAnImageThatIsThere := by
+  intro pc obs r h hop
+  obtain ⟨hpc, himg, _⟩ := (Store.shape pc obs r h).pin_image hop
+  subst hpc
+  exact ⟨rfl, himg, by simp [Store.holds, store.held]⟩
+
+theorem a_build_holds_its_pin : ABuildHoldsItsPin :=
+  fun _ _ h j => (Store.reach_inv h).hold_is_building j
+
+theorem only_a_forced_removal_takes_the_image_of_a_build :
+    OnlyAForcedRemovalTakesTheImageOfABuild := by
+  intro n g h i r j hs hop hj
+  have hsh := ((Store.shape _ _ _ hs).delete_image hop).2.2
+  have hheld : g.w.hold j = true := ((Store.reach_inv h).hold_is_building j).2 hj
+  rcases hsh with hfree | hforced
+  · have : (g.obs i).image_pinned = g.w.held := rfl
+    rw [this] at hfree
+    exact absurd hheld ((Store.held_false g.w).1 hfree j)
+  · exact hforced
 
 end LockCore

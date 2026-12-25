@@ -54,9 +54,11 @@
 --     (`MakeMonitor`) and not replayed, there is no test harness for it short of the bats tests;
 --   - lease `PullerStart`: `lease_stem_if` and the drop of the lease; `SweeperStart`: `sweep`, for a
 --     layer leased by another, one a pull pins, and one nobody holds (content, staged_fetch.rs);
---   - store `RmStart`: `ImageService::remove` with the release of its layers (`release_unused_layers`:
---     the layer is looked at once and removed; the replay of a release of several layers is not
---     claimed), and refused for an image a container uses; `PullStart`: `already_stored`, for an
+--   - store `RmStart false`: `ImageService::remove` with the release of its layers
+--     (`release_unused_layers`: the layer is looked at once and removed; the replay of a release of
+--     several layers is not claimed), and refused for an image a container uses (the pins of the
+--     builds are noted, under the exclusive store; the forced removal, `RmStart true`, and the build,
+--     `BuildStart`, are not replayed); `PullStart`: `already_stored`, for an
 --     image stored (its names added) and one not there (services/image/pull.rs); `SettleStart`:
 --     `prepare` and `finish` of settle/remove.rs, with and without `--rmi` (the row of the
 --     container, then the image under the exclusive store; an `--rmi` that only untags an image
@@ -122,9 +124,13 @@
 --     settle) holds it SHARED, and what takes away (a collection, `release_unused_layers`, the
 --     removal of an image, the sweep of unowned files, `sweep_layer_files`) EXCLUSIVE: the mode is
 --     `store_mode`;
---   - the removal of an image asks whether a container uses it AFTER it holds the lock
---     (`image_verdict`), and so does the `--rmi` of a settle (it is one transaction under the
---     exclusive lock); a collection decides a layer with `layer_verdict`, from the rows (image,
+--   - the removal of an image asks whether a container uses it, and whether the hold of a live build
+--     pins it, AFTER it holds the lock (`image_verdict`), and so does the `--rmi` of a settle (it is
+--     one transaction under the exclusive lock); a removal that is not forced leaves an image a build
+--     pins, a forced one (`rmi -f`) takes it;
+--   - a build (the engine's `ImagePin` for `velarx-build`, services/image/commit.rs `pin_image`)
+--     holds the store shared, looks that the image is there and appends its pin to its hold, which
+--     velarx-build keeps open; the hold ends with no lock when the build ends or dies; a collection decides a layer with `layer_verdict`, from the rows (image,
 --     container) and what a pull in flight pins;
 --   - a pull drops its hold (the pin) before the store lock it holds from the commit of its layers,
 --     and records its image before it drops the pin; it takes the lease of its layers before the
@@ -179,7 +185,9 @@
 --                               TheSweepTakesNoBundleOfACreate,
 --                               APullFindingIsKeptWhileItAddsNames, APinKeepsALayerThePullFound,
 --                               APullKeepsItsImageUntilItLetsGo, AFinishedActorHasNoPin,
---                               AStagingIsRemovedOnlyUnderItsLease, TheStoreHasNoDeadlock
+--                               AStagingIsRemovedOnlyUnderItsLease, TheStoreHasNoDeadlock,
+--                               ABuildPinsOnlyAnImageThatIsThere, ABuildHoldsItsPin,
+--                               OnlyAForcedRemovalTakesTheImageOfABuild
 --   Deaths, the check and       TheRepairOfTheCheck, TheCheckEndsAtRest,
 --   several names               TheCheckRemovesNoDirectory, TheCheckHoldsTheVolumesExclusive,
 --                               TheCheckRunsAlone, ADeathChangesNothingButItsLocks,
@@ -492,11 +500,15 @@ def TheVerdictOfALayer : Prop :=
       (present = true ∧ named = false ∧ used = false ∧ pinned = false)) ⦄
 
 /-- **What the removal of an image does.**  With the store held exclusive, the image goes exactly
-when it is there and no container uses it; it is absent when it has no row. -/
+when it is there, no container uses it, and no live build pins it or the removal is forced; it is
+absent when it has no row; a build that pins it keeps it from a removal that is not forced. -/
 def TheVerdictOfAnImage : Prop :=
-  ∀ present used, store.image_verdict present used ⦃ v =>
-    (v = store.Image.Go ↔ (present = true ∧ used = false)) ∧
-    (v = store.Image.Absent ↔ present = false) ⦄
+  ∀ present used pinned force, store.image_verdict present used pinned force ⦃ v =>
+    (v = store.Image.Go ↔
+      (present = true ∧ used = false ∧ (pinned = false ∨ force = true))) ∧
+    (v = store.Image.Absent ↔ present = false) ∧
+    (v = store.Image.Pinned ↔
+      (present = true ∧ used = false ∧ pinned = true ∧ force = false)) ⦄
 
 /-- **What a create does with its image.**  It goes on exactly when its image has a row. -/
 def TheVerdictOfACreate : Prop :=
@@ -525,14 +537,16 @@ def TheStoreLocksAreTakenInOrder : Prop :=
     Store.holds pc l = Hold.No ∧ (l = store.Lock.Lease → Store.holds pc store.Lock.Store = Hold.No)
 
 /-- **The world changes only under the store lock.**  A pin, a layer, an image, a bundle
-directory and a container row are written (and a directory and a row of the actor deleted) only by
-an actor that holds the store, shared at least; an image, a layer and the unowned directories
-are taken away only by one that holds it exclusive. -/
+directory, a container row and the pin of a build are written (and a directory and a row of the
+actor deleted) only by an actor that holds the store, shared at least; an image, a layer and the
+unowned directories are taken away only by one that holds it exclusive.  NOT said of the end of
+the hold of a build (`UnpinImage`): it takes no lock (the kernel ends it when the build dies), and
+only lets go. -/
 def TheStoreChangesOnlyUnderItsLock : Prop :=
   ∀ pc obs r, store.step pc obs = ok r →
     (r.op = store.Op.Pin ∨ r.op = store.Op.Unpin ∨ r.op = store.Op.StoreLayer ∨
         r.op = store.Op.StoreImage ∨ r.op = store.Op.MakeDir ∨ r.op = store.Op.StoreRow ∨
-        r.op = store.Op.RemoveDir ∨ r.op = store.Op.DeleteRow →
+        r.op = store.Op.RemoveDir ∨ r.op = store.Op.DeleteRow ∨ r.op = store.Op.PinImage →
       Store.holds pc store.Lock.Store ≠ Hold.No) ∧
     (r.op = store.Op.DeleteImage ∨ r.op = store.Op.RemoveLayer ∨ r.op = store.Op.RemoveOrphans →
       Store.holds pc store.Lock.Store = Hold.Exclusive)
@@ -644,6 +658,31 @@ actor is done or some actor can take a step. -/
 def TheStoreHasNoDeadlock : Prop :=
   ∀ (n : Nat) (g : Store.G n), Store.Reach g →
     (∀ i, g.pc i = store.Pc.Done) ∨ ∃ g', Store.Move g g'
+
+/-- **A build pins only an image that is there, under the store.**  The step that pins the image
+in the hold of a build is taken by a build that holds the store shared and found the image (its
+row): a removal, which holds the store exclusive, comes wholly before the pin (and the build then
+finds no image) or wholly after it (and finds the pin). -/
+def ABuildPinsOnlyAnImageThatIsThere : Prop :=
+  ∀ pc obs r, store.step pc obs = ok r → r.op = store.Op.PinImage →
+    pc = store.Pc.BuildLooks ∧ obs.image = true ∧
+      Store.holds pc store.Lock.Store = Hold.Shared
+
+/-- **A build holds its pin until its hold ends.**  In every order: the hold of a build pins the
+image exactly from the step that pinned it to the end of the hold, though the build holds no store
+meanwhile. -/
+def ABuildHoldsItsPin : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ j,
+    g.w.hold j = true ↔ Store.Building (g.pc j)
+
+/-- **Only a forced removal takes the image of a build.**  In every order: while a build holds its
+pin (from the pin to the end of its hold), the step that deletes the row of the image is taken
+only by a removal that is forced (`rmi -f`, as podman's: the build fails when it reads it); a
+removal that is not forced, a prune and the `--rmi` of a settle leave it. -/
+def OnlyAForcedRemovalTakesTheImageOfABuild : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ i r j,
+    store.step (g.pc i) (g.obs i) = ok r → r.op = store.Op.DeleteImage →
+      Store.Building (g.pc j) → g.pc i = store.Pc.RmLooks true
 /-! ## Deaths, the check and several names
 
 The model of these claims (CrashModel.lean) puts N actors on any number of volume names, the
