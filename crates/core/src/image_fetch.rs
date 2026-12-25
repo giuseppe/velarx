@@ -17,7 +17,7 @@
 use crate::services::ImageService;
 use std::fs::File;
 use std::os::fd::OwnedFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use velarx_base::sync::Locked;
 use velarx_content::activation;
@@ -425,16 +425,22 @@ pub fn definition() -> String {
          # believed beyond a measure.\n\
          #\n\
          # THE SOCKET.  <services>/image-fetch/engine, ONE for the store, bound by the\n\
-         # engine service of the store (velarx varlink) while it runs, and bound again\n\
-         # by the next one: the FUSE servers reach it by that name, so they\n\
-         # reconnect after a restart.  Client and server run as the same user.  The\n\
+         # engine service of the store (velarx varlink) and kept bound across its\n\
+         # restarts: a reload hands the listener to the next engine, and a service\n\
+         # manager with a file descriptor store keeps it for the next start (named\n\
+         # velarx-image-fetch.DEV.INO, the socket file it was bound at), so that a\n\
+         # FUSE server that connects meanwhile waits in its backlog.  It is bound\n\
+         # again only when it is gone.  The FUSE servers reach it by that name, so\n\
+         # they reconnect after a restart.  Client and server run as the same user.  The\n\
          # token of a layer is handed to the FUSE server at its start.  A profile is\n\
          # a sealed memory file of digests, one a line, which carries no length.  A\n\
          # descriptor is a field of type `int` whose value is its position among the\n\
          # descriptors of its message.\n\
          #\n\
-         # WHEN NO ENGINE ANSWERS.  A fetch is EIO for the container until the next\n\
-         # command starts the engine service; the files that are there are served as\n\
+         # WHEN NO ENGINE ANSWERS.  With the socket kept, a fetch waits for the next\n\
+         # engine, up to its timeout; with none (the engine stopped and no store\n\
+         # keeps the socket) it is EIO for the container until the next command\n\
+         # starts the engine service.  The files that are there are served as\n\
          # before.\n\
          # Who may call: a peer of the same user or root (SO_PEERCRED); any\n\
          # accepted peer may make every call.\n\
@@ -443,12 +449,28 @@ pub fn definition() -> String {
     )
 }
 
-/// The proxy of the store, served while this is held: the socket goes with
-/// it (unless another engine bound it since).
+/// The name of the listener in the file descriptor store of the service
+/// manager ([`activation::KeptListener`]).
+pub const STORED_PREFIX: &str = "velarx-image-fetch";
+
+/// Whether `name` is that of the listener in the store.
+pub fn is_stored(name: &str) -> bool {
+    activation::kept_listener_file(STORED_PREFIX, name).is_some()
+}
+
+/// The proxy of the store, served while this is held.  When it goes, its
+/// socket goes with it (unless another engine bound it since), but for a
+/// listener that the service manager keeps, or that is handed on
+/// ([`Proxy::hand_on`]): its socket file stays bound, and the FUSE servers
+/// that connect meanwhile wait for the next engine in its backlog.
 pub struct Proxy {
-    socket: PathBuf,
-    bound: Option<(u64, u64)>,
-    _stop: tokio::sync::oneshot::Sender<()>,
+    listener: Option<activation::KeptListener>,
+    /// Its end: dropped, it cuts the connections; sent a time, it drains
+    /// them in that time ([`Proxy::drain`])
+    stop: Option<tokio::sync::oneshot::Sender<std::time::Duration>>,
+    /// Closed when the thread that serves has ended
+    ended: Option<tokio::sync::oneshot::Receiver<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
     /// The engine service that the connections of the FUSE servers keep
     /// (given when it serves)
     service: Option<tokio::sync::oneshot::Sender<Arc<activation::Activity>>>,
@@ -465,7 +487,9 @@ const LIMITS: activation::Limits = activation::Limits {
 
 impl Drop for Proxy {
     fn drop(&mut self) {
-        activation::remove_own_socket(&self.socket, self.bound);
+        if let Some(listener) = self.listener.take().filter(|l| !l.stored()) {
+            listener.remove_socket();
+        }
     }
 }
 
@@ -479,46 +503,78 @@ impl Proxy {
         }
     }
 
-    /// Bind the socket of the store under `services` and serve it on a
-    /// thread of its own (the servers of zlink are not `Send`); the calls
-    /// run on the runtime of the endpoint.  An error when another engine
-    /// serves it.
-    pub fn start(services: &Path, endpoint: ProxyEndpoint) -> std::io::Result<Self> {
+    /// Whether the service manager keeps the listener for the next engine.
+    pub fn stored(&self) -> bool {
+        self.listener.as_ref().is_some_and(|l| l.stored())
+    }
+
+    /// Stop accepting connections, for the next engine (they wait in the
+    /// backlog), and end those it serves once the calls in progress are
+    /// answered, the idle ones at once (their FUSE servers connect again for
+    /// the next call); those that take longer than `limit` are cut.
+    pub async fn drain(&mut self, limit: std::time::Duration) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(limit);
+        }
+        if let Some(ended) = self.ended.take() {
+            let _ = ended.await;
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    /// Stop serving (no connection is taken after this returns; those
+    /// [`Proxy::drain`] did not end are cut) and give the listener, by its
+    /// name in the store, to the engine that this process executes (a
+    /// reload): its socket file stays.
+    pub fn hand_on(mut self) -> Option<(String, std::os::fd::OwnedFd)> {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.listener.take()?.hand_on()
+    }
+
+    /// Serve the socket of the store under `services` on a thread of its own
+    /// (the servers of zlink are not `Send`); the calls run on the runtime
+    /// of the endpoint.  The listener is the one of `kept` that the last
+    /// engine kept, when its socket file is there, else bound here; the
+    /// service manager of `store` keeps it ([`activation::KeptListener`]).
+    /// An error when another engine serves it.
+    pub fn start(
+        services: &Path,
+        endpoint: ProxyEndpoint,
+        kept: Vec<(String, std::os::fd::OwnedFd)>,
+        store: Option<&std::ffi::OsStr>,
+    ) -> std::io::Result<Self> {
         let socket = velarx_content::imagefetch::socket(services);
         if let Some(dir) = socket.parent() {
             velarx_base::ipc::create_private_dirs(dir)?;
         }
-        // (under the lock of the socket: a socket nobody listens on is
-        // bound again; the path may be longer than a socket address holds)
-        let listener = {
-            let _lock = activation::take_lock(&socket)?;
-            match velarx_content::imagefetch::connect(&socket) {
-                Ok(_) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AddrInUse,
-                        format!("another engine serves {}", socket.display()),
-                    ))
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    let listener = velarx_base::ipc::bind_private_long(&socket)?;
-                    velarx_base::ipc::tag_varlink(&listener, Some(&socket));
-                    listener
-                }
-                Err(e) => return Err(e),
-            }
+        // (a socket nobody listens on is bound again; the path may be longer
+        // than a socket address holds)
+        let Some((kept, listener)) = activation::KeptListener::take_or_bind(
+            &socket,
+            STORED_PREFIX,
+            kept,
+            store,
+            Self::bind,
+        )?
+        else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("another engine serves {}", socket.display()),
+            ));
         };
-        let bound = activation::socket_file_id(&socket);
         listener.set_nonblocking(true)?;
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<std::time::Duration>();
+        let (ended_tx, ended) = tokio::sync::oneshot::channel::<()>();
         let (service, keeps) = tokio::sync::oneshot::channel::<Arc<activation::Activity>>();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("image-fetch".into())
             .spawn(move || {
+                let _ended = ended_tx;
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -545,26 +601,59 @@ impl Proxy {
                             Err(_) => std::future::pending().await,
                         }
                     };
-                    tokio::select! {
-                        () = activation::serve_varlink_on(
-                            listener,
-                            None,
-                            velarx_base::ipc::trusted_uid,
-                            activity.clone(),
-                            "image-fetch",
-                            endpoint,
-                        ) => {}
-                        () = kept => {}
-                        _ = stopped => {}
+                    let serving = activation::serve_varlink_on(
+                        listener,
+                        None,
+                        velarx_base::ipc::trusted_uid,
+                        activity.clone(),
+                        "image-fetch",
+                        endpoint,
+                    );
+                    tokio::pin!(serving);
+                    let drain = tokio::select! {
+                        () = &mut serving => None,
+                        () = kept => None,
+                        asked = stopped => asked.ok(),
+                    };
+                    if let Some(limit) = drain {
+                        let drained = async {
+                            tokio::join!(activity.stop_accepting(), &mut serving);
+                        };
+                        if tokio::time::timeout(limit, drained).await.is_err() {
+                            tracing::warn!(
+                                "image-fetch: calls not answered in {}s are cut",
+                                limit.as_secs()
+                            );
+                        }
                     }
                 });
             })?;
         Ok(Self {
-            socket,
-            bound,
-            _stop: stop,
+            listener: Some(kept),
+            stop: Some(stop),
+            ended: Some(ended),
+            thread: Some(thread),
             service: Some(service),
         })
+    }
+
+    /// The listener of `socket`, bound here unless another engine serves
+    /// it (None); under its lock.
+    fn bind(socket: &Path) -> std::io::Result<Option<std::os::unix::net::UnixListener>> {
+        match velarx_content::imagefetch::connect(socket) {
+            Ok(_) => Ok(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                let listener = velarx_base::ipc::bind_private_long(socket)?;
+                velarx_base::ipc::tag_varlink(&listener, Some(socket));
+                Ok(Some(listener))
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 

@@ -80,11 +80,14 @@ static STARTUP_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 impl Startup {
     /// The token; `None` when it was taken before in this process.  The
     /// caller says by calling it that the process has not opened any
-    /// descriptor of its own: the open ones are noted now.
+    /// descriptor of its own and runs no other thread: the descriptors that
+    /// a process that executed itself asked to be placed are placed
+    /// ([`crate::exec::place_after_exec`]), then the open ones are noted.
     pub fn take() -> Option<Self> {
         if STARTUP_TAKEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
+        crate::exec::place_passed();
         Some(Self::of(open_numbers()))
     }
 
