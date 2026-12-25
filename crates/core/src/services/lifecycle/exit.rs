@@ -193,6 +193,14 @@ impl ContainerService {
                 container.id,
                 container.pid.unwrap_or(0)
             );
+            let (image, labels) = event_details(container);
+            let _ = self.lifecycle.notices.send(ContainerNotice::Action {
+                id: container.id.clone(),
+                name: container.name.clone().unwrap_or_default(),
+                image,
+                action: "monitor_lost",
+                attributes: labels,
+            });
             // (the root file system is a mount of the container's own namespace,
             // which the monitor's end does not take away: it is followed to its
             // end and its restart policy then starts it on a new monitor)
