@@ -137,10 +137,10 @@ impl Build<'_> {
                 network_mode: build_network(self.opts.network.as_deref())?.unwrap_or_default(),
                 ..CreateContainerRequest::default()
             };
-            let cs = self.svc.container_service.clone();
-            let id = cs.create(req).await?;
+            let backend = self.svc.backend.clone();
+            let id = backend.create_container(req).await?;
             let code = self.run_container(&id).await;
-            if let Err(e) = cs.delete(&id, true).await {
+            if let Err(e) = backend.remove_container(&id).await {
                 warn!("Cannot remove the build container {id}: {e}");
             }
             let code = code?;
@@ -185,10 +185,8 @@ impl Build<'_> {
     /// A layer on the image `id` with `files` (path in the image and
     /// content).
     async fn add_files(&mut self, id: &str, files: &[(String, Vec<u8>)]) -> BuildResult<String> {
-        let rec = self.svc.image_service.get(id).await?;
-        let tocs = self.svc.image_service.layer_tocs(&rec).await?;
-        let refs: Vec<&Toc> = tocs.iter().collect();
-        let tree = MergedTree::build(&refs).map_err(BuildError::Parse)?;
+        let rec = self.svc.backend.image(id).await?;
+        let tree = self.svc.backend.image_tree(Some(id)).await?;
         let source = self.new_dir("sbom-files")?;
         let upper = self.new_dir("upper")?;
         let result = async {
@@ -203,7 +201,7 @@ impl Build<'_> {
                     dst: velarx_wire::cp::clean_path(&format!("/{path}")),
                     ..Default::default()
                 });
-                job.parents = Self::parents(&tree, &item_paths(&job));
+                job.parents = Self::parents(&*tree, &item_paths(&job));
                 job.limits = self.svc.job_limits(&mut space)?;
                 self.svc
                     .runner
@@ -238,8 +236,8 @@ impl Build<'_> {
             };
             let committed = self
                 .svc
-                .image_service
-                .commit_dir(Some(id), Some(&upper), &opts)
+                .backend
+                .commit(Some(id), Some(LayerChanges::Dir(upper.clone())), &opts)
                 .await;
             drop(opts);
             let _ = forwarded.await;

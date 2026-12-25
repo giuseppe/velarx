@@ -13,4 +13,5 @@ mod testing;
 
 // (the runtime is a package of its own, below the services: an edit of the
 // services does not rebuild it; its modules keep their paths here)
+pub(crate) use velarx_graph::blocking;
 pub(crate) use velarx_runtime::{cdi, container, monitor, network, off_thread, userns};

@@ -579,9 +579,13 @@ fn build_service_with(
     settings: velarx_core::services::build::BuildSettings,
 ) -> velarx_core::services::build::BuildService {
     let image_service = std::sync::Arc::new((*e.service).clone());
-    velarx_core::services::build::BuildService::new(
+    let backend = velarx_core::services::EngineBackend::new(
         image_service.clone(),
         container_service(e, dir, image_service),
+    )
+    .unwrap();
+    velarx_core::services::build::BuildService::new(
+        std::sync::Arc::new(backend),
         dir.join("build"),
         Some(common::worker().into()),
         settings,

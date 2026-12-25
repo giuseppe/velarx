@@ -6,8 +6,8 @@ use super::*;
 
 /// Builds images.
 pub struct BuildService {
-    pub(super) image_service: Arc<ImageService>,
-    pub(super) container_service: Arc<ContainerService>,
+    /// The engine.
+    pub(super) backend: Arc<dyn BuildBackend>,
     pub(super) work_dir: PathBuf,
     pub(super) runner: Runner,
     pub(super) limits: copy::Limits,
@@ -18,8 +18,6 @@ pub struct BuildService {
     /// The entitlements the configuration enables.
     pub(super) entitlements: Vec<velarx_base::entitlement::Entitlement>,
     pub(super) scratch: Scratch,
-    /// The downloads of ADD.
-    pub(super) fetcher: velarx_content::pull::net::origin::OriginUrls,
     /// The directories of RUN --mount=type=cache, which stay between
     /// builds: next to `work_dir` ([`cache_mounts_dir`]).
     pub(super) cache_dir: PathBuf,
@@ -56,8 +54,7 @@ impl BuildService {
     /// processes that are gone left there is removed: contexts can hold
     /// secrets and set-id files.
     pub fn new(
-        image_service: Arc<ImageService>,
-        container_service: Arc<ContainerService>,
+        backend: Arc<dyn BuildBackend>,
         work_dir: PathBuf,
         worker: Option<PathBuf>,
         settings: BuildSettings,
@@ -94,16 +91,10 @@ impl BuildService {
         let cache_dir = cache_mounts_dir(&work_dir);
         let work_dir = work_dir.join(format!("p{mine}"));
         private_dir(&work_dir)?;
-        // (the downloads of the builds are the registry fetcher's)
-        let fetcher = image_service
-            .url_fetcher()
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
         Ok(Self {
             cache_dir,
-            image_service,
-            container_service,
+            backend,
             work_dir,
-            fetcher,
             runner: Runner {
                 exe: worker,
                 timeout: settings.worker_timeout,
@@ -270,8 +261,8 @@ impl BuildService {
         let manifest = opts.manifest.as_deref().filter(|m| !m.is_empty());
         if let Some(m) = manifest {
             // A name of an image is not taken from it.
-            if self.image_service.manifest_lookup(m).await?.is_none()
-                && self.image_service.get(m).await.is_ok()
+            if self.backend.manifest_lookup(m).await?.is_none()
+                && self.backend.image(m).await.is_ok()
             {
                 return Err(BuildError::Parse(format!(
                     "{m} is an image, not a manifest list"
@@ -325,33 +316,16 @@ impl BuildService {
             .await;
             return Ok(id);
         };
-        let svc = &self.image_service;
-        let list = match svc.manifest_lookup(name).await? {
-            Some(list) => list.id,
+        let backend = &self.backend;
+        let list = match backend.manifest_lookup(name).await? {
+            Some(list) => list,
             None => {
-                svc.manifest_create(
-                    name,
-                    &[],
-                    &crate::services::AddOptions::default(),
-                    &Default::default(),
-                    true,
-                    Some(svc.creation_algorithm(opts.digest.as_deref())?.name()),
-                )
-                .await?
+                let algorithm = backend.creation_algorithm(opts.digest.as_deref())?;
+                backend.manifest_create(name, algorithm).await?
             }
         };
         for (id, platform) in built {
-            let add = crate::services::AddOptions {
-                instance: crate::services::InstanceOptions {
-                    os: platform.map(|p| p.os.clone()),
-                    arch: platform.map(|p| p.arch.clone()),
-                    variant: platform.and_then(|p| p.variant.clone()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            svc.manifest_add(&list, &[format!("containers-storage:{id}")], &add)
-                .await?;
+            backend.manifest_add(&list, &id, platform).await?;
         }
         tell(
             &out,
@@ -394,15 +368,9 @@ impl BuildService {
                 Some(NamedContext::Image(image)) => image,
                 _ => base,
             };
-            let base = &judge(
-                policy.as_deref(),
-                &self.image_service,
-                base,
-                "the base image",
-            )
-            .await?;
+            let base = &judge(policy.as_deref(), &*self.backend, base, "the base image").await?;
             let access = access_for(
-                &self.image_service,
+                &*self.backend,
                 &opts.access,
                 opts.credentials.as_ref(),
                 base,
@@ -410,7 +378,7 @@ impl BuildService {
             )
             .await?;
             let index = self
-                .image_service
+                .backend
                 .remote_manifest(base, opts.tls_verify, &access)
                 .await?;
             let Some(instances) = index["manifests"].as_array() else {
@@ -453,11 +421,9 @@ impl BuildService {
     ) -> BuildResult<String> {
         let text = ctx.containerfile()?;
         let file = Containerfile::parse(&text).map_err(BuildError::Parse)?;
-        let digest = self
-            .image_service
-            .creation_algorithm(opts.digest.as_deref())?;
+        let digest = self.backend.creation_algorithm(opts.digest.as_deref())?;
         // (before the first step: a store that cannot take it fails here)
-        self.image_service.check_digest_algorithm(digest)?;
+        self.backend.check_digest_algorithm(digest)?;
         for (i, s) in file.stages.iter().enumerate() {
             if let Some(n) = &s.name {
                 if file.stages[..i]
@@ -526,7 +492,7 @@ impl BuildService {
             policy,
         };
         let needed = b.plan(target)?;
-        let hold = self.image_service.hold_build()?;
+        let hold = self.backend.hold().await?;
         b.hold_name = Some(hold.name().to_string());
         b.hold = Some(hold);
         b.send(BuildProgress::Started {

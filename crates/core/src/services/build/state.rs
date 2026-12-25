@@ -67,7 +67,7 @@ pub(super) struct Build<'a> {
     pub(super) work: tempfile::TempDir,
     pub(super) seq: usize,
     /// Keeps the intermediate images from a prune until the build ends.
-    pub(super) hold: Option<velarx_content::pull::holds::Hold>,
+    pub(super) hold: Option<BuildHold>,
     /// The name of the hold (the stages that run at the same time use it).
     pub(super) hold_name: Option<String>,
     /// The scratch space of the --squash directory.

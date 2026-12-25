@@ -18,7 +18,7 @@ pub trait CredentialSource: std::fmt::Debug + Send + Sync {
 
 /// `access` with what `source` has for the endpoints of `reference`.
 pub(super) async fn access_for(
-    images: &ImageService,
+    backend: &dyn BuildBackend,
     access: &velarx_registry::auth::RegistryAccess,
     source: Option<&Arc<dyn CredentialSource>>,
     reference: &str,
@@ -28,7 +28,7 @@ pub(super) async fn access_for(
     let Some(source) = source else {
         return Ok(access);
     };
-    let scopes = images.reference_credential_scopes(reference, push)?;
+    let scopes = backend.credential_scopes(reference, push)?;
     if scopes.is_empty() {
         return Ok(access);
     }

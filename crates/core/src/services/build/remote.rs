@@ -89,8 +89,8 @@ impl BuildService {
         let mut spool = tempfile::tempfile_in(ctx.path())?;
         let mut out = std::io::BufWriter::new(spool.try_clone()?);
         let reservation = &mut ctx.reservation;
-        self.fetcher
-            .fetch(url, limit, &mut |chunk| {
+        self.backend
+            .fetch_url(url, limit, &mut |chunk| {
                 reservation.grow(chunk.len() as u64)?;
                 out.write_all(chunk)
             })

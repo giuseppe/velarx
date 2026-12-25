@@ -128,11 +128,7 @@ impl<'a> Build<'a> {
             ..CommitOptions::default()
         };
         self.final_commit(st, &mut opts);
-        let id = self
-            .svc
-            .image_service
-            .commit_dir(Some(&image), None, &opts)
-            .await;
+        let id = self.svc.backend.commit(Some(&image), None, &opts).await;
         drop(opts);
         let _ = forwarded.await;
         let id = id.map_err(|e| self.stopped(e))?;
@@ -148,14 +144,11 @@ impl<'a> Build<'a> {
         &mut self,
         st: &mut StageState,
         created_by: &str,
-        changes: Option<Changes>,
+        changes: Option<LayerChanges>,
         mut walk: dirtar::Options,
         key: Option<&str>,
     ) -> BuildResult<()> {
-        let parent = st
-            .image
-            .clone()
-            .unwrap_or_else(|| velarx_db::BUILD_SCRATCH.to_string());
+        let parent = st.image.clone().unwrap_or_else(|| SCRATCH.to_string());
         let (progress, forwarded) = self.blobs();
         walk.mtime = self.mtime();
         let (mut edits, after, added) = self.layer_label_edits(st).await?;
@@ -180,8 +173,8 @@ impl<'a> Build<'a> {
         self.final_commit(st, &mut opts);
         let id = self
             .svc
-            .image_service
-            .commit_changes(st.image.as_deref(), changes, &opts)
+            .backend
+            .commit(st.image.as_deref(), changes, &opts)
             .await;
         drop(opts);
         let _ = forwarded.await;
@@ -190,10 +183,7 @@ impl<'a> Build<'a> {
         self.say(format!("--> {}\n", &id[..12.min(id.len())])).await;
         self.intermediates.push(id.clone());
         if let Some(key) = key.filter(|_| self.caching(st)) {
-            self.svc
-                .image_service
-                .build_cache_put(&parent, key, &id)
-                .await?;
+            self.svc.backend.cache_put(&parent, key, &id).await?;
             self.cached.insert(id.clone());
             self.push_cached(&parent, key, &id).await?;
         }
@@ -222,7 +212,7 @@ impl<'a> Build<'a> {
         i: &Instr,
         upper: &Path,
         key: Option<String>,
-        tree: &MergedTree,
+        tree: &dyn ImageTree,
     ) -> BuildResult<()> {
         let key = if key.is_some() {
             key
@@ -242,7 +232,7 @@ impl<'a> Build<'a> {
         self.commit(
             st,
             &created_by(i),
-            Some(Changes::Dir(upper.to_path_buf())),
+            Some(LayerChanges::Dir(upper.to_path_buf())),
             files_onto(tree),
             key.as_deref(),
         )

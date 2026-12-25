@@ -69,7 +69,7 @@ impl<'a> Build<'a> {
 
 /// Whether the image is for `platform` (any if none).
 pub(super) fn platform_matches(
-    image: &velarx_db::ImageRecord,
+    image: &ImageMeta,
     platform: Option<&velarx_registry::target::Platform>,
 ) -> bool {
     let Some(platform) = platform else {

@@ -35,7 +35,7 @@ impl<'a> Build<'a> {
         // The labels of the stage once the step is committed.
         let mut config = serde_json::Map::new();
         if let Some(id) = &st.image {
-            let image: Value = serde_json::from_str(&self.svc.image_service.get(id).await?.config)?;
+            let image: Value = serde_json::from_str(&self.svc.backend.image(id).await?.config)?;
             if let Some(labels) = image["config"].get("Labels") {
                 config.insert("Labels".into(), labels.clone());
             }
@@ -114,12 +114,8 @@ impl<'a> Build<'a> {
         let Some(hold) = self.hold_name.clone() else {
             return Ok(None);
         };
-        let parent = st.image.as_deref().unwrap_or(velarx_db::BUILD_SCRATCH);
-        let local = self
-            .svc
-            .image_service
-            .build_cache_get(parent, key, &hold)
-            .await?;
+        let parent = st.image.as_deref().unwrap_or(SCRATCH);
+        let local = self.svc.backend.cache_get(parent, key, &hold).await?;
         let id = match local {
             Some(id) => id,
             None => match self.pull_cached(parent, key, &hold).await? {
@@ -128,7 +124,7 @@ impl<'a> Build<'a> {
             },
         };
         if let Some(ttl) = self.opts.flags.cache_ttl() {
-            let made = self.svc.image_service.get(&id).await?.created_at;
+            let made = self.svc.backend.image(&id).await?.created_at;
             let fresh = chrono::DateTime::parse_from_rfc3339(&made)
                 .ok()
                 .and_then(|t| {
@@ -153,11 +149,11 @@ impl<'a> Build<'a> {
         key: &str,
         hold: &str,
     ) -> BuildResult<Option<String>> {
-        let images = &self.svc.image_service;
+        let backend = &*self.svc.backend;
         for repository in &self.opts.flags.cache_from {
             let reference = cache_reference(repository, parent, key)?;
             let access = access_for(
-                images,
+                backend,
                 &self.opts.access,
                 self.opts.credentials.as_ref(),
                 &reference,
@@ -173,23 +169,23 @@ impl<'a> Build<'a> {
             let (tx, forwarded) = self.blobs();
             let pulled = self
                 .cancel
-                .unless(images.pull_with(&reference, Default::default(), &opts, tx))
+                .unless(backend.pull(&reference, &opts, tx))
                 .await;
             let _ = forwarded.await;
-            let image = match pulled {
-                Some(Ok(image)) => image,
+            let id = match pulled {
+                Some(Ok(id)) => id,
                 Some(Err(e)) => {
                     info!("No cache image {reference}: {e}");
                     continue;
                 }
                 None => return Err(BuildError::Cancelled),
             };
-            if !self.continues(parent, &image.id).await? {
+            if !self.continues(parent, &id).await? {
                 warn!("The cache image {reference} is not a step on the image {parent}");
                 continue;
             }
-            images.build_cache_put(parent, key, &image.id).await?;
-            if let Some(id) = images.build_cache_get(parent, key, hold).await? {
+            backend.cache_put(parent, key, &id).await?;
+            if let Some(id) = backend.cache_get(parent, key, hold).await? {
                 return Ok(Some(id));
             }
         }
@@ -211,13 +207,13 @@ impl<'a> Build<'a> {
                 })
                 .unwrap_or_default()
         };
-        let images = &self.svc.image_service;
-        let have = if parent == velarx_db::BUILD_SCRATCH {
+        let backend = &self.svc.backend;
+        let have = if parent == SCRATCH {
             Vec::new()
         } else {
-            diff_ids(&images.get(parent).await?.config)
+            diff_ids(&backend.image(parent).await?.config)
         };
-        let layers = diff_ids(&images.get(child).await?.config);
+        let layers = diff_ids(&backend.image(child).await?.config);
         Ok(layers.len() > have.len() && layers.starts_with(&have))
     }
 
@@ -227,21 +223,19 @@ impl<'a> Build<'a> {
         for repository in &self.opts.flags.cache_to {
             let reference = cache_reference(repository, parent, key)?;
             let access = access_for(
-                &self.svc.image_service,
+                &*self.svc.backend,
                 &self.opts.access,
                 self.opts.credentials.as_ref(),
                 &reference,
                 true,
             )
             .await?;
-            let opts = crate::services::PushOptions {
-                tls_verify: self.opts.tls_verify,
-                access,
-                destination: Some(reference.clone()),
-                ..Default::default()
-            };
             self.cancel
-                .unless(self.svc.image_service.push_with(id, &opts))
+                .unless(
+                    self.svc
+                        .backend
+                        .push(id, &reference, self.opts.tls_verify, access),
+                )
                 .await
                 .ok_or(BuildError::Cancelled)?
                 .map_err(|e| {

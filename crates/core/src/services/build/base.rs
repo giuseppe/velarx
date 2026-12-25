@@ -11,13 +11,7 @@ impl<'a> Build<'a> {
     /// named context), as the policy has it.  A short name is decided,
     /// and then pulled, by the one name it stands for.
     pub(super) async fn judged(&self, reference: &str, what: &str) -> BuildResult<String> {
-        judge(
-            self.policy.as_deref(),
-            &self.svc.image_service,
-            reference,
-            what,
-        )
-        .await
+        judge(self.policy.as_deref(), &*self.svc.backend, reference, what).await
     }
 
     /// The credentials the build has for the registry of `reference`.
@@ -26,7 +20,7 @@ impl<'a> Build<'a> {
         reference: &str,
     ) -> BuildResult<velarx_registry::auth::RegistryAccess> {
         access_for(
-            &self.svc.image_service,
+            &*self.svc.backend,
             &self.opts.access,
             self.opts.credentials.as_ref(),
             reference,
@@ -47,7 +41,7 @@ impl<'a> Build<'a> {
         let Some(hold) = &self.hold_name else {
             return Ok(id);
         };
-        match self.svc.image_service.pin_image(hold, id.clone()).await? {
+        match self.svc.backend.pin(hold, id.clone()).await? {
             Some(id) => Ok(id),
             None => Err(ImageError::NotFound(format!(
                 "the image {reference} ({id:.12}) was removed before the build could hold it: \
@@ -73,7 +67,7 @@ impl<'a> Build<'a> {
         };
         let mut access = None;
         if self.opts.pull != PullPolicy::Always {
-            match self.svc.image_service.get(reference).await {
+            match self.svc.backend.image(reference).await {
                 // An image for another platform is not the one asked: pulled
                 // again.
                 Ok(image) if platform_matches(&image, wanted.as_ref()) => {
@@ -83,7 +77,7 @@ impl<'a> Build<'a> {
                     let a = self.access_of(reference).await?;
                     let remote = self
                         .svc
-                        .image_service
+                        .backend
                         .remote_digest(reference, &options(a.clone()))
                         .await;
                     // (not reachable: the image of the store)
@@ -126,11 +120,7 @@ impl<'a> Build<'a> {
                     // (a pull that is dropped leaves nothing: its files are in
                     // the staging area until it is done, and its hold goes
                     // with it)
-                    let r = self
-                        .svc
-                        .image_service
-                        .pull_with(reference, Default::default(), &opts, tx)
-                        .await;
+                    let r = self.svc.backend.pull(reference, &opts, tx).await;
                     // what the pull reported comes before what the build says
                     // next
                     let _ = forwarded.await;
@@ -145,7 +135,7 @@ impl<'a> Build<'a> {
             ))
             .await;
         match pulled {
-            Some(Ok(image)) => Ok(image.id),
+            Some(Ok(id)) => Ok(id),
             Some(Err(e)) => Err(e.into()),
             None => Err(BuildError::Cancelled),
         }
@@ -170,13 +160,7 @@ impl<'a> Build<'a> {
             parents,
             excludes,
         } = dest;
-        // The files of the image stay in the store while they are read: the
-        // lock is taken before the image is looked at, not after (a removal
-        // in between would take the files).
-        let lock = self.svc.image_service.lock_store().await?;
-        let rec = self.svc.image_service.get(image).await?;
-        let tocs = self.svc.image_service.layer_tocs(&rec).await?;
-        let store = self.svc.image_service.clone();
+        let files = self.svc.backend.image_files(Some(image)).await?;
         let patterns: Vec<String> = sources.to_vec();
         let pivots: Vec<usize> = patterns.iter().map(|p| pivot(p)).collect();
         // Check the sources first: a missing one is an error of the step.
@@ -186,8 +170,8 @@ impl<'a> Build<'a> {
         std::thread::Builder::new()
             .name("build-from".into())
             .spawn(move || {
-                let _lock = lock;
-                let r = with_image_view(&tocs, &store, |tree, view| {
+                let r = (|| {
+                    let tree = files.tree();
                     // The globs, matched in the image.
                     let mut sources = Vec::new();
                     let mut source_pivots = Vec::new();
@@ -210,8 +194,8 @@ impl<'a> Build<'a> {
                     let several = sources.len() > 1;
                     let mut items = Vec::new();
                     for (s, pivot) in sources.iter().zip(&source_pivots) {
-                        let (stat, _) = view
-                            .stat(s)
+                        let is_dir = files
+                            .is_dir(s)
                             .map_err(|e| std::io::Error::new(e.kind(), format!("`{s}`: {e}")))?;
                         let base = s
                             .trim_end_matches('/')
@@ -225,7 +209,7 @@ impl<'a> Build<'a> {
                             .collect();
                         let target = if parents && !kept.is_empty() {
                             velarx_wire::cp::clean_path(&format!("{dst}/{}", kept.join("/")))
-                        } else if stat.is_dir || !(dest_dir || several) {
+                        } else if is_dir || !(dest_dir || several) {
                             dst.clone()
                         } else {
                             velarx_wire::cp::clean_path(&format!("{dst}/{base}"))
@@ -239,19 +223,8 @@ impl<'a> Build<'a> {
                         });
                     }
                     let _ = tx_items.send(Ok(items));
-                    let mut b = tar::Builder::new(std::io::BufWriter::new(writer));
-                    for (n, s) in sources.iter().enumerate() {
-                        view.archive(
-                            &mut b,
-                            s,
-                            Path::new(&n.to_string()),
-                            false,
-                            &velarx_wire::cp::IdMaps::default(),
-                        )?;
-                    }
-                    b.into_inner()?;
-                    Ok(())
-                });
+                    files.archive(&sources, &mut std::io::BufWriter::new(writer))
+                })();
                 if let Err(e) = r {
                     let _ = tx_items.send(Err(e));
                 }
@@ -293,14 +266,18 @@ pub(super) fn source_policy(opts: &BuildOptions) -> BuildResult<Option<Arc<polic
 /// decided, and then pulled, by the one name it stands for.
 pub(super) async fn judge(
     policy: Option<&policy::SourcePolicy>,
-    images: &ImageService,
+    backend: &dyn BuildBackend,
     reference: &str,
     what: &str,
 ) -> BuildResult<String> {
     let Some(policy) = policy else {
         return Ok(reference.to_string());
     };
-    let name = images.qualify(reference).await?;
+    decide(policy, backend.qualify(reference).await?, what)
+}
+
+/// What the source `policy` makes of the fully qualified `name`.
+fn decide(policy: &policy::SourcePolicy, name: String, what: &str) -> BuildResult<String> {
     match policy.decide(&name) {
         policy::Decision::Keep => Ok(name),
         policy::Decision::Convert(to) => Ok(to),
@@ -316,16 +293,8 @@ mod tests {
 
     /// The policy judges a reference as one function for every place the
     /// build reads an image, the platform lists of the bases included.
-    #[tokio::test]
-    async fn a_policy_denies_or_converts_a_reference_before_it_is_read() {
-        let tmp = tempfile::tempdir().unwrap();
-        let images = ImageService::new(
-            velarx_db::Database::open_in_memory().await.unwrap(),
-            crate::storage_driver::Pool::at(tmp.path()),
-            tmp.path().join("pulls"),
-            velarx_storage::VerityMode::Off,
-        )
-        .unwrap();
+    #[test]
+    fn a_policy_denies_or_converts_a_reference_before_it_is_read() {
         let policy = policy::SourcePolicy::parse(
             r#"{"rules": [
               {"action": "DENY", "selector": {"identifier": "docker-image://r.io/denied:1"}},
@@ -334,17 +303,15 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let judged = |r: &'static str| judge(Some(&policy), &images, r, "the base image");
-        let denied = judged("r.io/denied:1").await.unwrap_err().to_string();
+        let judged = |r: &str| decide(&policy, r.to_string(), "the base image");
+        let denied = judged("r.io/denied:1").unwrap_err().to_string();
         assert!(
             denied.contains(
                 "the base image r.io/denied:1 is denied by the source policy: matched rule 0"
             ),
             "{denied}"
         );
-        assert_eq!(judged("r.io/old:1").await.unwrap(), "r.io/new:1");
-        assert_eq!(judged("r.io/other:1").await.unwrap(), "r.io/other:1");
-        let none = judge(None, &images, "r.io/denied:1", "the base image");
-        assert_eq!(none.await.unwrap(), "r.io/denied:1");
+        assert_eq!(judged("r.io/old:1").unwrap(), "r.io/new:1");
+        assert_eq!(judged("r.io/other:1").unwrap(), "r.io/other:1");
     }
 }

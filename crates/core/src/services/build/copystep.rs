@@ -24,12 +24,10 @@ impl ArchiveEnd {
 /// The options of a layer of files put on `tree`: it has the root of the
 /// tree when that is not a plain one, as a layer without one would give
 /// the image a plain root.
-pub(super) fn files_onto(tree: &MergedTree) -> dirtar::Options {
+pub(super) fn files_onto(tree: &dyn ImageTree) -> dirtar::Options {
     dirtar::Options {
         root: dirtar::Root::Changed,
-        below: tree
-            .node(velarx_fuse::ROOT)
-            .map(|n| Arc::new(n.entry.clone())),
+        below: tree.entry(tree.root()).map(|e| Arc::new(e.clone())),
         ..Default::default()
     }
 }
@@ -98,7 +96,7 @@ impl<'a> Build<'a> {
         let limit = self.svc.limits.max_bytes;
         let cancel = self.cancel.clone();
         let fetched = cancel
-            .unless(self.svc.fetcher.fetch(url, limit, &mut |chunk| {
+            .unless(self.svc.backend.fetch_url(url, limit, &mut |chunk| {
                 cancel.check()?;
                 hasher.update(chunk);
                 out.write_all(chunk)
@@ -182,14 +180,14 @@ impl<'a> Build<'a> {
 
     /// The attributes the current image has for the directories on the way
     /// to `paths`.
-    pub(super) fn parents(tree: &MergedTree, paths: &[String]) -> Vec<ParentDir> {
+    pub(super) fn parents(tree: &dyn ImageTree, paths: &[String]) -> Vec<ParentDir> {
         let mut out: Vec<ParentDir> = Vec::new();
         for p in paths {
-            let mut node = velarx_fuse::ROOT;
+            let mut node = tree.root();
             let mut so_far = String::new();
             for c in p.split('/').filter(|c| !c.is_empty()) {
                 let Some(n) = tree.lookup(node, c) else { break };
-                let Some(e) = tree.node(n).map(|n| &n.entry) else {
+                let Some(e) = tree.entry(n) else {
                     break;
                 };
                 if e.entry_type != TocEntryType::Dir {
@@ -203,7 +201,7 @@ impl<'a> Build<'a> {
                         mode: e.mode & 0o7777,
                         uid: e.uid,
                         gid: e.gid,
-                        mtime: crate::services::imagecopy::mtime(e).tv_sec,
+                        mtime: e.mtime().0,
                     });
                 }
                 node = n;
@@ -293,27 +291,20 @@ impl<'a> Build<'a> {
         };
         // The current image: the links on the way to the destination and
         // the attributes of its directories.
-        let tocs = match &st.image {
-            Some(id) => {
-                let rec = self.svc.image_service.get(id).await?;
-                self.svc.image_service.layer_tocs(&rec).await?
-            }
-            None => Vec::new(),
-        };
-        let refs: Vec<&Toc> = tocs.iter().collect();
-        let tree = MergedTree::build(&refs).map_err(BuildError::Parse)?;
+        let tree = self.svc.backend.image_tree(st.image.as_deref()).await?;
+        let tree = &*tree;
         // `.`, `x/` or a directory of the image: the sources go into it.
         let named_dir = dest.ends_with('/')
             || dest == "."
             || dest == ".."
             || dest.ends_with("/.")
             || dest.ends_with("/..");
-        let (dst, is_dir) = resolve_dest(&tree, &velarx_wire::cp::clean_path(&joined))
+        let (dst, is_dir) = resolve_dest(tree, &velarx_wire::cp::clean_path(&joined))
             .map_err(|e| step_error(i, e))?;
         let dest_dir = named_dir || is_dir || sources.len() > 1 || dst == "/";
         // (buildah: a destination that is no directory gets the file as it
         // is, but not with --parents)
-        if parents_flag && !is_dir && is_file_in_tree(&tree, &dst) {
+        if parents_flag && !is_dir && is_file_in_tree(tree, &dst) {
             return Err(step_error(
                 i,
                 format!("destination {dest} already exists but is not a directory"),
@@ -546,7 +537,7 @@ impl<'a> Build<'a> {
         if self.caching(st) && from_dirs {
             let mut parts = Vec::new();
             if let Some(image) = &from_image {
-                let rec = match self.svc.image_service.get(image).await {
+                let rec = match self.svc.backend.image(image).await {
                     Ok(rec) => rec,
                     Err(e) => {
                         cleanup_copy(&upper, downloads.as_deref(), &clones);
@@ -565,7 +556,7 @@ impl<'a> Build<'a> {
             for (job, source) in &jobs {
                 let paths = item_paths(job);
                 let job = CopyJob {
-                    parents: Self::parents(&tree, &paths),
+                    parents: Self::parents(tree, &paths),
                     limits: copy::Limits::default(),
                     ..job.clone()
                 };
@@ -624,7 +615,7 @@ impl<'a> Build<'a> {
         for (job, source) in jobs {
             let paths = item_paths(&job);
             let job = CopyJob {
-                parents: Self::parents(&tree, &paths),
+                parents: Self::parents(tree, &paths),
                 limits: self.svc.job_limits(&mut space)?,
                 unchanged_since: key.is_some().then_some(since),
                 ..job
@@ -660,7 +651,7 @@ impl<'a> Build<'a> {
         let r = match ran {
             Ok(()) => {
                 space.set(disk_usage(&upper)?)?;
-                let r = self.commit_copy(st, i, &upper, key, &tree).await;
+                let r = self.commit_copy(st, i, &upper, key, tree).await;
                 match (st.squash_dir.clone(), r) {
                     (Some(sq), Ok(())) => {
                         self.merge_squash(&upper, &sq, &dirtar::Options::default())

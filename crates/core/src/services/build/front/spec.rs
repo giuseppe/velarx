@@ -4,7 +4,6 @@
 //! as descriptors; the progress is podman's and Docker's JSON lines.
 
 use super::{EventOut, Front, FrontError, FrontResult, Host, PipeSource};
-use crate::services::image_id;
 
 use crate::services::{BuildContext, BuildOptions, BuildProgress, NamedContext};
 use std::collections::HashMap;
@@ -236,9 +235,9 @@ pub async fn build_of(
             .map_err(|e| FrontError::invalid(e.to_string()))?;
         req.options.contexts.insert(name, NamedContext::Dir(into));
     }
-    crate::storage_driver::blocking(|| take_secrets(&secrets, &mut req, Some(&context_dir)))?;
+    crate::blocking(|| take_secrets(&secrets, &mut req, Some(&context_dir)))?;
     named_contexts_of(&front, &contexts, &mut req, &mut dir, false).await?;
-    let mut ctx = crate::storage_driver::blocking(|| {
+    let mut ctx = crate::blocking(|| {
         let ctx = BuildContext::new(&context_dir, containerfile.as_deref())?;
         match &ignore_file {
             Some(f) => ctx.with_ignore_file(f),
@@ -516,7 +515,7 @@ pub async fn local_build_of(
             dir.display()
         )));
     }
-    let mut ctx = crate::storage_driver::blocking(|| BuildContext::new(&dir, None))
+    let mut ctx = crate::blocking(|| BuildContext::new(&dir, None))
         .map_err(|e| FrontError::invalid(format!("invalid build context: {e}")))?;
     if let Some(dockerfile) = containerfile_host {
         let path = local_path("dockerfile", &dockerfile)?;
@@ -530,7 +529,7 @@ pub async fn local_build_of(
         ctx.containerfile = containerfile;
     }
     let mut req = req;
-    crate::storage_driver::blocking(|| take_secrets(&secrets, &mut req, None))?;
+    crate::blocking(|| take_secrets(&secrets, &mut req, None))?;
     let mut work = front.builds.context_dir()?;
     if let Some(text) = containerfile_of_url(front, containerfile_url, &mut work).await? {
         ctx.containerfile_text = Some(text);
@@ -575,9 +574,8 @@ pub async fn dir_build_of(
     let mut work = front.builds.context_dir()?;
     let text = containerfile_of_url(&front, containerfile_url, &mut work).await?;
     named_contexts_of(&front, &contexts, &mut req, &mut work, false).await?;
-    let mut ctx =
-        crate::storage_driver::blocking(|| BuildContext::from_fd(dir, containerfile.as_deref()))
-            .map_err(|e| FrontError::invalid(format!("invalid build context: {e}")))?;
+    let mut ctx = crate::blocking(|| BuildContext::from_fd(dir, containerfile.as_deref()))
+        .map_err(|e| FrontError::invalid(format!("invalid build context: {e}")))?;
     ctx.containerfile_text = text;
     Ok(BuildRun {
         front,
@@ -657,13 +655,7 @@ impl BuildRun {
         let result = match built {
             // The id of the manifest list.
             Ok(Ok(id)) if manifest.is_some() => Ok(id),
-            Ok(Ok(id)) => front
-                .builds
-                .image_service
-                .resolve_image(&id)
-                .await
-                .map(|r| image_id(&r))
-                .map_err(|e| e.message),
+            Ok(Ok(id)) => front.builds.backend.image_id(&id).await,
             Ok(Err(e)) => Err(e.to_string()),
             Err(e) => Err(e.to_string()),
         };
@@ -803,16 +795,19 @@ async fn write_output(
     use crate::services::build::BuildError;
     use futures::StreamExt;
     let failed = |e: &dyn std::fmt::Display| BuildError::StepFailed(e.to_string());
-    let cs = front.builds.container_service.clone();
-    let id = cs
-        .create(crate::services::CreateContainerRequest {
+    let backend = front.builds.backend.clone();
+    let id = backend
+        .create_container(crate::services::CreateContainerRequest {
             image: image.to_string(),
             command: vec!["true".into()],
             build_owner: Some(std::process::id()),
             ..Default::default()
         })
         .await
-        .map_err(|e| failed(&e))?;
+        .map_err(|e| match e {
+            BuildError::Container(e) => failed(&e),
+            e => failed(&e),
+        })?;
     let written = async {
         let mut stream = host.export(&id).await.map_err(|e| failed(&e))?;
         let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(4);
@@ -851,7 +846,7 @@ async fn write_output(
         task.await.map_err(|e| failed(&e))?.map_err(|e| failed(&e))
     }
     .await;
-    if let Err(e) = cs.delete(&id, true).await {
+    if let Err(e) = backend.remove_container(&id).await {
         tracing::warn!("Cannot remove the build container {id}: {e}");
     }
     written
@@ -864,7 +859,7 @@ pub async fn build_prune(
     front: &Front,
     host: &dyn Host,
 ) -> FrontResult<velarx_proto::workload::BuildPruned> {
-    let (deleted, mut space) = front.builds.image_service.prune_build_cache().await?;
+    let (deleted, mut space) = front.builds.backend.prune_cache().await?;
     // (and the directories of RUN --mount=type=cache nothing uses)
     let dir = crate::services::build::cache_mounts_dir(&front.config.paths().build());
     space += tokio::task::spawn_blocking(move || crate::services::build::prune_cache_mounts(&dir))

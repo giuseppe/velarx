@@ -98,7 +98,7 @@ impl<'a> Build<'a> {
         };
         let mut triggers = Vec::new();
         if let Some(id) = &st.image {
-            let rec = self.svc.image_service.get(id).await?;
+            let rec = self.svc.backend.image(id).await?;
             let cfg: Value = serde_json::from_str(&rec.config)?;
             st.base = match stage_before(&self.file.stages, &base, index) {
                 // (FROM a stage: its base, as buildah's)
@@ -176,7 +176,7 @@ impl<'a> Build<'a> {
         if self.opts.flags.stage_labels && !stage.instrs.is_empty() {
             let name = stage.name.clone().unwrap_or_else(|| index.to_string());
             let from = match self.stage_image(&base, index) {
-                Some(id) => self.svc.image_service.get(&id).await?.config_digest.hex(),
+                Some(id) => self.svc.backend.image(&id).await?.config_digest.hex(),
                 None => base.clone(),
             };
             st.edit(ConfigEdit::Merge(
@@ -264,23 +264,15 @@ impl<'a> Build<'a> {
         if let Some(dir) = st.squash_dir.clone() {
             // One layer of all the changes on the base of the stage, with
             // the root the stage has now.
-            let tocs = match &st.image {
-                Some(id) => {
-                    let rec = self.svc.image_service.get(id).await?;
-                    self.svc.image_service.layer_tocs(&rec).await?
-                }
-                None => Vec::new(),
-            };
-            let refs: Vec<&Toc> = tocs.iter().collect();
-            let tree = MergedTree::build(&refs).map_err(BuildError::Parse)?;
+            let tree = self.svc.backend.image_tree(st.image.as_deref()).await?;
             st.image = st.base_image.clone();
             st.layer_added.clear();
             st.committed = 0;
             self.commit(
                 &mut st,
                 "velarx build --squash",
-                Some(Changes::Dir(dir)),
-                files_onto(&tree),
+                Some(LayerChanges::Dir(dir)),
+                files_onto(&*tree),
                 None,
             )
             .await?;
@@ -302,7 +294,7 @@ impl<'a> Build<'a> {
                 self.commit(
                     &mut st,
                     "velarx build",
-                    empty.map(Changes::Dir),
+                    empty.map(LayerChanges::Dir),
                     dirtar::Options::default(),
                     Some(&key),
                 )
@@ -540,15 +532,7 @@ impl<'a> Build<'a> {
         paths: &[String],
         owner: Option<(u32, u32)>,
     ) -> BuildResult<()> {
-        let tocs = match &st.image {
-            Some(id) => {
-                let rec = self.svc.image_service.get(id).await?;
-                self.svc.image_service.layer_tocs(&rec).await?
-            }
-            None => Vec::new(),
-        };
-        let refs: Vec<&Toc> = tocs.iter().collect();
-        let tree = MergedTree::build(&refs).map_err(BuildError::Parse)?;
+        let tree = self.svc.backend.image_tree(st.image.as_deref()).await?;
         let mut missing: Vec<String> = Vec::new();
         for p in paths {
             let abs = if p.starts_with('/') {
@@ -556,7 +540,7 @@ impl<'a> Build<'a> {
             } else {
                 format!("{}/{p}", st.workdir)
             };
-            let (resolved, node) = resolve_in_tree(&tree, &velarx_wire::cp::clean_path(&abs))
+            let (resolved, node) = resolve_in_tree(&*tree, &velarx_wire::cp::clean_path(&abs))
                 .map_err(|e| step_error(i, e))?;
             if node.is_none() && !missing.contains(&resolved) {
                 missing.push(resolved);
@@ -580,7 +564,7 @@ impl<'a> Build<'a> {
                     ..Default::default()
                 });
             }
-            job.parents = Self::parents(&tree, &missing);
+            job.parents = Self::parents(&*tree, &missing);
             let mut space = self.svc.scratch.reservation();
             job.limits = self.svc.job_limits(&mut space)?;
             self.svc
@@ -588,7 +572,7 @@ impl<'a> Build<'a> {
                 .run(job, &upper, JobSource::Dir(source.clone()), &self.cancel)
                 .await
                 .map_err(|e| self.failed(i, e))?;
-            self.commit_copy(st, i, &upper, None, &tree).await?;
+            self.commit_copy(st, i, &upper, None, &*tree).await?;
             match st.squash_dir.clone() {
                 Some(sq) => self.merge_squash(&upper, &sq, &dirtar::Options::default()),
                 None => Ok(()),
@@ -695,98 +679,46 @@ impl<'a> Build<'a> {
             Ok((rx, stop_write))
         }
 
-        use crate::services::AttachEvent;
-        let cs = &self.svc.container_service;
-        let dir = cs.start_with(id, true).await?;
-        let mut stream = cs
-            .attach_stream(
-                &dir,
-                &velarx_wire::monitor::proto::Attach {
-                    start: true,
-                    stdin: self.opts.stdin.is_some(),
-                    ..Default::default()
-                },
-            )
-            .await?;
         // the standard input of the client, read while the step runs
-        let (mut input_rx, _input_stop) = match &self.opts.stdin {
+        let (input, _input_stop) = match &self.opts.stdin {
             Some(fd) => {
                 let (rx, stop) = read_input(fd.clone())?;
                 (Some(rx), Some(stop))
             }
             None => (None, None),
         };
-        let mut pipe = stream.input();
-        let mut cancel = self.cancel.clone();
-        let mut killed = false;
-        let code = loop {
-            if pipe.take_end() {
-                let _ = stream.eof().await;
-            }
-            let event = tokio::select! {
-                e = stream.next() => e,
-                r = pipe.flush(), if !pipe.is_empty() => {
-                    // the step takes no more input
-                    if r.is_err() {
-                        input_rx = None;
-                    }
-                    continue;
-                }
-                chunk = async {
-                    match input_rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => std::future::pending().await,
-                    }
-                }, if pipe.is_empty() => {
-                    match chunk {
-                        Some(data) => pipe.queue(&data),
-                        None => {
-                            input_rx = None;
-                            pipe.end();
-                        }
-                    }
-                    continue;
-                }
-                () = cancel.wait(), if !killed => {
-                    killed = true;
-                    if let Err(e) = cs.kill(id, "SIGKILL").await {
-                        warn!("Cannot kill the build container {id}: {e}");
-                    }
-                    continue;
-                }
-            };
-            match event {
-                Ok(Some(AttachEvent::Stdout(d))) => self.run_output(false, &d).await,
-                Ok(Some(AttachEvent::Stderr(d))) => self.run_output(true, &d).await,
-                Ok(Some(AttachEvent::Exit(code))) => break code,
-                Ok(None) | Err(_) => break cs.wait(id).await?,
+        let (output, mut shown) = tokio::sync::mpsc::channel(16);
+        let run = self
+            .svc
+            .backend
+            .run_attached(id, input, output, self.cancel.clone());
+        let show = async {
+            while let Some((stderr, data)) = shown.recv().await {
+                self.run_output(stderr, &data).await;
             }
         };
-        // The container is stopped (its root file system unmounted) before
-        // its upper directory is read.
-        let _ = cs.wait(id).await?;
-        if killed {
+        let (end, ()) = tokio::join!(run, show);
+        let end = end?;
+        if end.killed {
             return Err(BuildError::Cancelled);
         }
-        Ok(code)
+        Ok(end.code)
     }
 
     /// The owner of `--chown`: numbers, or names of the current image.
     pub(super) async fn chown_of(&self, st: &StageState, spec: &str) -> BuildResult<(u32, u32)> {
-        let image = st.image.clone();
-        let tocs = match &image {
-            Some(id) => {
-                let rec = self.svc.image_service.get(id).await?;
-                self.svc.image_service.layer_tocs(&rec).await?
-            }
-            None => Vec::new(),
-        };
-        let store = self.svc.image_service.clone();
+        let files = self
+            .svc
+            .backend
+            .image_files(st.image.as_deref())
+            .await
+            .map_err(|e| match e {
+                BuildError::Io(e) => BuildError::StepFailed(format!("--chown: {e}")),
+                e => e,
+            })?;
         let spec = spec.to_string();
         tokio::task::spawn_blocking(move || {
-            with_image_view(&tocs, &store, |_, view| {
-                velarx_wire::cp::user_of(&spec, |p| view.read_file(p, velarx_wire::cp::MAX_ID_FILE))
-            })
+            velarx_wire::cp::user_of(&spec, |p| files.read_file(p, velarx_wire::cp::MAX_ID_FILE))
         })
         .await
         .map_err(std::io::Error::other)?
@@ -798,7 +730,7 @@ impl<'a> Build<'a> {
             if Some(id.as_str()) == keep || self.cached.contains(&id) {
                 continue;
             }
-            if let Err(e) = self.svc.image_service.remove(&id, true).await {
+            if let Err(e) = self.svc.backend.remove_image(&id).await {
                 warn!("Cannot remove the intermediate image {id}: {e}");
             }
         }

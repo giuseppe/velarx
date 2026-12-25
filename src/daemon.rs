@@ -1599,8 +1599,10 @@ fn build_rest(core: Core) -> anyhow::Result<Arc<AppState>> {
     // since it started)
     let build_worker = Some(std::path::PathBuf::from("/proc/self/exe"));
     let build_service = Arc::new(services::BuildService::new(
-        image_service.clone(),
-        container_service.clone(),
+        Arc::new(services::EngineBackend::new(
+            image_service.clone(),
+            container_service.clone(),
+        )?),
         // Contexts and layers can be large: on the disk of the store, not
         // in the state directory (a tmpfs).
         config.paths().build(),

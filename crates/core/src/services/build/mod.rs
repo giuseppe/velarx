@@ -2,8 +2,7 @@
 //! Builds from a Containerfile.
 //!
 //! Every RUN, COPY and ADD is a commit: RUN runs in a container of the
-//! current image through the container service and its upper directory is
-//! committed; COPY and ADD fill a new directory in a confined worker
+//! current image and its upper directory is committed; COPY and ADD fill a new directory in a confined worker
 //! (`worker`), which is committed on top of the current image.  The other
 //! instructions change the configuration, committed with the next layer
 //! (or at the end of the stage).  Each commit is an image.  With `layers`
@@ -15,6 +14,9 @@
 //! stage into one layer on top of its base (and does not use the cache);
 //! `--squash-all` replaces the image of the last stage by one whose only
 //! layer is its merged tree (the steps use the cache).
+//!
+//! The build reaches the engine (its images, registries, build cache and
+//! containers) only through [`BuildBackend`].
 
 mod admission;
 mod args;
@@ -45,8 +47,8 @@ mod state;
 pub mod worker;
 
 use crate::services::{
-    Cancel, Changes, CommitOptions, ConfigEdit, ContainerError, ContainerService,
-    CreateContainerRequest, ImageService, PullOptions, TransferProgress,
+    Cancel, CommitOptions, ConfigEdit, ContainerError, CreateContainerRequest, PullOptions,
+    TransferProgress,
 };
 pub use admission::*;
 use args::*;
@@ -72,10 +74,8 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
-use velarx_base::sync::Locked;
 use velarx_content::layer::dirtar;
-use velarx_fuse::MergedTree;
-use velarx_storage::{Toc, TocEntryType};
+use velarx_storage::TocEntryType;
 use velarx_types::digest::{Algorithm, Digest, DigestWriter};
 use velarx_types::ImageError;
 pub use velarx_wire::parse::{Containerfile, Ignore, Instr};

@@ -191,10 +191,9 @@ pub async fn prepare_build(
         ),
         None => None,
     };
-    let mut context = crate::storage_driver::blocking(|| {
-        crate::services::BuildContext::new(&root, containerfile.as_deref())
-    })
-    .map_err(|e| bad(format!("Invalid build context: {e}")))?;
+    let mut context =
+        crate::blocking(|| crate::services::BuildContext::new(&root, containerfile.as_deref()))
+            .map_err(|e| bad(format!("Invalid build context: {e}")))?;
     if req.containerfile_outside {
         context = context
             .take_containerfile()

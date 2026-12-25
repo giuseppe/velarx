@@ -62,18 +62,15 @@ impl Drop for StepMounts {
     }
 }
 
-/// The container of a running step: known to the service until the step
+/// The container of a running step: known to the engine until the step
 /// ends.
 pub(super) struct StepId<'a>(&'a BuildService, String);
 
 impl<'a> StepId<'a> {
-    /// A new step, known to `svc` from now on.
+    /// A new step, known to the engine of `svc` from now on.
     pub(super) fn new(svc: &'a BuildService) -> Self {
         let id = crate::services::new_id();
-        svc.container_service
-            .build_steps
-            .locked()
-            .insert(id.clone());
+        svc.backend.step_begun(&id);
         Self(svc, id)
     }
 
@@ -84,11 +81,7 @@ impl<'a> StepId<'a> {
 
 impl Drop for StepId<'_> {
     fn drop(&mut self) {
-        self.0
-            .container_service
-            .build_steps
-            .locked()
-            .remove(&self.1);
+        self.0.backend.step_ended(&self.1);
     }
 }
 
@@ -352,7 +345,7 @@ impl Build<'_> {
         }
         let c = selinux::Contexts::host();
         let label = format!("{}:{}:{}:s0", c.file_user, c.file_role, c.file_type);
-        let run = self.svc.container_service.state_dir.join("build");
+        let run = self.svc.backend.run_dir();
         let own = [
             self.svc.work_dir.as_path(),
             self.svc.cache_dir.as_path(),
@@ -373,7 +366,7 @@ impl Build<'_> {
     /// secrets and agent sockets.
     fn run_dir(&mut self) -> BuildResult<PathBuf> {
         if self.run_dir.is_none() {
-            let parent = self.svc.container_service.state_dir.join("build");
+            let parent = self.svc.backend.run_dir();
             private_dir(&parent)?;
             self.run_dir = Some(tempfile::Builder::new().prefix("b").tempdir_in(&parent)?);
         }
@@ -416,17 +409,14 @@ impl Build<'_> {
 
     /// Whether `path` is a directory of the image `id`.
     async fn image_dir(&self, id: &str, path: &str) -> BuildResult<bool> {
-        let rec = self.svc.image_service.get(id).await?;
-        let tocs = self.svc.image_service.layer_tocs(&rec).await?;
-        let refs: Vec<&Toc> = tocs.iter().collect();
-        let tree = MergedTree::build(&refs).map_err(BuildError::Parse)?;
+        let tree = self.svc.backend.image_tree(Some(id)).await?;
         if path.is_empty() {
             return Ok(true);
         }
         Ok(tree
             .resolve(path)
-            .and_then(|n| tree.node(n))
-            .is_some_and(|n| n.entry.entry_type == TocEntryType::Dir))
+            .and_then(|n| tree.entry(n))
+            .is_some_and(|e| e.entry_type == TocEntryType::Dir))
     }
 
     /// A copy of `source` of the image `id` in a scratch directory: the
@@ -1109,47 +1099,47 @@ impl Build<'_> {
             subgidname: self.opts.run.subgidname.clone(),
             ..CreateContainerRequest::default()
         };
-        let cs = self.svc.container_service.clone();
-        let id = cs.create(req).await?;
+        let backend = self.svc.backend.clone();
+        let id = backend.create_container(req).await?;
         let result = match self.give_owners(&id, &mounts).await {
             Ok(()) => self.run_container(&id).await,
             Err(e) => Err(e),
         };
         let committed = match result {
-            Ok(0) => match cs.writable_diff(&id).await {
-                Ok((diff, mut walk)) => {
-                    walk.exclude.extend(targets);
-                    walk.root = velarx_content::layer::dirtar::Root::Changed;
-                    let squash = match (&diff, &st.squash_dir) {
-                        (Some(d), Some(_)) => d.directory(&walk).map(Some),
-                        _ => Ok(None),
-                    };
-                    match squash {
-                        Ok(squash) => self
-                            .commit(
-                                st,
-                                &created_by(i),
-                                diff.map(Changes::Writable),
-                                walk.clone(),
-                                (!mounts.changed).then_some(&key),
-                            )
-                            .await
-                            .and_then(|()| match (st.squash_dir.clone(), &squash) {
-                                (Some(sq), Some(up)) => self.merge_squash(&up.path, &sq, &up.walk),
-                                _ => Ok(()),
-                            }),
-                        Err(e) => Err(e.into()),
-                    }
+            Ok(0) => {
+                let walk = dirtar::Options {
+                    exclude: targets,
+                    root: dirtar::Root::Changed,
+                    ..Default::default()
+                };
+                let squash = match &st.squash_dir {
+                    Some(_) => backend.changes_dir(&id, &walk).await,
+                    None => Ok(None),
+                };
+                match squash {
+                    Ok(squash) => self
+                        .commit(
+                            st,
+                            &created_by(i),
+                            Some(LayerChanges::Container(id.clone())),
+                            walk,
+                            (!mounts.changed).then_some(&key),
+                        )
+                        .await
+                        .and_then(|()| match (st.squash_dir.clone(), &squash) {
+                            (Some(sq), Some(up)) => self.merge_squash(&up.path, &sq, &up.walk),
+                            _ => Ok(()),
+                        }),
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e.into()),
-            },
+            }
             Ok(code) => Err(step_error(
                 i,
                 format!("`{}` failed with exit code {code}", i.args),
             )),
             Err(e) => Err(e),
         };
-        if let Err(e) = cs.delete(&id, true).await {
+        if let Err(e) = backend.remove_container(&id).await {
             warn!("Cannot remove the build container {id}: {e}");
         }
         drop(mounts);
@@ -1161,10 +1151,9 @@ impl Build<'_> {
         if mounts.owners.is_empty() {
             return Ok(());
         }
-        let rec = self.svc.container_service.inspect(id).await?;
-        let cfg: crate::container::ContainerConfig = serde_json::from_str(&rec.config)?;
+        let (uids, gids) = self.svc.backend.container_id_maps(id).await?;
         for (path, uid, gid) in &mounts.owners {
-            give_to(path, *uid, *gid, &cfg.uid_mappings, &cfg.gid_mappings)?;
+            give_to(path, *uid, *gid, &uids, &gids)?;
         }
         Ok(())
     }

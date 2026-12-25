@@ -8,7 +8,7 @@ use velarx_imgpath_core::{dest, Dest, Last, Step, Walk};
 /// The paths of the image `pattern` matches, sorted: its glob components
 /// are matched against the names of the directories, resolved in the image
 /// (links followed in it).
-pub(super) fn glob_in_tree(tree: &MergedTree, pattern: &str) -> Result<Vec<String>, String> {
+pub(super) fn glob_in_tree(tree: &dyn ImageTree, pattern: &str) -> Result<Vec<String>, String> {
     const MAX_MATCHES: usize = 100_000;
     let mut found = vec![String::new()];
     for c in pattern.split('/').filter(|c| !c.is_empty() && *c != ".") {
@@ -28,11 +28,15 @@ pub(super) fn glob_in_tree(tree: &MergedTree, pattern: &str) -> Result<Vec<Strin
             let Ok((_, Some(node))) = resolve_in_tree(tree, path) else {
                 continue;
             };
-            let Some(n) = tree.node(node) else { continue };
-            if n.entry.entry_type != TocEntryType::Dir {
+            let Some(e) = tree.entry(node) else { continue };
+            if e.entry_type != TocEntryType::Dir {
                 continue;
             }
-            for name in n.children.keys().filter(|name| parse::fnmatch(c, name)) {
+            for name in tree
+                .names(node)
+                .iter()
+                .filter(|name| parse::fnmatch(c, name))
+            {
                 next.push(format!("{p}/{name}"));
                 if next.len() > MAX_MATCHES {
                     return Err(format!("`{pattern}` matches too many files"));
@@ -51,10 +55,10 @@ pub(super) fn glob_in_tree(tree: &MergedTree, pattern: &str) -> Result<Vec<Strin
 /// exist (its missing components are kept as they are).  The walk is
 /// `velarx_imgpath_core::Walk`; this asks the tree what it needs.
 pub(super) fn resolve_in_tree(
-    tree: &MergedTree,
+    tree: &dyn ImageTree,
     path: &str,
 ) -> Result<(String, Option<usize>), String> {
-    let mut walk = Walk::new(path.as_bytes(), velarx_fuse::ROOT);
+    let mut walk = Walk::new(path.as_bytes(), tree.root());
     loop {
         match walk.step() {
             Step::Again => {}
@@ -64,7 +68,7 @@ pub(super) fn resolve_in_tree(
                 let node = name.and_then(|name| tree.lookup(parent, name));
                 match node {
                     None => walk.missing(),
-                    Some(node) => match tree.node(node).map(|n| &n.entry) {
+                    Some(node) => match tree.entry(node) {
                         Some(e) if e.entry_type == TocEntryType::Symlink => {
                             let target = e.link_name.as_deref().unwrap_or_default();
                             if !walk.link(target.as_bytes()) {
@@ -84,22 +88,22 @@ pub(super) fn resolve_in_tree(
 }
 
 /// Whether `path` is in the image and no directory.
-pub(super) fn is_file_in_tree(tree: &MergedTree, path: &str) -> bool {
+pub(super) fn is_file_in_tree(tree: &dyn ImageTree, path: &str) -> bool {
     resolve_in_tree(tree, path)
         .ok()
         .and_then(|(_, n)| n)
-        .and_then(|n| tree.node(n))
-        .is_some_and(|n| n.entry.entry_type != TocEntryType::Dir)
+        .and_then(|n| tree.entry(n))
+        .is_some_and(|e| e.entry_type != TocEntryType::Dir)
 }
 
 /// Where a COPY writes `dst` in the image: its parents resolved (a link on
 /// the way is followed, not replaced), and whether it is a directory.  The
 /// last component is followed only to a directory: a link to a file is
 /// replaced, as a file is.
-pub(super) fn resolve_dest(tree: &MergedTree, dst: &str) -> Result<(String, bool), String> {
+pub(super) fn resolve_dest(tree: &dyn ImageTree, dst: &str) -> Result<(String, bool), String> {
     let is_dir = |n: Option<usize>| {
-        n.and_then(|n| tree.node(n))
-            .is_some_and(|n| n.entry.entry_type == TocEntryType::Dir)
+        n.and_then(|n| tree.entry(n))
+            .is_some_and(|e| e.entry_type == TocEntryType::Dir)
     };
     let Some((parent, name)) = dst.rsplit_once('/').filter(|(_, n)| !n.is_empty()) else {
         return Ok(("/".into(), true));
@@ -108,7 +112,7 @@ pub(super) fn resolve_dest(tree: &MergedTree, dst: &str) -> Result<(String, bool
         resolve_in_tree(tree, if parent.is_empty() { "/" } else { parent })?;
     let literal = velarx_wire::cp::clean_path(&format!("{parent}/{name}"));
     let node = parent_node.and_then(|p| tree.lookup(p, name));
-    let last = match node.and_then(|n| tree.node(n)).map(|n| n.entry.entry_type) {
+    let last = match node.and_then(|n| tree.entry(n)).map(|e| e.entry_type) {
         None => Last::Missing,
         Some(TocEntryType::Dir) => Last::Dir,
         Some(TocEntryType::Symlink) => Last::Link,
@@ -126,69 +130,56 @@ pub(super) fn resolve_dest(tree: &MergedTree, dst: &str) -> Result<(String, bool
     })
 }
 
-/// `f` with the files of the image of the layers `tocs`, as a stopped
-/// container without changes has them.
-pub(super) fn with_image_view<T>(
-    tocs: &[Toc],
-    store: &crate::services::ImageService,
-    f: impl FnOnce(&MergedTree, &crate::services::cpview::StoppedView<'_>) -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    let refs: Vec<&Toc> = tocs.iter().collect();
-    let tree = MergedTree::build(&refs).map_err(std::io::Error::other)?;
-    // (the files are read through the images of the layers, as a container
-    // reads them)
-    let images = tocs
-        .iter()
-        .map(|t| {
-            velarx_fuse::layer_erofs::layer_image(&t.entries)
-                .and_then(|b| velarx_fuse::erofs_tree::Layer::open(Box::new(b.image)))
-                .map_err(std::io::Error::other)
-        })
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let image = velarx_fuse::view::ImageView::new(images);
-    let empty = tempfile::tempdir()?;
-    let layers: Vec<String> = Vec::new();
-    let translate = velarx_fuse::IdTranslate::default();
-    let objects = store.objects();
-    let view = crate::services::cpview::StoppedView::overlay(
-        open_path_dir(empty.path())?,
-        crate::services::imagecopy::TreeSource {
-            tree: &image,
-            layers: &layers,
-            objects: &objects,
-            verity: store.verity(),
-            fetcher: None,
-            translate: &translate,
-        },
-    );
-    f(&tree, &view)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use velarx_storage::TocEntry;
 
-    fn tree(entries: &[(&str, Option<&str>)]) -> MergedTree {
-        let entries: Vec<TocEntry> = entries
-            .iter()
-            .map(|(name, link)| {
-                let mut e = velarx_fuse::dir_entry(name);
-                if let Some(l) = link {
-                    e.entry_type = TocEntryType::Symlink;
-                    e.link_name = Some(l.to_string());
-                } else if name.ends_with(".txt") {
-                    e.entry_type = TocEntryType::Reg;
-                }
-                e
-            })
-            .collect();
-        let toc = Toc {
-            version: 1,
-            entries,
-            tar_split_digest: None,
+    /// A tree of directories, links and regular files (`.txt`).
+    struct Tree(Vec<(TocEntry, std::collections::BTreeMap<String, usize>)>);
+
+    impl ImageTree for Tree {
+        fn root(&self) -> usize {
+            0
+        }
+
+        fn lookup(&self, dir: usize, name: &str) -> Option<usize> {
+            self.0.get(dir)?.1.get(name).copied()
+        }
+
+        fn entry(&self, node: usize) -> Option<&TocEntry> {
+            self.0.get(node).map(|n| &n.0)
+        }
+
+        fn names(&self, dir: usize) -> Vec<String> {
+            self.0
+                .get(dir)
+                .map(|n| n.1.keys().cloned().collect())
+                .unwrap_or_default()
+        }
+    }
+
+    fn tree(entries: &[(&str, Option<&str>)]) -> Tree {
+        let dir = |name: &str| TocEntry {
+            mode: 0o755,
+            ..TocEntry::new(name.to_string(), TocEntryType::Dir)
         };
-        MergedTree::build(&[&toc]).unwrap()
+        let mut t = Tree(vec![(dir(""), Default::default())]);
+        for (name, link) in entries {
+            let mut e = dir(name);
+            if let Some(l) = link {
+                e.entry_type = TocEntryType::Symlink;
+                e.link_name = Some(l.to_string());
+            } else if name.ends_with(".txt") {
+                e.entry_type = TocEntryType::Reg;
+            }
+            let (parent, last) = name.rsplit_once('/').unwrap_or(("", name));
+            let parent = t.resolve(parent).unwrap();
+            t.0.push((e, Default::default()));
+            let n = t.0.len() - 1;
+            t.0[parent].1.insert(last.to_string(), n);
+        }
+        t
     }
 
     #[test]
@@ -332,13 +323,13 @@ mod tests {
                 };
                 let literal = velarx_wire::cp::clean_path(&format!("{rparent}/{name}"));
                 let node = pnode.and_then(|p| t.lookup(p, name));
-                let kind = node.and_then(|n| t.node(n)).map(|n| n.entry.entry_type);
+                let kind = node.and_then(|n| t.entry(n)).map(|e| e.entry_type);
                 let want = match kind {
                     Some(TocEntryType::Dir) => (literal.clone(), true),
                     Some(TocEntryType::Symlink) => match resolve_in_tree(&t, &literal) {
                         Ok((target, Some(n)))
-                            if t.node(n)
-                                .is_some_and(|n| n.entry.entry_type == TocEntryType::Dir) =>
+                            if t.entry(n)
+                                .is_some_and(|e| e.entry_type == TocEntryType::Dir) =>
                         {
                             (target, true)
                         }

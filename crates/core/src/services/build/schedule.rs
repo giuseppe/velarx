@@ -216,7 +216,7 @@ impl<'a> Build<'a> {
             .ok_or_else(|| BuildError::Parse("the target stage was not built".into()))?;
         let id = self.sbom(id).await?;
         for t in &self.opts.tags {
-            let name = self.svc.image_service.tag_local(&id, t).await?;
+            let name = self.svc.backend.tag(&id, t).await?;
             self.say(format!("Successfully tagged {name}\n")).await;
         }
         Ok(id)
