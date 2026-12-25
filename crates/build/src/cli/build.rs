@@ -157,11 +157,6 @@ pub fn run(args: BuildArgs, local: &Local) -> anyhow::Result<()> {
         runtime_flag,
         hooks_dir,
     } = extra;
-    if !runtime_flag.is_empty() || !hooks_dir.is_empty() {
-        anyhow::bail!(
-            "--runtime-flag and --hooks-dir are the engine's: its [server] runtime_args and hooks_dir"
-        );
-    }
     if stage_labels == Some(true) && save_stages != Some(true) {
         anyhow::bail!("--stage-labels requires --save-stages");
     }
@@ -228,6 +223,12 @@ pub fn run(args: BuildArgs, local: &Local) -> anyhow::Result<()> {
         gidmap: userns_gid_map,
         subuidname: userns_uid_map_user,
         subgidname: userns_gid_map_group,
+        runtime_flags: runtime_flag,
+        // (the directories of the engine's host, which is this one)
+        hooks_dirs: hooks_dir
+            .into_iter()
+            .map(|d| absolute_path(d.to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?,
         ..Default::default()
     };
     let retry = retry_of(retry, retry_delay.as_deref()).map_err(anyhow::Error::msg)?;

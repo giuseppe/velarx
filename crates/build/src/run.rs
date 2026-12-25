@@ -1038,6 +1038,8 @@ impl Build<'_> {
             cgroupns_mode: self.opts.run.cgroupns.clone(),
             userns_mode: self.opts.run.userns.clone(),
             uidmap: self.opts.run.uidmap.clone(),
+            runtime_flags: self.opts.run.runtime_flags.clone(),
+            hooks_dirs: self.opts.run.hooks_dirs.clone(),
             gidmap: self.opts.run.gidmap.clone(),
             subuidname: self.opts.run.subuidname.clone(),
             subgidname: self.opts.run.subgidname.clone(),

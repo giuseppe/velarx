@@ -505,7 +505,8 @@ pub struct BuildExtra {
     /// A flag of the OCI runtime for the RUN steps (as the global --runtime-flag)
     #[arg(long, value_name = "FLAG")]
     pub runtime_flag: Vec<String>,
-    /// A directory of OCI hooks for the RUN steps (as the global --hooks-dir)
+    /// A directory of OCI hooks for the RUN steps, in place of the engine's
+    /// (as the global --hooks-dir)
     #[arg(long, value_name = "DIR")]
     pub hooks_dir: Vec<PathBuf>,
 }

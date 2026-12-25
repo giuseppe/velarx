@@ -8,8 +8,9 @@
 # an image), --from, the stages the target does not use, --output, the
 # times of reproducible builds, --omit-history, --inherit-labels, the
 # resources and groups of the RUN containers, the annotations of the
-# manifest, --http-proxy, build --runtime-flag, a Containerfile outside of
-# the context (podman), system prune --build (a label marks no build).
+# manifest, --http-proxy, build --runtime-flag and --hooks-dir, a
+# Containerfile outside of the context (podman), system prune --build (a
+# label marks no build).
 # Rootless.
 
 load ../helpers
@@ -441,7 +442,7 @@ EOT
     "$CLI" image rm -f localhost/bm:args > /dev/null 2>&1
 }
 
-@test "build options: annotations, --http-proxy, --runtime-flag, -f outside of the context" {
+@test "build options: annotations, --http-proxy, --runtime-flag, --hooks-dir, -f outside of the context" {
     local c=$WORKDIR/annotations out
     mkdir -p "$c"
     printf 'FROM %s\nRUN echo "${http_proxy:-none}" > /proxy\n' "$IMG" > "$c/Containerfile"
@@ -464,11 +465,23 @@ EOT
     http_proxy=http://proxy.invalid:3128 "$CLI" image build --tls-verify=false -q --no-cache --http-proxy=false -t localhost/bm:proxy "$c" > /dev/null 2>&1
     check "--http-proxy=false" "none" "$("$CLI" run --rm --network none localhost/bm:proxy cat /proxy 2>&1)"
 
-    # (the RUN steps run in the engine, with its settings)
+    # (the containers of the RUN steps are run with the flags and the
+    # hooks of the build, by the engine of the command or the service)
     out=$(VELARX_SOCKET= "$CLI" image build --tls-verify=false -q --no-cache --runtime-flag=debug "$c" 2>&1)
-    check_match "--runtime-flag" "--runtime-flag and --hooks-dir are the engine's: its \\[server\\] runtime_args" "$out"
-    out=$("$CLI" image build --tls-verify=false --runtime-flag=debug "$c" 2>&1)
-    check_match "--runtime-flag with the engine service" "--runtime-flag and --hooks-dir are the engine's" "$out"
+    check_match "--runtime-flag" "^[0-9a-f]{64}$" "$out"
+    out=$("$CLI" image build --tls-verify=false -q --no-cache --runtime-flag=debug "$c" 2>&1)
+    check_match "--runtime-flag with the engine service" "^[0-9a-f]{64}$" "$out"
+    out=$("$CLI" image build --tls-verify=false -q --no-cache --runtime-flag=no-such-flag-of-e2e "$c" 2>&1)
+    check_match "the runtime of the RUN step is given the flag" "no-such-flag-of-e2e" "$out"
+    local hd=$WORKDIR/build-hooks
+    mkdir -p "$hd"
+    printf '{"version":"1.0.0","hook":{"path":"/bin/sh","args":["sh","-c","echo ran >> %s"]},"when":{"always":true},"stages":["createRuntime"]}\n' \
+        "$WORKDIR/build-hook.out" > "$hd/10-mark.json"
+    out=$("$CLI" image build --tls-verify=false -q --no-cache --hooks-dir "$hd" "$c" 2>&1)
+    check_match "--hooks-dir" "^[0-9a-f]{64}$" "$out"
+    check "--hooks-dir: the hook ran for the RUN step" ran "$(cat "$WORKDIR/build-hook.out" 2>&1)"
+    "$CLI" image build --tls-verify=false -q --no-cache "$c" > /dev/null 2>&1
+    check "without it, not" ran "$(cat "$WORKDIR/build-hook.out" 2>&1)"
 
     # podman: the annotations, and a Containerfile outside of the context
     mkdir -p "$WORKDIR/elsewhere"

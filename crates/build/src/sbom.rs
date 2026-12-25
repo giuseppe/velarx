@@ -135,6 +135,8 @@ impl Build<'_> {
                 mounts: mounts.clone(),
                 mount: vec![format!("type=image,src={image},dst={ROOTFS}")],
                 network_mode: build_network(self.opts.network.as_deref())?.unwrap_or_default(),
+                runtime_flags: self.opts.run.runtime_flags.clone(),
+                hooks_dirs: self.opts.run.hooks_dirs.clone(),
                 ..CreateContainerRequest::default()
             };
             let backend = self.svc.backend.clone();
