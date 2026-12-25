@@ -266,6 +266,16 @@ pub struct Engine {
     /// The calls are those of a Docker route: a label filter `KEY=` is the
     /// empty value only.
     pub empty_label_value_only: bool,
+    /// The builder the BuildKit routes are relayed to
+    builder: Option<Arc<Builder>>,
+}
+
+/// The builder (`velarx-build service`): where its socket is reached,
+/// and the `Builder-Version` the API announces.
+#[derive(Debug)]
+struct Builder {
+    dial: connect::Dial,
+    version: u32,
 }
 
 /// A connection to the engine, counted in [`MAX_CALLS`] or [`MAX_WAITS`]
@@ -389,7 +399,73 @@ impl Engine {
             idle: connect::Idle::default(),
             deadline,
             empty_label_value_only: false,
+            builder: None,
         }
+    }
+
+    /// The engine whose BuildKit routes are relayed to the builder reached
+    /// by `dial`, and whose `GET /_ping` says `Builder-Version: version`.
+    pub fn with_builder(mut self, dial: connect::Dial, version: u32) -> Self {
+        self.builder = Some(Arc::new(Builder { dial, version }));
+        self
+    }
+
+    /// The `Builder-Version` of `GET /_ping`.
+    pub fn builder_version(&self) -> u32 {
+        self.builder.as_ref().map_or(1, |b| b.version)
+    }
+
+    /// Hand the builder a connection for `endpoint` (`Builder.Connect`):
+    /// the end of a socket pair that is returned is what the client's
+    /// upgraded connection is relayed to.  501 when no builder listens.
+    pub async fn builder_connect(
+        &self,
+        endpoint: &str,
+        headers: &BTreeMap<String, Vec<String>>,
+    ) -> ApiResult<tokio::net::UnixStream> {
+        use velarx_proto::builder::BuilderProxy;
+        let absent = |why: &dyn std::fmt::Display| {
+            ApiError::not_implemented(format!(
+                "BuildKit (buildx) needs the builder, `velarx-build service` of the package \
+                 velarx-build: {why}"
+            ))
+        };
+        check_args("builder_connect", &(endpoint, headers))?;
+        let Some(builder) = &self.builder else {
+            return Err(absent(&"no builder is configured"));
+        };
+        let socket = builder.dial.socket();
+        let stream = builder.dial.stream().await.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                absent(&format_args!("nothing listens on {}", socket.display()))
+            }
+            _ => ApiError::new(
+                503,
+                format!("the builder does not answer on {}: {e}", socket.display()),
+            ),
+        })?;
+        let uid = stream
+            .peer_cred()
+            .map_err(|e| ApiError::internal(format!("the builder: {e}")))?
+            .uid();
+        if !velarx_proto::trusted_uid(uid) {
+            return Err(ApiError::new(
+                503,
+                format!("the builder on {} is served by uid {uid}", socket.display()),
+            ));
+        }
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair()
+            .map_err(|e| ApiError::internal(format!("a socket pair: {e}")))?;
+        let stream = zlink::tokio::unix::Stream::try_from(stream)
+            .map_err(|e| ApiError::internal(format!("the builder: {e}")))?;
+        let mut conn = zlink::Connection::new(stream);
+        conn.connect(endpoint, headers, 0, vec![theirs.into()])
+            .await
+            .map_err(|e| ApiError::internal(format!("the builder: {e}")))?
+            .map_err(failed)?;
+        ours.set_nonblocking(true)
+            .and_then(|()| tokio::net::UnixStream::from_std(ours))
+            .map_err(|e| ApiError::internal(format!("a socket pair: {e}")))
     }
 
     pub fn socket(&self) -> &Path {

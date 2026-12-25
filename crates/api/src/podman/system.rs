@@ -20,9 +20,10 @@ async fn ping(call: Call) -> ApiResult {
     if call.head() {
         r = reply::header(r, "content-length", "2");
     }
+    let builder = call.engine.builder_version().to_string();
     for (k, v) in [
         ("buildkit-version", ""),
-        ("builder-version", "1"),
+        ("builder-version", builder.as_str()),
         ("docker-experimental", "true"),
         ("cache-control", "no-cache"),
         ("ostype", "linux"),

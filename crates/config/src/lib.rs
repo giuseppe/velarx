@@ -115,6 +115,11 @@ pub struct ApiConfig {
     /// The short names of the Docker API are docker.io names, as Docker's
     /// (false: they are resolved as the libpod API resolves them)
     pub compat_api_enforce_docker_hub: bool,
+    /// The socket of the builder, `velarx-build service` (default:
+    /// `build.sock` in the services directory)
+    pub build_socket: Option<PathBuf>,
+    /// The `Builder-Version` of velarx-api's `GET /_ping` (1 or 2)
+    pub builder_version: Option<u32>,
 }
 
 impl Default for ApiConfig {
@@ -130,6 +135,8 @@ impl Default for ApiConfig {
             tls_client_ca: None,
             allow_unauthenticated: false,
             compat_api_enforce_docker_hub: true,
+            build_socket: None,
+            builder_version: None,
         }
     }
 }

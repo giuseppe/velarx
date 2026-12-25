@@ -67,6 +67,15 @@ pub struct Api {
     pub allow_unauthenticated: bool,
     /// The engine's (the short names of the Docker API): taken, not read
     pub compat_api_enforce_docker_hub: Option<bool>,
+    /// The socket of the builder, `velarx-build service`, which `POST
+    /// /session` and `POST /grpc` (buildx) are relayed to (default:
+    /// `build.sock` in the services directory, `services/` next to the
+    /// socket of `[server]`)
+    pub build_socket: Option<PathBuf>,
+    /// The `Builder-Version` of `GET /_ping`: 1, Docker's classic builder
+    /// (`POST /build`), or 2, BuildKit (`docker build` runs buildx, which
+    /// builds through `/grpc`)
+    pub builder_version: Option<u32>,
 }
 
 /// What the frontend needs from the configuration.
@@ -77,6 +86,8 @@ pub struct Config {
     pub engine_socket: PathBuf,
     /// The socket of the API when nothing passes one
     pub api_socket: PathBuf,
+    /// The socket of the builder
+    pub build_socket: PathBuf,
 }
 
 impl Config {
@@ -91,7 +102,18 @@ impl Config {
             Some(dir) => dir.to_path_buf(),
             None => DefaultDirs::current().map_err(|e| e.to_string())?.run,
         };
+        if let Some(v) = file.api.builder_version.filter(|v| !matches!(v, 1 | 2)) {
+            return Err(format!(
+                "{}: [api] builder_version = {v}: 1 (the classic builder) or 2 (BuildKit)",
+                path.display()
+            ));
+        }
         Ok(Self {
+            build_socket: file
+                .api
+                .build_socket
+                .clone()
+                .unwrap_or_else(|| run.join("services").join(velarx_proto::builder::SOCKET)),
             engine_socket: file
                 .engine
                 .socket
@@ -127,6 +149,8 @@ mod tests {
         assert_eq!(c.api_socket, PathBuf::from("/x/run/velarx.sock"));
         assert_eq!(c.api.listen, ["tcp://:9"]);
         assert_eq!(c.api.idle_exit, Some(5));
+        assert_eq!(c.build_socket, PathBuf::from("/x/run/services/build.sock"));
+        assert_eq!(c.api.builder_version, None);
         std::fs::write(
             &file,
             "[engine]\nsocket = \"/e.sock\"\n[api]\nsocket = \"/a.sock\"\n",
@@ -139,5 +163,15 @@ mod tests {
         let c = Config::load(&dir.path().join("none.toml")).unwrap();
         assert!(c.engine_socket.ends_with("engine.sock"));
         assert!(Config::load(dir.path()).is_err());
+        std::fs::write(
+            &file,
+            "[api]\nbuild_socket = \"/b.sock\"\nbuilder_version = 2\n",
+        )
+        .unwrap();
+        let c = Config::load(&file).unwrap();
+        assert_eq!(c.build_socket, PathBuf::from("/b.sock"));
+        assert_eq!(c.api.builder_version, Some(2));
+        std::fs::write(&file, "[api]\nbuilder_version = 3\n").unwrap();
+        assert!(Config::load(&file).unwrap_err().contains("builder_version"));
     }
 }

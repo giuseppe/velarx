@@ -190,6 +190,15 @@ shutdown_timeout_secs = 30
 # tags, builds, commits) are docker.io names, as Docker's; false: they are
 # resolved as the libpod API resolves them
 # compat_api_enforce_docker_hub = true
+# The socket of the builder (`velarx-build service`, the package
+# velarx-build) that the BuildKit routes of buildx, POST /session and POST
+# /grpc, are relayed to; without a builder they answer 501.  Default:
+# build.sock in the services directory (services/ next to [server] socket)
+# build_socket = "/run/velarx/services/build.sock"
+# The Builder-Version that GET /_ping answers: 1, Docker's classic builder
+# (POST /build), or 2, BuildKit: `docker build` then runs buildx, which builds
+# through the builder above
+# builder_version = 1
 
 [storage]
 # Storage root directory (default: root: /var/lib/velarx, rootless: $XDG_DATA_HOME/velarx)

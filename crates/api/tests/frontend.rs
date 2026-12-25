@@ -1726,7 +1726,7 @@ async fn the_tcp_listeners_ask_for_the_token() {
 async fn ping_goes_to_the_engine_and_answers_as_podman() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let (_dir, app) = app(mock(0).0);
+            let (dir, app) = app(mock(0).0);
             for uri in [
                 "/_ping",
                 "/libpod/_ping",
@@ -1739,7 +1739,16 @@ async fn ping_goes_to_the_engine_and_answers_as_podman() {
                 assert_eq!(headers["cache-control"], "no-cache");
                 assert_eq!(headers["libpod-api-version"], "5.8.9");
                 assert_eq!(headers["api-version"], "1.44");
+                assert_eq!(headers["builder-version"], "1");
             }
+            // the classic builder, unless BuildKit is announced
+            let socket = dir.path().join("engine.sock");
+            let buildkit = router(Engine::new(&socket).with_builder(
+                velarx_proto::connect::Dial::Path(dir.path().join("build.sock")),
+                2,
+            ));
+            let (_, headers, _) = get(&buildkit, "GET", "/_ping").await;
+            assert_eq!(headers["builder-version"], "2");
             let (status, headers, body) = get(&app, "HEAD", "/_ping").await;
             assert_eq!(status, 200);
             assert!(body.is_empty());

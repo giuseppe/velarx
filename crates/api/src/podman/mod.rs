@@ -11,6 +11,7 @@
 mod archive;
 mod artifacts;
 pub(crate) mod build;
+mod buildkit;
 pub mod call;
 mod connect;
 mod containers;
@@ -72,7 +73,7 @@ macro_rules! route {
 pub(crate) use route;
 
 /// Route tables, in the order they are tried.
-fn tables() -> [&'static [Route]; 14] {
+fn tables() -> [&'static [Route]; 15] {
     [
         system::ROUTES,
         archive::ROUTES,
@@ -88,6 +89,7 @@ fn tables() -> [&'static [Route]; 14] {
         manifests::ROUTES,
         artifacts::ROUTES,
         build::ROUTES,
+        buildkit::ROUTES,
     ]
 }
 

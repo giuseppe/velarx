@@ -269,6 +269,9 @@ fn main() -> anyhow::Result<()> {
     // thread yet): this one confines itself to look up no socket by name.
     let connector = velarx_sys::connector::Connector::start(&config.engine_socket)
         .map_err(|e| anyhow::anyhow!("cannot start the connector to the engine: {e}"))?;
+    // (and to the builder, which the BuildKit routes are relayed to)
+    let build_connector = velarx_sys::connector::Connector::start(&config.build_socket)
+        .map_err(|e| anyhow::anyhow!("cannot start the connector to the builder: {e}"))?;
 
     // The engine: started by its socket (systemd), else here
     let start_engine = args
@@ -332,7 +335,14 @@ fn main() -> anyhow::Result<()> {
     let engine = Engine::reached(velarx_proto::connect::Dial::Connector(
         std::sync::Arc::new(connector),
         config.engine_socket.clone(),
-    ));
+    ))
+    .with_builder(
+        velarx_proto::connect::Dial::Connector(
+            std::sync::Arc::new(build_connector),
+            config.build_socket.clone(),
+        ),
+        config.api.builder_version.unwrap_or(1),
+    );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)

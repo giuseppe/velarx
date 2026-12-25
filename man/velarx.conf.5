@@ -91,8 +91,12 @@ containers has its own
 .TP
 .B api
 .BR velarx\-api (8):
-where it listens, the token of its TCP listeners and whether it starts the
-engine.
+where it listens, the token of its TCP listeners, whether it starts the
+engine, the socket of the builder that the BuildKit routes of buildx are
+relayed to
+.RB ( build_socket )
+and the builder its ping announces
+.RB ( builder_version ).
 .TP
 .B storage
 The store: its root, the fs\-verity of

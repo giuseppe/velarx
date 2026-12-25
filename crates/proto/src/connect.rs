@@ -237,7 +237,8 @@ impl Dial {
         }
     }
 
-    async fn stream(&self) -> io::Result<tokio::net::UnixStream> {
+    /// A connection to the socket, its user not checked.
+    pub async fn stream(&self) -> io::Result<tokio::net::UnixStream> {
         match self {
             Self::Path(p) => tokio::net::UnixStream::connect(p).await,
             Self::Connector(c, _) => {
