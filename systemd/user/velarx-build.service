@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=Velarx builder
+Documentation=man:velarx-build(1) man:velarx.conf(5)
+Requires=velarx-build.socket
+After=velarx-build.socket
+# No dependency on the engine: the first build connects to its socket,
+# which starts it.
+
+# started by a connection after each idle exit: no start limit
+StartLimitIntervalSec=0
+[Service]
+# A client of the engine: what a build makes (images, the containers of
+# its RUN steps, the build cache) is the engine's.  It leaves after
+# [build] service_idle_secs seconds with no connection and no build.  Its
+# workers (COPY, ADD, git) confine themselves; a build stops when the
+# service does.
+ExecStart=/usr/bin/velarx-build service
+KillMode=mixed

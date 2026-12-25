@@ -33,7 +33,7 @@ vars () {
         SCTL=(env XDG_RUNTIME_DIR="$REAL_RUNTIME_DIR" systemctl --user)
     fi
     # (what `make licenses-binary` and `make man` generate, none of it in
-    # git: the license files of the binaries and the page of section 1 are
+    # git: the license files of the binaries and the pages of section 1 are
     # stand-ins, the hand-written pages and the completions are the real
     # ones; installed as they would be)
     local b s
@@ -44,6 +44,7 @@ vars () {
             echo "$b" > "$WORKDIR/licenses/THIRD-PARTY-LICENSES.$b"
         done
         printf '.TH VELARX 1\n.SH NAME\nvelarx\n' > "$WORKDIR/man/velarx.1"
+        printf '.TH VELARX-BUILD 1\n.SH NAME\nvelarx-build\n' > "$WORKDIR/man/velarx-build.1"
         printf '.TH VELARX-P2P 8\n.SH NAME\nvelarx-p2p\n' > "$WORKDIR/man/velarx-p2p.8"
         cp "$top_srcdir"/man/* "$WORKDIR/man/"
         for s in bash zsh fish; do

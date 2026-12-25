@@ -11,7 +11,7 @@
 # strips them, so the size printed is the size that ships.  The startup time is `BIN --version`
 # measured with hyperfine --shell=none (-N), which times the exec of the
 # binary and nothing else; velarx-monitor answers --version too (with its
-# own name).  Without hyperfine the sizes and the libraries are printed
+# own name), velarx-build its command `version`.  Without hyperfine the sizes and the libraries are printed
 # and a note says that the timing was skipped.  The exit status is 0 for
 # a built DIR whatever a benchmark said, so it works in a loop.
 #
@@ -54,7 +54,7 @@ done
 dir=${1:-${CARGO_TARGET_DIR:-target}/release}
 [ $# -le 1 ] || { usage; exit 2; }
 
-names="velarx velarx-client velarx-monitor"
+names="velarx velarx-client velarx-monitor velarx-build"
 found=
 for n in $names; do
 	[ -f "$dir/$n" ] && found="$found $n"
@@ -95,8 +95,10 @@ for n in $found; do
 		# a fresh file per binary: a failed run must not print the
 		# numbers of the binary before it
 		rm -f "$tmp/csv"
+		version=--version
+		[ "$n" = velarx-build ] && version=version
 		"$hyperfine" -N -w "$warmup" -r "$runs" --style basic -n "$n" \
-			"'$dir/$n' --version" --export-csv "$tmp/csv" > /dev/null 2>&1 || true
+			"'$dir/$n' $version" --export-csv "$tmp/csv" > /dev/null 2>&1 || true
 		start=failed
 		if [ -s "$tmp/csv" ]; then
 			start=$(awk -F, '

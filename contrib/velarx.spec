@@ -67,9 +67,8 @@ BuildRequires:  pkgconfig(libzstd)
 # workspace links the system libraries (zstd via the pkg-config feature).
 BuildRequires:  pkgconfig(sqlite3)
 BuildRequires:  pkgconfig(openssl)
-%if %{with cri}
+# velarx-cri, and BuildKit's API of velarx-build (for buildx)
 BuildRequires:  protobuf-compiler
-%endif
 # The units, the generators and the tmpfiles.d file: the systemd macros
 # and the directory macros (%%{_unitdir} and friends).
 BuildRequires:  systemd-rpm-macros
@@ -80,9 +79,11 @@ Requires:       crun >= 1.30
 Recommends:     passt
 # the init of the pause container and of --init
 Recommends:     catatonit
-# ADD of an xz or bzip2 archive runs them
+# ADD of an xz or bzip2 archive, load and import of one run them
 Recommends:     xz
 Recommends:     bzip2
+# `velarx build` runs velarx-build
+Recommends:     %{name}-build%{?_isa} = %{version}-%{release}
 
 %description
 Velarx is a container engine for Linux written in Rust.  It runs OCI
@@ -109,6 +110,17 @@ Requires:       %{name}%{?_isa} = %{version}-%{release}
 velarx-kube runs, stops, generates and applies Kubernetes YAML (pods,
 deployments, volumes) on a velarx engine.  It is a frontend that calls the
 engine over varlink and links no engine code.
+
+%package build
+Summary:        The builds of images for velarx (velarx build, buildx)
+Requires:       %{name}%{?_isa} = %{version}-%{release}
+
+%description build
+velarx-build builds images from Containerfiles: `velarx build` runs it,
+and its service (velarx-build.socket) builds the images of velarx-api,
+velarx-kube and of buildx through velarx-api.  It is a client of the
+engine over varlink and links no engine code; the containers of its RUN
+steps are the engine's.
 
 %package quadlet
 Summary:        Quadlet generators for velarx
@@ -173,7 +185,7 @@ unset RUSTFLAGS
 # the binaries are in target/ of the build directory
 unset CARGO_TARGET_DIR
 export CARGOFLAGS="--locked --offline"
-make build-engine build-kube build-quadlet build-client build-api
+make build-engine build-kube build-build build-quadlet build-client build-api
 %if %{with p2p}
 make build-p2p
 %endif
@@ -196,7 +208,7 @@ done
 
 %check
 unset CARGO_TARGET_DIR
-for b in velarx velarx-client velarx-monitor velarx-registry velarx-dir velarx-kube velarx-quadlet velarx-api %{?with_p2p:velarx-p2p} %{?with_cri:velarx-cri}; do
+for b in velarx velarx-client velarx-monitor velarx-registry velarx-dir velarx-kube velarx-build velarx-quadlet velarx-api %{?with_p2p:velarx-p2p} %{?with_cri:velarx-cri}; do
     target/release/$b --version
 done
 
@@ -241,9 +253,10 @@ done
 # made at boot by the tmpfiles.d file (and by %%tmpfiles_create): owned, not shipped
 %ghost %dir %attr(0700,root,root) %{_rundir}/velarx
 # the pages of the commands of velarx; the thin client has its own copy of
-# them (velarx-client-*), kube and quadlet theirs
+# them (velarx-client-*), kube, build and quadlet theirs
 %exclude %{_mandir}/man1/velarx-client*.1*
 %exclude %{_mandir}/man1/velarx-kube.1*
+%exclude %{_mandir}/man1/velarx-build*.1*
 %exclude %{_mandir}/man1/velarx-quadlet.1*
 %{_mandir}/man1/velarx*.1*
 %{_mandir}/man5/velarx.conf.5*
@@ -263,6 +276,16 @@ done
 %license THIRD-PARTY-LICENSES/THIRD-PARTY-LICENSES.velarx-kube
 %{_bindir}/velarx-kube
 %{_mandir}/man1/velarx-kube.1*
+
+%files build
+%license LICENSE NOTICE
+%license THIRD-PARTY-LICENSES/THIRD-PARTY-LICENSES.velarx-build
+%{_bindir}/velarx-build
+%{_unitdir}/velarx-build.service
+%{_unitdir}/velarx-build.socket
+%{_userunitdir}/velarx-build.service
+%{_userunitdir}/velarx-build.socket
+%{_mandir}/man1/velarx-build*.1*
 
 %files quadlet
 %license LICENSE NOTICE
