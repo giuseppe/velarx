@@ -80,7 +80,7 @@ pub(super) fn init(conn: &mut Connection) -> Result<(), SchemaError> {
 /// Every schema `init` makes, in order: `SCHEMA` and the tables of the
 /// other modules.  A table of the store is made here, never by its service
 /// when it starts.
-pub(super) const SCHEMAS: [&str; 8] = [
+pub(super) const SCHEMAS: [&str; 7] = [
     SCHEMA,
     super::container_ext::SCHEMA,
     super::manifests::SCHEMA,
@@ -88,7 +88,6 @@ pub(super) const SCHEMAS: [&str; 8] = [
     super::checks::SCHEMA,
     super::network_ext::SCHEMA,
     SECRETS,
-    super::namespaces::SCHEMA,
 ];
 
 /// The secrets (velarx_core's `SecretStore`): their data is in files of the

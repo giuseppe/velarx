@@ -165,6 +165,8 @@ teardown_file () {
     check "in a session of its own" "$PAUSE" "$(ps -o sid= -p "$PAUSE" | tr -d ' ')"
     check "its command line says whose it is" "--pause $WORKDIR/state" \
         "$(tr '\0' ' ' < "/proc/$PAUSE/cmdline" | sed 's/^[^ ]* //; s/ *$//')"
+    check "the store's database has no record of namespaces" 0 \
+        "$(python3 -I -c 'import sqlite3, sys; print(sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True).execute("select count(*) from sqlite_master where name in (\"namespaces\", \"holders\", \"holder_fds\")").fetchone()[0])' "$WORKDIR/storage/db.sqlite" 2> /dev/null || echo 0)"
     check "the next command joins the user namespace" "$UNS" "$(un_user)"
     check "and the mount namespace" "$(readlink /proc/$CREATOR/ns/mnt)" \
         "$(sh_ unshare readlink /proc/self/ns/mnt)"

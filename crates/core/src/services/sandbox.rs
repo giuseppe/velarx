@@ -3,8 +3,8 @@
 //!
 //! The network, IPC, UTS and user namespaces the members share are made when
 //! the pod starts and kept by descriptors: of this process, and of the monitor
-//! of every member, each recorded as a holder of them (the namespaces tables
-//! of the store).  No process lives in them, nothing is mounted for them, and
+//! of every member, each recorded as a holder of them (the records of the
+//! namespaces in the run directory, `velarx_nsid::store`).  No process lives in them, nothing is mounted for them, and
 //! the last descriptor closed ends them.  What the pod has configured (the
 //! network, published ports, `/etc` files, `/dev/shm`, the SELinux label, the
 //! user mappings) is owned by the pod (`container::sandbox`).
@@ -712,7 +712,7 @@ impl ContainerService {
         if self.sandbox_kept_checked(pod).await.is_some() {
             return Ok(true);
         }
-        // (the records are a database another process may be writing to:
+        // (the records are files under a lock another process may hold:
         // read and written off the async threads, as is all of this)
         let records = self.network.records().clone();
         let owned = pod.to_string();

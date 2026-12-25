@@ -54,9 +54,6 @@ impl Database {
         };
         db.init_pragmas().await?;
         db.init_schema().await?;
-        // (the connection of the namespaces of the command closes now that
-        // this one is open: this one writes the log back)
-        volatile::release(db.path.as_deref().map(|p| p.as_path()));
         velarx_base::trace::point("db ready");
         Ok(db)
     }
