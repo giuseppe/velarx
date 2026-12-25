@@ -53,7 +53,7 @@
     reason = "the macros of zlink make a function of every method of the interface, with one parameter for each field of the call"
 )]
 
-use crate::buildwork::{BuildHeld, MaybeImage};
+use crate::buildwork::{BuildHeld, DigestAlgorithm, MaybeImage, Qualified, UrlFetched};
 use crate::health::OnFailure;
 use crate::hides;
 use crate::lazy::LazyPolicy;
@@ -147,6 +147,13 @@ pub struct Document {
     pub inline: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fd: Option<u32>,
+}
+
+/// What `ImageDocuments` answers: the image as a build reads it (a
+/// `buildwork::ImageDocuments`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
+pub struct ImageDocumented {
+    pub image: Document,
 }
 
 /// What `ContainerRequest` answers: the request that made a container
@@ -3194,6 +3201,41 @@ pub trait EngineProxy {
         key: &str,
         id: &str,
     ) -> zlink::Result<Result<Ack, EngineError>>;
+
+    /// The algorithm of the digests of a new image: `requested` (`sha256`,
+    /// `sha512`), else the engine's `[build] digest`; an error when the
+    /// store cannot take images of it.
+    async fn check_digest_algorithm(
+        &mut self,
+        requested: Option<&str>,
+    ) -> zlink::Result<Result<DigestAlgorithm, EngineError>>;
+
+    /// The one fully qualified name a short name stands for: the image
+    /// built here (`localhost/NAME`) or the first candidate the store has
+    /// an image of, else the first a pull tries.  A name with a registry or
+    /// a digest, or an image id, is itself.
+    async fn image_qualify(&mut self, name: &str) -> zlink::Result<Result<Qualified, EngineError>>;
+
+    /// The image `name` as the store has it: its ids, digests, manifest and
+    /// configuration (an `ImageDocuments` in the document of the reply, or
+    /// in the pipe of its descriptor).
+    #[zlink(return_fds)]
+    async fn image_documents(
+        &mut self,
+        name: &str,
+    ) -> zlink::Result<(Result<ImageDocumented, EngineError>, Vec<OwnedFd>)>;
+
+    /// Download `url` (http or https, through the proxies and with the
+    /// certificates of the registries) into `file`, the descriptor of a
+    /// regular file the client opened for writing: at most `limit` bytes (more is the error
+    /// `InvalidArgument` with the cause `too large`).
+    async fn url_fetch(
+        &mut self,
+        url: &str,
+        limit: u64,
+        file: u32,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<Result<UrlFetched, EngineError>>;
 }
 
 #[cfg(test)]

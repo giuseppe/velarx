@@ -41,20 +41,20 @@ use velarx_proto::buildspec::{
     BuildFlags, BuildOutput, BuildOutputKind, BuildPair, BuildPull, BuildSecretKind,
     BuildSecretSpec, BuildSpec, BuildStream, SbomFlags,
 };
-use velarx_proto::buildwork::{BuildHeld, MaybeImage};
+use velarx_proto::buildwork::{BuildHeld, DigestAlgorithm, MaybeImage, Qualified, UrlFetched};
 use velarx_proto::descriptors::Descriptors;
 use velarx_proto::engine::{
     Ack, ArtifactAddSpec, AttachOptions, ChangeKind, Changed, Changes, CheckpointFlags,
     CheckpointShared, Checkpointed, CniStatus, CommitSpec, Compression, Condition,
     ContainerCreated, ContainerRequested, ContainersPruned, DiffType, Document, EngineError,
-    FileChange, Filter, Id, ImportSpec, InfoReply, InstanceSpec, LayerCompression, LogOptions,
-    LoginReply, ManifestArtifactSpec, ManifestFormat, Mounted, MountedList, Names, NetworkRemoved,
-    NotLazyLayer, PathStat, PlatformSpec, PodLogOptions, PodRan, PodRemoved, Preview, Processes,
-    PullPolicy, PullSpec, PushSpec, Removed, RemovedContainer, Restarted, RestoreFlags, Restored,
-    RuntimeInfo, SearchHit, SearchHits, SessionOpened, SessionPhase, SessionReply, SessionStreams,
-    StartedAttached, Stopped, StorageUsage, Stream, SystemdSpec, Units, UpdateBlockIo,
-    UpdateDevice, UpdateHealth, UpdateSpec, VolumeRemoved, Waited, MAX_CONTAINER_SPEC, MAX_FILTERS,
-    MAX_POD_SPEC,
+    FileChange, Filter, Id, ImageDocumented, ImportSpec, InfoReply, InstanceSpec, LayerCompression,
+    LogOptions, LoginReply, ManifestArtifactSpec, ManifestFormat, Mounted, MountedList, Names,
+    NetworkRemoved, NotLazyLayer, PathStat, PlatformSpec, PodLogOptions, PodRan, PodRemoved,
+    Preview, Processes, PullPolicy, PullSpec, PushSpec, Removed, RemovedContainer, Restarted,
+    RestoreFlags, Restored, RuntimeInfo, SearchHit, SearchHits, SessionOpened, SessionPhase,
+    SessionReply, SessionStreams, StartedAttached, Stopped, StorageUsage, Stream, SystemdSpec,
+    Units, UpdateBlockIo, UpdateDevice, UpdateHealth, UpdateSpec, VolumeRemoved, Waited,
+    MAX_CONTAINER_SPEC, MAX_FILTERS, MAX_POD_SPEC,
 };
 use velarx_proto::health::{
     Health, HealthResult, HealthStatus, Healthcheck, OnFailure, StartupHealthcheck,

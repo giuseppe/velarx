@@ -1207,7 +1207,7 @@ impl ImageService {
     /// `alg` (SHA-512 on a kernel or file system that lacks it) fails here,
     /// by name, before anything is made, and never falls back to another
     /// hash.  SHA-256 is what every store takes.
-    pub(crate) fn check_digest_algorithm(&self, alg: Algorithm) -> ImageResult<()> {
+    pub fn check_digest_algorithm(&self, alg: Algorithm) -> ImageResult<()> {
         if alg == Algorithm::Sha256 || self.fsverity == velarx_storage::VerityMode::Off {
             return Ok(());
         }

@@ -1675,6 +1675,49 @@ impl Engine {
     ) -> Result<Ack, EngineError> {
         builds::cache_put(self, hold, parent, key, id).await
     }
+
+    /// The algorithm of the digests of a new image: `requested` (`sha256`,
+    /// `sha512`), else the engine's `[build] digest`; an error when the
+    /// store cannot take images of it.
+    async fn check_digest_algorithm(
+        &self,
+        requested: Option<String>,
+    ) -> Result<DigestAlgorithm, EngineError> {
+        builds::check_digest_algorithm(self, requested).await
+    }
+
+    /// The one fully qualified name a short name stands for: the image
+    /// built here (`localhost/NAME`) or the first candidate the store has
+    /// an image of, else the first a pull tries.  A name with a registry or
+    /// a digest, or an image id, is itself.
+    async fn image_qualify(&self, name: String) -> Result<Qualified, EngineError> {
+        builds::qualify(self, name).await
+    }
+
+    /// The image `name` as the store has it: its ids, digests, manifest and
+    /// configuration (an `ImageDocuments` in the document of the reply, or
+    /// in the pipe of its descriptor).
+    #[zlink(return_fds)]
+    async fn image_documents(
+        &self,
+        name: String,
+    ) -> (Result<ImageDocumented, EngineError>, Vec<OwnedFd>) {
+        builds::documents(self, name).await
+    }
+
+    /// Download `url` (http or https, through the proxies and with the
+    /// certificates of the registries) into `file`, the descriptor of a
+    /// regular file the client opened for writing: at most `limit` bytes (more is the error
+    /// `InvalidArgument` with the cause `too large`).
+    async fn url_fetch(
+        &self,
+        url: String,
+        limit: u64,
+        file: u32,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> Result<UrlFetched, EngineError> {
+        builds::url_fetch(self, url, limit, file, fds).await
+    }
 }
 
 /// The interface as the macro described it (the binary serves the file).

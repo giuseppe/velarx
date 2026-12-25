@@ -20,6 +20,16 @@ const EXEMPT: &[(&str, &str)] = &[
     ),
     ("BuildCacheGet", "velarx-build, not this frontend, calls it"),
     ("BuildCachePut", "velarx-build, not this frontend, calls it"),
+    (
+        "CheckDigestAlgorithm",
+        "velarx-build, not this frontend, calls it",
+    ),
+    ("ImageQualify", "velarx-build, not this frontend, calls it"),
+    (
+        "ImageDocuments",
+        "velarx-build, not this frontend, calls it",
+    ),
+    ("UrlFetch", "velarx-build, not this frontend, calls it"),
     // the command line's: podman's REST API mounts no volume
     (
         "VolumeMount",

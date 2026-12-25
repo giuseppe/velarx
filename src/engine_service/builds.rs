@@ -124,3 +124,105 @@ pub(super) async fn cache_put(
         })
         .await
 }
+
+pub(super) async fn check_digest_algorithm(
+    engine: &Engine,
+    requested: Option<String>,
+) -> Result<DigestAlgorithm, EngineError> {
+    engine
+        .api(ErrorKind::Image, |state| async move {
+            let images = &state.image_service;
+            let alg = images.creation_algorithm(requested.as_deref())?;
+            images.check_digest_algorithm(alg)?;
+            Ok(DigestAlgorithm {
+                algorithm: alg.name().to_string(),
+            })
+        })
+        .await
+}
+
+pub(super) async fn qualify(engine: &Engine, name: String) -> Result<Qualified, EngineError> {
+    engine
+        .api(ErrorKind::Image, |state| async move {
+            let name = state.image_service.qualify(&name).await?;
+            Ok(Qualified { name })
+        })
+        .await
+}
+
+pub(super) async fn documents(
+    engine: &Engine,
+    name: String,
+) -> (Result<ImageDocumented, EngineError>, Vec<OwnedFd>) {
+    let record = engine
+        .api(ErrorKind::Image, |state| async move {
+            let r = state.image_service.get(&name).await?;
+            Ok(velarx_proto::buildwork::ImageDocuments {
+                client_id: velarx_core::services::image_id(&r),
+                id: r.id,
+                manifest_digest: r.manifest_digest.to_string(),
+                config_digest: r.config_digest.to_string(),
+                manifest: r.manifest,
+                config: r.config,
+                created_at: r.created_at,
+            })
+        })
+        .await;
+    let documented = record.and_then(|r| {
+        let bytes = serde_json::to_vec(&r).map_err(|e| EngineError::failed(e.to_string()))?;
+        let (image, fds) = document_of_bytes(bytes)?;
+        Ok((ImageDocumented { image }, fds))
+    });
+    with_fds(documented)
+}
+
+pub(super) async fn url_fetch(
+    engine: &Engine,
+    url: String,
+    limit: u64,
+    file: u32,
+    fds: Vec<OwnedFd>,
+) -> Result<UrlFetched, EngineError> {
+    let mut fds = Descriptors::new(fds);
+    let file = fds
+        .take("the file", file)
+        .and_then(|f| fds.finish().map(|()| f))
+        .map_err(EngineError::invalid)?;
+    let regular = rustix::fs::fstat(&file).is_ok_and(|st| {
+        rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::RegularFile
+    });
+    if !regular {
+        return Err(EngineError::invalid(
+            "the file of a download is not a regular file".into(),
+        ));
+    }
+    let fetched = engine
+        .run(|state| async move {
+            use std::io::Write;
+            use velarx_content::pull::net::origin::UrlError;
+            let fetcher = match state.image_service.url_fetcher() {
+                Ok(f) => f,
+                Err(e) => return Err(UrlError::Failed(e.to_string())),
+            };
+            let mut out = std::io::BufWriter::new(std::fs::File::from(file));
+            let trailer = fetcher
+                .fetch(&url, limit, &mut |chunk: &[u8]| out.write_all(chunk))
+                .await?;
+            out.flush().map_err(|e| UrlError::Failed(e.to_string()))?;
+            Ok(trailer)
+        })
+        .await?;
+    match fetched {
+        Ok(t) => Ok(UrlFetched {
+            size: t.size,
+            last_modified: t.last_modified,
+        }),
+        Err(velarx_content::pull::net::origin::UrlError::TooLarge(limit)) => {
+            Err(EngineError::InvalidArgument {
+                cause: velarx_proto::buildwork::TOO_LARGE.into(),
+                message: format!("larger than {limit} bytes"),
+            })
+        }
+        Err(e) => Err(EngineError::failed(e.to_string())),
+    }
+}

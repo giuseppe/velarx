@@ -4357,6 +4357,28 @@ method BuildCacheGet(hold: string, parent: string, key: string) -> (id: ?string)
 # the step `key` on `parent`.
 method BuildCachePut(hold: string, parent: string, key: string, id: string) -> ()
 
+# The algorithm of the digests of a new image: `requested` (`sha256`,
+# `sha512`), else the engine's `[build] digest`; an error when the
+# store cannot take images of it.
+method CheckDigestAlgorithm(requested: ?string) -> (algorithm: string)
+
+# The one fully qualified name a short name stands for: the image
+# built here (`localhost/NAME`) or the first candidate the store has
+# an image of, else the first a pull tries.  A name with a registry or
+# a digest, or an image id, is itself.
+method ImageQualify(name: string) -> (name: string)
+
+# The image `name` as the store has it: its ids, digests, manifest and
+# configuration (an `ImageDocuments` in the document of the reply, or
+# in the pipe of its descriptor).
+method ImageDocuments(name: string) -> (image: (inline: ?object, fd: ?int))
+
+# Download `url` (http or https, through the proxies and with the
+# certificates of the registries) into `file`, the descriptor of a
+# regular file the client opened for writing: at most `limit` bytes (more is the error
+# `InvalidArgument` with the cause `too large`).
+method UrlFetch(url: string, limit: int, file: int) -> (size: int, last_modified: ?string)
+
 # The container is not there
 error NoSuchContainer (cause: string, message: string)
 
