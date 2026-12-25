@@ -400,6 +400,13 @@ fn count_event(m: &crate::metrics::Metrics, ev: &crate::engine::EngineEvent) {
         "died" if ev.attributes.get("oomKilled").is_some_and(|v| v == "true") => {
             m.oom_killed(&ev.name)
         }
+        "monitor_lost" => {
+            tracing::warn!(
+                "the monitor of the container {} is gone while it runs",
+                ev.name
+            );
+            m.monitor_lost(&ev.name)
+        }
         "remove" => m.forget(&ev.name),
         _ => {}
     }

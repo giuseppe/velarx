@@ -108,7 +108,7 @@ async fn followed(mock: &Mock, cri: &Arc<velarx_cri::service::Cri<Mock>>, events
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_containers_killed_for_lack_of_memory_are_counted() {
+async fn what_happens_to_the_containers_is_counted_from_the_events() {
     let metrics = Arc::new(Metrics::default());
     let (mock, cri) = Mock::cri_with(|c| c.with_metrics(metrics.clone()));
     let oom = [("oomKilled", "true")];
@@ -127,6 +127,8 @@ async fn the_containers_killed_for_lack_of_memory_are_counted() {
             .into(),
             Followed::Missed(7),
             event("died", "k8s_db_p_ns_u_0", true, &oom).into(),
+            event("monitor_lost", "k8s_db_p_ns_u_0", true, &[]).into(),
+            event("monitor_lost", "k8s_web_p_ns_u_1", true, &[]).into(),
             event("remove", "k8s_db_p_ns_u_0", true, &[]).into(),
             // (a container the CRI did not make)
             event("died", "web", false, &oom).into(),
@@ -140,6 +142,7 @@ async fn the_containers_killed_for_lack_of_memory_are_counted() {
             r#"velarx_cri_containers_oom_count_total{name="k8s_web_p_ns_u_0"} 1"#,
             r#"velarx_cri_containers_oom_count_total{name="k8s_web_p_ns_u_1"} 1"#,
             "velarx_cri_containers_events_dropped_total 7",
+            r#"velarx_cri_containers_stopped_monitor_count{name="k8s_web_p_ns_u_1"} 1"#,
         ]
     );
 }
