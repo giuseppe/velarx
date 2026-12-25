@@ -429,16 +429,8 @@ runtime_calls () { grep 'execve("[^"]*crun"' "$1" | grep -v '"features"\]'; }
     skip_unless_bridges
     check "network create" 0 "$("${SH[@]}" network create cgdnet > /dev/null 2>&1; echo $?)"
     local h
-    # the holder of the rootless network namespace, as the namespaces tables
-    # of the store have it
-    holder_pid () {
-        python3 -I - "$WORKDIR/data/storage/db.sqlite" << 'EOT'
-import os, sqlite3, sys
-if os.path.exists(sys.argv[1]):
-    for row in sqlite3.connect(sys.argv[1]).execute("select pid from holders where scope = 'rootless-netns' and role = 'netns'"):
-        print(*row)
-EOT
-    }
+    # the holder of the rootless network namespace, as its record has it
+    holder_pid () { e2e_ns_record "$WORKDIR/state" rootless-netns | awk '$1 == "holder" && $4 == "netns" { print $2 }'; }
     # (as podman, `network create` makes no namespace: no container would
     # be there to release it, and its holder would stay for good)
     check "network create starts no holder" "" "$(holder_pid)"

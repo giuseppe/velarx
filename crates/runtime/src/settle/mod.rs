@@ -181,7 +181,6 @@ pub(crate) mod tests {
             run: run.clone(),
             pool_dir: dir.join("netns-pool"),
             state_dir: dir.to_path_buf(),
-            db: dir.join("db.sqlite"),
             drivers: Drivers {
                 bridge: BridgeOptions {
                     state_dir: run,

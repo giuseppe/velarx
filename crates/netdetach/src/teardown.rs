@@ -33,10 +33,8 @@ pub struct Detach {
     pub run: PathBuf,
     /// `<state>/netns-pool`
     pub pool_dir: PathBuf,
-    /// The run root
+    /// The run root: the records of the namespaces are in its `ns/`
     pub state_dir: PathBuf,
-    /// The store's database (the namespaces tables)
-    pub db: PathBuf,
     pub drivers: Drivers,
     /// The network of the configuration
     pub cfg: BridgeConfig,
@@ -83,7 +81,7 @@ pub fn check_id(id: &str) -> NetworkResult<()> {
 
 impl Detach {
     pub fn records(&self) -> Records {
-        Records::new(&self.db)
+        Records::new(&self.state_dir)
     }
 
     /// The namespace of the container: the one the caller holds, else the
@@ -275,7 +273,6 @@ pub(crate) mod tests {
             run: run.clone(),
             pool_dir: dir.join("netns-pool"),
             state_dir: dir.to_path_buf(),
-            db: dir.join("db.sqlite"),
             drivers: Drivers {
                 bridge: velarx_netkernel::bridge::BridgeOptions {
                     state_dir: run,

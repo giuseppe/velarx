@@ -35,19 +35,55 @@ export E2E_REGISTRY=${E2E_REGISTRY:-localhost:5000}
 export E2E_TLS_REGISTRY=${E2E_TLS_REGISTRY:-localhost:5001}
 export E2E_TLS_CA=${E2E_TLS_CA:-${VELARX_TEST_REGISTRIES:-/var/tmp/velarx-test-registries}/ca.crt}
 
-# e2e_netns_records DB [SCOPE]: how many network namespaces the namespaces
-# tables of the store's database DB record for the scopes
-# like SCOPE (default every container's, `container/%`): what is left of a
-# container's network after its end is a record there, never a file.
+# e2e_ns_record RUN SCOPE: the record of the namespaces of SCOPE in the run
+# directory RUN (the state_dir of the store): its `ns KIND DEV INO ...`,
+# `holder PID START ROLE` and `fd PID START KIND FD` lines, from the file
+# of the records (`RUN/ns/namespaces`); nothing when there is none.
+e2e_ns_record () {
+    awk -v s="$2" '$1 == "scope" { in_it = ($2 == s); next } in_it' "$1/ns/namespaces" 2> /dev/null
+}
+
+# e2e_netns_records RUN [SCOPE]: how many network namespaces the records of
+# the run directory RUN have for the scope SCOPE and those below it (default
+# every container's, below `container`): what is left of a container's
+# network after its end is a record there, never a pin.
 e2e_netns_records () {
-    python3 -I - "$1" "${2:-container/%}" << 'EOT'
-import os, sqlite3, sys
-if not os.path.exists(sys.argv[1]):
-    print(0)
-else:
-    print(sqlite3.connect(sys.argv[1]).execute(
-        "select count(*) from namespaces where kind = 'net' and scope like ?",
-        (sys.argv[2],)).fetchone()[0])
+    awk -v s="${2:-container}" '
+        $1 == "scope" { in_it = ($2 == s || index($2, s "/") == 1); next }
+        in_it && $1 == "ns" && $2 == "net" { n++ }
+        END { print n + 0 }' "$1/ns/namespaces" 2> /dev/null || echo 0
+}
+
+# e2e_ns_edit RUN SCOPE [FROM]: under the lock of the records of RUN, forget
+# the record of SCOPE, or make it a copy of the record of FROM (what a lost
+# or a stale record of a test is)
+e2e_ns_edit () {
+    python3 -I - "$1/ns" "$2" "${3:-}" << 'EOT'
+import fcntl, os, sys
+d, scope, source = sys.argv[1:]
+lock = open(os.path.join(d, "namespaces.lock"), "a")
+fcntl.flock(lock, fcntl.LOCK_EX)
+head, scopes, cur = [], {}, None
+for line in open(os.path.join(d, "namespaces")).read().splitlines():
+    if line.startswith("scope "):
+        cur = line[6:]
+        scopes[cur] = []
+    elif cur is None:
+        head.append(line)
+    else:
+        scopes[cur].append(line)
+scopes.pop(scope, None)
+if source:
+    scopes[scope] = list(scopes[source])
+tmp = os.path.join(d, ".namespaces.tmp")
+with open(tmp, "w") as f:
+    for line in head:
+        f.write(line + "\n")
+    for name, lines in scopes.items():
+        f.write("scope " + name + "\n")
+        for line in lines:
+            f.write(line + "\n")
+os.rename(tmp, os.path.join(d, "namespaces"))
 EOT
 }
 

@@ -1175,7 +1175,6 @@ mod driver_tests {
             db.clone(),
             engine::EngineOptions {
                 state_dir: dir.path().to_path_buf(),
-                db_path: dir.path().join("db.sqlite"),
                 bridge: config.bridge.clone(),
                 table: "t".into(),
                 helper_exe: "velarx".into(),
@@ -1233,7 +1232,6 @@ mod driver_tests {
                 db.clone(),
                 engine::EngineOptions {
                     state_dir: dir.path().to_path_buf(),
-                    db_path: dir.path().join("db.sqlite"),
                     bridge: config.bridge.clone(),
                     table: "t".into(),
                     helper_exe: "velarx".into(),

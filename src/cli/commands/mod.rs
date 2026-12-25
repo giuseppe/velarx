@@ -370,7 +370,6 @@ fn run_unshare(
     ];
     Err(velarx_runtime::userns::rootless::unshare(
         &config.server.state_dir,
-        &config.paths().database(),
         &argv,
         &env,
         rootless_netns,

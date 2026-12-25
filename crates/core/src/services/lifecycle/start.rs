@@ -3662,7 +3662,7 @@ mod tests {
         use super::{pod_ns_held_by, Kind};
         use std::os::fd::{AsFd, AsRawFd};
         let dir = tempfile::tempdir().unwrap();
-        let records = velarx_netkernel::netns::Records::new(&dir.path().join("db.sqlite"));
+        let records = velarx_netkernel::netns::Records::new(dir.path());
         let ipc = velarx_nsid::open_file("/proc/self/ns/ipc").unwrap();
         let pod = "7a".repeat(32);
         let ns = velarx_nsid::id_of(ipc.as_fd()).unwrap();

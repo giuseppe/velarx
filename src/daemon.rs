@@ -1440,7 +1440,6 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
         db.clone(),
         network::engine::EngineOptions {
             state_dir: config.server.state_dir.clone(),
-            db_path: paths.database(),
             bridge: config.network.bridge.clone(),
             table: "velarx".into(),
             helper_exe: std::env::current_exe().unwrap_or_else(|_| "velarx".into()),

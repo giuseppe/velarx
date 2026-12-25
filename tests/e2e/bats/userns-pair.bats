@@ -46,14 +46,6 @@ monitor_of () {
 un_user () { sh_ unshare readlink /proc/self/ns/user; }
 # the pause process of the pair, as its record says
 pause_pid () { awk '$1 == "pause" { print $2 }' "$WORKDIR/state/ns/pair" 2> /dev/null; }
-# the records of the namespaces in their database
-dbq () {
-    python3 -I - "$WORKDIR/storage/db.sqlite" "$1" << 'EOT'
-import sqlite3, sys
-for row in sqlite3.connect(sys.argv[1]).execute(sys.argv[2]):
-    print(*row)
-EOT
-}
 # the velarx processes of the store (monitors included), and their names
 velarx_processes () { e2e_store_processes "$WORKDIR" | awk '{ print $2 }' | sort | tr '\n' ' '; }
 # Keep the user namespace of PID alive, by an open descriptor (of a process
@@ -80,10 +72,12 @@ as_root () {
     fi
 }
 
+# the record of the namespaces of SCOPE in the run directory
+record_of () { e2e_ns_record "$WORKDIR/state" "$1"; }
 # the holder of the rootless network namespace and the namespace it made
-# (device, inode, handle), as the namespaces tables have them
-holder_pid () { dbq "select pid from holders where scope = 'rootless-netns' and role = 'netns'" 2> /dev/null; }
-holder_file () { dbq "select dev, ino, hex(handle) from namespaces where scope = 'rootless-netns'" 2> /dev/null; }
+# (device, inode, handle), as their record has them
+holder_pid () { record_of rootless-netns | awk '$1 == "holder" && $4 == "netns" { print $2 }'; }
+holder_file () { record_of rootless-netns | awk '$1 == "ns" { print $3, $4, $7 }'; }
 netns_of () { readlink "/proc/$1/ns/net" 2> /dev/null; }
 ip_of () { sh_ container inspect --format "{{(index .NetworkSettings.Networks \"$2\").IPAddress}}" "$1" 2> /dev/null; }
 wait_gone () { e2e_wait_exit "$1"; }
@@ -311,7 +305,7 @@ teardown_file () {
     check "the monitor of the container holds its network namespace by a descriptor" "$n1ns" \
         "$(for f in /proc/$(monitor_of n1)/fd/*; do readlink "$f" 2> /dev/null; done | grep -Fx "$n1ns" | head -1)"
     check "the namespace of the container is recorded, with the monitor as a holder" "1 1" \
-        "$(dbq "select count(*) from namespaces where scope = 'container/$n1id' and kind = 'net'") $(dbq "select count(*) from holders where scope = 'container/$n1id' and role = 'monitor' and pid = $(monitor_of n1)")"
+        "$(record_of "container/$n1id" | grep -c '^ns net ') $(record_of "container/$n1id" | awk -v p="$(monitor_of n1)" '$1 == "holder" && $2 == p && $4 == "monitor"' | wc -l)"
     holder=$(holder_pid)
     check "the rootless network namespace is held by one process" "velarx-netns" "$(cat "/proc/${holder:-0}/comm" 2> /dev/null)"
     check "and that process is in the pair" "$UNS" "$(userns_of "${holder:-0}")"
@@ -321,7 +315,7 @@ teardown_file () {
     sh_ network rm treenet > /dev/null 2>&1
     e2e_wait_exit "$holder"
     check "the namespace of a container is forgotten with it" 0 \
-        "$(dbq "select count(*) from namespaces where scope = 'container/$n1id'")"
+        "$(record_of "container/$n1id" | grep -c '^ns ')"
     check "the holder of the network namespace goes with the last bridge" "" "$(holder_file)"
     check "nothing is pinned for the namespaces of the containers or the bridges" "" \
         "$(ls "$NETNS_DIR" 2> /dev/null)"
@@ -358,7 +352,7 @@ teardown_file () {
     differ "and a new pasta, on the new holder" "$PASTA1" "$PASTA2"
     check "the new pasta is on the new holder" 1 "$(pgrep -fc -- "--netns /proc/$H2/ns/net")"
     check "and the holder of the namespace" 1 \
-        "$(dbq "select count(*) from holders where scope = 'rootless-netns' and pid = ${H2:-0}")"
+        "$(record_of rootless-netns | awk -v p="${H2:-0}" '$1 == "holder" && $2 == p' | wc -l)"
     check "the new container reaches the first" 0 \
         "$(sh_ container exec r3 ping -c1 -W3 "$(ip_of r1 recnet)" > /dev/null 2>&1; echo $?)"
     check "and the second, by name" 0 \

@@ -8,7 +8,7 @@
 //! was recorded, and [`open`] makes a descriptor of it from the handle
 //! (`open_by_handle_at`) where the kernel lets the caller.  The processes
 //! that live in the namespaces are [`Holder`]s with their start times, and
-//! the [`store`] keeps both per boot in the store's database.
+//! the [`store`] keeps both per boot in files of the run directory.
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};

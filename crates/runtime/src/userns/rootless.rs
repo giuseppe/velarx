@@ -223,7 +223,6 @@ pub fn join(config: &Path) -> io::Result<()> {
 /// with the error.  Must be called before any thread is started.
 pub fn unshare(
     run: &Path,
-    db: &Path,
     argv: &[std::ffi::OsString],
     env: &[(String, std::ffi::OsString)],
     rootless_netns: bool,
@@ -241,7 +240,7 @@ pub fn unshare(
         return io::Error::other(format!("velarx unshare: {e}"));
     }
     if rootless_netns {
-        let path = match velarx_netkernel::rootless_netns::path_in(&run.join("networks"), db) {
+        let path = match velarx_netkernel::rootless_netns::path_in(run) {
             Ok(Some(path)) => path,
             Ok(None) => {
                 return io::Error::other(
