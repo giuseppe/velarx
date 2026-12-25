@@ -423,7 +423,9 @@ const KEPT_FDS_ENV: &str = "VELARX_KEPT_FDS";
 /// Whether `name` is one of what the engine keeps in the file descriptor
 /// store of the service manager.
 fn is_kept(name: &str) -> bool {
-    services::StoredAccess::number_of(name).is_some() || velarx_core::image_fetch::is_stored(name)
+    services::StoredAccess::number_of(name).is_some()
+        || velarx_core::image_fetch::is_stored(name)
+        || velarx_core::store_service::is_stored(name)
 }
 
 /// What the engine before this one kept, by name: from the store of the
@@ -691,6 +693,9 @@ async fn run_daemon(
     // The credentials of the lazy pulls the last engine kept, before a file
     // of theirs is fetched; kept for the next one from now on
     let (kept_access, kept) = take_kept_access(handed.kept);
+    let (kept_fetch, kept_store): (Vec<_>, Vec<_>) = kept
+        .into_iter()
+        .partition(|(name, _)| velarx_core::image_fetch::is_stored(name));
     let access = services::AccessStore::new(sdnotify::notify_socket(), kept_access);
     match state.image_service.keep_lazy_access_in(access) {
         Ok(0) => {}
@@ -819,7 +824,7 @@ async fn run_daemon(
             (*state.image_service).clone(),
             tokio::runtime::Handle::current(),
         ),
-        kept,
+        kept_fetch,
         sdnotify::fd_store().as_deref(),
     ) {
         Ok(proxy) => {
@@ -865,12 +870,18 @@ async fn run_daemon(
     // The store service (`org.velarx.Store`) for the services that give the
     // content to others, served here while the daemon runs unless another
     // process serves it already
-    if config.server.store_service {
-        match velarx_core::store_service::spawn_thread(&state.config) {
-            Ok(thread) => thread.into_iter().for_each(|t| t.detach()),
-            Err(e) => warn!("The store service is not served: {e}"),
-        }
-    }
+    let store_service = match config.server.store_service {
+        true => velarx_core::store_service::spawn_thread(
+            &state.config,
+            kept_store,
+            sdnotify::fd_store().as_deref(),
+        )
+        .unwrap_or_else(|e| {
+            warn!("The store service is not served: {e}");
+            None
+        }),
+        false => None,
+    };
 
     state.image_service.sweep_layer_files().await;
     state.image_service.resume_pulls();
@@ -1025,6 +1036,14 @@ async fn run_daemon(
     if let Some(proxy) = image_fetch.as_mut().filter(|p| restarting || p.stored()) {
         proxy.drain(limit).await;
     }
+    let store_service = match store_service {
+        Some((thread, listener)) if restarting || listener.stored() => {
+            thread.drain(limit).await;
+            Some((None, listener))
+        }
+        Some((thread, listener)) => Some((Some(thread), listener)),
+        None => None,
+    };
     // The builds end as builds asked to stop do: their RUN containers are
     // the builds' own, nothing would end them after this process.
     let left = state.build.builds.stop_all(limit).await;
@@ -1078,6 +1097,7 @@ async fn run_daemon(
                     .map(|a| (a.name(), a.fd))
                     .into_iter()
                     .chain(image_fetch.and_then(velarx_core::image_fetch::Proxy::hand_on))
+                    .chain(store_service.and_then(|(_, listener)| listener.hand_on()))
                     .collect(),
             },
             state.server_service.upgrading(),
@@ -1085,6 +1105,10 @@ async fn run_daemon(
     }
     if let Some(path) = &own_socket {
         activation::remove_own_socket(path, socket_file);
+    }
+    // (it serves until the process ends)
+    if let Some((Some(thread), _)) = store_service {
+        thread.detach();
     }
 
     info!("Shutdown complete");

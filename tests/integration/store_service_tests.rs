@@ -869,12 +869,16 @@ async fn test_a_daemon_serves_it_once() {
     let config_path = write_config(base.path());
     let config = velarx_config::Config::load_or_default(&config_path).unwrap();
     // (stopped before the directory goes: else it makes the store again)
-    let _thread = store_service::spawn_thread(&config).unwrap().unwrap();
+    let _thread = store_service::spawn_thread(&config, Vec::new(), None)
+        .unwrap()
+        .unwrap();
     let socket = store_service::socket_path(&config);
     let mut conn = store_service::connect(&socket).await.unwrap();
     assert!(conn.get_info().await.unwrap().is_ok());
     assert!(
-        store_service::spawn_thread(&config).unwrap().is_none(),
+        store_service::spawn_thread(&config, Vec::new(), None)
+            .unwrap()
+            .is_none(),
         "a second one"
     );
     assert!(socket.exists());
@@ -887,7 +891,9 @@ async fn test_a_dropped_service_thread_serves_no_more() {
     let base = tempfile::tempdir().unwrap();
     let config_path = write_config(base.path());
     let config = velarx_config::Config::load_or_default(&config_path).unwrap();
-    let thread = store_service::spawn_thread(&config).unwrap().unwrap();
+    let thread = store_service::spawn_thread(&config, Vec::new(), None)
+        .unwrap()
+        .unwrap();
     let socket = store_service::socket_path(&config);
     let mut conn = store_service::connect(&socket).await.unwrap();
     assert!(conn.get_info().await.unwrap().is_ok());

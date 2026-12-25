@@ -24,7 +24,10 @@ Delegate=yes
 OOMPolicy=continue
 # The engine keeps in its file descriptor store what it must not lose at a
 # restart and must not write to a disk: the credentials of the lazy pulls
-# (one file).  Kept while it is stopped (an idle exit too):
+# (one file), and the listeners it binds itself (the image fetches of the
+# lazy pulls, the store service it serves), so that a client that connects
+# while it restarts waits for the next one.  Kept while it is stopped (an
+# idle exit too):
 # `systemctl --user clean --what=fdstore velarx-engine` drops it
 FileDescriptorStoreMax=128
 FileDescriptorStorePreserve=yes
