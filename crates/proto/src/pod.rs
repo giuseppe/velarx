@@ -685,6 +685,22 @@ pub struct PodSpec {
     /// The command line that made the pod (podman's `CreateCommand`)
     #[serde(default)]
     pub create_command: Vec<String>,
+    /// The CPUs of the infra container; unset: `[cpu] infra_ctr_cpuset`
+    #[serde(default)]
+    pub infra_cpuset: Option<String>,
+    /// The CPU shares of the infra container
+    #[serde(default)]
+    pub infra_cpu_shares: Option<u64>,
+    /// The CFS quota of the infra container, microseconds
+    #[serde(default)]
+    pub infra_cpu_quota: Option<i64>,
+    /// The CFS period of the infra container, microseconds
+    #[serde(default)]
+    pub infra_cpu_period: Option<u64>,
+    /// The CPUs of the monitor of the infra container; unset: `[cpu]
+    /// infra_ctr_cpuset`
+    #[serde(default)]
+    pub monitor_cpuset: Option<String>,
 }
 
 // (with the service only: the engine reads the documents; the thin client of

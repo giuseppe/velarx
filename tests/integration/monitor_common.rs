@@ -662,6 +662,7 @@ impl Fixture {
             image: None,
             cgroup: None,
             hosts: None,
+            cputune: None,
             pod: None,
             removal: RemovalPlan {
                 bundle: self.bundle.clone(),

@@ -1147,6 +1147,26 @@ impl PodService {
             req.hostname = String::new();
         }
         req.runtime = spec.runtime.clone();
+        // (on the reserved CPUs, unless the pod gives its own: a workload's)
+        let cpuset = spec
+            .infra_cpuset
+            .clone()
+            .or_else(|| self.container_service.infra_cpuset().map(str::to_string))
+            .filter(|c| !c.is_empty());
+        if cpuset.is_some()
+            || spec.infra_cpu_shares.is_some()
+            || spec.infra_cpu_quota.is_some()
+            || spec.infra_cpu_period.is_some()
+        {
+            req.resources = Some(velarx_proto::request::ResourceLimits {
+                cpuset_cpus: cpuset,
+                cpu_shares: spec.infra_cpu_shares,
+                cpu_quota: spec.infra_cpu_quota,
+                cpu_period: spec.infra_cpu_period,
+                ..Default::default()
+            });
+        }
+        req.monitor_cpuset = spec.monitor_cpuset.clone();
         // (the pod's mode; "" takes the configuration's like any container)
         req.cgroups = spec.cgroups;
         req.networks = spec.networks.clone();

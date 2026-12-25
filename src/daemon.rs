@@ -1174,9 +1174,15 @@ pub(crate) async fn build_services(
 ) -> anyhow::Result<Arc<AppState>> {
     let core = build_core(config, config_path, role).await?;
     // After a reboot, what ran does not: set the records right, once.
-    if let Err(e) = core.container_service.reconcile_boot().await {
-        warn!("Cannot reconcile the containers with this boot: {}", e);
-    }
+    let new_boot = match core.container_service.reconcile_boot().await {
+        Ok(new) => new,
+        Err(e) => {
+            warn!("Cannot reconcile the containers with this boot: {}", e);
+            false
+        }
+    };
+    // (what a killed monitor or engine left of the tuning of CPUs)
+    core.container_service.restore_cpu_tuning(new_boot).await;
     core.net_engine.release_stale_cni().await;
     // the layers of the images a monitor removed with its container
     tokio::spawn({
@@ -1470,6 +1476,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
             volume_service: volume_service.clone(),
         })?
         .with_containers_config(config.containers.clone())
+        .with_cpu(config.cpu.clone())
         .with_default_stop_timeout(config.engine.stop_timeout)
         .with_nri(&config.nri)
         .with_base_hosts_file(&config.containers.base_hosts_file)

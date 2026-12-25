@@ -185,6 +185,9 @@ struct ExecProcess<'a> {
     no_new_privileges: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     capabilities: Option<ExecCaps>,
+    /// The CPUs of the container's execs, as its spec has them
+    #[serde(rename = "execCPUAffinity", skip_serializing_if = "Option::is_none")]
+    exec_cpu_affinity: Option<serde_json::Value>,
 }
 
 #[derive(serde::Serialize)]
@@ -277,6 +280,7 @@ fn exec_process<'a>(
         user,
         no_new_privileges: p["noNewPrivileges"].as_bool().unwrap_or(false),
         capabilities,
+        exec_cpu_affinity: p.get("execCPUAffinity").filter(|a| a.is_object()).cloned(),
     })
 }
 
@@ -1068,6 +1072,12 @@ mod tests {
         let p = serde_json::to_value(exec_process(&cfg, Some(&created), &req).unwrap()).unwrap();
         assert_eq!(p["env"], json!(["PATH=/bin", "A=old"]));
         assert_eq!(p["cwd"], "/");
+        assert!(p.get("execCPUAffinity").is_none());
+        // (the CPUs of the execs of the container are those of every exec)
+        let mut created = created;
+        created["execCPUAffinity"] = json!({"final": "3"});
+        let p = serde_json::to_value(exec_process(&cfg, Some(&created), &req).unwrap()).unwrap();
+        assert_eq!(p["execCPUAffinity"], json!({"final": "3"}));
     }
 
     #[test]

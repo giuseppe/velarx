@@ -288,6 +288,13 @@ pub struct ContainerConfig {
     /// the chain an enforced start verifies
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<PinnedImage>,
+    /// The tuning of its CPUs for low latency, applied when it starts and
+    /// undone when it ends (`crate::cputune`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_tuning: Option<velarx_proto::request::CpuTuning>,
+    /// The CPUs its monitor runs on, in place of `[cpu] infra_ctr_cpuset`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_cpuset: Option<String>,
 }
 
 impl ContainerConfig {

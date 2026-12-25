@@ -2874,7 +2874,14 @@ impl ContainerService {
         }
         // The monitor takes no service manager from the server, and the
         // output of a container is the caller's only where there is one.
+        // (on the reserved CPUs: never on those of a container)
+        let cpus = self
+            .monitor_cpus(config)
+            .map(|c| velarx_base::spawn::cpu_set(&c))
+            .transpose()
+            .map_err(io_error)?;
         let opts = velarx_base::spawn::SpawnOptions {
+            cpus,
             notify_socket: self.supervision.notify_socket.clone(),
             preserve_fds: self.supervision.listen_fds.clone(),
             env: crate::userns::rootless::marker_env(),
@@ -3277,6 +3284,13 @@ impl ContainerService {
         } else {
             0
         };
+        // (its CPUs are tuned once its process is there, before it runs)
+        if let Err(e) = self.tune_cpus(container, pid).await {
+            if let Some(events) = events {
+                self.observe_started(&container.id, events);
+            }
+            return Err(e);
+        }
         let call_dir = dir.clone();
         let started = tokio::task::spawn_blocking(move || client::start(&call_dir, wait_ms))
             .await

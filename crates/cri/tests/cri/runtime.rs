@@ -48,8 +48,15 @@ pub fn sandbox_config() -> PodSandboxConfig {
 }
 
 pub async fn run_pod(cri: &velarx_cri::service::Cri<Mock>) -> String {
+    run_pod_with(cri, sandbox_config()).await
+}
+
+pub async fn run_pod_with(
+    cri: &velarx_cri::service::Cri<Mock>,
+    config: PodSandboxConfig,
+) -> String {
     cri.run_pod_sandbox(Request::new(RunPodSandboxRequest {
-        config: Some(sandbox_config()),
+        config: Some(config),
         runtime_handler: String::new(),
     }))
     .await
@@ -356,14 +363,14 @@ async fn sandbox_options_and_refusals() {
         .iter()
         .map(|h| h.name.as_str())
         .collect();
-    assert_eq!(names, ["", "crun", "kata"]);
+    assert_eq!(names, ["", "crun", "kata", "high-performance"]);
     // the features are each runtime's own (the unnamed handler is crun)
     let userns: Vec<_> = status
         .runtime_handlers
         .iter()
         .map(|h| h.features.as_ref().unwrap().user_namespaces)
         .collect();
-    assert_eq!(userns, [true, true, false]);
+    assert_eq!(userns, [true, true, false, true]);
 
     // hostIPC and hostPID are the pod's: the engine is told, the status says so
     let options = cfg
@@ -3650,5 +3657,156 @@ async fn the_events_of_a_dropped_create_are_not_relayed() {
     assert_eq!(
         ev.container_event_type,
         ContainerEventType::ContainerStartedEvent as i32
+    );
+}
+
+/// A pod of the handler `high-performance`, which allows the annotations of
+/// CRI-O's high-performance hooks and pins the execs.
+async fn high_performance_pod(
+    cri: &velarx_cri::service::Cri<Mock>,
+    annotations: &[(&str, &str)],
+) -> (String, PodSandboxConfig) {
+    let mut config = sandbox_config();
+    config.annotations.extend(
+        annotations
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string())),
+    );
+    let pod = cri
+        .run_pod_sandbox(Request::new(RunPodSandboxRequest {
+            config: Some(config.clone()),
+            runtime_handler: "high-performance".into(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .pod_sandbox_id;
+    (pod, config)
+}
+
+fn exclusive_container(name: &str, cpus: &str) -> ContainerConfig {
+    let mut c = container_config();
+    c.metadata.as_mut().unwrap().name = name.into();
+    let r = c.linux.as_mut().unwrap().resources.as_mut().unwrap();
+    r.cpu_shares = 2048;
+    r.cpuset_cpus = cpus.into();
+    c
+}
+
+#[tokio::test]
+async fn the_annotations_of_a_high_performance_pod_tune_the_cpus_of_its_guaranteed_containers() {
+    let (mock, cri) = Mock::cri();
+    let (pod, config) = high_performance_pod(
+        &cri,
+        &[
+            ("cpu-load-balancing.crio.io", "disable"),
+            ("cpu-quota.crio.io", "disable"),
+            ("irq-load-balancing.crio.io", "disable"),
+            ("cpu-c-states.crio.io", "max_latency:5"),
+            ("cpu-freq-governor.crio.io", "performance"),
+            ("cpu-shared.crio.io/app", "enable"),
+        ],
+    )
+    .await;
+    let create = |c: ContainerConfig| {
+        cri.create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod.clone(),
+            config: Some(c),
+            sandbox_config: Some(config.clone()),
+        }))
+    };
+    create(exclusive_container("app", "2-3")).await.unwrap();
+    // (a container without whole CPUs of its own is left alone)
+    create(container_config()).await.unwrap();
+    let s = mock.st.lock().unwrap();
+    let t = s.container_creates[0].cpu_tuning.as_ref().unwrap();
+    assert!(t.no_load_balancing && t.no_cfs_quota && t.shared_cpus && t.exec_first_cpu);
+    assert_eq!(t.irq, velarx_proto::request::IrqBalancing::Off);
+    assert_eq!(t.c_states.as_deref(), Some("5"));
+    assert_eq!(t.freq_governor.as_deref(), Some("performance"));
+    assert!(s.container_creates[1].cpu_tuning.is_none());
+}
+
+#[tokio::test]
+async fn the_annotations_of_a_handler_that_does_not_allow_them_tune_nothing() {
+    let (mock, cri) = Mock::cri();
+    let mut config = sandbox_config();
+    config
+        .annotations
+        .insert("cpu-load-balancing.crio.io".into(), "disable".into());
+    let pod = run_pod_with(&cri, config.clone()).await;
+    cri.create_container(Request::new(CreateContainerRequest {
+        pod_sandbox_id: pod,
+        config: Some(exclusive_container("app", "2")),
+        sandbox_config: Some(config),
+    }))
+    .await
+    .unwrap();
+    assert!(mock.st.lock().unwrap().container_creates[0]
+        .cpu_tuning
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_bad_c_state_annotation_is_refused() {
+    let (_, cri) = Mock::cri();
+    let (pod, config) = high_performance_pod(&cri, &[("cpu-c-states.crio.io", "sometimes")]).await;
+    let e = cri
+        .create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod,
+            config: Some(exclusive_container("app", "2")),
+            sandbox_config: Some(config),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn a_pod_of_a_workload_gets_its_cpus_and_its_allowed_annotations() {
+    let (mock, cri) = Mock::cri();
+    let mut config = sandbox_config();
+    config.annotations.extend(
+        [
+            (
+                "target.workload.openshift.io/management",
+                "{\"effect\": \"PreferredDuringScheduling\"}",
+            ),
+            (
+                "resources.workload.openshift.io/main",
+                "{\"cpushares\": 20, \"cpulimit\": 500}",
+            ),
+            ("workload/extra", "x"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string())),
+    );
+    let pod = run_pod_with(&cri, config.clone()).await;
+    cri.create_container(Request::new(CreateContainerRequest {
+        pod_sandbox_id: pod,
+        config: Some(container_config()),
+        sandbox_config: Some(config),
+    }))
+    .await
+    .unwrap();
+    let s = mock.st.lock().unwrap();
+    let infra = &s.pod_creates[0].infra_cpu;
+    assert_eq!(infra.cpuset.as_deref(), Some("0-1"));
+    assert_eq!(infra.monitor_cpuset.as_deref(), Some("0-1"));
+    assert_eq!(infra.shares, Some(2));
+    let c = &s.container_creates[0];
+    let r = c.resources.as_ref().unwrap();
+    assert_eq!(
+        (
+            r.cpu_shares,
+            r.cpu_quota,
+            r.cpu_period,
+            r.cpuset_cpus.as_deref()
+        ),
+        (Some(20), Some(5000), Some(10000), Some("0-1"))
+    );
+    assert_eq!(c.monitor_cpuset.as_deref(), Some("0-1"));
+    assert_eq!(
+        c.annotations.get("workload/extra").map(String::as_str),
+        Some("x")
     );
 }

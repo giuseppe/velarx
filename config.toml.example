@@ -623,6 +623,59 @@ insecure_entitlements = []
 # default_annotations = { "org.example.vm/memory" = "512" }
 # privileged_without_host_devices = true
 # infra_container = true
+# The CPUs of a low latency node (CRI-O's high-performance runtime handler):
+# a handler whose allowed_annotations name cpu-load-balancing.crio.io,
+# cpu-quota.crio.io, irq-load-balancing.crio.io, cpu-c-states.crio.io,
+# cpu-freq-governor.crio.io or cpu-shared.crio.io (as patterns: "*.crio.io")
+# tunes the CPUs of the guaranteed containers with whole CPUs of their own
+# that the annotations of their pod ask for, when they start, and gives them
+# back when they end, after a crash of the engine or of a monitor too.
+# With exec_cpu_affinity set to "first" the execs of those containers run on
+# their first CPU (the first shared one).
+# [runtimes.performance]
+# path = "/usr/bin/crun"
+# allowed_annotations = ["*.crio.io"]
+# exec_cpu_affinity = "first"
+
+# The CPUs of the node for low latency, and the files of the host the tuning
+# of the CPUs of a container writes.  The engine (as root) writes the cpusets
+# of the cgroups above a container, /proc/irq/default_smp_affinity, the banned
+# CPUs of irqbalance, the resume latency and the governor of the CPUs.
+[cpu]
+# The CPUs of the infra containers and of the monitors (the reserved CPUs of
+# the kubelet); empty: all
+infra_ctr_cpuset = ""
+# The CPUs a container with exclusive CPUs gets beside them when its pod
+# asks with cpu-shared.crio.io/CONTAINER = "enable"; empty: none
+shared_cpuset = ""
+# The configuration of irqbalance whose IRQBALANCE_BANNED_CPUS follow the
+# CPUs taken out of the interrupts (made when missing and its directory is
+# there)
+irqbalance_config_file = "/etc/sysconfig/irqbalance"
+# The banned CPUs of the host are kept here, and put back at the first start
+# after a boot; "disable": never
+irqbalance_config_restore_file = "/etc/sysconfig/orig_irq_banned_cpus"
+# The unit restarted (if it runs) when the banned CPUs change; "": none
+irqbalance_service = "irqbalance.service"
+# Where sysfs and procfs are (the tests point them at trees of their own)
+sysfs = "/sys"
+procfs = "/proc"
+
+# The workloads of the node (CRI-O's workloads, OpenShift's workload
+# partitioning).  A pod with the annotation activation_annotation is of the
+# workload: its containers get its resources, or those the JSON of the pod
+# annotation ANNOTATION_PREFIX/CONTAINER gives ({"cpushares": 20, "cpuset":
+# "0-1", "cpuquota": 0, "cpuperiod": 0, "cpulimit": MILLICORES});
+# ANNOTATION_PREFIX/POD those of its infra container, whose cpuset is also
+# that of the monitors of the pod.  allowed_annotations are more annotations
+# its pods pass on, as a runtime's.  velarx-cri applies them.
+# [workloads.management]
+# activation_annotation = "target.workload.openshift.io/management"
+# annotation_prefix = "resources.workload.openshift.io"
+# allowed_annotations = []
+# [workloads.management.resources]
+# cpushares = 0
+# cpuset = "0-1"
 
 # What the plugins of NRI may change in a container.  NRI is run by the CRI
 # frontend (velarx-cri); the engine applies what the plugins ask for and

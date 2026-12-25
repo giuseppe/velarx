@@ -625,6 +625,60 @@ tracker's gap analysis.
   denied calls get `ENOSYS` and its `exec`s fail.  A call is named for x86-64 and
   aarch64 (`syscall N` elsewhere); CRI-O's kill after a delay of a container that went on calling is not done:
   `stop` stops at the first call.
+* The CPUs of low latency pods, as CRI-O's high-performance hooks: a pod of
+  a runtime handler whose `allowed_annotations` name them (as patterns:
+  `"*.crio.io"`) asks with `cpu-load-balancing.crio.io`, `cpu-quota.crio.io`,
+  `irq-load-balancing.crio.io` (`disable`, the older `true`; IRQs also
+  `housekeeping`) of the pod, or `KEY/CONTAINER` for one container,
+  `cpu-c-states.crio.io` (`enable`, `disable`, `max_latency:MICROSECONDS`)
+  and `cpu-freq-governor.crio.io` of the pod, and
+  `cpu-shared.crio.io/CONTAINER = enable`.  As in CRI-O only a container of a
+  guaranteed pod (no `burstable` or `besteffort` in its cgroup parent) with
+  whole CPUs (shares a multiple of 1024) and a cpuset is tuned; the others
+  are left alone.  The engine, as root, tunes the CPUs after the runtime
+  created the container and before it starts: the container's exclusive CPUs
+  become an isolated cpuset partition (cgroup v2; the cgroups above it get
+  them in `cpuset.cpus.exclusive`), its CFS quota (and its pod's) is `max`,
+  they leave `/proc/irq/default_smp_affinity` and join the banned CPUs of
+  irqbalance (its file is made when the distribution ships none; its unit
+  is restarted), their resume latency and governor
+  are set.  With `housekeeping` the thread siblings of the first CPU stay in
+  the interrupts, and the container is told them in
+  `OPENSHIFT_HOUSEKEEPING_CPUS`.  A container with shared CPUs gets `[cpu]
+  shared_cpuset` in its cpuset, `OPENSHIFT_ISOLATED_CPUS` and
+  `OPENSHIFT_SHARED_CPUS`, and a threaded cgroup `cgroup-child` with its
+  exclusive CPUs alone, which is then the isolated partition: the
+  container's own cgroup keeps the shared CPUs, and the workload moves the
+  processes (`cgroup.procs`) or threads (`cgroup.threads`) that need the
+  exclusive ones into it.  What was changed is kept in a record of the state directory;
+  the monitor undoes it when the container ends (the engine, when the
+  container has no monitor), and the engine at its start undoes what a
+  container that ended while no one could left.  At the first start after a
+  boot the banned CPUs of irqbalance are put back from `[cpu]
+  irqbalance_config_restore_file`, as in CRI-O.  Differences: no handler is
+  special by its name (CRI-O's `high-performance` runtime type): the
+  annotations its handler allows are what counts; the interrupts, the
+  C-states and the governor are those of the exclusive CPUs only, not of the
+  shared ones too; irqbalance is restarted through systemd
+  (`irqbalance_service`), its `--oneshot` is not run; cgroup v1 and
+  `GOMAXPROCS` are not done.
+* `exec_cpu_affinity = "first"` of a `[runtimes.NAME]` table: the execs of
+  a container that is tuned (above) run on its first CPU, the first of its
+  shared CPUs when it has some.  The engine writes it in the configuration of
+  the container as `process.execCPUAffinity.final`, which crun applies to
+  every exec once it is in the container's cgroup; CRI-O pins the exec before
+  it joins (`initial`).
+* `[cpu] infra_ctr_cpuset` (CRI-O's `infra_ctr_cpuset`): the infra
+  containers and every monitor run on those CPUs (the monitor is started on
+  them; the container's own processes are given their cpuset by the runtime).
+* `[workloads.NAME]` (CRI-O's workloads, OpenShift's workload
+  partitioning): a pod with the `activation_annotation` gets the resources
+  of the workload for its containers (`cpushares`, `cpuset`, `cpuquota`,
+  `cpuperiod`, `cpulimit` in millicores), each replaced by the JSON of its pod
+  annotation `ANNOTATION_PREFIX/CONTAINER`; `ANNOTATION_PREFIX/POD` is its
+  infra container's, whose cpuset is also its monitors'.  The workload's
+  `allowed_annotations` are added to its handler's.  Unlike CRI-O, the
+  monitors get the cpuset of `POD`, not its shares.
 
 ## exec, attach and port-forward
 

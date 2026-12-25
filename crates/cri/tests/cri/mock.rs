@@ -250,21 +250,41 @@ impl Engine for Mock {
             api_version: "1.44".into(),
             cgroup_manager: velarx_proto::system::CgroupManager::Cgroupfs,
             oci_runtime: "crun".into(),
-            oci_runtimes: vec!["kata".into()],
+            oci_runtimes: vec!["kata".into(), "high-performance".into()],
             handler_support: vec![
                 velarx_proto::engine::RuntimeHandlerSupport {
                     name: "crun".into(),
                     recursive_read_only_mounts: true,
                     user_namespaces: true,
                     allowed_annotations: Vec::new(),
+                    ..Default::default()
                 },
                 velarx_proto::engine::RuntimeHandlerSupport {
                     name: "kata".into(),
                     recursive_read_only_mounts: true,
                     user_namespaces: false,
                     allowed_annotations: vec!["io.katacontainers.*".into()],
+                    ..Default::default()
+                },
+                velarx_proto::engine::RuntimeHandlerSupport {
+                    name: "high-performance".into(),
+                    recursive_read_only_mounts: true,
+                    user_namespaces: true,
+                    allowed_annotations: vec!["*.crio.io".into()],
+                    exec_cpu_affinity: "first".into(),
                 },
             ],
+            workloads: vec![velarx_proto::engine::Workload {
+                name: "management".into(),
+                activation_annotation: "target.workload.openshift.io/management".into(),
+                annotation_prefix: "resources.workload.openshift.io".into(),
+                allowed_annotations: vec!["workload/*".into()],
+                resources: velarx_proto::request::WorkloadResources {
+                    cpushares: 2,
+                    cpuset: "0-1".into(),
+                    ..Default::default()
+                },
+            }],
             cgroup_controllers: s.controllers.clone(),
             infra_image: s.infra_image.clone(),
         })

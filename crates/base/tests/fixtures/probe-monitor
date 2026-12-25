@@ -5,6 +5,7 @@
 # repository, never written by a test: no ETXTBSY from another test's fork).
 d="$3"
 cat /proc/self/cgroup > "$d/cgroup"
+sed -n 's/^Cpus_allowed_list:\s*//p' /proc/self/status > "$d/cpus"
 ls /proc/self/fd > "$d/fds"
 readlink /proc/self/fd/0 > "$d/stdin"
 for n in 3 4 5 6 7; do if [ -e /proc/self/fd/$n ]; then
