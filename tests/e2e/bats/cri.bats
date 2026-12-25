@@ -121,6 +121,8 @@ SH
     export VELARX_REGISTRIES_CONF=${VELARX_REGISTRIES_CONF:-$XDG_CONFIG_HOME/velarx/registries.conf}
     # a block IO class on the device of the work directory (when it is one)
     BLOCKDEV=$(findmnt -n -o MAJ:MIN -T "$WORKDIR" | tr -d ' ')
+    # (the io controller takes whole disks: the disk of a partition)
+    [ -e "/sys/dev/block/$BLOCKDEV/partition" ] && BLOCKDEV=$(cat "/sys/dev/block/$BLOCKDEV/../dev")
     export BLOCKDEV
     printf '{"classes": {"slow": {"weight": 100, "devices": [{"path": "/dev/block/%s", "read_bps": 10485760}]}}}\n' "$BLOCKDEV" > "$WORKDIR/blockio.json"
     METRICS_PORT=$(free_port)
