@@ -162,7 +162,7 @@ SYSTEM_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service velarx-p2p-overlay.s
 USER_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service) $(if $(API),,velarx-api.service velarx-api.socket) $(if $(CRI),,velarx-cri.service velarx-cri.socket),$(sort $(notdir $(wildcard systemd/user/*.service systemd/user/*.socket systemd/user/*.timer))))
 
 .DEFAULT_GOAL := all
-.PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands rustdoc-check build build-debug build-default build-engine build-kube build-quadlet build-client build-p2p \
+.PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands rustdoc-check build build-debug build-default build-engine build-shared build-registry build-kube build-quadlet build-client build-p2p \
 	build-api build-cri build-pkg man \
 	fmt fmt-check clippy check install install-files uninstall list \
 	test test-diff test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri cri-tests cri-e2e critest-root cri-kubelet test-workspace test-all \
@@ -210,7 +210,23 @@ unsetup-env: ## remove .velarx-dev.mk written by setup-env
 
 # ---- build ----
 
-build: build-engine build-kube build-quadlet build-client build-p2p build-api build-cri ## all binaries, per package (velarx, monitor, client, p2p, api, cri)
+build: build-shared build-registry build-kube build-client build-p2p build-api build-cri ## all binaries (velarx, monitor, client, p2p, api, cri)
+
+# The binaries whose packages resolve the features of every crate alike, in
+# one cargo build: the crates they share are compiled once, and none of them
+# gets a feature it would not have in a build of its own package (`cargo
+# tree -e normal -f '{p} [{f}]'` of velarx-bin alone and with the others
+# lists the same).  Not velarx-p2p (it turns on more features of futures,
+# once_cell, tokio-util and others, and the default features of velarx),
+# velarx-registry (its `net` feature, an HTTP client), velarx-kube (no
+# engine feature of velarx-config and velarx-registry), the frontends (TLS,
+# HTTP servers) and the thin client: their own builds.
+SHARED_BINS = velarx velarx-monitor velarx-dir velarx-quadlet
+build-shared: ## velarx, velarx-monitor, velarx-dir and velarx-quadlet, in one cargo build
+	$(BUILD) -p velarx-bin -p velarx-monitor-bin -p velarx-dir -p velarx-quadlet-bin $(addprefix --bin ,$(SHARED_BINS))
+
+build-registry: ## velarx-registry, the fetcher of the registries
+	$(BUILD) -p velarx-registry-bin
 
 build-debug: ## all binaries, debug profile (what the e2e tests run)
 	$(MAKE) build PROFILE=debug
