@@ -303,6 +303,14 @@ pub fn pause_held(dir: &Path) -> io::Result<HeldPause> {
     Ok(HeldPause(conn))
 }
 
+impl Drop for HeldPause {
+    /// The end of the connection, sent now: a copy of its descriptor that a
+    /// child holds between its fork and its exec keeps no container frozen.
+    fn drop(&mut self) {
+        let _ = self.0.socket().shutdown(std::net::Shutdown::Both);
+    }
+}
+
 impl HeldPause {
     /// Thaw the container: it runs when this returns.  No error when
     /// somebody thawed it, or it ended, before.
