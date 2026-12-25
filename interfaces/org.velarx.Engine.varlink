@@ -1625,7 +1625,10 @@ type TransferStats (
 	by_source: []BySource,
 	# The layers that were in the store already
 	layers_cached: int,
-	duration_ms: int
+	duration_ms: int,
+	# The size of each layer the pull fetched (as its manifest gives it),
+	# not of those in the store already
+	layer_sizes: []int
 )
 
 # A tag `ImagePush` pushed with `all_tags`, and the digest of its
@@ -3678,9 +3681,16 @@ method PodLogs(name: string, opts: PodLogOptions) -> (line: ?PodLogLine)
 # (none: for ever) when `follow`, else those kept, and the last
 # reply without one.  A follow is answered first with a reply
 # without an event once the engine took it: the events after that
-# reply are sent.  A follow ends when the client closes the
-# connection.
-method EventList(filters: []Filter, since_ns: ?int, until_ns: ?int, follow: bool) -> (event: ?Event)
+# reply are sent.  A follow that is too slow to read them misses
+# some: a reply without an event says how many (`missed`).  A follow
+# ends when the client closes the connection.
+method EventList(filters: []Filter, since_ns: ?int, until_ns: ?int, follow: bool) -> (
+	event: ?Event,
+	# A follow that was too slow to read them missed this many events of
+	# the engine (of any kind, those of its filters among them); the reply
+	# has no event
+	missed: ?int
+)
 
 # Resize the terminal of an exec session: `height` and `width` in
 # characters; `running`: only once the command runs.

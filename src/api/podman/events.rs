@@ -311,6 +311,9 @@ fn check_filters(filters: &Filters) -> ApiResult<()> {
 pub trait EventOut {
     /// Send `ev`: false once the reader went away.
     async fn send(&mut self, ev: &Event) -> bool;
+    /// Tell that the reader was too slow and missed `n` events: false once
+    /// it went away.
+    async fn missed(&mut self, n: u64) -> bool;
     /// `f`, unless the reader goes away first.
     async fn while_there<T>(&self, f: impl Future<Output = T>) -> Option<T>;
 }
@@ -387,8 +390,8 @@ impl EventsRun {
         loop {
             let next = async {
                 match rx.recv().await {
-                    Ok(ev) => Some(ev),
-                    Err(broadcast::error::RecvError::Lagged(_)) => Some(Arc::new(lagged())),
+                    Ok(ev) => Some(Ok(ev)),
+                    Err(broadcast::error::RecvError::Lagged(n)) => Some(Err(n)),
                     Err(broadcast::error::RecvError::Closed) => None,
                 }
             };
@@ -400,8 +403,15 @@ impl EventsRun {
                     None => next.await,
                 }
             });
-            let Some(Some(ev)) = waited.await else {
-                return Ok(());
+            let ev = match waited.await {
+                Some(Some(Ok(ev))) => ev,
+                Some(Some(Err(n))) => {
+                    if !out.missed(n).await {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                _ => return Ok(()),
             };
             if ev.seq <= last_seq || kept_until.is_some_and(|t| ev.time_nano <= t) {
                 continue;
@@ -479,12 +489,6 @@ async fn deliver_kept(
 /// where they are kept.
 const POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Marker for events a slow client missed: it has seq 0 and no filter
-/// matches it, so it is skipped.
-fn lagged() -> Event {
-    Event::new(EventKind::System, "lagged", "", "")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,5 +536,56 @@ mod tests {
         assert_eq!(h.len(), 2);
         assert_eq!(h[0].action, "create");
         assert!(h[0].seq < h[1].seq);
+    }
+
+    /// What a follow was sent: the actions of the events, and `missed N`.
+    #[derive(Clone, Default)]
+    struct Told(Arc<Mutex<Vec<String>>>);
+
+    impl EventOut for Told {
+        async fn send(&mut self, ev: &Event) -> bool {
+            self.0.locked().push(ev.action.clone());
+            true
+        }
+
+        async fn missed(&mut self, n: u64) -> bool {
+            self.0.locked().push(format!("missed {n}"));
+            true
+        }
+
+        async fn while_there<T>(&self, f: impl Future<Output = T>) -> Option<T> {
+            Some(f.await)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follow_that_is_too_slow_is_told_how_many_events_it_missed() {
+        let hub = EventHub::default();
+        let (_, rx) = hub.subscribe();
+        let run = EventsRun {
+            q: EventsQuery {
+                filters: Filters::default(),
+                stream: true,
+                follow_kept: false,
+            },
+            since: None,
+            until: None,
+            history: Vec::new(),
+            rx,
+            kept_until: None,
+            follows_kept: None,
+        };
+        // (the channel keeps 1024 events: the follow reads none until the
+        // end, so the first ones are lost)
+        for i in 0..1030 {
+            hub.emit_live(Event::new(EventKind::Container, &format!("e{i}"), "a", "a"));
+        }
+        drop(hub);
+        let told = Told::default();
+        run.deliver(told.clone()).await.unwrap();
+        let told = told.0.locked();
+        assert_eq!(told.len(), 1025);
+        assert_eq!(told[..2], ["missed 6", "e6"]);
+        assert_eq!(told.last().unwrap(), "e1029");
     }
 }

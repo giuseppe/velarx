@@ -575,7 +575,12 @@ pub fn demux(buf: &mut Vec<u8>, out: &mut Vec<u8>, err: &mut Vec<u8>) {
 fn event_of(ev: records::Event) -> EngineEvent {
     EngineEvent {
         object: ev.kind.word().to_string(),
-        container_id: if ev.id.is_empty() { ev.name } else { ev.id },
+        container_id: if ev.id.is_empty() {
+            ev.name.clone()
+        } else {
+            ev.id
+        },
+        name: ev.name,
         pod_id: ev.attributes.get("podId").cloned().unwrap_or_default(),
         action: ev.action,
         time_ns: ev.time_ns,
@@ -873,7 +878,7 @@ impl Engine for Varlink {
         namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
         lazy: velarx_proto::lazy::LazyPolicy,
-    ) -> Result<String> {
+    ) -> Result<PullResult> {
         let spec = wire::PullSpec {
             lazy,
             source: reference.to_string(),
@@ -895,9 +900,13 @@ impl Engine for Varlink {
             }
             None => (None, Vec::new()),
         };
-        raw_call!(self.image_pull(spec, access, fds))?
-            .id
-            .ok_or_else(|| EngineError::Other("the engine pulled no image".into()))
+        let pulled = raw_call!(self.image_pull(spec, access, fds))?;
+        Ok(PullResult {
+            id: pulled
+                .id
+                .ok_or_else(|| EngineError::Other("the engine pulled no image".into()))?,
+            stats: pulled.stats.unwrap_or_default(),
+        })
     }
 
     async fn image_remove(&self, id: &str) -> Result<()> {
@@ -938,7 +947,7 @@ impl Engine for Varlink {
         }
     }
 
-    async fn events(&self) -> Result<tokio::sync::mpsc::Receiver<EngineEvent>> {
+    async fn events(&self) -> Result<tokio::sync::mpsc::Receiver<Followed>> {
         let filters = vec![wire::Filter {
             key: "type".into(),
             values: vec!["container".into(), "pod".into()],
@@ -968,8 +977,12 @@ impl Engine for Varlink {
                     () = out.closed() => return,
                 };
                 let Some(listed) = listed else { return };
-                let Some(ev) = listed.event else { continue };
-                if out.send(event_of(ev)).await.is_err() {
+                let followed = match (listed.event, listed.missed) {
+                    (Some(ev), _) => Followed::Event(event_of(ev)),
+                    (None, Some(n)) => Followed::Missed(n),
+                    (None, None) => continue,
+                };
+                if out.send(followed).await.is_err() {
                     return;
                 }
             }

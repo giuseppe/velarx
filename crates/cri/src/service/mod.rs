@@ -9,7 +9,7 @@ mod creation;
 mod image;
 mod runtime;
 
-use crate::engine::{Engine, EngineError};
+use crate::engine::{Engine, EngineError, Followed};
 use crate::stream::Sessions;
 use std::sync::{Arc, Mutex};
 use tonic::Status;
@@ -86,6 +86,8 @@ pub struct Cri<E: Engine> {
     pub(crate) creations: Arc<creation::Creations>,
     /// NRI, when it is on
     pub(crate) nri: Option<Arc<crate::nri::Nri>>,
+    /// The metrics, when they are served
+    pub(crate) metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 impl<E: Engine> Cri<E> {
@@ -114,7 +116,14 @@ impl<E: Engine> Cri<E> {
             engine_infra_image: tokio::sync::OnceCell::new(),
             creations: Default::default(),
             nri: None,
+            metrics: None,
         }
+    }
+
+    /// Count the pulls and the events of the containers in `metrics`.
+    pub fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Whether the cgroups the engine makes for the containers have the
@@ -293,24 +302,43 @@ impl<E: Engine> Cri<E> {
         }
     }
 
-    /// Tell the plugins of NRI that a container stopped when it ends on its
-    /// own, as the engine says, not only when the kubelet stops it.  Runs
-    /// until the process ends.
-    pub fn watch_nri(self: &Arc<Self>) {
-        let Some(nri) = self.nri.clone() else { return };
+    /// Follow the events of the engine, when NRI is on or the metrics are
+    /// served: the plugins of NRI are told that a container stopped when it
+    /// ends on its own, as the engine says, not only when the kubelet stops
+    /// it; the metrics count what happens to the containers.  Runs until the
+    /// process ends.
+    pub fn watch_events(self: &Arc<Self>) {
+        if self.nri.is_none() && self.metrics.is_none() {
+            return;
+        }
+        let (nri, metrics) = (self.nri.clone(), self.metrics.clone());
         let engine = self.engine.clone();
         tokio::spawn(async move {
             loop {
                 match engine.events().await {
                     Ok(mut events) => {
-                        while let Some(ev) = events.recv().await {
+                        while let Some(followed) = events.recv().await {
+                            let ev = match followed {
+                                Followed::Event(ev) => ev,
+                                Followed::Missed(n) => {
+                                    if let Some(m) = &metrics {
+                                        m.events_missed(n);
+                                    }
+                                    continue;
+                                }
+                            };
                             if ev.object != "container"
-                                || ev.action != "died"
                                 || !crate::meta::is_kind(&ev.attributes, "container")
                             {
                                 continue;
                             }
-                            let (nri, engine) = (nri.clone(), engine.clone());
+                            if let Some(m) = &metrics {
+                                count_event(m, &ev);
+                            }
+                            let Some(nri) = nri.clone().filter(|_| ev.action == "died") else {
+                                continue;
+                            };
+                            let engine = engine.clone();
                             tokio::spawn(async move {
                                 let _held = nri.adaptation.hold().await;
                                 nri.container_stopped(engine.as_ref(), &ev.container_id)
@@ -318,7 +346,7 @@ impl<E: Engine> Cri<E> {
                             });
                         }
                     }
-                    Err(e) => tracing::warn!("NRI: the events of the engine: {e}"),
+                    Err(e) => tracing::warn!("the events of the engine: {e}"),
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
@@ -363,6 +391,41 @@ impl<E: Engine> Cri<E> {
 impl From<crate::meta::MetaError> for Status {
     fn from(e: crate::meta::MetaError) -> Status {
         Status::internal(e.to_string())
+    }
+}
+
+/// What the event `ev` of a container of the CRI counts in `m`.
+fn count_event(m: &crate::metrics::Metrics, ev: &crate::engine::EngineEvent) {
+    match ev.action.as_str() {
+        "died" if ev.attributes.get("oomKilled").is_some_and(|v| v == "true") => {
+            tracing::info!(
+                "the kernel killed the container {} for lack of memory",
+                ev.name
+            );
+            m.oom_killed(&ev.name)
+        }
+        "seccomp_notified" => {
+            let (Some(syscall), Some(times)) = (
+                ev.attributes.get("syscall"),
+                ev.attributes.get("times").and_then(|t| t.parse().ok()),
+            ) else {
+                return;
+            };
+            tracing::info!(
+                "the seccomp notifier of the container {} answered {syscall}: {times} time(s)",
+                ev.name
+            );
+            m.seccomp_notified(&ev.name, syscall, times)
+        }
+        "monitor_lost" => {
+            tracing::warn!(
+                "the monitor of the container {} is gone while it runs",
+                ev.name
+            );
+            m.monitor_lost(&ev.name)
+        }
+        "remove" => m.forget(&ev.name),
+        _ => {}
     }
 }
 

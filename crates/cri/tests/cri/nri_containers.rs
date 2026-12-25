@@ -242,9 +242,9 @@ async fn the_containers_of_a_pod_stop_before_it_does() {
 async fn watching(
     cri: &Arc<Cri<Mock>>,
     mock: &Arc<Mock>,
-) -> tokio::sync::mpsc::Sender<velarx_cri::engine::EngineEvent> {
+) -> tokio::sync::mpsc::Sender<velarx_cri::engine::Followed> {
     mock.st.lock().unwrap().hold_events = true;
-    cri.watch_nri();
+    cri.watch_events();
     for _ in 0..200 {
         if let Some(tx) = mock.st.lock().unwrap().events_held.clone() {
             return tx;
@@ -258,6 +258,7 @@ fn died(id: &str, pod: &str) -> velarx_cri::engine::EngineEvent {
     velarx_cri::engine::EngineEvent {
         object: "container".into(),
         container_id: id.into(),
+        name: String::new(),
         pod_id: pod.into(),
         action: "died".into(),
         time_ns: 1,
@@ -288,17 +289,17 @@ async fn a_container_that_ends_by_itself_is_told_to_the_plugins_once() {
     for action in ["start", "stop", "die"] {
         let mut e = died(&id, &pod);
         e.action = action.into();
-        events.send(e).await.unwrap();
+        events.send(e.into()).await.unwrap();
     }
     let mut foreign = died("other", &pod);
     foreign.attributes.clear();
-    events.send(foreign).await.unwrap();
-    events.send(died(&id, &pod)).await.unwrap();
+    events.send(foreign.into()).await.unwrap();
+    events.send(died(&id, &pod).into()).await.unwrap();
     until("the stop", || {
         names(&m).contains(&"StopContainer".to_string())
     })
     .await;
-    events.send(died(&id, &pod)).await.unwrap();
+    events.send(died(&id, &pod).into()).await.unwrap();
     // an explicit stop and the removal find it done
     stop(&cri, &id).await;
     remove(&cri, &id).await;

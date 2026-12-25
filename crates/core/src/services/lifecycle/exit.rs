@@ -49,7 +49,16 @@ impl ContainerService {
             Event::Oom => ContainerNotice::Oom { id: id.to_string() },
             Event::Seccomp(call) => {
                 self.seccomp_called(id, &call).await;
-                return Ok(());
+                let (name, (image, mut attributes)) = self.names_of(id).await?;
+                attributes.push(("syscall".into(), call.call));
+                attributes.push(("times".into(), call.times.to_string()));
+                ContainerNotice::Action {
+                    id: id.to_string(),
+                    name,
+                    image,
+                    action: "seccomp_notified",
+                    attributes,
+                }
             }
             Event::Started {
                 restarted: true, ..
@@ -193,6 +202,14 @@ impl ContainerService {
                 container.id,
                 container.pid.unwrap_or(0)
             );
+            let (image, labels) = event_details(container);
+            let _ = self.lifecycle.notices.send(ContainerNotice::Action {
+                id: container.id.clone(),
+                name: container.name.clone().unwrap_or_default(),
+                image,
+                action: "monitor_lost",
+                attributes: labels,
+            });
             // (the root file system is a mount of the container's own namespace,
             // which the monitor's end does not take away: it is followed to its
             // end and its restart policy then starts it on a new monitor)

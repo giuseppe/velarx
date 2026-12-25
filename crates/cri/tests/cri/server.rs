@@ -187,6 +187,62 @@ async fn the_calls_are_counted_by_rpc_and_code() {
     server.await.unwrap();
 }
 
+/// The answer of the metrics on `io` to `GET path`: its status line and body.
+async fn scrape(
+    mut io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    path: &str,
+) -> (String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    io.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut answer = String::new();
+    io.read_to_string(&mut answer).await.unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    (head.lines().next().unwrap().to_string(), body.to_string())
+}
+
+#[tokio::test]
+async fn the_metrics_are_served_on_a_unix_socket_and_on_tcp() {
+    let metrics = Arc::new(velarx_cri::metrics::Metrics::default());
+    metrics.record("Version", tonic::Code::Ok, 0.001);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("metrics.sock");
+    tokio::spawn(velarx_cri::metrics::serve(
+        tokio_stream::wrappers::UnixListenerStream::new(
+            tokio::net::UnixListener::bind(&sock).unwrap(),
+        ),
+        metrics.clone(),
+    ));
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    tokio::spawn(velarx_cri::metrics::serve(
+        tokio_stream::wrappers::TcpListenerStream::new(tcp),
+        metrics.clone(),
+    ));
+    let line = r#"velarx_cri_operations_total{operation="Version"} 1"#;
+    let (status, body) = scrape(
+        tokio::net::UnixStream::connect(&sock).await.unwrap(),
+        "/metrics",
+    )
+    .await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(body.lines().any(|l| l == line), "{body}");
+    let (status, body) = scrape(
+        tokio::net::TcpStream::connect(address).await.unwrap(),
+        "/metrics",
+    )
+    .await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(body.lines().any(|l| l == line), "{body}");
+    let (status, _) = scrape(
+        tokio::net::UnixStream::connect(&sock).await.unwrap(),
+        "/other",
+    )
+    .await;
+    assert_eq!(status, "HTTP/1.1 404 Not Found");
+}
+
 #[tokio::test]
 async fn a_call_is_a_span_sent_to_the_collector() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

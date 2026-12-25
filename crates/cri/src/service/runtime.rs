@@ -5,7 +5,7 @@ use super::convert::*;
 use super::creation::{Admitted, Creations, Task};
 use super::{once, status, Cri, Stream, CRI_API_VERSION, KUBE_RUNTIME_API};
 use crate::api::*;
-use crate::engine::{found, Engine, EngineError};
+use crate::engine::{found, Engine, EngineError, Followed};
 use crate::meta;
 use crate::stream::Session;
 use std::collections::HashMap;
@@ -2075,6 +2075,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             .collect();
         let engine = self.engine.clone();
         let creations = self.creations.clone();
+        let metrics = self.metrics.clone();
         let (tx, out) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
             // (a kubelet that went away ends the relay at once, and with it
@@ -2084,7 +2085,19 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                     ev = rx.recv() => ev,
                     () = tx.closed() => return,
                 };
-                let Some(ev) = ev else { return };
+                let ev = match ev {
+                    Some(Followed::Event(ev)) => ev,
+                    Some(Followed::Missed(n)) => {
+                        tracing::warn!(
+                            "the events of the engine relayed to the kubelet missed {n}"
+                        );
+                        if let Some(m) = &metrics {
+                            m.events_missed(n);
+                        }
+                        continue;
+                    }
+                    None => return,
+                };
                 let msg = match relayed(engine.as_ref(), &creations, &mut sandboxes, ev).await {
                     Ok(Some(msg)) => msg,
                     Ok(None) => continue,

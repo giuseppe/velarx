@@ -46,6 +46,8 @@ pub struct State {
     pub pull_unlisted: bool,
     /// What `image_pull` answers when it is set (and adds no image)
     pub pull_answer: Option<String>,
+    /// What a pull that succeeds says it fetched
+    pub pull_stats: velarx_proto::workload::TransferStats,
     /// What `exec_resize` and `container_resize` fail with
     pub resize_fails: Option<Fail>,
     pub pods: Vec<PodRecord>,
@@ -123,7 +125,7 @@ pub struct State {
     /// A pull waits for this
     pub pull_gate: Option<Arc<tokio::sync::Notify>>,
     /// `events` keeps its stream open: its sender is kept here
-    pub events_held: Option<tokio::sync::mpsc::Sender<EngineEvent>>,
+    pub events_held: Option<tokio::sync::mpsc::Sender<Followed>>,
     pub hold_events: bool,
     /// The requests `container_preview` was asked
     pub previews: Vec<CreateContainerRequest>,
@@ -170,6 +172,8 @@ pub struct Mock {
     pub resized: tokio::sync::Notify,
     /// Notified when a staging of a restore reached its gate
     pub stage_reached: tokio::sync::Notify,
+    /// Notified when the events are held for a test (`hold_events`)
+    pub events_held: tokio::sync::Notify,
 }
 
 impl Mock {
@@ -847,7 +851,7 @@ impl Engine for Mock {
         namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
         lazy: velarx_proto::lazy::LazyPolicy,
-    ) -> Result<String> {
+    ) -> Result<PullResult> {
         let gate = self.st.lock().unwrap().pull_gate.clone();
         if let Some(gate) = gate {
             self.pull_reached.notify_one();
@@ -865,8 +869,12 @@ impl Engine for Mock {
                 "{reference} cannot be pulled lazily"
             )));
         }
+        let stats = s.pull_stats.clone();
         if let Some(answer) = &s.pull_answer {
-            return Ok(answer.clone());
+            return Ok(PullResult {
+                id: answer.clone(),
+                stats,
+            });
         }
         if !s.pull_unlisted {
             s.images.push(ImageRecord {
@@ -881,7 +889,10 @@ impl Engine for Mock {
                 ..Default::default()
             });
         }
-        Ok("sha256img".into())
+        Ok(PullResult {
+            id: "sha256img".into(),
+            stats,
+        })
     }
 
     async fn image_remove(&self, id: &str) -> Result<()> {
@@ -961,27 +972,32 @@ impl Engine for Mock {
         Ok(s.network.clone())
     }
 
-    async fn events(&self) -> Result<tokio::sync::mpsc::Receiver<EngineEvent>> {
+    async fn events(&self) -> Result<tokio::sync::mpsc::Receiver<Followed>> {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         {
             // (no event for now, the stream open)
             let mut s = self.st.lock().unwrap();
             if s.hold_events {
                 s.events_held = Some(tx);
+                self.events_held.notify_one();
                 return Ok(rx);
             }
         }
         let labels: std::collections::BTreeMap<String, String> =
             [(velarx_cri::meta::KIND.to_string(), "container".to_string())].into();
         for action in ["create", "start", "died", "remove", "attach"] {
-            tx.send(EngineEvent {
-                object: "container".into(),
-                container_id: "ctr1".into(),
-                pod_id: String::new(),
-                action: action.into(),
-                time_ns: 1,
-                attributes: labels.clone(),
-            })
+            tx.send(
+                EngineEvent {
+                    object: "container".into(),
+                    container_id: "ctr1".into(),
+                    name: String::new(),
+                    pod_id: String::new(),
+                    action: action.into(),
+                    time_ns: 1,
+                    attributes: labels.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         }
@@ -996,26 +1012,34 @@ impl Engine for Mock {
         };
         for pod in pods.iter().map(String::as_str).chain(["foreign"]) {
             for action in ["create", "start", "stop", "remove"] {
-                tx.send(EngineEvent {
-                    object: "pod".into(),
-                    container_id: pod.into(),
-                    pod_id: String::new(),
-                    action: action.into(),
-                    time_ns: 2,
-                    attributes: Default::default(),
-                })
+                tx.send(
+                    EngineEvent {
+                        object: "pod".into(),
+                        container_id: pod.into(),
+                        name: String::new(),
+                        pod_id: String::new(),
+                        action: action.into(),
+                        time_ns: 2,
+                        attributes: Default::default(),
+                    }
+                    .into(),
+                )
                 .await
                 .unwrap();
             }
         }
-        tx.send(EngineEvent {
-            object: "container".into(),
-            container_id: "other".into(),
-            pod_id: String::new(),
-            action: "start".into(),
-            time_ns: 1,
-            attributes: Default::default(),
-        })
+        tx.send(
+            EngineEvent {
+                object: "container".into(),
+                container_id: "other".into(),
+                name: String::new(),
+                pod_id: String::new(),
+                action: "start".into(),
+                time_ns: 1,
+                attributes: Default::default(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
         Ok(rx)

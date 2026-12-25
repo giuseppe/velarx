@@ -109,6 +109,12 @@ pub(crate) fn stats_of(
         by_source: s.by_source.clone(),
         layers_cached: s.layers_cached,
         duration_ms: s.duration_ms,
+        layer_sizes: s
+            .layers
+            .iter()
+            .filter(|l| !l.cached)
+            .map(|l| l.size)
+            .collect(),
     }
 }
 
@@ -582,6 +588,23 @@ mod tests {
             e.take_not_lazy(),
             Some(("registry.example/app:1".to_string(), vec![layer]))
         );
+    }
+
+    #[test]
+    fn the_record_of_a_pull_has_the_sizes_of_the_layers_it_fetched() {
+        let layer = |size, cached| velarx_core::services::LayerStats {
+            size,
+            cached,
+            ..Default::default()
+        };
+        let stats = velarx_core::services::TransferStats {
+            layers: vec![layer(10, false), layer(20, true), layer(30, false)],
+            layers_cached: 1,
+            ..Default::default()
+        };
+        let record = stats_of(&stats);
+        assert_eq!(record.layer_sizes, [10, 30]);
+        assert_eq!(record.layers_cached, 1);
     }
 
     #[test]

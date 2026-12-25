@@ -61,7 +61,7 @@ gone_with_frontend () {
 # the frontend, with the options the tests of the file need (its log is appended to)
 start_frontend () {
     "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
-        --pinned-image "*/${IMAGE##*/}" --rdt-class gold --allowed-annotation io.kubernetes.cri-o.seccompNotifierAction --allowed-annotation seccomp-notifier-action.crio.io --absent-mount-source-to-reject "$WORKDIR/rejected" --blockio-config "$WORKDIR/blockio.json" --metrics-address "127.0.0.1:$METRICS_PORT" >> "$WORKDIR/cri.log" 2>&1 3>&- &
+        --pinned-image "*/${IMAGE##*/}" --rdt-class gold --allowed-annotation io.kubernetes.cri-o.seccompNotifierAction --allowed-annotation seccomp-notifier-action.crio.io --absent-mount-source-to-reject "$WORKDIR/rejected" --blockio-config "$WORKDIR/blockio.json" --metrics-address "127.0.0.1:$METRICS_PORT" --metrics-socket "$WORKDIR/metrics.sock" >> "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"
     export CRI_PID
@@ -175,6 +175,8 @@ teardown_file () {
     check_match "a call of the CRI" 'velarx_cri_calls_total{operation="Version",code="Ok"} [1-9]' \
         "$(curl -s "http://127.0.0.1:$METRICS_PORT/metrics")"
     check "another path is a 404" 404 "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$METRICS_PORT/other")"
+    check_match "the series of CRI-O, on the unix socket" 'velarx_cri_operations_total{operation="Version"} [1-9]' \
+        "$(curl -s --unix-socket "$WORKDIR/metrics.sock" http://localhost/metrics)"
 }
 
 @test "the frontend is confined" {
@@ -602,6 +604,11 @@ JSON
     check "the call failed (the exit status of mkdir) as the profile says" 1 "$(cc exec -s "$logger" cat /tmp/after)"
     check_match "with the error of the rule, EPERM" "Operation not permitted" "$(cc exec -s "$logger" cat /tmp/err)"
     check_match "and the engine logged the call" "seccomp notifier of .*mkdir, which the profile denies, has been called 1 time" "$(cat "$WORKDIR/daemon.log")"
+    # (velarx-cri logs what it counted)
+    e2e_wait_line "$WORKDIR/cri.log" "the seccomp notifier of the container k8s_n2_notifier_[^ ]* answered mkdir: 1 time" 20
+    check_match "the metrics count the call by container and name" \
+        'velarx_cri_containers_seccomp_notifier_count_total\{name="k8s_n2_notifier_[^"]*",syscall="mkdir"\} 1' \
+        "$(curl -s --unix-socket "$WORKDIR/metrics.sock" http://localhost/metrics)"
     cc stopp "$pod" > /dev/null
     cc rmp "$pod" > /dev/null
     check "the sockets of the notifiers are gone with the containers" 0 "$(ls "$XDG_RUNTIME_DIR"/velarx*/sn-*.sock 2> /dev/null | wc -l)"
@@ -648,6 +655,49 @@ JSON
         e2e_wait_gone "$sock" 5
     done
     check "the sockets of the notifiers are gone with the containers" 0 "$(ls "$XDG_RUNTIME_DIR"/velarx*/sn-*.sock 2> /dev/null | wc -l)"
+}
+
+# scrape: the metrics of the frontend, on its unix socket
+scrape () { curl -s --unix-socket "$WORKDIR/metrics.sock" http://localhost/metrics; }
+
+@test "the metrics: pulls, a container killed for lack of memory, a monitor gone while its container runs" {
+    cc pull "$IMAGE" > /dev/null
+    check "pull" 0 $?
+    check_match "a pull is counted" 'velarx_cri_image_pulls_success_total [1-9]' "$(scrape)"
+    check_match "with the bytes the store had (the image is there)" 'velarx_cri_image_pulls_skipped_bytes_total [1-9]' "$(scrape)"
+    check_match "the histogram of the sizes of the layers" 'velarx_cri_image_pulls_layer_size_bucket\{le="\+Inf"\} [0-9]' "$(scrape)"
+    cc pull "$E2E_REGISTRY/velarx-no-such-image:1" > /dev/null
+    check_match "a pull that failed, by the code of its error" 'velarx_cri_image_pulls_failure_total\{error="[A-Za-z]+"\} [1-9]' "$(scrape)"
+    cat > "$WORKDIR/mpod.json" <<JSON
+{"metadata": {"name": "metrics", "namespace": "default", "uid": "u-metrics", "attempt": 0},
+ "log_directory": "$WORKDIR/logs"}
+JSON
+    pod=$(cc runp "$WORKDIR/mpod.json")
+    check "runp" 0 $?
+    # (tail keeps the line of /dev/zero, which never ends, in memory: the
+    # container goes past its limit)
+    cat > "$WORKDIR/oom.json" <<JSON
+{"metadata": {"name": "oom"}, "image": {"image": "$IMAGE"}, "log_path": "oom.log", "command": ["tail", "/dev/zero"],
+ "linux": {"resources": {"memory_limit_in_bytes": 33554432}}}
+JSON
+    oom=$(cc create "$pod" "$WORKDIR/oom.json" "$WORKDIR/mpod.json")
+    cc start "$oom" > /dev/null
+    e2e_wait_condition "$oom" exited 60
+    check "the kernel killed it" OOMKilled "$(cc inspect "$oom" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["reason"])')"
+    e2e_wait_line "$WORKDIR/cri.log" "the kernel killed the container k8s_oom_metrics_[^ ]* for lack of memory" 20
+    check_match "the metrics count it" 'velarx_cri_containers_oom_total [1-9]' "$(scrape)"
+    check_match "by its name" 'velarx_cri_containers_oom_count_total\{name="k8s_oom_metrics_[^"]*"\} 1' "$(scrape)"
+    cat > "$WORKDIR/lost.json" <<JSON
+{"metadata": {"name": "lost"}, "image": {"image": "$IMAGE"}, "log_path": "lost.log", "command": ["sleep", "300"]}
+JSON
+    lost=$(cc create "$pod" "$WORKDIR/lost.json" "$WORKDIR/mpod.json")
+    cc start "$lost" > /dev/null
+    kill -9 "$(pgrep -f -- "^velarx-monitor: ${lost:0:12} ")"
+    e2e_wait_line "$WORKDIR/cri.log" "the monitor of the container k8s_lost_metrics_[^ ]* is gone while it runs" 30
+    check_match "a monitor gone while its container runs is counted" 'velarx_cri_containers_stopped_monitor_count\{name="k8s_lost_metrics_[^"]*"\} 1' "$(scrape)"
+    check_match "the series of CRI-O are there, under velarx's names" 'velarx_cri_operations_total\{operation="PullImage"\} [1-9]' "$(scrape)"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
 }
 
 @test "a pod that only declares an SCTP container port runs; an SCTP host port is refused" {

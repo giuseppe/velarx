@@ -622,11 +622,20 @@ async fn test_second_pull_fetches_nothing() {
     let e = env().await;
     let layer = build_chunked(&sample());
     e.publish(&[&layer], &[ZSTD]);
-    e.pull().await.unwrap();
+    let first = e.pull().await.unwrap();
+    let size = layer.blob.len() as u64;
+    assert_eq!(
+        (first.stats.layers[0].size, first.stats.layers[0].cached),
+        (size, false)
+    );
     let before = e.reg.requests.load(Ordering::SeqCst);
     let again = e.pull().await.unwrap();
     assert_eq!(e.reg.requests.load(Ordering::SeqCst), before);
     assert_eq!(again.stats.layers_cached, 1);
+    assert_eq!(
+        (again.stats.layers[0].size, again.stats.layers[0].cached),
+        (size, true)
+    );
 }
 
 /// The instance an index names is not asked of the registry when the store

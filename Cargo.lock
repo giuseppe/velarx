@@ -4994,6 +4994,7 @@ dependencies = [
  "clap",
  "rustix",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tracing",
  "tracing-subscriber",

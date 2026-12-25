@@ -18,7 +18,7 @@ use velarx_proto::engine::{CniStatus, RuntimeInfo, StorageUsage, UpdateSpec};
 use velarx_proto::request::CreateContainerRequest;
 use velarx_proto::workload::{
     ArtifactRecord, ContainerRecord, ImageRecord, MetricDescriptor, PodMetrics, PodRecord,
-    Resources, StatsRecord,
+    Resources, StatsRecord, TransferStats,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -209,12 +209,36 @@ pub struct ExecStream {
     pub io: Box<dyn Io>,
 }
 
+/// What a pull gave: the image, and what was fetched for it and what the
+/// store had already.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PullResult {
+    pub id: String,
+    pub stats: TransferStats,
+}
+
+/// What a follow of the events of the engine gets.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Followed {
+    Event(EngineEvent),
+    /// The follow was too slow and missed this many events of the engine
+    Missed(u64),
+}
+
+impl From<EngineEvent> for Followed {
+    fn from(ev: EngineEvent) -> Self {
+        Followed::Event(ev)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineEvent {
     /// What the event is about: `container` or `pod`
     pub object: String,
     /// The id of the container, or of the pod
     pub container_id: String,
+    /// The name of the container, or of the pod
+    pub name: String,
     pub pod_id: String,
     pub action: String,
     pub time_ns: i64,
@@ -375,7 +399,7 @@ pub trait Engine: Send + Sync + 'static {
         namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
         lazy: velarx_proto::lazy::LazyPolicy,
-    ) -> impl Future<Output = Result<String>> + Send;
+    ) -> impl Future<Output = Result<PullResult>> + Send;
     fn image_remove(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
 
     /// The OCI artifacts of the store (what a pull of a reference whose
@@ -397,9 +421,7 @@ pub trait Engine: Send + Sync + 'static {
     fn network_status(&self, network: &str) -> impl Future<Output = Result<CniStatus>> + Send;
 
     /// Container events from now on, until the receiver is dropped.
-    fn events(
-        &self,
-    ) -> impl Future<Output = Result<tokio::sync::mpsc::Receiver<EngineEvent>>> + Send;
+    fn events(&self) -> impl Future<Output = Result<tokio::sync::mpsc::Receiver<Followed>>> + Send;
 
     /// The metrics `pod_metrics` gives.
     fn metric_descriptors(&self) -> impl Future<Output = Result<Vec<MetricDescriptor>>> + Send;

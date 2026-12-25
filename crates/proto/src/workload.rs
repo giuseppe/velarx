@@ -1151,6 +1151,9 @@ pub struct TransferStats {
     /// The layers that were in the store already
     pub layers_cached: u64,
     pub duration_ms: u64,
+    /// The size of each layer the pull fetched (as its manifest gives it),
+    /// not of those in the store already
+    pub layer_sizes: Vec<u64>,
 }
 
 /// The source of what a pull took from the registry fetcher.
@@ -1522,6 +1525,11 @@ impl EventKind {
 pub struct EventListed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<Event>,
+    /// A follow that was too slow to read them missed this many events of
+    /// the engine (of any kind, those of its filters among them); the reply
+    /// has no event
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<u64>,
 }
 
 /// A line of the logs of a pod.

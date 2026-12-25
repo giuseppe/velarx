@@ -191,7 +191,12 @@ fn stats_of(s: Option<TransferStats>) -> velarx_core::services::TransferStats {
         by_source: s.by_source,
         layers_cached: s.layers_cached,
         duration_ms: s.duration_ms,
-        ..Default::default()
+        layers: (s.layer_sizes.into_iter())
+            .map(|size| velarx_core::services::LayerStats {
+                size,
+                ..Default::default()
+            })
+            .collect(),
     }
 }
 

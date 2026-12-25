@@ -492,6 +492,8 @@ died_of () {
     check "its process ends: stopped" exited "$(state_of mk1)"
     check "with 255" 255 "$(inspect_of mk1 exit_code)"
     check "and one died event" 1 "$(died_of mk1)"
+    check "the monitor that was gone while it ran is an event" 1 \
+        "$(sh_ events --stream=false --filter container=mk1 --filter event=monitor_lost 2>&1 | grep -c monitor_lost)"
     sh_ container rm mk1 > /dev/null
     check "and it is removed" 0 $?
 }

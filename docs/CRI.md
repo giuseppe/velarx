@@ -98,11 +98,10 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   those reads, across a restart of `velarx-engine` too (its file
   descriptor store, docs/STORAGE.md): the kubelet does not pull an image
   that is present again, and would not bring them.
-* `--metrics-address ADDRESS` serves `GET /metrics` (Prometheus text format) there:
-  `velarx_cri_calls_total{operation,code}` counts the calls of the CRI by RPC
-  and gRPC code, and `velarx_cri_call_duration_seconds` is the histogram of the
-  time to the start of the answer.  Without it nothing listens.  CRI-O's other
-  metrics (image pulls by size, OOMs, the engine's own) are not there.
+* `--metrics-address ADDRESS` serves `GET /metrics` (Prometheus text format)
+  there, and `--metrics-socket PATH` on a unix socket; without either
+  nothing listens.  `--metrics-crio-names` gives the series
+  CRI-O has under its names too.  The series are in "Metrics" below.
 * `--allowed-annotation PATTERN` (repeat for more) is CRI-O's
   `allowed_annotations` for the whole node: the annotations of a pod whose key
   matches (`*`, `?`, `[a-z]`) are added to the annotations of its containers
@@ -573,6 +572,58 @@ real ones), and a command that counts the lines of `mount | grep /proc` finds
 that one too.  This is kept on purpose; the spec of the node e2e suite that
 counts those lines (`ProcMount will unmask proc mounts if requested`) is
 skipped for it in `tests/cri/node-e2e-userns-skip.txt`.
+
+## Metrics
+
+`--metrics-address ADDRESS` serves `GET /metrics` in the text format of
+Prometheus (plain HTTP; any other path is a 404), and so does
+`--metrics-socket PATH` on a unix socket (CRI-O's `metrics_socket`; it may
+be the only one): its mode is the umask's, so the mode of its directory, which
+must be there, says who may scrape; a stale socket of an earlier start is
+replaced, one a running process serves is an error.  The series:
+
+| series | type | labels | what |
+|---|---|---|---|
+| `velarx_cri_calls_total` | counter | `operation`, `code` | the calls of the CRI by RPC and gRPC code |
+| `velarx_cri_call_duration_seconds` | histogram | `operation` | the time from a call to the start of its answer (for a streaming RPC, until the stream is open) |
+| `velarx_cri_operations_total` | counter | `operation` | the calls by RPC |
+| `velarx_cri_operations_errors_total` | counter | `operation` | the calls by RPC that ended with an error (a gRPC code that is not `OK`) |
+| `velarx_cri_operations_latency_seconds` | gauge | `operation` | the time of the last call of the RPC |
+| `velarx_cri_image_pulls_success_total` | counter | | the pulls of `PullImage` that gave an image (one whose lazy pull was made whole is one) |
+| `velarx_cri_image_pulls_failure_total` | counter | `error` | the pulls of `PullImage` that failed, by the gRPC code of the error (`NotFound`, `Unauthenticated`, `Unavailable`...) |
+| `velarx_cri_image_pulls_bytes_total` | counter | | the bytes the pulls fetched (from the registry and the other sources of the engine; a lazy pull: what it fetched before `PullImage` answered) |
+| `velarx_cri_image_pulls_skipped_bytes_total` | counter | | the bytes of the pulls that the store had already (whole layers, and the files of the other layers it has) |
+| `velarx_cri_image_layer_reuse_total` | counter | | the layers of the pulls that the store had already |
+| `velarx_cri_image_pulls_layer_size` | histogram | | the sizes of the layers the pulls fetched, as their manifest gives them (CRI-O's buckets, 1 kB to 10 GB) |
+| `velarx_cri_containers_oom_total` | counter | | the containers of the CRI the kernel killed for lack of memory (their exit, as the events of the engine tell it) |
+| `velarx_cri_containers_oom_count_total` | counter | `name` | the same by the name of the container (`k8s_...`); the series goes with the container |
+| `velarx_cri_containers_stopped_monitor_count` | counter | `name` | the monitors (`velarx-monitor`) that were gone while their container ran, by the name of the container; the engine follows such a container to its end.  The series goes with the container |
+| `velarx_cri_containers_seccomp_notifier_count_total` | counter | `name`, `syscall` | the calls the seccomp notifier (`io.kubernetes.cri-o.seccompNotifierAction`) answered, by the name of the container and the call: the monitor tells the engine the first and then each power of two (1, 2, 4, 8...), so the count is that of the last it told, which is at least half of the calls made.  The series go with the container |
+| `velarx_cri_containers_events_dropped_total` | counter | | the events of the engine that a follow of velarx-cri (the kubelet's `GetContainerEvents`, its own) was too slow to read: the engine says how many it missed (of any kind) |
+
+What happens to the containers is counted from the events of the engine,
+which velarx-cri follows from its start when the metrics are served (as it
+does for NRI); a container is one the CRI made, not its pod's infra
+container.  The series but the first two are CRI-O's (`server/metrics/metrics.go`):
+`--metrics-crio-names` gives them under CRI-O's names too
+(`container_runtime_crio_operations_total` and so on, the same labels), for
+the dashboards and alerts made for CRI-O.  Where the labels differ:
+`image_pulls_failure_total` has the gRPC code as its `error` (CRI-O guesses a
+registry code from the message), and the byte counts of the pulls and
+`image_layer_reuse_total` have no label (CRI-O's are by media type, by a size
+class or by the name of each layer, which a sum over them gives).
+
+CRI-O's series that are not made: the summary
+`operations_latency_seconds_total` (quantiles over the last ten minutes):
+`velarx_cri_call_duration_seconds` is the histogram of the same times
+(`histogram_quantile` over its buckets); `processes_defunct` (the zombies
+of the node: velarx-cri is confined, with no `/proc`, and the monitor of a
+container reaps its processes); `resources_stalled_at_stage` (the stages of
+CRI-O's cache of the creations it gave up); `default_runtime` (the runtime
+handlers are the engine's, `[runtimes]`).  There is no TLS on the endpoint
+(CRI-O's `metrics_cert`): a unix socket or a local address.  CRI-O's
+`metrics_collectors` (a choice of the series) has no option: all of them are
+given.
 
 ## What CRI-O has that velarx does not
 

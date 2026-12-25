@@ -6,11 +6,23 @@ use super::*;
 
 /// The events of a request as the records of the interface, to the
 /// replies of `EventList`.
-pub(super) struct EventRecords(pub(super) tokio::sync::mpsc::Sender<EventRecord>);
+pub(super) struct EventRecords(pub(super) tokio::sync::mpsc::Sender<EventListed>);
 
 impl podman::events::EventOut for EventRecords {
     async fn send(&mut self, ev: &podman::events::Event) -> bool {
-        self.0.send(ev.record()).await.is_ok()
+        let listed = EventListed {
+            event: Some(ev.record()),
+            missed: None,
+        };
+        self.0.send(listed).await.is_ok()
+    }
+
+    async fn missed(&mut self, n: u64) -> bool {
+        let listed = EventListed {
+            event: None,
+            missed: Some(n),
+        };
+        self.0.send(listed).await.is_ok()
     }
 
     async fn while_there<T>(&self, f: impl Future<Output = T>) -> Option<T> {
