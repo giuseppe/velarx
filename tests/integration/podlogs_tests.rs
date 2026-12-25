@@ -157,17 +157,23 @@ async fn lines_written_while_following_are_merged_and_the_end_comes_with_the_exi
     let mut f = pod.follow(None);
     assert_eq!(lines(&mut f, 2).await, ["a:a-old", "b:b-old"]);
     for i in 0..4 {
-        tick();
         a.write(Stream::Stdout, format!("a{i}\n").as_bytes())
             .unwrap();
-        tick();
         b.write(Stream::Stdout, format!("b{i}\n").as_bytes())
             .unwrap();
     }
-    assert_eq!(
-        lines(&mut f, 8).await,
-        ["a:a0", "b:b0", "a:a1", "b:b1", "a:a2", "b:b2", "a:a3", "b:b3"]
-    );
+    // every line comes, each container's in order; the order across the
+    // containers of lines that arrive live is held only for the window, an
+    // upper bound on the lateness of a reader, not a guarantee: it is tested
+    // by the merger's own tests, with its clock
+    let got = lines(&mut f, 8).await;
+    for c in ["a", "b"] {
+        let own: Vec<&str> = got
+            .iter()
+            .filter_map(|l| l.strip_prefix(&format!("{c}:")))
+            .collect();
+        assert_eq!(own, [0, 1, 2, 3].map(|i| format!("{c}{i}")), "{got:?}");
+    }
     pod.set_active("a", false);
     pod.set_active("b", true);
     tick();
