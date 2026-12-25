@@ -41,7 +41,10 @@ use velarx_proto::buildspec::{
     BuildFlags, BuildOutput, BuildOutputKind, BuildPair, BuildPull, BuildSecretKind,
     BuildSecretSpec, BuildSpec, BuildStream, SbomFlags,
 };
-use velarx_proto::buildwork::{BuildHeld, DigestAlgorithm, MaybeImage, Qualified, UrlFetched};
+use velarx_proto::buildwork::{
+    BuildHeld, ChangesOpened, DigestAlgorithm, LayerCommit, MaybeImage, Qualified, UrlFetched,
+    MAX_LAYER_COMMIT,
+};
 use velarx_proto::descriptors::Descriptors;
 use velarx_proto::engine::{
     Ack, ArtifactAddSpec, AttachOptions, ChangeKind, Changed, Changes, CheckpointFlags,

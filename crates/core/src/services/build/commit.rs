@@ -91,7 +91,7 @@ impl<'a> Build<'a> {
 
     /// The annotations and the configuration fields of an image the stage
     /// commits ([`Build::final_manifest`]), the time set.
-    fn final_commit(&self, st: &StageState, opts: &mut CommitOptions) {
+    fn final_commit(&self, st: &StageState, opts: &mut LayerCommit) {
         let Some((mut annotations, root)) = self.final_manifest(st) else {
             return;
         };
@@ -114,22 +114,25 @@ impl<'a> Build<'a> {
             .clone()
             .ok_or_else(|| BuildError::Parse("nothing to squash".into()))?;
         let (progress, forwarded) = self.blobs();
-        let mut opts = CommitOptions {
+        let mut spec = LayerCommit {
+            parent: Some(image),
             created_by: "velarx build --squash-all".into(),
             author: st.author.clone(),
-            digest: Some(self.digest),
+            digest: Some(self.digest.name().to_string()),
             hold: self.hold_name.clone(),
-            platform: self.platform.clone(),
-            progress: Some(progress),
+            platform: self.platform.as_ref().map(|p| p.to_string()),
             squash_all: true,
             created: self.created(),
             omit_history: self.opts.flags.omit_history,
-            cancel: self.cancel.clone(),
-            ..CommitOptions::default()
+            ..LayerCommit::default()
         };
-        self.final_commit(st, &mut opts);
-        let id = self.svc.backend.commit(Some(&image), None, &opts).await;
-        drop(opts);
+        self.final_commit(st, &mut spec);
+        let commit = Commit {
+            spec,
+            progress: Some(progress),
+            cancel: self.cancel.clone(),
+        };
+        let id = self.svc.backend.commit(None, commit).await;
         let _ = forwarded.await;
         let id = id.map_err(|e| self.stopped(e))?;
         self.say(format!("--> {}\n", &id[..12.min(id.len())])).await;
@@ -145,7 +148,7 @@ impl<'a> Build<'a> {
         st: &mut StageState,
         created_by: &str,
         changes: Option<LayerChanges>,
-        mut walk: dirtar::Options,
+        mut walk: Walk,
         key: Option<&str>,
     ) -> BuildResult<()> {
         let parent = st.image.clone().unwrap_or_else(|| SCRATCH.to_string());
@@ -156,27 +159,26 @@ impl<'a> Build<'a> {
         edits.extend_from_slice(st.pending());
         st.committed = st.edits.len();
         edits.extend(after);
-        let mut opts = CommitOptions {
+        let mut spec = LayerCommit {
+            parent: st.image.clone(),
             edits,
             author: st.author.clone(),
             created_by: created_by.to_string(),
-            digest: Some(self.digest),
+            digest: Some(self.digest.name().to_string()),
             walk,
             created: self.created(),
             omit_history: self.opts.flags.omit_history,
             hold: self.hold_name.clone(),
-            platform: self.platform.clone(),
+            platform: self.platform.as_ref().map(|p| p.to_string()),
+            ..LayerCommit::default()
+        };
+        self.final_commit(st, &mut spec);
+        let commit = Commit {
+            spec,
             progress: Some(progress),
             cancel: self.cancel.clone(),
-            ..CommitOptions::default()
         };
-        self.final_commit(st, &mut opts);
-        let id = self
-            .svc
-            .backend
-            .commit(st.image.as_deref(), changes, &opts)
-            .await;
-        drop(opts);
+        let id = self.svc.backend.commit(changes, commit).await;
         let _ = forwarded.await;
         let id = id.map_err(|e| self.stopped(e))?;
         self.say_commit(st).await;
@@ -212,7 +214,6 @@ impl<'a> Build<'a> {
         i: &Instr,
         upper: &Path,
         key: Option<String>,
-        tree: &dyn ImageTree,
     ) -> BuildResult<()> {
         let key = if key.is_some() {
             key
@@ -233,7 +234,7 @@ impl<'a> Build<'a> {
             st,
             &created_by(i),
             Some(LayerChanges::Dir(upper.to_path_buf())),
-            files_onto(tree),
+            files_onto(st.image.clone()),
             key.as_deref(),
         )
         .await

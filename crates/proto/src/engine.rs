@@ -53,7 +53,9 @@
     reason = "the macros of zlink make a function of every method of the interface, with one parameter for each field of the call"
 )]
 
-use crate::buildwork::{BuildHeld, DigestAlgorithm, MaybeImage, Qualified, UrlFetched};
+use crate::buildwork::{
+    BuildHeld, ChangesOpened, DigestAlgorithm, MaybeImage, Qualified, UrlFetched,
+};
 use crate::health::OnFailure;
 use crate::hides;
 use crate::lazy::LazyPolicy;
@@ -3201,6 +3203,45 @@ pub trait EngineProxy {
         key: &str,
         id: &str,
     ) -> zlink::Result<Result<Ack, EngineError>>;
+
+    /// Commit the files of a directory as a new image: `spec` names the
+    /// pipe of what goes in it besides the files (a `LayerCommit` as JSON,
+    /// read to its end), `dir` the directory, a descriptor the client
+    /// opened (none: the configuration only).  The replies are the
+    /// progress of the layer, then the id of the image.
+    #[zlink(more)]
+    async fn image_commit_dir(
+        &mut self,
+        spec: u32,
+        dir: Option<u32>,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<
+        impl zlink::futures_util::Stream<Item = zlink::Result<Result<Committed, EngineError>>>,
+    >;
+
+    /// Commit the writable layer of the container `name` (of a build: it
+    /// does not run) as a new image, as `ImageCommitDir` does a directory:
+    /// `spec` is the descriptor of the pipe of its `LayerCommit`.
+    #[zlink(more)]
+    async fn container_commit_writable(
+        &mut self,
+        name: &str,
+        spec: u32,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<
+        impl zlink::futures_util::Stream<Item = zlink::Result<Result<Committed, EngineError>>>,
+    >;
+
+    /// The changes of the writable layer of the container `name` (of a
+    /// build: it does not run) as a directory in the overlay's form
+    /// (whiteouts, opaque directories), and the id mappings of its user
+    /// namespace: the reply carries the directory as the descriptor `dir`,
+    /// none when the container has no writable layer.
+    #[zlink(return_fds)]
+    async fn container_changes(
+        &mut self,
+        name: &str,
+    ) -> zlink::Result<(Result<ChangesOpened, EngineError>, Vec<OwnedFd>)>;
 
     /// The algorithm of the digests of a new image: `requested` (`sha256`,
     /// `sha512`), else the engine's `[build] digest`; an error when the

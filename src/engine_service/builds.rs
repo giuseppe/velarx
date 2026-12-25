@@ -125,6 +125,193 @@ pub(super) async fn cache_put(
         .await
 }
 
+/// The replies of a commit of a build: the progress of the layer (with
+/// `more`), then the id of the image `work` makes.
+fn committed_replies<Fut>(
+    engine: &Engine,
+    more: bool,
+    work: impl FnOnce(
+        Arc<AppState>,
+        Option<tokio::sync::mpsc::Sender<velarx_core::services::TransferProgress>>,
+    ) -> Fut,
+) -> Replies<Committed>
+where
+    Fut: Future<Output = crate::api::podman::error::ApiResult<String>> + Send + 'static,
+{
+    use futures::StreamExt;
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let committed = engine.api_fut(
+        ErrorKind::Image,
+        work(engine.state.clone(), more.then_some(tx)),
+    );
+    let progress = futures::stream::unfold(rx, |mut rx| async move {
+        let p = rx.recv().await?;
+        let reply = Committed {
+            progress: Some(velarx_core::services::meter::progress_record(p)),
+            id: None,
+        };
+        Some((
+            Ok(zlink::Reply::new(Some(reply)).set_continues(Some(true))),
+            rx,
+        ))
+    });
+    let end = futures::stream::once(async move {
+        committed.await.map(|id| {
+            zlink::Reply::new(Some(Committed {
+                progress: None,
+                id: Some(id),
+            }))
+            .set_continues(Some(false))
+        })
+    });
+    Box::pin(progress.chain(end))
+}
+
+/// The `LayerCommit` the pipe `fd` carries.
+async fn layer_commit(engine: &Engine, fd: OwnedFd) -> Result<LayerCommit, EngineError> {
+    let bytes = read_pipe(fd, MAX_LAYER_COMMIT, "the commit").await?;
+    let spec: LayerCommit = serde_json::from_slice(&bytes)
+        .map_err(|e| EngineError::invalid(format!("the commit: {e}")))?;
+    live_hold(engine, &spec.hold)?;
+    Ok(spec)
+}
+
+pub(super) async fn commit_dir(
+    engine: &Engine,
+    more: bool,
+    spec: u32,
+    dir: Option<u32>,
+    fds: Vec<OwnedFd>,
+) -> Replies<Committed> {
+    let mut fds = Descriptors::new(fds);
+    let taken = fds.take("the commit", spec).and_then(|spec| {
+        let dir = fds.take_opt("the directory", dir)?;
+        fds.finish()?;
+        Ok((spec, dir))
+    });
+    let (spec, dir) = match taken {
+        Ok(taken) => taken,
+        Err(e) => return refused(EngineError::invalid(e)),
+    };
+    if let Some(dir) = &dir {
+        let is_dir = rustix::fs::fstat(dir).is_ok_and(|st| {
+            rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Directory
+        });
+        if !is_dir {
+            return refused(EngineError::invalid(
+                "the directory of the commit is not a directory".into(),
+            ));
+        }
+    }
+    let spec = match layer_commit(engine, spec).await {
+        Ok(spec) => spec,
+        Err(e) => return refused(e),
+    };
+    committed_replies(engine, more, move |state, progress| async move {
+        use velarx_core::services::Changes;
+        let parent = spec.parent.clone();
+        let opts = state
+            .image_service
+            .layer_commit_options(spec, progress)
+            .await?;
+        let changes = dir.map(|d| Changes::DirFd(Arc::new(d)));
+        Ok(state
+            .image_service
+            .commit_changes(parent.as_deref(), changes, &opts)
+            .await?)
+    })
+}
+
+pub(super) async fn commit_writable(
+    engine: &Engine,
+    more: bool,
+    name: String,
+    spec: u32,
+    fds: Vec<OwnedFd>,
+) -> Replies<Committed> {
+    let spec = match document_of(fds, spec, MAX_LAYER_COMMIT, "the commit").await {
+        Ok(bytes) => bytes,
+        Err(e) => return refused(e),
+    };
+    let spec: LayerCommit = match serde_json::from_slice(&spec) {
+        Ok(spec) => spec,
+        Err(e) => return refused(EngineError::invalid(format!("the commit: {e}"))),
+    };
+    if let Err(e) = live_hold(engine, &spec.hold) {
+        return refused(e);
+    }
+    committed_replies(engine, more, move |state, progress| async move {
+        use velarx_core::services::Changes;
+        let parent = spec.parent.clone();
+        let mut opts = state
+            .image_service
+            .layer_commit_options(spec, progress)
+            .await?;
+        // (under the lock of its changes: it is not started, nor removed,
+        // while its layer is read)
+        let id = state.db.get_container(&name).await?.id;
+        let _changing = state.container_service.change_lock(&id).await?;
+        let (diff, mut walk) = state.container_service.writable_diff(&id).await?;
+        walk.exclude.append(&mut opts.walk.exclude);
+        walk.root = opts.walk.root;
+        walk.mtime = opts.walk.mtime;
+        opts.walk = walk;
+        Ok(state
+            .image_service
+            .commit_changes(parent.as_deref(), diff.map(Changes::Writable), &opts)
+            .await?)
+    })
+}
+
+pub(super) async fn changes(
+    engine: &Engine,
+    name: String,
+) -> (Result<ChangesOpened, EngineError>, Vec<OwnedFd>) {
+    let opened = engine
+        .api(ErrorKind::Container, |state| async move {
+            let (diff, walk) = state.container_service.writable_diff(&name).await?;
+            let mappings = |ranges: &[velarx_content::layer::dirtar::IdRange]| {
+                ranges
+                    .iter()
+                    .map(|r| IdMapping {
+                        container_id: r.container,
+                        host_id: r.host,
+                        size: r.size,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (uid_mappings, gid_mappings) = (mappings(&walk.uid_map), mappings(&walk.gid_map));
+            let dir = match diff {
+                Some(diff) => {
+                    let dir = diff.directory(&walk)?;
+                    Some(
+                        rustix::fs::openat(
+                            rustix::fs::CWD,
+                            &dir.path,
+                            rustix::fs::OFlags::RDONLY
+                                | rustix::fs::OFlags::DIRECTORY
+                                | rustix::fs::OFlags::NOFOLLOW
+                                | rustix::fs::OFlags::CLOEXEC,
+                            rustix::fs::Mode::empty(),
+                        )
+                        .map_err(std::io::Error::from)?,
+                    )
+                }
+                None => None,
+            };
+            Ok((
+                ChangesOpened {
+                    dir: dir.is_some().then_some(0),
+                    uid_mappings,
+                    gid_mappings,
+                },
+                dir.into_iter().collect::<Vec<OwnedFd>>(),
+            ))
+        })
+        .await;
+    with_fds(opened)
+}
+
 pub(super) async fn check_digest_algorithm(
     engine: &Engine,
     requested: Option<String>,

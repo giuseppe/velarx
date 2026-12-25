@@ -32,6 +32,7 @@ pub mod front;
 pub mod git;
 mod helper;
 mod imagetree;
+mod mounted;
 mod options;
 mod policy;
 mod prune;
@@ -47,8 +48,7 @@ mod state;
 pub mod worker;
 
 use crate::services::{
-    Cancel, CommitOptions, ConfigEdit, ContainerError, CreateContainerRequest, PullOptions,
-    TransferProgress,
+    Cancel, ConfigEdit, ContainerError, CreateContainerRequest, PullOptions, TransferProgress,
 };
 pub use admission::*;
 use args::*;
@@ -58,6 +58,7 @@ pub use context::*;
 use copy::{CopyJob, Item, ParentDir, Source};
 use copystep::*;
 use imagetree::*;
+pub use mounted::MountedImage;
 pub use options::*;
 pub use prune::cache_mounts_dir;
 pub use run::prune_cache_mounts;
@@ -75,7 +76,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 use velarx_content::layer::dirtar;
-use velarx_storage::TocEntryType;
+use velarx_proto::buildwork::{LayerCommit, Walk, WalkMtime, WalkRoot};
 use velarx_types::digest::{Algorithm, Digest, DigestWriter};
 use velarx_types::ImageError;
 pub use velarx_wire::parse::{Containerfile, Ignore, Instr};

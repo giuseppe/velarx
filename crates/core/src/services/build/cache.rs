@@ -111,9 +111,7 @@ impl<'a> Build<'a> {
         if self.opts.no_cache || !self.caching(st) {
             return Ok(None);
         }
-        let Some(hold) = self.hold_name.clone() else {
-            return Ok(None);
-        };
+        let hold = self.hold_name.clone();
         let parent = st.image.as_deref().unwrap_or(SCRATCH);
         let local = self.svc.backend.cache_get(parent, key, &hold).await?;
         let id = match local {

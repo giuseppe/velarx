@@ -180,7 +180,7 @@ pub(crate) use storage::leave_inlined;
 
 pub use archive::LoadedImage;
 pub use artifact::ArtifactOptions;
-pub use commit::{Changes, CommitOptions, ConfigEdit};
+pub use commit::{walk_options, Changes, CommitOptions, ConfigEdit};
 pub use manifest::{AddOptions, InstanceOptions, ListPushOptions, ManifestList, ManifestRequest};
 pub use push::{check_manifest_format, PathPush, PushOptions, PushResult, TransportPush};
 pub use search::{SearchFilter, SearchOptions};

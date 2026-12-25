@@ -464,6 +464,7 @@ impl BuildService {
             .iter()
             .map(|s| 1 + s.instrs.len())
             .sum();
+        let hold = self.backend.hold().await?;
         let mut b = Build {
             svc: self,
             ctx,
@@ -482,8 +483,8 @@ impl BuildService {
                 .prefix("build-")
                 .tempdir_in(&self.work_dir)?,
             seq: 0,
-            hold: None,
-            hold_name: None,
+            hold_name: hold.name().to_string(),
+            hold: Some(hold),
             squash_space: self.scratch.reservation(),
             platform,
             file,
@@ -492,9 +493,6 @@ impl BuildService {
             policy,
         };
         let needed = b.plan(target)?;
-        let hold = self.backend.hold().await?;
-        b.hold_name = Some(hold.name().to_string());
-        b.hold = Some(hold);
         b.send(BuildProgress::Started {
             total_steps: n_steps,
         })

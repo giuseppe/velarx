@@ -3,25 +3,21 @@
 //! the engine is done in this process.
 
 use super::build::{
-    BuildBackend, BuildHold, BuildResult, ChangesDir, ImageFiles, ImageMeta, ImageTree,
-    LayerChanges, StepEnd,
+    BuildBackend, BuildHold, BuildResult, ChangesDir, Commit, ImageFiles, ImageMeta, ImageTree,
+    LayerChanges, MountedImage, StepEnd,
 };
 use super::{
-    image_id, AddOptions, AttachEvent, Cancel, Changes, CommitOptions, ContainerService,
-    CreateContainerRequest, ImageService, InstanceOptions, PullOptions, PushOptions,
-    TransferProgress,
+    image_id, AddOptions, AttachEvent, Cancel, Changes, ContainerService, CreateContainerRequest,
+    ImageService, InstanceOptions, PullOptions, PushOptions, TransferProgress,
 };
-use rustix::fs::{Mode, OFlags};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::warn;
 use velarx_base::sync::Locked;
 use velarx_content::layer::dirtar;
 use velarx_content::pull::net::origin::{OriginUrls, UrlError, UrlTrailer};
-use velarx_fuse::MergedTree;
-use velarx_storage::{Toc, TocEntry};
+use velarx_proto::buildwork::Walk;
 use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::ImageError;
 
@@ -50,14 +46,14 @@ impl EngineBackend {
         })
     }
 
-    /// The tables of contents of the layers of `image` (none: no layer).
-    async fn tocs(&self, image: Option<&str>) -> ImageResult<Vec<Toc>> {
+    /// The image `image` mounted (none: an empty tree).
+    async fn mounted(&self, image: Option<&str>) -> BuildResult<MountedImage> {
         match image {
             Some(id) => {
-                let rec = self.images.get(id).await?;
-                self.images.layer_tocs(&rec).await
+                let (_, mount) = self.containers.mount_image(id, None).await?;
+                Ok(MountedImage::new(mount))
             }
-            None => Ok(Vec::new()),
+            None => Ok(MountedImage::empty()?),
         }
     }
 
@@ -84,132 +80,6 @@ fn meta(r: velarx_db::ImageRecord) -> ImageMeta {
         manifest: r.manifest,
         config: r.config,
         created_at: r.created_at,
-    }
-}
-
-/// The merged tree of the tables of contents of the layers of an image.
-struct Merged(MergedTree);
-
-impl Merged {
-    fn of(tocs: &[Toc]) -> Result<Self, String> {
-        let refs: Vec<&Toc> = tocs.iter().collect();
-        MergedTree::build(&refs).map(Self)
-    }
-}
-
-impl ImageTree for Merged {
-    fn root(&self) -> usize {
-        velarx_fuse::ROOT
-    }
-
-    fn lookup(&self, dir: usize, name: &str) -> Option<usize> {
-        self.0.lookup(dir, name)
-    }
-
-    fn entry(&self, node: usize) -> Option<&TocEntry> {
-        self.0.node(node).map(|n| &n.entry)
-    }
-
-    fn names(&self, dir: usize) -> Vec<String> {
-        self.0
-            .node(dir)
-            .map(|n| n.children.keys().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    fn resolve(&self, path: &str) -> Option<usize> {
-        self.0.resolve(path)
-    }
-}
-
-/// The files of an image, read through the images of its layers as a
-/// stopped container without changes has them.
-struct Files {
-    tree: Merged,
-    image: velarx_fuse::view::ImageView,
-    objects: velarx_graph::DriverObjects,
-    verity: velarx_storage::VerityMode,
-    translate: velarx_fuse::IdTranslate,
-    /// The upper directory of the view: nothing.
-    empty: tempfile::TempDir,
-    _lock: velarx_storage::StoreHeld,
-}
-
-impl Files {
-    fn new(
-        lock: velarx_storage::StoreHeld,
-        tocs: &[Toc],
-        objects: velarx_graph::DriverObjects,
-        verity: velarx_storage::VerityMode,
-    ) -> std::io::Result<Self> {
-        let tree = Merged::of(tocs).map_err(std::io::Error::other)?;
-        let layers = tocs
-            .iter()
-            .map(|t| {
-                velarx_fuse::layer_erofs::layer_image(&t.entries)
-                    .and_then(|b| velarx_fuse::erofs_tree::Layer::open(Box::new(b.image)))
-                    .map_err(std::io::Error::other)
-            })
-            .collect::<std::io::Result<Vec<_>>>()?;
-        Ok(Self {
-            tree,
-            image: velarx_fuse::view::ImageView::new(layers),
-            objects,
-            verity,
-            translate: velarx_fuse::IdTranslate::default(),
-            empty: tempfile::tempdir()?,
-            _lock: lock,
-        })
-    }
-
-    fn view(&self) -> std::io::Result<super::cpview::StoppedView<'_>> {
-        let upper = rustix::fs::openat(
-            rustix::fs::CWD,
-            self.empty.path(),
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        Ok(super::cpview::StoppedView::overlay(
-            upper,
-            super::imagecopy::TreeSource {
-                tree: &self.image,
-                layers: &[],
-                objects: &self.objects,
-                verity: self.verity,
-                fetcher: None,
-                translate: &self.translate,
-            },
-        ))
-    }
-}
-
-impl ImageFiles for Files {
-    fn tree(&self) -> &dyn ImageTree {
-        &self.tree
-    }
-
-    fn is_dir(&self, path: &str) -> std::io::Result<bool> {
-        Ok(self.view()?.stat(path)?.0.is_dir)
-    }
-
-    fn read_file(&self, path: &str, limit: u64) -> std::io::Result<String> {
-        self.view()?.read_file(path, limit)
-    }
-
-    fn archive(&self, paths: &[String], out: &mut dyn Write) -> std::io::Result<()> {
-        let view = self.view()?;
-        let mut b = tar::Builder::new(out);
-        for (n, path) in paths.iter().enumerate() {
-            view.archive(
-                &mut b,
-                path,
-                Path::new(&n.to_string()),
-                false,
-                &velarx_wire::cp::IdMaps::default(),
-            )?;
-        }
-        b.into_inner()?;
-        Ok(())
     }
 }
 
@@ -252,21 +122,11 @@ impl BuildBackend for EngineBackend {
     }
 
     async fn image_tree(&self, image: Option<&str>) -> BuildResult<Box<dyn ImageTree>> {
-        let tocs = self.tocs(image).await?;
-        Ok(Box::new(
-            Merged::of(&tocs).map_err(super::build::BuildError::Parse)?,
-        ))
+        Ok(Box::new(self.mounted(image).await?))
     }
 
     async fn image_files(&self, image: Option<&str>) -> BuildResult<Box<dyn ImageFiles>> {
-        // The files of the image stay in the store while they are read: the
-        // lock is taken before the image is looked at, not after (a removal
-        // in between would take the files).
-        let lock = self.images.lock_store().await?;
-        let tocs = self.tocs(image).await?;
-        let (objects, verity) = (self.images.objects(), self.images.verity());
-        let files = crate::off_thread(move || Files::new(lock, &tocs, objects, verity)).await?;
-        Ok(Box::new(files))
+        Ok(Box::new(self.mounted(image).await?))
     }
 
     async fn hold(&self) -> ImageResult<BuildHold> {
@@ -290,25 +150,26 @@ impl BuildBackend for EngineBackend {
         self.images.prune_build_cache().await
     }
 
-    async fn commit(
-        &self,
-        parent: Option<&str>,
-        changes: Option<LayerChanges>,
-        opts: &CommitOptions,
-    ) -> BuildResult<String> {
+    async fn commit(&self, changes: Option<LayerChanges>, commit: Commit) -> BuildResult<String> {
+        let Commit {
+            spec,
+            progress,
+            cancel,
+        } = commit;
+        let parent = spec.parent.clone();
+        let parent = parent.as_deref();
+        let mut opts = self.images.layer_commit_options(spec, progress).await?;
+        opts.cancel = cancel;
         let id = match changes {
-            None => self.images.commit_changes(parent, None, opts).await,
+            None => self.images.commit_changes(parent, None, &opts).await,
             Some(LayerChanges::Dir(dir)) => {
                 self.images
-                    .commit_changes(parent, Some(Changes::Dir(dir)), opts)
+                    .commit_changes(parent, Some(Changes::Dir(dir)), &opts)
                     .await
             }
             Some(LayerChanges::Container(id)) => {
                 let (diff, walk) = self.writable(&id, &opts.walk).await?;
-                let opts = CommitOptions {
-                    walk,
-                    ..opts.clone()
-                };
+                opts.walk = walk;
                 self.images
                     .commit_changes(parent, diff.map(Changes::Writable), &opts)
                     .await
@@ -317,12 +178,8 @@ impl BuildBackend for EngineBackend {
         Ok(id?)
     }
 
-    async fn changes_dir(
-        &self,
-        id: &str,
-        walk: &dirtar::Options,
-    ) -> BuildResult<Option<ChangesDir>> {
-        let (diff, walk) = self.writable(id, walk).await?;
+    async fn changes_dir(&self, id: &str, walk: &Walk) -> BuildResult<Option<ChangesDir>> {
+        let (diff, walk) = self.writable(id, &super::walk_options(walk)).await?;
         let Some(diff) = diff else {
             return Ok(None);
         };

@@ -29,7 +29,7 @@ pub(super) fn glob_in_tree(tree: &dyn ImageTree, pattern: &str) -> Result<Vec<St
                 continue;
             };
             let Some(e) = tree.entry(node) else { continue };
-            if e.entry_type != TocEntryType::Dir {
+            if e.kind != FileKind::Dir {
                 continue;
             }
             for name in tree
@@ -69,8 +69,8 @@ pub(super) fn resolve_in_tree(
                 match node {
                     None => walk.missing(),
                     Some(node) => match tree.entry(node) {
-                        Some(e) if e.entry_type == TocEntryType::Symlink => {
-                            let target = e.link_name.as_deref().unwrap_or_default();
+                        Some(e) if e.kind == FileKind::Symlink => {
+                            let target = e.link.as_deref().unwrap_or_default();
                             if !walk.link(target.as_bytes()) {
                                 return Err(format!("too many links to resolve `{path}`"));
                             }
@@ -93,7 +93,7 @@ pub(super) fn is_file_in_tree(tree: &dyn ImageTree, path: &str) -> bool {
         .ok()
         .and_then(|(_, n)| n)
         .and_then(|n| tree.entry(n))
-        .is_some_and(|e| e.entry_type != TocEntryType::Dir)
+        .is_some_and(|e| e.kind != FileKind::Dir)
 }
 
 /// Where a COPY writes `dst` in the image: its parents resolved (a link on
@@ -103,7 +103,7 @@ pub(super) fn is_file_in_tree(tree: &dyn ImageTree, path: &str) -> bool {
 pub(super) fn resolve_dest(tree: &dyn ImageTree, dst: &str) -> Result<(String, bool), String> {
     let is_dir = |n: Option<usize>| {
         n.and_then(|n| tree.entry(n))
-            .is_some_and(|e| e.entry_type == TocEntryType::Dir)
+            .is_some_and(|e| e.kind == FileKind::Dir)
     };
     let Some((parent, name)) = dst.rsplit_once('/').filter(|(_, n)| !n.is_empty()) else {
         return Ok(("/".into(), true));
@@ -112,10 +112,10 @@ pub(super) fn resolve_dest(tree: &dyn ImageTree, dst: &str) -> Result<(String, b
         resolve_in_tree(tree, if parent.is_empty() { "/" } else { parent })?;
     let literal = velarx_wire::cp::clean_path(&format!("{parent}/{name}"));
     let node = parent_node.and_then(|p| tree.lookup(p, name));
-    let last = match node.and_then(|n| tree.entry(n)).map(|e| e.entry_type) {
+    let last = match node.and_then(|n| tree.entry(n)).map(|e| e.kind) {
         None => Last::Missing,
-        Some(TocEntryType::Dir) => Last::Dir,
-        Some(TocEntryType::Symlink) => Last::Link,
+        Some(FileKind::Dir) => Last::Dir,
+        Some(FileKind::Symlink) => Last::Link,
         Some(_) => Last::Other,
     };
     let (target, target_dir) = if matches!(last, Last::Link) {
@@ -133,10 +133,8 @@ pub(super) fn resolve_dest(tree: &dyn ImageTree, dst: &str) -> Result<(String, b
 #[cfg(test)]
 mod tests {
     use super::*;
-    use velarx_storage::TocEntry;
-
     /// A tree of directories, links and regular files (`.txt`).
-    struct Tree(Vec<(TocEntry, std::collections::BTreeMap<String, usize>)>);
+    struct Tree(Vec<(FileEntry, std::collections::BTreeMap<String, usize>)>);
 
     impl ImageTree for Tree {
         fn root(&self) -> usize {
@@ -147,8 +145,8 @@ mod tests {
             self.0.get(dir)?.1.get(name).copied()
         }
 
-        fn entry(&self, node: usize) -> Option<&TocEntry> {
-            self.0.get(node).map(|n| &n.0)
+        fn entry(&self, node: usize) -> Option<FileEntry> {
+            self.0.get(node).map(|n| n.0.clone())
         }
 
         fn names(&self, dir: usize) -> Vec<String> {
@@ -160,18 +158,22 @@ mod tests {
     }
 
     fn tree(entries: &[(&str, Option<&str>)]) -> Tree {
-        let dir = |name: &str| TocEntry {
+        let dir = |_: &str| FileEntry {
+            kind: FileKind::Dir,
             mode: 0o755,
-            ..TocEntry::new(name.to_string(), TocEntryType::Dir)
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            link: None,
         };
         let mut t = Tree(vec![(dir(""), Default::default())]);
         for (name, link) in entries {
             let mut e = dir(name);
             if let Some(l) = link {
-                e.entry_type = TocEntryType::Symlink;
-                e.link_name = Some(l.to_string());
+                e.kind = FileKind::Symlink;
+                e.link = Some(l.to_string());
             } else if name.ends_with(".txt") {
-                e.entry_type = TocEntryType::Reg;
+                e.kind = FileKind::Reg;
             }
             let (parent, last) = name.rsplit_once('/').unwrap_or(("", name));
             let parent = t.resolve(parent).unwrap();
@@ -323,13 +325,12 @@ mod tests {
                 };
                 let literal = velarx_wire::cp::clean_path(&format!("{rparent}/{name}"));
                 let node = pnode.and_then(|p| t.lookup(p, name));
-                let kind = node.and_then(|n| t.entry(n)).map(|e| e.entry_type);
+                let kind = node.and_then(|n| t.entry(n)).map(|e| e.kind);
                 let want = match kind {
-                    Some(TocEntryType::Dir) => (literal.clone(), true),
-                    Some(TocEntryType::Symlink) => match resolve_in_tree(&t, &literal) {
+                    Some(FileKind::Dir) => (literal.clone(), true),
+                    Some(FileKind::Symlink) => match resolve_in_tree(&t, &literal) {
                         Ok((target, Some(n)))
-                            if t.entry(n)
-                                .is_some_and(|e| e.entry_type == TocEntryType::Dir) =>
+                            if t.entry(n).is_some_and(|e| e.kind == FileKind::Dir) =>
                         {
                             (target, true)
                         }
@@ -344,8 +345,8 @@ mod tests {
                 assert_eq!(resolve_dest(&t, dst).unwrap(), want, "{dst} {entries:?}");
                 seen[match kind {
                     None => 0,
-                    Some(TocEntryType::Dir) => 1,
-                    Some(TocEntryType::Symlink) => 2,
+                    Some(FileKind::Dir) => 1,
+                    Some(FileKind::Symlink) => 2,
                     _ => 3,
                 }] += 1;
             }

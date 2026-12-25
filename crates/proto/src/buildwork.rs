@@ -240,10 +240,9 @@ pub struct LayerCommit {
     pub names: Vec<String>,
     #[serde(default)]
     pub walk: Walk,
-    /// The hold of a build (`ImageHold`) that pins the image before it is
-    /// recorded
-    #[serde(default)]
-    pub hold: Option<String>,
+    /// The hold of the build (`ImageHold`, live) that pins the image
+    /// before it is recorded
+    pub hold: String,
     /// The platform of the image (`os/arch[/variant]`; none: that of the
     /// parent, else of the host)
     #[serde(default)]

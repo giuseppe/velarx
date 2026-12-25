@@ -38,10 +38,7 @@ impl<'a> Build<'a> {
         platform: Option<&str>,
     ) -> BuildResult<String> {
         let id = self.pull_missing(reference, platform).await?;
-        let Some(hold) = &self.hold_name else {
-            return Ok(id);
-        };
-        match self.svc.backend.pin(hold, id.clone()).await? {
+        match self.svc.backend.pin(&self.hold_name, id.clone()).await? {
             Some(id) => Ok(id),
             None => Err(ImageError::NotFound(format!(
                 "the image {reference} ({id:.12}) was removed before the build could hold it: \

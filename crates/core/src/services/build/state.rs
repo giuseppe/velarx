@@ -69,7 +69,7 @@ pub(super) struct Build<'a> {
     /// Keeps the intermediate images from a prune until the build ends.
     pub(super) hold: Option<BuildHold>,
     /// The name of the hold (the stages that run at the same time use it).
-    pub(super) hold_name: Option<String>,
+    pub(super) hold_name: String,
     /// The scratch space of the --squash directory.
     pub(super) squash_space: Reservation,
     /// The platform the build is for, if one was asked.

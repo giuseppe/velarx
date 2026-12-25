@@ -264,7 +264,7 @@ impl<'a> Build<'a> {
         if let Some(dir) = st.squash_dir.clone() {
             // One layer of all the changes on the base of the stage, with
             // the root the stage has now.
-            let tree = self.svc.backend.image_tree(st.image.as_deref()).await?;
+            let root_of = st.image.clone();
             st.image = st.base_image.clone();
             st.layer_added.clear();
             st.committed = 0;
@@ -272,7 +272,7 @@ impl<'a> Build<'a> {
                 &mut st,
                 "velarx build --squash",
                 Some(LayerChanges::Dir(dir)),
-                files_onto(&*tree),
+                files_onto(root_of),
                 None,
             )
             .await?;
@@ -295,7 +295,7 @@ impl<'a> Build<'a> {
                     &mut st,
                     "velarx build",
                     empty.map(LayerChanges::Dir),
-                    dirtar::Options::default(),
+                    Walk::default(),
                     Some(&key),
                 )
                 .await?;
@@ -338,11 +338,11 @@ impl<'a> Build<'a> {
     }
 
     /// The times of the files of the new layers.
-    pub(super) fn mtime(&self) -> dirtar::Mtime {
+    pub(super) fn mtime(&self) -> WalkMtime {
         match (self.opts.flags.timestamp, self.opts.flags.source_date_epoch) {
-            (Some(t), _) => dirtar::Mtime::Fixed(t),
-            (None, Some(e)) if self.opts.flags.rewrite_timestamp => dirtar::Mtime::Clamp(e),
-            _ => dirtar::Mtime::Keep,
+            (Some(t), _) => WalkMtime::Fixed(t),
+            (None, Some(e)) if self.opts.flags.rewrite_timestamp => WalkMtime::Clamp(e),
+            _ => WalkMtime::Keep,
         }
     }
 
@@ -572,7 +572,7 @@ impl<'a> Build<'a> {
                 .run(job, &upper, JobSource::Dir(source.clone()), &self.cancel)
                 .await
                 .map_err(|e| self.failed(i, e))?;
-            self.commit_copy(st, i, &upper, None, &*tree).await?;
+            self.commit_copy(st, i, &upper, None).await?;
             match st.squash_dir.clone() {
                 Some(sq) => self.merge_squash(&upper, &sq, &dirtar::Options::default()),
                 None => Ok(()),

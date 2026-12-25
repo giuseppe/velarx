@@ -416,7 +416,7 @@ impl Build<'_> {
         Ok(tree
             .resolve(path)
             .and_then(|n| tree.entry(n))
-            .is_some_and(|e| e.entry_type == TocEntryType::Dir))
+            .is_some_and(|e| e.kind == FileKind::Dir))
     }
 
     /// A copy of `source` of the image `id` in a scratch directory: the
@@ -1107,9 +1107,9 @@ impl Build<'_> {
         };
         let committed = match result {
             Ok(0) => {
-                let walk = dirtar::Options {
+                let walk = Walk {
                     exclude: targets,
-                    root: dirtar::Root::Changed,
+                    root: WalkRoot::Changed,
                     ..Default::default()
                 };
                 let squash = match &st.squash_dir {

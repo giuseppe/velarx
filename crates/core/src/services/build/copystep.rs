@@ -21,13 +21,13 @@ impl ArchiveEnd {
     }
 }
 
-/// The options of a layer of files put on `tree`: it has the root of the
-/// tree when that is not a plain one, as a layer without one would give
+/// The walk of a layer of files put on `image`: it has the root of the
+/// image when that is not a plain one, as a layer without one would give
 /// the image a plain root.
-pub(super) fn files_onto(tree: &dyn ImageTree) -> dirtar::Options {
-    dirtar::Options {
-        root: dirtar::Root::Changed,
-        below: tree.entry(tree.root()).map(|e| Arc::new(e.clone())),
+pub(super) fn files_onto(image: Option<String>) -> Walk {
+    Walk {
+        root: WalkRoot::Changed,
+        root_of: image,
         ..Default::default()
     }
 }
@@ -190,7 +190,7 @@ impl<'a> Build<'a> {
                 let Some(e) = tree.entry(n) else {
                     break;
                 };
-                if e.entry_type != TocEntryType::Dir {
+                if e.kind != FileKind::Dir {
                     break;
                 }
                 so_far.push('/');
@@ -201,7 +201,7 @@ impl<'a> Build<'a> {
                         mode: e.mode & 0o7777,
                         uid: e.uid,
                         gid: e.gid,
-                        mtime: e.mtime().0,
+                        mtime: e.mtime,
                     });
                 }
                 node = n;
@@ -651,7 +651,7 @@ impl<'a> Build<'a> {
         let r = match ran {
             Ok(()) => {
                 space.set(disk_usage(&upper)?)?;
-                let r = self.commit_copy(st, i, &upper, key, tree).await;
+                let r = self.commit_copy(st, i, &upper, key).await;
                 match (st.squash_dir.clone(), r) {
                     (Some(sq), Ok(())) => {
                         self.merge_squash(&upper, &sq, &dirtar::Options::default())

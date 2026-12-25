@@ -6,15 +6,13 @@
 //! engine's own services make (`EngineBackend`) and a client of the engine
 //! can make as well.
 
-use super::{
-    BuildResult, Cancel, CommitOptions, CreateContainerRequest, PullOptions, TransferProgress,
-};
+use super::{BuildResult, Cancel, CreateContainerRequest, PullOptions, TransferProgress};
 use std::io::Write;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 use velarx_content::layer::dirtar;
 use velarx_content::pull::net::origin::{UrlError, UrlTrailer};
-use velarx_storage::TocEntry;
+use velarx_proto::buildwork::{LayerCommit, Walk};
 use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::ImageError;
 
@@ -66,6 +64,14 @@ pub enum LayerChanges {
     Container(String),
 }
 
+/// A commit of a build: what goes in the image besides its files, where
+/// the progress of its layer goes, and what stops it.
+pub struct Commit {
+    pub spec: LayerCommit,
+    pub progress: Option<mpsc::Sender<TransferProgress>>,
+    pub cancel: Cancel,
+}
+
 /// The changes of a build container as a directory in the overlay's form
 /// (whiteouts, opaque directories), and how to read it.
 pub struct ChangesDir {
@@ -80,8 +86,32 @@ pub struct StepEnd {
     pub killed: bool,
 }
 
-/// The tree of the files of an image, what its tables of contents say of
-/// each (the files are not read): the nodes are numbers of this tree.
+/// What a file of an image is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Dir,
+    Reg,
+    Symlink,
+    /// A device, a fifo, a socket
+    Other,
+}
+
+/// What the tree of an image says of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    pub kind: FileKind,
+    /// The permissions and the special bits
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// Seconds since the epoch
+    pub mtime: i64,
+    /// The target of a link
+    pub link: Option<String>,
+}
+
+/// The tree of the files of an image, what it says of each (no file is
+/// read): the nodes are numbers of this tree.
 pub trait ImageTree: Send + Sync {
     /// The node of the root directory.
     fn root(&self) -> usize;
@@ -90,7 +120,7 @@ pub trait ImageTree: Send + Sync {
     fn lookup(&self, dir: usize, name: &str) -> Option<usize>;
 
     /// What the tree has of `node`.
-    fn entry(&self, node: usize) -> Option<&TocEntry>;
+    fn entry(&self, node: usize) -> Option<FileEntry>;
 
     /// The names in the directory `dir`, sorted.
     fn names(&self, dir: usize) -> Vec<String>;
@@ -191,23 +221,15 @@ pub trait BuildBackend: Send + Sync {
 
     // Commits.
 
-    /// Commit `changes` (none: the configuration only) on top of `parent`
-    /// (none: an image of its own): the id of the new image.
-    async fn commit(
-        &self,
-        parent: Option<&str>,
-        changes: Option<LayerChanges>,
-        opts: &CommitOptions,
-    ) -> BuildResult<String>;
+    /// Commit `changes` (none: the configuration only) on top of the parent
+    /// the commit names (none: an image of its own): the id of the new
+    /// image.
+    async fn commit(&self, changes: Option<LayerChanges>, commit: Commit) -> BuildResult<String>;
 
     /// The changes of the build container `id` as a directory, read as
     /// `walk` says ([`LayerChanges::Container`]); none if it has no
     /// writable layer.
-    async fn changes_dir(
-        &self,
-        id: &str,
-        walk: &dirtar::Options,
-    ) -> BuildResult<Option<ChangesDir>>;
+    async fn changes_dir(&self, id: &str, walk: &Walk) -> BuildResult<Option<ChangesDir>>;
 
     // Manifest lists.
 

@@ -209,37 +209,41 @@ impl Build<'_> {
                     .await
                     .map_err(|e| BuildError::StepFailed(e.to_string()))?;
             }
-            let annotations: HashMap<String, String> = serde_json::from_str::<Value>(&rec.manifest)
-                .ok()
-                .and_then(|m| m["annotations"].as_object().cloned())
-                .into_iter()
-                .flatten()
-                .filter(|(k, _)| !crate::services::image::is_merged_annotation(k))
-                .filter_map(|(k, v)| Some((k, v.as_str()?.to_string())))
-                .collect();
+            let annotations: std::collections::BTreeMap<String, String> =
+                serde_json::from_str::<Value>(&rec.manifest)
+                    .ok()
+                    .and_then(|m| m["annotations"].as_object().cloned())
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, _)| !crate::services::image::is_merged_annotation(k))
+                    .filter_map(|(k, v)| Some((k, v.as_str()?.to_string())))
+                    .collect();
             let (progress, forwarded) = self.blobs();
-            let opts = CommitOptions {
+            let spec = LayerCommit {
+                parent: Some(id.to_string()),
                 created_by: "velarx build --sbom".into(),
-                digest: Some(self.digest),
-                hold: self.hold.as_ref().map(|h| h.name().to_string()),
-                platform: self.platform.clone(),
-                progress: Some(progress),
+                digest: Some(self.digest.name().to_string()),
+                hold: self.hold_name.clone(),
+                platform: self.platform.as_ref().map(|p| p.to_string()),
                 created: self.created(),
                 omit_history: self.opts.flags.omit_history,
-                cancel: self.cancel.clone(),
                 annotations,
-                walk: dirtar::Options {
+                walk: Walk {
                     mtime: self.mtime(),
                     ..Default::default()
                 },
-                ..CommitOptions::default()
+                ..LayerCommit::default()
+            };
+            let commit = Commit {
+                spec,
+                progress: Some(progress),
+                cancel: self.cancel.clone(),
             };
             let committed = self
                 .svc
                 .backend
-                .commit(Some(id), Some(LayerChanges::Dir(upper.clone())), &opts)
+                .commit(Some(LayerChanges::Dir(upper.clone())), commit)
                 .await;
-            drop(opts);
             let _ = forwarded.await;
             let new = committed.map_err(|e| self.stopped(e))?;
             self.say(format!("--> {}\n", &new[..12.min(new.len())]))

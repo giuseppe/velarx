@@ -1676,6 +1676,49 @@ impl Engine {
         builds::cache_put(self, hold, parent, key, id).await
     }
 
+    /// Commit the files of a directory as a new image: `spec` names the
+    /// pipe of what goes in it besides the files (a `LayerCommit` as JSON,
+    /// read to its end), `dir` the directory, a descriptor the client
+    /// opened (none: the configuration only).  The replies are the
+    /// progress of the layer, then the id of the image.
+    #[zlink(more)]
+    async fn image_commit_dir(
+        &self,
+        more: bool,
+        spec: u32,
+        dir: Option<u32>,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> impl futures::Stream<Item = Result<zlink::Reply<Committed>, EngineError>> + Unpin {
+        builds::commit_dir(self, more, spec, dir, fds).await
+    }
+
+    /// Commit the writable layer of the container `name` (of a build: it
+    /// does not run) as a new image, as `ImageCommitDir` does a directory:
+    /// `spec` is the descriptor of the pipe of its `LayerCommit`.
+    #[zlink(more)]
+    async fn container_commit_writable(
+        &self,
+        more: bool,
+        name: String,
+        spec: u32,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> impl futures::Stream<Item = Result<zlink::Reply<Committed>, EngineError>> + Unpin {
+        builds::commit_writable(self, more, name, spec, fds).await
+    }
+
+    /// The changes of the writable layer of the container `name` (of a
+    /// build: it does not run) as a directory in the overlay's form
+    /// (whiteouts, opaque directories), and the id mappings of its user
+    /// namespace: the reply carries the directory as the descriptor `dir`,
+    /// none when the container has no writable layer.
+    #[zlink(return_fds)]
+    async fn container_changes(
+        &self,
+        name: String,
+    ) -> (Result<ChangesOpened, EngineError>, Vec<OwnedFd>) {
+        builds::changes(self, name).await
+    }
+
     /// The algorithm of the digests of a new image: `requested` (`sha256`,
     /// `sha512`), else the engine's `[build] digest`; an error when the
     /// store cannot take images of it.
