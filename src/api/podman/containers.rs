@@ -994,6 +994,11 @@ pub(crate) async fn prune_of(
         if info.status.alive() {
             continue;
         }
+        // (the step of a build that runs, created or exited: its build
+        // reads it, and removes it)
+        if state.container_service.of_a_live_build(&info.cfg) {
+            continue;
+        }
         if !filters
             .get("label")
             .iter()
