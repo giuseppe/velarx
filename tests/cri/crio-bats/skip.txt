@@ -37,11 +37,11 @@ crio-wipe.bats	*	the crio wipe command
 tls_config.bats	*	the TLS settings of crio
 cert.bats	*	the TLS settings of crio
 profile.bats	*	crio's profiling endpoint
-irqbalance.bats	*	CRI-O's irqbalance handling
+irqbalance.bats	*	configures CRI-O (irqbalance_config_file) and changes the IRQ affinity and irqbalance of the host; velarx has it in [cpu] (docs/CRI.md), tested against trees of its own
 inject_gomaxprocs.bats	*	a CRI-O annotation (GOMAXPROCS injection)
-cpu_load_balancing.bats	*	CRI-O's high-performance runtime handler annotations
-exec_cpu_affinity.bats	*	CRI-O's high-performance runtime handler configuration
-workloads.bats	*	CRI-O's workload partitioning (OpenShift)
+cpu_load_balancing.bats	*	configures CRI-O (a high-performance runtime handler) and makes a cpuset partition of the host's CPUs; velarx: allowed_annotations of [runtimes.NAME] (docs/CRI.md)
+exec_cpu_affinity.bats	*	configures CRI-O (exec_cpu_affinity, shared_cpuset); velarx: exec_cpu_affinity of [runtimes.NAME], [cpu] shared_cpuset (docs/CRI.md)
+workloads.bats	*	configures CRI-O ([crio.runtime.workloads]); velarx: [workloads.NAME] (docs/CRI.md)
 internal_annotation_filter.bats	*	CRI-O's internal annotations
 userns_annotation.bats	*	CRI-O's io.kubernetes.cri-o.userns-mode annotation
 reload_system.bats	*	reloads the configuration of crio
@@ -188,7 +188,7 @@ image.bats	image pull should not fall back to OCI artifact on network error	chec
 image_volume.bats	image volume ignore	configures CRI-O (its configuration files or CONTAINER_* settings)
 image_volume.bats	image volume bind	configures CRI-O (its configuration files or CONTAINER_* settings)
 imagefsinfo.bats	image fs info with imagestore set should return different filesystems	configures CRI-O (its configuration files or CONTAINER_* settings)
-infra_ctr_cpuset.bats	test infra ctr cpuset	CRI-O's monitor (conmon, conmon-rs)
+infra_ctr_cpuset.bats	test infra ctr cpuset	configures CRI-O (infra_ctr_cpuset) and reads the cpuset of conmon; velarx: [cpu] infra_ctr_cpuset (docs/CRI.md)
 logs.bats	ReopenContainerLog should not be blocked during deletion	a VM runtime (Kata)
 logs.bats	Log file rotation should work	a VM runtime (Kata)
 namespaced_auth_dir.bats	should use and remove a namespaced auth file if available	checks the log of crio
