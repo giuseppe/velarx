@@ -657,6 +657,49 @@ JSON
     check "the sockets of the notifiers are gone with the containers" 0 "$(ls "$XDG_RUNTIME_DIR"/velarx*/sn-*.sock 2> /dev/null | wc -l)"
 }
 
+# scrape: the metrics of the frontend, on its unix socket
+scrape () { curl -s --unix-socket "$WORKDIR/metrics.sock" http://localhost/metrics; }
+
+@test "the metrics: pulls, a container killed for lack of memory, a monitor gone while its container runs" {
+    cc pull "$IMAGE" > /dev/null
+    check "pull" 0 $?
+    check_match "a pull is counted" 'velarx_cri_image_pulls_success_total [1-9]' "$(scrape)"
+    check_match "with the bytes the store had (the image is there)" 'velarx_cri_image_pulls_skipped_bytes_total [1-9]' "$(scrape)"
+    check_match "the histogram of the sizes of the layers" 'velarx_cri_image_pulls_layer_size_bucket\{le="\+Inf"\} [0-9]' "$(scrape)"
+    cc pull "$E2E_REGISTRY/velarx-no-such-image:1" > /dev/null
+    check_match "a pull that failed, by the code of its error" 'velarx_cri_image_pulls_failure_total\{error="[A-Za-z]+"\} [1-9]' "$(scrape)"
+    cat > "$WORKDIR/mpod.json" <<JSON
+{"metadata": {"name": "metrics", "namespace": "default", "uid": "u-metrics", "attempt": 0},
+ "log_directory": "$WORKDIR/logs"}
+JSON
+    pod=$(cc runp "$WORKDIR/mpod.json")
+    check "runp" 0 $?
+    # (tail keeps the line of /dev/zero, which never ends, in memory: the
+    # container goes past its limit)
+    cat > "$WORKDIR/oom.json" <<JSON
+{"metadata": {"name": "oom"}, "image": {"image": "$IMAGE"}, "log_path": "oom.log", "command": ["tail", "/dev/zero"],
+ "linux": {"resources": {"memory_limit_in_bytes": 33554432}}}
+JSON
+    oom=$(cc create "$pod" "$WORKDIR/oom.json" "$WORKDIR/mpod.json")
+    cc start "$oom" > /dev/null
+    e2e_wait_condition "$oom" exited 60
+    check "the kernel killed it" OOMKilled "$(cc inspect "$oom" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["reason"])')"
+    e2e_wait_line "$WORKDIR/cri.log" "the kernel killed the container k8s_oom_metrics_[^ ]* for lack of memory" 20
+    check_match "the metrics count it" 'velarx_cri_containers_oom_total [1-9]' "$(scrape)"
+    check_match "by its name" 'velarx_cri_containers_oom_count_total\{name="k8s_oom_metrics_[^"]*"\} 1' "$(scrape)"
+    cat > "$WORKDIR/lost.json" <<JSON
+{"metadata": {"name": "lost"}, "image": {"image": "$IMAGE"}, "log_path": "lost.log", "command": ["sleep", "300"]}
+JSON
+    lost=$(cc create "$pod" "$WORKDIR/lost.json" "$WORKDIR/mpod.json")
+    cc start "$lost" > /dev/null
+    kill -9 "$(pgrep -f -- "^velarx-monitor: ${lost:0:12} ")"
+    e2e_wait_line "$WORKDIR/cri.log" "the monitor of the container k8s_lost_metrics_[^ ]* is gone while it runs" 30
+    check_match "a monitor gone while its container runs is counted" 'velarx_cri_containers_stopped_monitor_count\{name="k8s_lost_metrics_[^"]*"\} 1' "$(scrape)"
+    check_match "the series of CRI-O are there, under velarx's names" 'velarx_cri_operations_total\{operation="PullImage"\} [1-9]' "$(scrape)"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+}
+
 @test "a pod that only declares an SCTP container port runs; an SCTP host port is refused" {
     cat > "$WORKDIR/sctp.json" <<JSON
 {"metadata": {"name": "sctp", "namespace": "default", "uid": "u-sctp", "attempt": 0},
