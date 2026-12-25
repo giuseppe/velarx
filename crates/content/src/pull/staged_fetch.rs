@@ -33,7 +33,7 @@ mod staged_file;
 mod staging;
 mod tell;
 mod whole;
-pub use batch::Walked;
+pub use batch::{Committed, Walked};
 pub use fetcher::Link;
 pub(crate) use fetcher::CONNECTED;
 #[cfg(test)]

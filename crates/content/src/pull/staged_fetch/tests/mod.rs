@@ -318,6 +318,11 @@ async fn say_staged(
         .map_err(|_| FetcherError::failed("gone"))
 }
 
+/// A store that has nothing: no staged file was taken by a commit.
+fn nothing_committed() -> Committed {
+    Arc::new(|_| false)
+}
+
 fn described_for_tests() -> Described {
     Described {
         name: "stages".into(),
