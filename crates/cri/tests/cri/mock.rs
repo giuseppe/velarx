@@ -125,7 +125,7 @@ pub struct State {
     /// A pull waits for this
     pub pull_gate: Option<Arc<tokio::sync::Notify>>,
     /// `events` keeps its stream open: its sender is kept here
-    pub events_held: Option<tokio::sync::mpsc::Sender<EngineEvent>>,
+    pub events_held: Option<tokio::sync::mpsc::Sender<Followed>>,
     pub hold_events: bool,
     /// The requests `container_preview` was asked
     pub previews: Vec<CreateContainerRequest>,
@@ -972,7 +972,7 @@ impl Engine for Mock {
         Ok(s.network.clone())
     }
 
-    async fn events(&self) -> Result<tokio::sync::mpsc::Receiver<EngineEvent>> {
+    async fn events(&self) -> Result<tokio::sync::mpsc::Receiver<Followed>> {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         {
             // (no event for now, the stream open)
@@ -986,15 +986,18 @@ impl Engine for Mock {
         let labels: std::collections::BTreeMap<String, String> =
             [(velarx_cri::meta::KIND.to_string(), "container".to_string())].into();
         for action in ["create", "start", "died", "remove", "attach"] {
-            tx.send(EngineEvent {
-                object: "container".into(),
-                container_id: "ctr1".into(),
-                name: String::new(),
-                pod_id: String::new(),
-                action: action.into(),
-                time_ns: 1,
-                attributes: labels.clone(),
-            })
+            tx.send(
+                EngineEvent {
+                    object: "container".into(),
+                    container_id: "ctr1".into(),
+                    name: String::new(),
+                    pod_id: String::new(),
+                    action: action.into(),
+                    time_ns: 1,
+                    attributes: labels.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         }
@@ -1009,28 +1012,34 @@ impl Engine for Mock {
         };
         for pod in pods.iter().map(String::as_str).chain(["foreign"]) {
             for action in ["create", "start", "stop", "remove"] {
-                tx.send(EngineEvent {
-                    object: "pod".into(),
-                    container_id: pod.into(),
-                    name: String::new(),
-                    pod_id: String::new(),
-                    action: action.into(),
-                    time_ns: 2,
-                    attributes: Default::default(),
-                })
+                tx.send(
+                    EngineEvent {
+                        object: "pod".into(),
+                        container_id: pod.into(),
+                        name: String::new(),
+                        pod_id: String::new(),
+                        action: action.into(),
+                        time_ns: 2,
+                        attributes: Default::default(),
+                    }
+                    .into(),
+                )
                 .await
                 .unwrap();
             }
         }
-        tx.send(EngineEvent {
-            object: "container".into(),
-            container_id: "other".into(),
-            name: String::new(),
-            pod_id: String::new(),
-            action: "start".into(),
-            time_ns: 1,
-            attributes: Default::default(),
-        })
+        tx.send(
+            EngineEvent {
+                object: "container".into(),
+                container_id: "other".into(),
+                name: String::new(),
+                pod_id: String::new(),
+                action: "start".into(),
+                time_ns: 1,
+                attributes: Default::default(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
         Ok(rx)

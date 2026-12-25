@@ -596,6 +596,7 @@ replaced, one a running process serves is an error.  The series:
 | `velarx_cri_image_layer_reuse_total` | counter | | the layers of the pulls that the store had already |
 | `velarx_cri_containers_oom_total` | counter | | the containers of the CRI the kernel killed for lack of memory (their exit, as the events of the engine tell it) |
 | `velarx_cri_containers_oom_count_total` | counter | `name` | the same by the name of the container (`k8s_...`); the series goes with the container |
+| `velarx_cri_containers_events_dropped_total` | counter | | the events of the engine that a follow of velarx-cri (the kubelet's `GetContainerEvents`, its own) was too slow to read: the engine says how many it missed (of any kind) |
 
 What happens to the containers is counted from the events of the engine,
 which velarx-cri follows from its start when the metrics are served (as it

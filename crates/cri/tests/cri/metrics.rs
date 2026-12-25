@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tonic::Request;
 use velarx_cri::api::image_service_server::ImageService;
 use velarx_cri::api::*;
-use velarx_cri::engine::EngineEvent;
+use velarx_cri::engine::{EngineEvent, Followed};
 use velarx_cri::metrics::Metrics;
 use velarx_proto::workload::{BySource, TransferStats};
 
@@ -95,11 +95,7 @@ fn event(action: &str, name: &str, kind: bool, attributes: &[(&str, &str)]) -> E
 
 /// The events of the engine that `cri` follows, sent; returns when it
 /// counted them (it follows again once they end).
-async fn followed(
-    mock: &Mock,
-    cri: &Arc<velarx_cri::service::Cri<Mock>>,
-    events: Vec<EngineEvent>,
-) {
+async fn followed(mock: &Mock, cri: &Arc<velarx_cri::service::Cri<Mock>>, events: Vec<Followed>) {
     mock.st.lock().unwrap().hold_events = true;
     cri.watch_events();
     mock.events_held.notified().await;
@@ -120,27 +116,30 @@ async fn the_containers_killed_for_lack_of_memory_are_counted() {
         &mock,
         &cri,
         vec![
-            event("died", "k8s_web_p_ns_u_0", true, &oom),
-            event("died", "k8s_web_p_ns_u_1", true, &oom),
+            event("died", "k8s_web_p_ns_u_0", true, &oom).into(),
+            event("died", "k8s_web_p_ns_u_1", true, &oom).into(),
             event(
                 "died",
                 "k8s_web_p_ns_u_1",
                 true,
                 &[("containerExitCode", "1")],
-            ),
-            event("died", "k8s_db_p_ns_u_0", true, &oom),
-            event("remove", "k8s_db_p_ns_u_0", true, &[]),
+            )
+            .into(),
+            Followed::Missed(7),
+            event("died", "k8s_db_p_ns_u_0", true, &oom).into(),
+            event("remove", "k8s_db_p_ns_u_0", true, &[]).into(),
             // (a container the CRI did not make)
-            event("died", "web", false, &oom),
+            event("died", "web", false, &oom).into(),
         ],
     )
     .await;
     assert_eq!(
-        lines(&metrics, "velarx_cri_containers_oom"),
+        lines(&metrics, "velarx_cri_containers_"),
         [
             "velarx_cri_containers_oom_total 3",
             r#"velarx_cri_containers_oom_count_total{name="k8s_web_p_ns_u_0"} 1"#,
             r#"velarx_cri_containers_oom_count_total{name="k8s_web_p_ns_u_1"} 1"#,
+            "velarx_cri_containers_events_dropped_total 7",
         ]
     );
 }

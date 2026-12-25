@@ -947,7 +947,7 @@ impl Engine for Varlink {
         }
     }
 
-    async fn events(&self) -> Result<tokio::sync::mpsc::Receiver<EngineEvent>> {
+    async fn events(&self) -> Result<tokio::sync::mpsc::Receiver<Followed>> {
         let filters = vec![wire::Filter {
             key: "type".into(),
             values: vec!["container".into(), "pod".into()],
@@ -977,8 +977,12 @@ impl Engine for Varlink {
                     () = out.closed() => return,
                 };
                 let Some(listed) = listed else { return };
-                let Some(ev) = listed.event else { continue };
-                if out.send(event_of(ev)).await.is_err() {
+                let followed = match (listed.event, listed.missed) {
+                    (Some(ev), _) => Followed::Event(event_of(ev)),
+                    (None, Some(n)) => Followed::Missed(n),
+                    (None, None) => continue,
+                };
+                if out.send(followed).await.is_err() {
                     return;
                 }
             }

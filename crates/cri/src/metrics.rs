@@ -57,6 +57,8 @@ struct Containers {
     oom: u64,
     /// The same by the name of the container, while it is there
     oom_by_name: BTreeMap<String, u64>,
+    /// The events of the engine its follows missed
+    events_dropped: u64,
 }
 
 #[derive(Default)]
@@ -129,6 +131,11 @@ impl Metrics {
         let mut c = self.containers.locked();
         c.oom += 1;
         *c.oom_by_name.entry(name.to_string()).or_default() += 1;
+    }
+
+    /// A follow of the events of the engine missed `n`.
+    pub fn events_missed(&self, n: u64) {
+        self.containers.locked().events_dropped += n;
     }
 
     /// The container `name` was removed: its series go.
@@ -291,6 +298,13 @@ impl Metrics {
                 escaped(name)
             );
         }
+        counter(
+            out,
+            prefix,
+            "containers_events_dropped_total",
+            "Events of the engine that the follows of the frontend (GetContainerEvents, its own) were too slow to read.",
+            c.events_dropped,
+        );
     }
 }
 
@@ -513,18 +527,21 @@ mod tests {
     }
 
     #[test]
-    fn the_containers_killed_for_lack_of_memory_are_counted_by_name() {
+    fn the_containers_killed_for_lack_of_memory_and_the_events_missed_are_counted() {
         let m = Metrics::default().with_crio_names();
         m.oom_killed("k8s_web_p_ns_uid_0");
         m.oom_killed("k8s_web_p_ns_uid_0");
         m.oom_killed("k8s_db_p_ns_uid_1");
         m.oom_killed("a \"quoted\" \\ name\n");
+        m.events_missed(3);
+        m.events_missed(2);
         let text = m.render();
         let lines = [
             "velarx_cri_containers_oom_total 4",
             r#"velarx_cri_containers_oom_count_total{name="a \"quoted\" \\ name\n"} 1"#,
             r#"velarx_cri_containers_oom_count_total{name="k8s_db_p_ns_uid_1"} 1"#,
             r#"velarx_cri_containers_oom_count_total{name="k8s_web_p_ns_uid_0"} 2"#,
+            "velarx_cri_containers_events_dropped_total 5",
         ];
         assert_eq!(lines_of(&text, "velarx_cri_containers_"), lines);
         let crio: Vec<String> = lines
@@ -540,6 +557,7 @@ mod tests {
             [
                 "velarx_cri_containers_oom_total 4",
                 r#"velarx_cri_containers_oom_count_total{name="k8s_db_p_ns_uid_1"} 1"#,
+                "velarx_cri_containers_events_dropped_total 5",
             ]
         );
     }

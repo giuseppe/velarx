@@ -3649,11 +3649,11 @@ async fn the_events_of_a_dropped_create_are_not_relayed() {
         time_ns: 1,
         attributes: c.labels.clone(),
     };
-    engine.send(event("create")).await.unwrap();
+    engine.send(event("create").into()).await.unwrap();
     settled().await;
     gate.notify_one();
     create(&cri, &pod, container_config()).await.unwrap();
-    engine.send(event("start")).await.unwrap();
+    engine.send(event("start").into()).await.unwrap();
     let ev = events.next().await.unwrap().unwrap();
     assert_eq!(
         ev.container_event_type,

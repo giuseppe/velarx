@@ -1088,15 +1088,18 @@ async fn an_event_of_a_pod_the_engine_cannot_read_ends_the_stream_with_an_error(
         .unwrap()
         .into_inner();
     let held = mock.st.lock().unwrap().events_held.take().unwrap();
-    held.send(velarx_cri::engine::EngineEvent {
-        object: "pod".into(),
-        container_id: "pod9".into(),
-        name: String::new(),
-        pod_id: String::new(),
-        action: "create".into(),
-        time_ns: 1,
-        attributes: Default::default(),
-    })
+    held.send(
+        velarx_cri::engine::EngineEvent {
+            object: "pod".into(),
+            container_id: "pod9".into(),
+            name: String::new(),
+            pod_id: String::new(),
+            action: "create".into(),
+            time_ns: 1,
+            attributes: Default::default(),
+        }
+        .into(),
+    )
     .await
     .unwrap();
     let first = tokio::time::timeout(std::time::Duration::from_secs(10), s.next())

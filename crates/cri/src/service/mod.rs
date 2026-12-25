@@ -9,7 +9,7 @@ mod creation;
 mod image;
 mod runtime;
 
-use crate::engine::{Engine, EngineError};
+use crate::engine::{Engine, EngineError, Followed};
 use crate::stream::Sessions;
 use std::sync::{Arc, Mutex};
 use tonic::Status;
@@ -317,7 +317,16 @@ impl<E: Engine> Cri<E> {
             loop {
                 match engine.events().await {
                     Ok(mut events) => {
-                        while let Some(ev) = events.recv().await {
+                        while let Some(followed) = events.recv().await {
+                            let ev = match followed {
+                                Followed::Event(ev) => ev,
+                                Followed::Missed(n) => {
+                                    if let Some(m) = &metrics {
+                                        m.events_missed(n);
+                                    }
+                                    continue;
+                                }
+                            };
                             if ev.object != "container"
                                 || !crate::meta::is_kind(&ev.attributes, "container")
                             {

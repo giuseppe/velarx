@@ -217,6 +217,20 @@ pub struct PullResult {
     pub stats: TransferStats,
 }
 
+/// What a follow of the events of the engine gets.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Followed {
+    Event(EngineEvent),
+    /// The follow was too slow and missed this many events of the engine
+    Missed(u64),
+}
+
+impl From<EngineEvent> for Followed {
+    fn from(ev: EngineEvent) -> Self {
+        Followed::Event(ev)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineEvent {
     /// What the event is about: `container` or `pod`
@@ -407,9 +421,7 @@ pub trait Engine: Send + Sync + 'static {
     fn network_status(&self, network: &str) -> impl Future<Output = Result<CniStatus>> + Send;
 
     /// Container events from now on, until the receiver is dropped.
-    fn events(
-        &self,
-    ) -> impl Future<Output = Result<tokio::sync::mpsc::Receiver<EngineEvent>>> + Send;
+    fn events(&self) -> impl Future<Output = Result<tokio::sync::mpsc::Receiver<Followed>>> + Send;
 
     /// The metrics `pod_metrics` gives.
     fn metric_descriptors(&self) -> impl Future<Output = Result<Vec<MetricDescriptor>>> + Send;
