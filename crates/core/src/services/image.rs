@@ -1412,6 +1412,8 @@ impl ImageService {
         match self.db.gc_pending().await {
             Ok(true) => {}
             Ok(false) => return,
+            // (the process ends: the next one collects)
+            Err(_) if self.db.is_closed() => return,
             Err(e) => {
                 warn!("Cannot read what is left to collect: {e}");
                 return;

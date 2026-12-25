@@ -764,6 +764,7 @@ async fn run_daemon(
     // happens, which is a change of the database.
     {
         let containers = state.container_service.clone();
+        let db = state.db.clone();
         let mut stop = shutdown_tx.subscribe();
         match state.db.watch_changes() {
             Ok(mut changes) => {
@@ -773,8 +774,11 @@ async fn run_daemon(
                             r = changes.changed() => if r.is_err() { break },
                             _ = stop.recv() => break,
                         }
-                        if let Err(e) = containers.observe_unobserved().await {
-                            warn!("Cannot observe the containers a command started: {e}");
+                        match containers.observe_unobserved().await {
+                            Ok(()) => {}
+                            // (the daemon ends)
+                            Err(_) if db.is_closed() => break,
+                            Err(e) => warn!("Cannot observe the containers a command started: {e}"),
                         }
                     }
                 });
