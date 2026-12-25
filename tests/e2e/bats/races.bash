@@ -30,8 +30,11 @@ parallel_run () {
 }
 
 # What a container leaves on disk and in the process table, by its id: the
-# directory of its logs, the one of its monitor, its lock.
-leftovers_of () {
+# directory of its logs, the one of its monitor, its lock.  In a subshell
+# without the DEBUG trap of bats, which would run before each command of
+# the loop over the processes of the host.
+leftovers_of () (
+    trap - DEBUG
     local id=$1 p c out=
     [ -e "$XDG_DATA_HOME/velarx/logs/$id" ] && out="$out logs"
     [ -e "$XDG_RUNTIME_DIR/velarx/mon/${id:0:12}" ] && out="$out mon"
@@ -45,4 +48,4 @@ leftovers_of () {
         tr '\0' ' ' < "$p/cmdline" 2> /dev/null | grep -q -- "$WORKDIR" && out="$out pasta"
     done
     echo "$out"
-}
+)
