@@ -906,6 +906,10 @@ fn is_delegated(root: &Path, rel: &str) -> bool {
 /// How many times the processes are moved and the controllers enabled.
 const SPLIT_ATTEMPTS: u32 = 5;
 
+/// How long a split waits in all for the threads that were exiting in the
+/// cgroup to be gone.
+const SPLIT_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn split_cgroup(root: &Path, own: &str) -> io::Result<String> {
     split_cgroup_with(root, own, velarx_base::cgroup::enable_controllers)
 }
@@ -924,8 +928,12 @@ where
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
-    // A process may fork into the cgroup after it was emptied, and then
-    // the kernel refuses the controllers with EBUSY: move it and retry.
+    let deadline = std::time::Instant::now() + SPLIT_EXIT_WAIT;
+    // A process may fork into the cgroup after it was emptied, and the
+    // kernel moves no thread that is exiting (a thread of the engine's
+    // runtime that ends then) but counts it in the cgroup until its exit is
+    // done: the kernel refuses the controllers with EBUSY.  Wait for the
+    // exiting threads, move what came, and retry.
     for attempt in 1.. {
         let stuck = move_processes(&dir, &runtime, |pid| {
             std::fs::write(runtime.join("cgroup.procs"), pid)
@@ -940,6 +948,7 @@ where
                 }
             }
         }
+        let left = threads_left(&dir);
         match busy {
             None => return Ok(parent),
             Some((c, e)) if attempt == SPLIT_ATTEMPTS => {
@@ -948,18 +957,92 @@ where
                 } else {
                     format!(" (the processes {} could not be moved)", stuck.join(" "))
                 };
+                let left: Vec<String> = left.iter().map(LeftThread::to_string).collect();
                 return Err(io::Error::new(
                     e.kind(),
                     format!(
                         "the cgroup {parent} still has processes after {SPLIT_ATTEMPTS} \
-                         moves to its runtime{why}: enable {c}: {e}"
+                         moves to its runtime{why}: enable {c}: {e} (the threads left: {})",
+                        if left.is_empty() {
+                            "none".to_string()
+                        } else {
+                            left.join(", ")
+                        }
                     ),
                 ));
             }
-            Some(_) => {}
+            Some(_) => {
+                for t in left.iter().filter(|t| t.exiting) {
+                    wait_thread_gone(t.tid, deadline);
+                }
+            }
         }
     }
     unreachable!()
+}
+
+/// A thread still in a cgroup that was emptied.
+#[derive(Debug, PartialEq)]
+struct LeftThread {
+    tid: i32,
+    comm: String,
+    /// It is exiting (`PF_EXITING`): the kernel moves it no more
+    exiting: bool,
+}
+
+impl std::fmt::Display for LeftThread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.tid, self.comm)?;
+        if self.exiting {
+            write!(f, " exiting")?;
+        }
+        Ok(())
+    }
+}
+
+/// `PF_EXITING` of the flags of `/proc/TID/stat`.
+const PF_EXITING: u64 = 0x4;
+
+/// The threads of the cgroup `dir` (`cgroup.threads`), as `/proc` tells
+/// them; one that is gone is left out.
+fn threads_left(dir: &Path) -> Vec<LeftThread> {
+    let threads = std::fs::read_to_string(dir.join("cgroup.threads")).unwrap_or_default();
+    threads
+        .split_whitespace()
+        .filter_map(|tid| {
+            let stat = std::fs::read_to_string(format!("/proc/{tid}/stat")).ok()?;
+            let (comm, flags) = comm_and_flags(&stat)?;
+            Some(LeftThread {
+                tid: tid.parse().ok()?,
+                comm,
+                exiting: flags & PF_EXITING != 0,
+            })
+        })
+        .collect()
+}
+
+/// The name and the flags (the 9th field) of a line of `/proc/TID/stat`;
+/// the name is between the first `(` and the last `)`, and may hold either.
+fn comm_and_flags(stat: &str) -> Option<(String, u64)> {
+    let (a, b) = (stat.find('(')?, stat.rfind(')')?);
+    let flags = stat.get(b + 1..)?.split_whitespace().nth(6)?.parse().ok()?;
+    Some((stat.get(a + 1..b)?.to_string(), flags))
+}
+
+/// Wait, until `deadline` at most, for the end of the thread `tid` (a
+/// pidfd of the thread, which its exit wakes once it has left its cgroup).
+fn wait_thread_gone(tid: i32, deadline: std::time::Instant) {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    match velarx_sys::pidfd::open_thread(tid) {
+        Ok(fd) => {
+            if let Err(e) = velarx_sys::pidfd::wait_exit(&fd, left) {
+                tracing::debug!("Cannot wait for the thread {tid}: {e}");
+            }
+        }
+        // (gone meanwhile)
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+        Err(e) => tracing::debug!("Cannot wait for the thread {tid}: {e}"),
+    }
 }
 
 /// Move every process of the cgroup `dir` to its child `runtime` with
@@ -1372,6 +1455,32 @@ mod tests {
         let again = split_cgroup(root.path(), "/app.slice/web.service/runtime").unwrap();
         assert_eq!(again, "/app.slice/web.service");
         assert!(split_cgroup(root.path(), "/").is_err());
+    }
+
+    /// A thread left in the cgroup is told by its name and whether it is
+    /// exiting, which a name with parentheses and spaces does not confuse.
+    #[test]
+    fn the_threads_left_are_read_from_their_stat() {
+        let stat = "42 (a (b) c) R 1 42 42 0 -1 4194636 0 0 0 0";
+        assert_eq!(comm_and_flags(stat), Some(("a (b) c".into(), 0x40014c)));
+        assert_eq!(comm_and_flags("42 (x"), None);
+        let me = rustix::thread::gettid().as_raw_nonzero().get();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("cgroup.threads"),
+            format!("{me}\n2147483646\n"),
+        )
+        .unwrap();
+        let left = threads_left(dir.path());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].tid, me);
+        assert!(!left[0].exiting);
+        let exiting = LeftThread {
+            tid: 7,
+            comm: "tokio-rt-worker".into(),
+            exiting: true,
+        };
+        assert_eq!(exiting.to_string(), "7 (tokio-rt-worker) exiting");
     }
 
     #[test]

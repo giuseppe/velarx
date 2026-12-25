@@ -3,8 +3,9 @@
 //! one after it exited.  A pidfd refers to one process for its whole life;
 //! a pid number can be reused once the process is reaped.
 //!
-//! Only what Linux 6.8 has is used: `pidfd_open`, `SO_PEERPIDFD`,
-//! `pidfd_send_signal`, `waitid(P_PIDFD)` and the poll of a pidfd.
+//! Only what Linux 6.9 has is used: `pidfd_open` (`PIDFD_THREAD`, 6.9, for
+//! a thread), `SO_PEERPIDFD`, `pidfd_send_signal`, `waitid(P_PIDFD)` and the
+//! poll of a pidfd.
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -17,6 +18,20 @@ use rustix::process::{Pid, PidfdFlags, WaitId, WaitIdOptions};
 pub fn open(pid: i32) -> io::Result<OwnedFd> {
     let pid = Pid::from_raw(pid).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
     rustix::process::pidfd_open(pid, PidfdFlags::empty()).map_err(io::Error::from)
+}
+
+/// A pidfd (close-on-exec) of the thread `tid` (`PIDFD_THREAD`): its poll
+/// tells the end of that thread, not of its process.
+pub fn open_thread(tid: i32) -> io::Result<OwnedFd> {
+    // (`PIDFD_THREAD` is `O_EXCL`; rustix has no name for it)
+    // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor,
+    // which nothing else owns, or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, tid, libc::O_EXCL) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new descriptor of the caller (checked above).
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
 /// A pidfd (close-on-exec) of the process at the other end of the unix
@@ -202,6 +217,24 @@ mod tests {
     /// The pid a pidfd is of, as `/proc/self/fdinfo` tells it.
     fn pid_of(fd: &OwnedFd) -> i32 {
         super::pid_of(fd).unwrap()
+    }
+
+    /// The pidfd of a thread tells the end of that thread while its process
+    /// lives on.
+    #[test]
+    fn the_pidfd_of_a_thread_tells_its_end() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let t = std::thread::spawn(move || {
+            tx.send(rustix::thread::gettid().as_raw_nonzero().get())
+                .unwrap();
+            let _ = wait.recv();
+        });
+        let fd = open_thread(rx.recv().unwrap()).unwrap();
+        assert!(!has_exited(&fd));
+        drop(go);
+        assert!(wait_exit(&fd, std::time::Duration::from_secs(60)).unwrap());
+        t.join().unwrap();
     }
 
     /// Only a pidfd of a live process has a pid: a file, or a process that

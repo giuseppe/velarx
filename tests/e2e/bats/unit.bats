@@ -159,6 +159,8 @@ teardown_file () {
         "${SCTL[@]}" reset-failed "$u.service" "$u.socket" 2> /dev/null
     done
     "${ENGINE[@]}" container rm -t 0 -f -i t1 t2 t3 t4 t5 t6 t8 t8s t9 t10 t12 t13 t14 t15 t16 t18 t18b t18c tn tl-p tl-j tapi 2> /dev/null > /dev/null
+    # (the pod of a test that failed before it removed it)
+    "${ENGINE[@]}" pod rm -t 0 -f -i t11pod 2> /dev/null > /dev/null
     e2e_check_left "$WORKDIR" || rc=1
     [ -n "${E2E_KEEP:-}" ] || e2e_remove_workdir "$WORKDIR" "${ENGINE[@]}"
     e2e_teardown_file
