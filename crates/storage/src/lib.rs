@@ -17,4 +17,4 @@ pub use served::*;
 pub use toc_verity::*;
 pub use unfinished::{create_locked, create_locked_at, is_abandoned, remove_abandoned, TempLock};
 pub use velarx_files::sparse::*;
-pub use velarx_files::ObjectOpener;
+pub use velarx_files::{holds, ObjectOpener};
