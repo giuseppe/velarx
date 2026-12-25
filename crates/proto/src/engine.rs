@@ -53,6 +53,7 @@
     reason = "the macros of zlink make a function of every method of the interface, with one parameter for each field of the call"
 )]
 
+use crate::buildwork::{BuildHeld, MaybeImage};
 use crate::health::OnFailure;
 use crate::hides;
 use crate::lazy::LazyPolicy;
@@ -873,6 +874,11 @@ pub struct PullSpec {
     /// of the namespace (`[pull] policy_dir`) judges the pull when it has one
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_namespace: Option<String>,
+    /// The hold of a build (`ImageHold`, live) that pins the image before
+    /// it is recorded (or as it is found, when the store has it): no
+    /// removal but a forced one takes it before the build is done
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<String>,
 }
 
 /// A layer of an image that cannot be pulled lazily, and why: `no_toc`,
@@ -3137,6 +3143,57 @@ pub trait EngineProxy {
     ) -> zlink::Result<
         impl zlink::futures_util::Stream<Item = zlink::Result<Result<Pushed, EngineError>>>,
     >;
+
+    // What a build asks of the engine (velarx-build).
+
+    /// A new hold of a build: the images pinned in it (`ImagePin`, a pull
+    /// or a commit that names it, `BuildCacheGet`) stay in the store while
+    /// it lives.  The reply carries its directory as the descriptor `hold`,
+    /// locked: the hold lives while the build keeps that descriptor open (an
+    /// engine that restarts meanwhile keeps nothing of it), and ends when the
+    /// build closes it, however it ends, or with `ImageHoldRelease`.  The
+    /// build gives the descriptor to no other process.
+    #[zlink(return_fds)]
+    async fn image_hold(&mut self)
+        -> zlink::Result<(Result<BuildHeld, EngineError>, Vec<OwnedFd>)>;
+
+    /// End the hold `name`, whose descriptor `hold` names (the one of
+    /// `ImageHold`).  A hold that ended already is no error.
+    async fn image_hold_release(
+        &mut self,
+        name: &str,
+        hold: u32,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<Result<Ack, EngineError>>;
+
+    /// The image `reference` (a name or an id) pinned in the hold `hold`,
+    /// looked up and pinned at once: its id, none when there is no such
+    /// image.  `InvalidState` (`hold-ended`) when the hold is not live.
+    async fn image_pin(
+        &mut self,
+        hold: &str,
+        reference: &str,
+    ) -> zlink::Result<Result<MaybeImage, EngineError>>;
+
+    /// The image the build cache has for the step `key` on `parent` (an
+    /// image id, or `scratch` for a step on no image), pinned in the hold
+    /// `hold` first: none when the cache has none.
+    async fn build_cache_get(
+        &mut self,
+        hold: &str,
+        parent: &str,
+        key: &str,
+    ) -> zlink::Result<Result<MaybeImage, EngineError>>;
+
+    /// Record the image `id` (pinned in the live hold `hold`) as the one of
+    /// the step `key` on `parent`.
+    async fn build_cache_put(
+        &mut self,
+        hold: &str,
+        parent: &str,
+        key: &str,
+        id: &str,
+    ) -> zlink::Result<Result<Ack, EngineError>>;
 }
 
 #[cfg(test)]

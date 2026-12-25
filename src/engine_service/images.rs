@@ -378,6 +378,9 @@ pub(super) async fn pull(
 ) -> impl futures::Stream<Item = Result<zlink::Reply<Pulled>, EngineError>> + Unpin {
     use futures::StreamExt;
     let opened = (|| {
+        if let Some(hold) = &spec.hold {
+            super::builds::live_hold(engine, hold)?;
+        }
         let mut fds = Descriptors::new(fds);
         let access = registry_access_in(&mut fds, access)?;
         let target = match spec.source_fd {
@@ -419,6 +422,7 @@ pub(super) async fn pull(
             access,
             sources: spec.sources,
             policy_namespace: spec.policy_namespace,
+            hold: spec.hold,
         };
         podman::images::pull::pull_images(&state, args, tx).await
     });

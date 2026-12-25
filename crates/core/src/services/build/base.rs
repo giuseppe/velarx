@@ -64,6 +64,7 @@ impl<'a> Build<'a> {
             platform: platform.map(str::to_string),
             access,
             sources: None,
+            hold: None,
         };
         let mut access = None;
         if self.opts.pull != PullPolicy::Always {

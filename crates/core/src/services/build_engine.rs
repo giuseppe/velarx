@@ -275,7 +275,7 @@ impl BuildBackend for EngineBackend {
     }
 
     async fn pin(&self, hold: &str, id: String) -> ImageResult<Option<String>> {
-        self.images.pin_image(hold, id).await
+        self.images.pin_image(hold, &id).await
     }
 
     async fn cache_get(&self, parent: &str, key: &str, hold: &str) -> ImageResult<Option<String>> {

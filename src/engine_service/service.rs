@@ -1621,6 +1621,60 @@ impl Engine {
     async fn container_mount_list(&self) -> Result<MountedList, EngineError> {
         containers::mount_list(self).await
     }
+
+    /// A new hold of a build: the images pinned in it (`ImagePin`, a pull
+    /// or a commit that names it, `BuildCacheGet`) stay in the store while
+    /// it lives.  The reply carries its directory as the descriptor `hold`,
+    /// locked: the hold lives while the build keeps that descriptor open (an
+    /// engine that restarts meanwhile keeps nothing of it), and ends when the
+    /// build closes it, however it ends, or with `ImageHoldRelease`.  The
+    /// build gives the descriptor to no other process.
+    #[zlink(return_fds)]
+    async fn image_hold(&self) -> (Result<BuildHeld, EngineError>, Vec<OwnedFd>) {
+        builds::image_hold(self).await
+    }
+
+    /// End the hold `name`, whose descriptor `hold` names (the one of
+    /// `ImageHold`).  A hold that ended already is no error.
+    async fn image_hold_release(
+        &self,
+        name: String,
+        hold: u32,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> Result<Ack, EngineError> {
+        builds::image_hold_release(self, name, hold, fds).await
+    }
+
+    /// The image `reference` (a name or an id) pinned in the hold `hold`,
+    /// looked up and pinned at once: its id, none when there is no such
+    /// image.  `InvalidState` (`hold-ended`) when the hold is not live.
+    async fn image_pin(&self, hold: String, reference: String) -> Result<MaybeImage, EngineError> {
+        builds::image_pin(self, hold, reference).await
+    }
+
+    /// The image the build cache has for the step `key` on `parent` (an
+    /// image id, or `scratch` for a step on no image), pinned in the hold
+    /// `hold` first: none when the cache has none.
+    async fn build_cache_get(
+        &self,
+        hold: String,
+        parent: String,
+        key: String,
+    ) -> Result<MaybeImage, EngineError> {
+        builds::cache_get(self, hold, parent, key).await
+    }
+
+    /// Record the image `id` (pinned in the live hold `hold`) as the one of
+    /// the step `key` on `parent`.
+    async fn build_cache_put(
+        &self,
+        hold: String,
+        parent: String,
+        key: String,
+        id: String,
+    ) -> Result<Ack, EngineError> {
+        builds::cache_put(self, hold, parent, key, id).await
+    }
 }
 
 /// The interface as the macro described it (the binary serves the file).

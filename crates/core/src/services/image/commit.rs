@@ -469,8 +469,41 @@ pub(super) fn new_config(
 }
 
 impl ImageService {
-    /// A hold for a build of this process, which pins nothing yet: live
-    /// while it exists.
+    /// Whether `name` is the hold of a build (`build-<id>`) that its build
+    /// still holds.
+    pub fn build_hold_live(&self, name: &str) -> ImageResult<bool> {
+        Ok(name.starts_with("build-")
+            && velarx_content::pull::holds::live(&self.staging_dir, name)?)
+    }
+
+    /// The hold `name` whose descriptor its build gave back
+    /// ([`velarx_content::pull::holds::Hold::adopt`]), to let it go: none
+    /// when it ended already.
+    pub fn adopt_build_hold(
+        &self,
+        name: &str,
+        fd: std::os::fd::OwnedFd,
+    ) -> ImageResult<Option<velarx_content::pull::holds::Hold>> {
+        if !name.starts_with("build-") {
+            return Err(ImageError::Invalid(format!(
+                "{name:?} is not the hold of a build"
+            )));
+        }
+        velarx_content::pull::holds::Hold::adopt(&self.staging_dir, name, fd)
+            .map_err(|e| ImageError::Invalid(e.to_string()))
+    }
+
+    /// Whether a build holds a hold of the store (it runs).
+    pub fn any_build_live(&self) -> ImageResult<bool> {
+        Ok(velarx_content::pull::holds::any_live_of(
+            &self.staging_dir,
+            "build-",
+        )?)
+    }
+
+    /// A new hold for a build, which pins nothing yet: live while it
+    /// exists ([`velarx_content::pull::holds::Hold::hand_over`] gives it to
+    /// the build).
     pub fn hold_build(&self) -> ImageResult<velarx_content::pull::holds::Hold> {
         use velarx_content::pull::holds;
         std::fs::create_dir_all(&self.staging_dir)?;
@@ -499,26 +532,27 @@ impl ImageService {
         let Some(id) = self.db.build_cache_get(parent, key).await? else {
             return Ok(None);
         };
-        self.pin_image(hold, id).await
+        self.pin_image(hold, &id).await
     }
 
-    /// Pin the image `id` in the hold `hold`, so that a prune leaves it
-    /// alone: the image, or None if it was removed before it was pinned.
-    pub async fn pin_image(&self, hold: &str, id: String) -> ImageResult<Option<String>> {
-        // (a prune removes an image under the exclusive lock, after it asked
-        // the holds: pinned and looked at under the shared one, the image is
-        // either pinned for it or gone)
+    /// The image `reference` (a name or an id) pinned in the hold `hold`,
+    /// so that no removal but a forced one takes it while the hold lives:
+    /// its id, or None if there is no such image.  Looked up and pinned
+    /// under the store held shared: a removal (exclusive) asks the holds
+    /// after, so the image is either pinned for it or gone.
+    pub async fn pin_image(&self, hold: &str, reference: &str) -> ImageResult<Option<String>> {
         let _store = self.lock_store().await?;
+        let id = match self.get(reference).await {
+            Ok(rec) => rec.id,
+            Err(ImageError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
         velarx_content::pull::holds::pin(
             &self.staging_dir.join(hold),
             velarx_content::pull::holds::IMAGE,
             [&id],
         )?;
-        match self.db.get_image(&id).await {
-            Ok(_) => Ok(Some(id)),
-            Err(velarx_types::db::DbError::NotFound(_)) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        Ok(Some(id))
     }
 
     /// The image each image a build made was built on, by id

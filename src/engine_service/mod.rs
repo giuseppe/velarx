@@ -41,6 +41,7 @@ use velarx_proto::buildspec::{
     BuildFlags, BuildOutput, BuildOutputKind, BuildPair, BuildPull, BuildSecretKind,
     BuildSecretSpec, BuildSpec, BuildStream, SbomFlags,
 };
+use velarx_proto::buildwork::{BuildHeld, MaybeImage};
 use velarx_proto::descriptors::Descriptors;
 use velarx_proto::engine::{
     Ack, ArtifactAddSpec, AttachOptions, ChangeKind, Changed, Changes, CheckpointFlags,
@@ -98,6 +99,7 @@ use velarx_proto::workload::{
 };
 use velarx_proto::{DIGEST, INLINE_MAX, PROTO};
 
+mod builds;
 mod containers;
 mod convert;
 mod exec;

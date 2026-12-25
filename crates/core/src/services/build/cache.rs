@@ -165,6 +165,7 @@ impl<'a> Build<'a> {
                 platform: self.platform.as_ref().map(ToString::to_string),
                 access,
                 sources: None,
+                hold: None,
             };
             let (tx, forwarded) = self.blobs();
             let pulled = self

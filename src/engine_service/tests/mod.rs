@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The tests of the engine service, by subject; the helpers they share are here.
 
+mod builds;
 mod calls;
 mod client;
 mod convert;

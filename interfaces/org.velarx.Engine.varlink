@@ -532,7 +532,11 @@ type PullSpec (
 	sources: ?[]string,
 	# The Kubernetes namespace the image is pulled for: the signature policy
 	# of the namespace (`[pull] policy_dir`) judges the pull when it has one
-	policy_namespace: ?string
+	policy_namespace: ?string,
+	# The hold of a build (`ImageHold`, live) that pins the image before
+	# it is recorded (or as it is found, when the store has it): no
+	# removal but a forced one takes it before the build is done
+	hold: ?string
 )
 
 # A layer of an image that cannot be pulled lazily, and why: `no_toc`,
@@ -4325,6 +4329,33 @@ method ImagePush(spec: PushSpec, access: ?int) -> (destination: ?string, progres
 
 # The containers whose root is mounted.
 method ContainerMountList() -> (mounts: [string]string)
+
+# A new hold of a build: the images pinned in it (`ImagePin`, a pull
+# or a commit that names it, `BuildCacheGet`) stay in the store while
+# it lives.  The reply carries its directory as the descriptor `hold`,
+# locked: the hold lives while the build keeps that descriptor open (an
+# engine that restarts meanwhile keeps nothing of it), and ends when the
+# build closes it, however it ends, or with `ImageHoldRelease`.  The
+# build gives the descriptor to no other process.
+method ImageHold() -> (name: string, hold: int)
+
+# End the hold `name`, whose descriptor `hold` names (the one of
+# `ImageHold`).  A hold that ended already is no error.
+method ImageHoldRelease(name: string, hold: int) -> ()
+
+# The image `reference` (a name or an id) pinned in the hold `hold`,
+# looked up and pinned at once: its id, none when there is no such
+# image.  `InvalidState` (`hold-ended`) when the hold is not live.
+method ImagePin(hold: string, reference: string) -> (id: ?string)
+
+# The image the build cache has for the step `key` on `parent` (an
+# image id, or `scratch` for a step on no image), pinned in the hold
+# `hold` first: none when the cache has none.
+method BuildCacheGet(hold: string, parent: string, key: string) -> (id: ?string)
+
+# Record the image `id` (pinned in the live hold `hold`) as the one of
+# the step `key` on `parent`.
+method BuildCachePut(hold: string, parent: string, key: string, id: string) -> ()
 
 # The container is not there
 error NoSuchContainer (cause: string, message: string)

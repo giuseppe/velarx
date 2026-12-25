@@ -73,6 +73,9 @@ pub struct PullOptions {
     /// The list of fetchers of this pull (`--sources`), the head first;
     /// none: `[pull] sources`
     pub sources: Option<Vec<String>>,
+    /// The hold of a build (live, by its name) that pins the image as it
+    /// is recorded, or as it is found when the store has it
+    pub hold: Option<String>,
 }
 
 impl Default for PullOptions {
@@ -82,6 +85,7 @@ impl Default for PullOptions {
             platform: None,
             access: Default::default(),
             sources: None,
+            hold: None,
         }
     }
 }
@@ -744,7 +748,8 @@ impl ImageService {
         progress_tx: mpsc::Sender<TransferProgress>,
     ) -> ImageResult<PullResult> {
         // (a lazy pull outlives this command: the engine service makes it)
-        if lazy.is_lazy() {
+        // (not a pull for a hold: the engine service does not hold it)
+        if lazy.is_lazy() && options.hold.is_none() {
             if let Some(h) = self.hand_off() {
                 return h.pull_lazy(reference, lazy, options).await;
             }
@@ -768,6 +773,7 @@ impl ImageService {
                 certs: options.access.certs.is_some(),
             },
             platform,
+            hold: options.hold.clone(),
         };
         // A short name can mean several images: they are tried in order.
         let candidates = self.candidates(reference)?;

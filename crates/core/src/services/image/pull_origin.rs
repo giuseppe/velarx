@@ -392,6 +392,7 @@ impl ImageService {
                     PullNames {
                         tags: &tags,
                         digest_names: &[],
+                        hold: options.hold.as_deref(),
                     },
                     None,
                     start,
@@ -412,7 +413,7 @@ impl ImageService {
                         reach: Default::default(),
                         seal: false,
                         states: false,
-                        hold: None,
+                        hold: options.hold.clone(),
                         pulled: Vec::new(),
                         access: None,
                         indexes: Vec::new(),

@@ -175,6 +175,8 @@ pub(crate) struct PullArgs {
     /// The namespace the image is pulled for: its policy file, when
     /// `[pull] policy_dir` has one, judges the pull
     pub policy_namespace: Option<String>,
+    /// The hold of a build (live) that pins the image, pulled or found
+    pub hold: Option<String>,
 }
 
 /// The path of a pull as the client gave it.
@@ -242,6 +244,7 @@ pub(crate) async fn pull_images(
         access,
         sources,
         policy_namespace,
+        hold,
     } = args;
     use velarx_proto::engine::PullPolicy;
     let retry = retry.or(state
@@ -262,6 +265,7 @@ pub(crate) async fn pull_images(
                 platform,
                 access,
                 sources,
+                hold: hold.clone(),
             };
             return pull_origin_of(state, &origin, target, &options, progress).await;
         }
@@ -314,6 +318,7 @@ pub(crate) async fn pull_images(
             platform: platform.clone(),
             access: access.clone(),
             sources: None,
+            hold: None,
         };
         let remote = state
             .image_service
@@ -323,6 +328,21 @@ pub(crate) async fn pull_images(
             local = None;
         }
     }
+    // (pinned for the hold as it is looked up again: one removed since is
+    // pulled)
+    let local = match (local, &hold) {
+        (Some(rec), Some(h)) => match state.image_service.pin_image(h, &rec.id).await? {
+            Some(_) => Some(rec),
+            None if policy == Some(PullPolicy::Never) => {
+                return Err(ApiError::no_such(
+                    Kind::Image,
+                    format!("{reference}: image not known"),
+                ))
+            }
+            None => None,
+        },
+        (local, _) => local,
+    };
     if let Some(rec) = local {
         return Ok(PullDone {
             images: vec![velarx_proto::workload::PulledImage {
@@ -368,6 +388,7 @@ pub(crate) async fn pull_images(
         platform,
         access,
         sources,
+        hold,
     };
     let pulled = async {
         let refs = if all_tags {
