@@ -188,6 +188,53 @@ impl Hold {
         &self.name
     }
 
+    /// The descriptor of the hold, locked, for another process to keep
+    /// (a build, `velarx-build`): the hold lives while that process keeps
+    /// it, and is let go only by [`Hold::adopt`] or by its end.  This
+    /// process lets go of nothing: a lock of `flock` belongs to the open
+    /// file that every copy of the descriptor shares, and an unlock of ours
+    /// would be the other process's too (see [`Held`]).  Its copy is closed
+    /// once it was sent.
+    pub fn hand_over(mut self) -> std::os::fd::OwnedFd {
+        let held = self
+            .lock
+            .take()
+            .expect("a hold has its lock until it is dropped");
+        held.into_file().into()
+    }
+
+    /// The hold `name` of `staging` whose descriptor `fd` a process kept
+    /// ([`Hold::hand_over`]), to let it go: the hold, dropped as the owner's
+    /// own is (the directory goes when nobody else holds it).  `None` when
+    /// `fd` is not that directory any more (it was let go, or swept):
+    /// nothing to do.
+    pub fn adopt(staging: &Path, name: &str, fd: std::os::fd::OwnedFd) -> io::Result<Option<Self>> {
+        if !is_hold_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name:?} is not the name of a hold"),
+            ));
+        }
+        let dir = staging.join(name);
+        let file = File::from(fd);
+        if !rustix::fs::fstat(&file)
+            .is_ok_and(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the descriptor of a hold is a directory",
+            ));
+        }
+        if !is_linked(&file, &dir)? {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            name: name.to_string(),
+            dir,
+            lock: Some(Held::new(file)),
+        }))
+    }
+
     pub fn path(&self) -> &Path {
         &self.dir
     }
@@ -379,6 +426,30 @@ pub fn stale(staging: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Whether `name` is a hold of `staging` that some process holds: one
+/// that is not the name of a hold is not.
+pub fn live(staging: &Path, name: &str) -> io::Result<bool> {
+    if !is_hold_name(name) {
+        return Ok(false);
+    }
+    Ok(matches!(probe(&staging.join(name))?, Probe::Live))
+}
+
+/// Whether some process holds a hold of `staging` whose name starts with
+/// `prefix` (`build-`: a build runs).
+pub fn any_live_of(staging: &Path, prefix: &str) -> io::Result<bool> {
+    for dir in directories(staging, false)? {
+        let named = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(prefix));
+        if named && matches!(probe(&dir)?, Probe::Live) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether some process holds a hold of `staging`.
 pub fn any_live(staging: &Path) -> io::Result<bool> {
     for dir in directories(staging, false)? {
@@ -518,6 +589,36 @@ mod tests {
         assert!(pinned.layers.contains("sha256:2"));
         assert!(pinned.images.contains("abc"));
         assert!(pinned.files.contains("fsverity-sha256-12:ab"));
+    }
+
+    /// A hold handed over lives while the other copy of its descriptor is
+    /// open (the engine's is closed without an unlock), and is let go by
+    /// its adoption or by the end of its keeper.
+    #[test]
+    fn a_hold_handed_over_lives_with_its_keeper() {
+        let dir = staging();
+        let name = new_name("build");
+        let hold = Hold::create(dir.path(), &name).unwrap();
+        let kept = hold.hand_over();
+        assert!(live(dir.path(), &name).unwrap());
+        assert!(any_live_of(dir.path(), "build-").unwrap());
+        assert!(!any_live_of(dir.path(), "pull-").unwrap());
+        // a copy of it adopted lets it go: the directory goes
+        let given = kept.try_clone().unwrap();
+        let adopted = Hold::adopt(dir.path(), &name, given).unwrap().unwrap();
+        drop(adopted);
+        assert!(!live(dir.path(), &name).unwrap());
+        assert!(!dir.path().join(&name).exists());
+        // again: nothing to do
+        assert!(Hold::adopt(dir.path(), &name, kept).unwrap().is_none());
+        // a keeper that closes it ends it as well
+        let name = new_name("build");
+        let kept = Hold::create(dir.path(), &name).unwrap().hand_over();
+        drop(kept);
+        assert!(!live(dir.path(), &name).unwrap());
+        assert!(!live(dir.path(), "build-../x").unwrap());
+        let other = std::fs::File::open(dir.path()).unwrap();
+        assert!(Hold::adopt(dir.path(), "../x", other.into()).is_err());
     }
 
     /// A hold of the same name is refused, and not replaced.

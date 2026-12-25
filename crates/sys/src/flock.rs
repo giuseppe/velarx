@@ -146,29 +146,37 @@ fn open_writable(file: &std::fs::File) -> io::Result<std::fs::File> {
 /// closing ours only would stay held for that long.  `LOCK_UN` lets it go
 /// for every copy at once.
 #[derive(Debug)]
-pub struct Held(std::fs::File);
+pub struct Held(Option<std::fs::File>);
 
 impl Held {
     /// `file`, locked by the caller.
     pub fn new(file: std::fs::File) -> Self {
-        Self(file)
+        Self(Some(file))
     }
 
     /// The file, to read it.
     pub fn file(&self) -> &std::fs::File {
-        &self.0
+        self.0.as_ref().expect("held until dropped")
+    }
+
+    /// The file, still locked: the lock is no longer let go by this value
+    /// (its new owner keeps it, or closes every copy).
+    pub fn into_file(mut self) -> std::fs::File {
+        self.0.take().expect("held until dropped")
     }
 }
 
 impl AsFd for Held {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        self.0.as_fd()
+        self.file().as_fd()
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let _ = flock(&self.0, FlockOperation::Unlock);
+        if let Some(file) = &self.0 {
+            let _ = flock(file, FlockOperation::Unlock);
+        }
     }
 }
 
