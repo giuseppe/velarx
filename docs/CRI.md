@@ -589,11 +589,20 @@ replaced, one a running process serves is an error.  The series:
 | `velarx_cri_operations_total` | counter | `operation` | the calls by RPC |
 | `velarx_cri_operations_errors_total` | counter | `operation` | the calls by RPC that ended with an error (a gRPC code that is not `OK`) |
 | `velarx_cri_operations_latency_seconds` | gauge | `operation` | the time of the last call of the RPC |
+| `velarx_cri_image_pulls_success_total` | counter | | the pulls of `PullImage` that gave an image (one whose lazy pull was made whole is one) |
+| `velarx_cri_image_pulls_failure_total` | counter | `error` | the pulls of `PullImage` that failed, by the gRPC code of the error (`NotFound`, `Unauthenticated`, `Unavailable`...) |
+| `velarx_cri_image_pulls_bytes_total` | counter | | the bytes the pulls fetched (from the registry and the other sources of the engine; a lazy pull: what it fetched before `PullImage` answered) |
+| `velarx_cri_image_pulls_skipped_bytes_total` | counter | | the bytes of the pulls that the store had already (whole layers, and the files of the other layers it has) |
+| `velarx_cri_image_layer_reuse_total` | counter | | the layers of the pulls that the store had already |
 
-The `operations_*` series are CRI-O's (`server/metrics/metrics.go`):
+The series but the first two are CRI-O's (`server/metrics/metrics.go`):
 `--metrics-crio-names` gives them under CRI-O's names too
 (`container_runtime_crio_operations_total` and so on, the same labels), for
-the dashboards and alerts made for CRI-O.  CRI-O's summary
+the dashboards and alerts made for CRI-O.  Where the labels differ:
+`image_pulls_failure_total` has the gRPC code as its `error` (CRI-O guesses a
+registry code from the message), and the byte counts of the pulls and
+`image_layer_reuse_total` have no label (CRI-O's are by media type, by a size
+class or by the name of each layer, which a sum over them gives).  CRI-O's summary
 `operations_latency_seconds_total` (quantiles over the last ten minutes) is
 not made: `velarx_cri_call_duration_seconds` is the histogram of the same
 times (`histogram_quantile` over its buckets).

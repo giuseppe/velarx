@@ -463,7 +463,7 @@ fn main() -> anyhow::Result<()> {
             };
             let tracer = tracing_endpoint.map(|a| Arc::new(velarx_cri::tracing::Tracer::start(a)));
             let observe = velarx_cri::server::Observe {
-                metrics,
+                metrics: metrics.clone(),
                 tracer,
             };
             let mut cri = Cri::new(engine.clone(), sessions, stream_addr)
@@ -476,6 +476,9 @@ fn main() -> anyhow::Result<()> {
                 .with_absent_mount_sources_to_reject(absent_mount_sources_to_reject)
                 .with_cni_status_grace_period(cni_grace);
             cri = cri.with_blockio_classes(blockio_classes).with_rdt_classes(rdt_classes);
+            if let Some(m) = metrics {
+                cri = cri.with_metrics(m);
+            }
             if hostnetwork_disable_selinux {
                 cri = cri.with_hostnetwork_disable_selinux();
             }

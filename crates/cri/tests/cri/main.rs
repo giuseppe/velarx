@@ -4,6 +4,7 @@
 
 mod fuzz_corpus;
 mod internals;
+mod metrics;
 mod mock;
 mod nri;
 mod nri_containers;

@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use velarx_base::sync::Locked;
+use velarx_proto::workload::{TransferStats, SOURCE_STORE};
 
 /// The upper bounds of the buckets of the duration of a call, in seconds.
 const BOUNDS: [f64; 12] = [
@@ -36,10 +37,24 @@ struct Calls {
     last: f64,
 }
 
+/// The pulls of `PullImage`.
+#[derive(Default)]
+struct Pulls {
+    succeeded: u64,
+    /// The pulls that failed by the gRPC code of their error
+    failed: BTreeMap<String, u64>,
+    /// The bytes fetched, and those the store had already
+    bytes: u64,
+    skipped_bytes: u64,
+    /// The layers the store had already
+    layers_reused: u64,
+}
+
 #[derive(Default)]
 pub struct Metrics {
     /// The calls by RPC
     calls: Mutex<BTreeMap<String, Calls>>,
+    pulls: Mutex<Pulls>,
     /// The series of CRI-O are given under its names too
     crio_names: bool,
 }
@@ -70,6 +85,33 @@ impl Metrics {
         c.sum += seconds;
         c.count += 1;
         c.last = seconds;
+    }
+
+    /// A pull of `PullImage` gave an image; `stats`: what it fetched and
+    /// what the store had already.
+    pub fn pulled(&self, stats: &TransferStats) {
+        let store = stats.from(SOURCE_STORE).0;
+        let fetched = stats
+            .by_source
+            .iter()
+            .filter(|s| s.name != SOURCE_STORE)
+            .map(|s| s.bytes)
+            .sum::<u64>();
+        let mut p = self.pulls.locked();
+        p.succeeded += 1;
+        p.bytes += fetched;
+        p.skipped_bytes += store;
+        p.layers_reused += stats.layers_cached;
+    }
+
+    /// A pull of `PullImage` failed with `code`.
+    pub fn pull_failed(&self, code: tonic::Code) {
+        *self
+            .pulls
+            .locked()
+            .failed
+            .entry(format!("{code:?}"))
+            .or_default() += 1;
     }
 
     /// The metrics as Prometheus reads them.
@@ -161,7 +203,56 @@ impl Metrics {
                 c.last
             );
         }
+        drop(calls);
+        let p = self.pulls.locked();
+        counter(
+            out,
+            prefix,
+            "image_pulls_success_total",
+            "Pulls of PullImage that gave an image.",
+            p.succeeded,
+        );
+        header(
+            out,
+            prefix,
+            "image_pulls_failure_total",
+            "counter",
+            "Pulls of PullImage that failed, by the gRPC code of the error.",
+        );
+        for (error, n) in &p.failed {
+            let _ = writeln!(
+                out,
+                "{prefix}image_pulls_failure_total{{error=\"{error}\"}} {n}"
+            );
+        }
+        counter(
+            out,
+            prefix,
+            "image_pulls_bytes_total",
+            "Bytes the pulls of PullImage fetched.",
+            p.bytes,
+        );
+        counter(
+            out,
+            prefix,
+            "image_pulls_skipped_bytes_total",
+            "Bytes of the pulls of PullImage that the store had already.",
+            p.skipped_bytes,
+        );
+        counter(
+            out,
+            prefix,
+            "image_layer_reuse_total",
+            "Layers of the pulls of PullImage that the store had already.",
+            p.layers_reused,
+        );
     }
+}
+
+/// A counter without labels.
+fn counter(out: &mut String, prefix: &str, name: &str, help: &str, n: u64) {
+    header(out, prefix, name, "counter", help);
+    let _ = writeln!(out, "{prefix}{name} {n}");
 }
 
 fn header(out: &mut String, prefix: &str, name: &str, kind: &str, help: &str) {
@@ -299,9 +390,9 @@ mod tests {
             .iter()
             .map(|l| l.replacen("velarx_cri_", "container_runtime_crio_", 1))
             .collect();
-        assert_eq!(lines_of(&text, "container_runtime_crio_"), ours);
+        assert_eq!(lines_of(&text, "container_runtime_crio_operations"), ours);
         assert_eq!(
-            lines_of(&text, "container_runtime_crio_"),
+            lines_of(&text, "container_runtime_crio_operations"),
             [
                 r#"container_runtime_crio_operations_total{operation="Version"} 1"#,
                 r#"container_runtime_crio_operations_errors_total{operation="Version"} 1"#,
@@ -309,6 +400,63 @@ mod tests {
             ]
         );
         assert!(text.contains("# TYPE container_runtime_crio_operations_errors_total counter\n"));
+    }
+
+    #[test]
+    fn the_pulls_are_counted() {
+        use velarx_proto::workload::BySource;
+        let m = Metrics::default().with_crio_names();
+        let text = m.render();
+        // (the counters without labels are there before anything happens)
+        assert_eq!(
+            lines_of(&text, "velarx_cri_image_"),
+            [
+                "velarx_cri_image_pulls_success_total 0",
+                "velarx_cri_image_pulls_bytes_total 0",
+                "velarx_cri_image_pulls_skipped_bytes_total 0",
+                "velarx_cri_image_layer_reuse_total 0",
+            ]
+        );
+        let source = |name: &str, bytes| BySource {
+            name: name.into(),
+            bytes,
+            files: 1,
+        };
+        m.pulled(&TransferStats {
+            by_source: vec![
+                source("registry", 1000),
+                source(SOURCE_STORE, 300),
+                source("mirror", 20),
+            ],
+            layers_cached: 2,
+            duration_ms: 5,
+        });
+        m.pulled(&TransferStats {
+            by_source: vec![source("registry", 5)],
+            ..Default::default()
+        });
+        m.pull_failed(tonic::Code::NotFound);
+        m.pull_failed(tonic::Code::Unauthenticated);
+        m.pull_failed(tonic::Code::NotFound);
+        let text = m.render();
+        let lines = [
+            "velarx_cri_image_pulls_success_total 2",
+            r#"velarx_cri_image_pulls_failure_total{error="NotFound"} 2"#,
+            r#"velarx_cri_image_pulls_failure_total{error="Unauthenticated"} 1"#,
+            "velarx_cri_image_pulls_bytes_total 1025",
+            "velarx_cri_image_pulls_skipped_bytes_total 300",
+            "velarx_cri_image_layer_reuse_total 2",
+        ];
+        assert_eq!(lines_of(&text, "velarx_cri_image_"), lines);
+        let crio: Vec<String> = lines
+            .iter()
+            .map(|l| l.replacen("velarx_cri_", "container_runtime_crio_", 1))
+            .collect();
+        assert_eq!(lines_of(&text, "container_runtime_crio_image_"), crio);
+        assert!(text.contains(
+            "# HELP velarx_cri_image_pulls_success_total Pulls of PullImage that gave an image.\n\
+             # TYPE velarx_cri_image_pulls_success_total counter\n"
+        ));
     }
 
     #[test]

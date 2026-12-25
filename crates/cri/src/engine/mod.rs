@@ -18,7 +18,7 @@ use velarx_proto::engine::{CniStatus, RuntimeInfo, StorageUsage, UpdateSpec};
 use velarx_proto::request::CreateContainerRequest;
 use velarx_proto::workload::{
     ArtifactRecord, ContainerRecord, ImageRecord, MetricDescriptor, PodMetrics, PodRecord,
-    Resources, StatsRecord,
+    Resources, StatsRecord, TransferStats,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -209,6 +209,14 @@ pub struct ExecStream {
     pub io: Box<dyn Io>,
 }
 
+/// What a pull gave: the image, and what was fetched for it and what the
+/// store had already.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PullResult {
+    pub id: String,
+    pub stats: TransferStats,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineEvent {
     /// What the event is about: `container` or `pod`
@@ -375,7 +383,7 @@ pub trait Engine: Send + Sync + 'static {
         namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
         lazy: velarx_proto::lazy::LazyPolicy,
-    ) -> impl Future<Output = Result<String>> + Send;
+    ) -> impl Future<Output = Result<PullResult>> + Send;
     fn image_remove(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
 
     /// The OCI artifacts of the store (what a pull of a reference whose

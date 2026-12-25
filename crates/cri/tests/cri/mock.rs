@@ -46,6 +46,8 @@ pub struct State {
     pub pull_unlisted: bool,
     /// What `image_pull` answers when it is set (and adds no image)
     pub pull_answer: Option<String>,
+    /// What a pull that succeeds says it fetched
+    pub pull_stats: velarx_proto::workload::TransferStats,
     /// What `exec_resize` and `container_resize` fail with
     pub resize_fails: Option<Fail>,
     pub pods: Vec<PodRecord>,
@@ -847,7 +849,7 @@ impl Engine for Mock {
         namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
         lazy: velarx_proto::lazy::LazyPolicy,
-    ) -> Result<String> {
+    ) -> Result<PullResult> {
         let gate = self.st.lock().unwrap().pull_gate.clone();
         if let Some(gate) = gate {
             self.pull_reached.notify_one();
@@ -865,8 +867,12 @@ impl Engine for Mock {
                 "{reference} cannot be pulled lazily"
             )));
         }
+        let stats = s.pull_stats.clone();
         if let Some(answer) = &s.pull_answer {
-            return Ok(answer.clone());
+            return Ok(PullResult {
+                id: answer.clone(),
+                stats,
+            });
         }
         if !s.pull_unlisted {
             s.images.push(ImageRecord {
@@ -881,7 +887,10 @@ impl Engine for Mock {
                 ..Default::default()
             });
         }
-        Ok("sha256img".into())
+        Ok(PullResult {
+            id: "sha256img".into(),
+            stats,
+        })
     }
 
     async fn image_remove(&self, id: &str) -> Result<()> {

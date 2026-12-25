@@ -314,14 +314,21 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
             self.engine
                 .image_pull(&reference, namespace, access.as_ref(), lazy)
         };
-        let id = match pull(self.lazy).await {
+        let pulled = match pull(self.lazy).await {
             Err(EngineError::NotLazy(why)) => {
                 tracing::info!("{reference} is pulled whole: {why}");
                 pull(Default::default()).await
             }
             pulled => pulled,
         }
-        .map_err(status)?;
+        .map_err(status);
+        if let Some(m) = &self.metrics {
+            match &pulled {
+                Ok(p) => m.pulled(&p.stats),
+                Err(e) => m.pull_failed(e.code()),
+            }
+        }
+        let id = pulled?.id;
         // (an artifact is answered by its digest: its id is the hex of it)
         Ok(Response::new(PullImageResponse {
             image_ref: artifact_id(&id).to_string(),

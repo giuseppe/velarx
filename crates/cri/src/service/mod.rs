@@ -86,6 +86,8 @@ pub struct Cri<E: Engine> {
     pub(crate) creations: Arc<creation::Creations>,
     /// NRI, when it is on
     pub(crate) nri: Option<Arc<crate::nri::Nri>>,
+    /// The metrics, when they are served
+    pub(crate) metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 impl<E: Engine> Cri<E> {
@@ -114,7 +116,14 @@ impl<E: Engine> Cri<E> {
             engine_infra_image: tokio::sync::OnceCell::new(),
             creations: Default::default(),
             nri: None,
+            metrics: None,
         }
+    }
+
+    /// Count the pulls and the events of the containers in `metrics`.
+    pub fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Whether the cgroups the engine makes for the containers have the

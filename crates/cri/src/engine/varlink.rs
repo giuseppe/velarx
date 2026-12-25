@@ -873,7 +873,7 @@ impl Engine for Varlink {
         namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
         lazy: velarx_proto::lazy::LazyPolicy,
-    ) -> Result<String> {
+    ) -> Result<PullResult> {
         let spec = wire::PullSpec {
             lazy,
             source: reference.to_string(),
@@ -895,9 +895,13 @@ impl Engine for Varlink {
             }
             None => (None, Vec::new()),
         };
-        raw_call!(self.image_pull(spec, access, fds))?
-            .id
-            .ok_or_else(|| EngineError::Other("the engine pulled no image".into()))
+        let pulled = raw_call!(self.image_pull(spec, access, fds))?;
+        Ok(PullResult {
+            id: pulled
+                .id
+                .ok_or_else(|| EngineError::Other("the engine pulled no image".into()))?,
+            stats: pulled.stats.unwrap_or_default(),
+        })
     }
 
     async fn image_remove(&self, id: &str) -> Result<()> {
