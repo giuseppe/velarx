@@ -611,10 +611,19 @@ the dashboards and alerts made for CRI-O.  Where the labels differ:
 `image_pulls_failure_total` has the gRPC code as its `error` (CRI-O guesses a
 registry code from the message), and the byte counts of the pulls and
 `image_layer_reuse_total` have no label (CRI-O's are by media type, by a size
-class or by the name of each layer, which a sum over them gives).  CRI-O's summary
-`operations_latency_seconds_total` (quantiles over the last ten minutes) is
-not made: `velarx_cri_call_duration_seconds` is the histogram of the same
-times (`histogram_quantile` over its buckets).
+class or by the name of each layer, which a sum over them gives).
+
+CRI-O's series that are not made: the summary
+`operations_latency_seconds_total` (quantiles over the last ten minutes):
+`velarx_cri_call_duration_seconds` is the histogram of the same times
+(`histogram_quantile` over its buckets); `processes_defunct` (the zombies
+of the node: velarx-cri is confined, with no `/proc`, and the monitor of a
+container reaps its processes); `resources_stalled_at_stage` (the stages of
+CRI-O's cache of the creations it gave up); `default_runtime` (the runtime
+handlers are the engine's, `[runtimes]`).  There is no TLS on the endpoint
+(CRI-O's `metrics_cert`): a unix socket or a local address.  CRI-O's
+`metrics_collectors` (a choice of the series) has no option: all of them are
+given.
 
 ## What CRI-O has that velarx does not
 

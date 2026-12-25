@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The metrics of the CRI in the text format of Prometheus: how many calls
-//! of each RPC ended with each gRPC code, and how long they took.  The
-//! frontend counts a call when its answer starts (for a streaming RPC, when
-//! the stream is open); the engine's own metrics are not here.
+//! of each RPC ended with each gRPC code, and how long they took (the
+//! frontend counts a call when its answer starts, for a streaming RPC when
+//! the stream is open); the pulls of `PullImage`; and what the events of the
+//! engine tell of the containers of the CRI (OOM kills, lost monitors, the
+//! calls of the seccomp notifier, the events missed).  The engine's own
+//! metrics are not here.
 //!
 //! The series CRI-O has (`server/metrics/metrics.go`) are made of the same
 //! counts, named `velarx_cri_*`, and with [`Metrics::with_crio_names`] also
