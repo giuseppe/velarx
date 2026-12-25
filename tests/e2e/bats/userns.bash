@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Shared by tests/e2e/bats/userns/*.bats (and userns-tree.bats, which loads
+# Shared by tests/e2e/bats/userns/*.bats (and userns-pair.bats, which loads
 # `helpers` and `userns` without the ../): the daemon of the user namespace
 # tests, its image and the helpers the areas use.
 #

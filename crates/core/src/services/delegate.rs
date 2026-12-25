@@ -268,7 +268,8 @@ fn remove_tree(dir: &Path) -> io::Result<()> {
 
 /// A daemon that ends makes no more of its cgroup `velarx-PID` (`sibling`)
 /// than a directory nothing removes: it goes back into the cgroup `started`
-/// it was in before, then the tree goes.  A cgroup that is not the one
+/// it was in before, with the processes it started that are still in its
+/// own cgroup, then the tree goes.  A cgroup that is not the one
 /// `sibling` made (the manager's scope, a unit's cgroup the daemon
 /// keeps) is not touched.  The tree stays where `started` is gone (a leaf
 /// is the only cgroup a process may enter) or a container still runs in it:
@@ -284,6 +285,11 @@ pub fn release(pid: u32, started: &str) {
     }
     if std::fs::write(full(started).join("cgroup.procs"), pid.to_string()).is_ok() {
         let own = full(&own.to_string_lossy());
+        // (what it started that outlives it in its own cgroup, the pause
+        // process of the rootless namespaces, goes back with it)
+        for other in procs(&own.join(DAEMON_CGROUP)) {
+            let _ = std::fs::write(full(started).join("cgroup.procs"), other.to_string());
+        }
         if !holds_others(&own, pid) {
             wait_emptied(&own, Duration::from_secs(1));
         }

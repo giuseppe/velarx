@@ -10,8 +10,7 @@
 //! `namespaces` has one row per kind of namespace of a scope: the file
 //! handle of `name_to_handle_at` (it carries the unique id of the
 //! namespace) and the device and inode of the namespace file.  A scope is
-//! whoever the namespaces belong to: [`TREE`] for the user and mount
-//! namespaces of the rootless tree, [`ROOTLESS_NETNS`] for the network
+//! whoever the namespaces belong to: [`ROOTLESS_NETNS`] for the network
 //! namespace of the rootless bridge networks, [`container_scope`] for the
 //! network namespace of a container.  `holders` lists the processes known
 //! to live in the namespaces of a scope (monitors, helpers, the daemon),
@@ -33,13 +32,6 @@
 use crate::{Handle, Holder, Kind, NamespaceId, Stored};
 use rusqlite::{params, Connection};
 use std::os::fd::{AsFd, OwnedFd};
-
-/// The boot id of the running kernel.
-pub fn boot_id() -> std::io::Result<String> {
-    Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-        .trim()
-        .to_string())
-}
 
 /// Record that `holder` keeps the namespace of `kind` of `scope` open as its
 /// descriptor `fd`; the holders of the scope that are gone are forgotten.
@@ -152,9 +144,6 @@ pub fn open(db: &std::path::Path) -> std::io::Result<Opened> {
         ))
     })
 }
-
-/// The scope of the user and mount namespaces of the rootless tree.
-pub const TREE: &str = "tree";
 
 /// The scope of the network namespace of the rootless bridge networks.
 pub const ROOTLESS_NETNS: &str = "rootless-netns";
@@ -502,7 +491,7 @@ mod tests {
         let (a, b) = (container_scope("a"), container_scope("b"));
         store(&conn, "x", &a, Kind::Net, &id(10, true)).unwrap();
         store(&conn, "x", &b, Kind::Net, &id(20, true)).unwrap();
-        store(&conn, "x", TREE, Kind::User, &id(30, true)).unwrap();
+        store(&conn, "x", ROOTLESS_NETNS, Kind::User, &id(30, true)).unwrap();
         add_holder(&conn, "x", &a, &holder(1)).unwrap();
         add_holder(&conn, "x", &b, &holder(1)).unwrap();
         add_holder(&conn, "x", &b, &holder(2)).unwrap();
@@ -521,7 +510,9 @@ mod tests {
             Some(&id(20, true))
         );
         assert_eq!(
-            load(&conn, "x", TREE).unwrap().namespace(Kind::User),
+            load(&conn, "x", ROOTLESS_NETNS)
+                .unwrap()
+                .namespace(Kind::User),
             Some(&id(30, true))
         );
         clear_holders(&conn, "x", &b).unwrap();

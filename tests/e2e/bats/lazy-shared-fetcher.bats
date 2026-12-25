@@ -59,6 +59,7 @@ EOF
           vx image push --tls-verify=false --compression-format zstd:chunked "$sealed:gzip" "$sealed:zstd"
         } > "$WORKDIR/seal.log" 2>&1 || { echo "cannot make the image"; cat "$WORKDIR/seal.log"; exit 1; }
         IMAGE=$sealed:zstd
+        e2e_stop_pauses "$WORKDIR/state"
         rm -rf "$WORKDIR/store" "$WORKDIR/root" "$WORKDIR/state"
     fi
     echo "IMAGE=$IMAGE" > "$WORKDIR/vars"
@@ -155,6 +156,7 @@ sockets_of () { ls -l "/proc/$1/fd" 2> /dev/null | grep -c 'socket:'; }
 @test "three containers of three commands are served by the one engine service, which no monitor starts" {
     local i p m out svc
     # a store with nothing in it, the pull held where it is
+    e2e_stop_pauses "$WORKDIR/state"
     rm -rf "$WORKDIR/store" "$WORKDIR/root" "$WORKDIR/state"
     e2e_hold_completions "$WORKDIR/sh.toml"
     # (in a command substitution: nothing that outlives the command holds

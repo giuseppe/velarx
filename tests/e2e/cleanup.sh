@@ -76,18 +76,57 @@ e2e_check_left () {
     while read -r p _; do
         [ -n "$p" ] || continue
         python3 -I "$w" exit "$p" $(( limit - $(date +%s) > 0 ? limit - $(date +%s) : 1 )) 2> /dev/null
-    done < <(e2e_store_processes "$1")
-    test "$(e2e_count_processes "$1")" = 0 && return 0
+    done < <(e2e_left "$1")
+    test -z "$(e2e_left "$1")" && return 0
     echo "FAIL processes of $1 are left:" >&2
-    e2e_store_processes "$1" >&2
+    e2e_left "$1" >&2
     return 1
 }
 
+# e2e_left DIR: the processes of the store in DIR that must be gone: all
+# but a pause process of the rootless namespaces whose run directory is
+# still there (it lives until it is stopped, which the removal of the store
+# does: e2e_stop_pauses).
+e2e_left () {
+    local p c
+    while read -r p c; do
+        if [ "$c" = velarx-pause ] &&
+            [ -d "$(tr '\0' '\n' < "/proc/$p/cmdline" 2> /dev/null | tail -1)" ]; then
+            continue
+        fi
+        echo "$p $c"
+    done < <(e2e_store_processes "$1")
+}
+
+# e2e_stop_pauses DIR: stop the pause processes of the rootless namespaces
+# of the stores whose run directories are below DIR, each through the pid
+# its run directory records (`RUN/ns/pair`, its start time checked), and
+# wait for their end: nothing else ends a pause process.  Before a run
+# directory is removed, which forgets its pause process.
+e2e_stop_pauses () {
+    local w=${E2E_WAIT:-$(dirname "${BASH_SOURCE[0]}")/wait.py} f
+    for f in $(find "$1" -path '*/ns/pair' -type f 2> /dev/null); do
+        python3 -I "$w" pause "${f%/ns/pair}" 10
+    done
+}
+
+# e2e_unshare_rm DIR VELARX...: remove DIR in the rootless namespaces of
+# the store of VELARX... (`unshare`: the files of the containers' sub ids
+# too), the pause processes of the stores below DIR stopped first, from in
+# there: the command joins the pair of its store (and starts a pause
+# process when none lives), and the record goes with DIR.
+e2e_unshare_rm () {
+    local dir=$1
+    shift
+    "$@" unshare bash -c '. "$1"; e2e_stop_pauses "$2"; rm -rf "$2"' bash "${BASH_SOURCE[0]}" "$dir"
+}
+
 # e2e_remove_workdir DIR [VELARX...]: remove the work directory DIR of a
-# script, the files of the containers' sub ids too: what the user cannot
-# remove is removed in the rootless namespaces (`VELARX... unshare`,
-# the command line of the script's store); as root its bridge slot is freed
-# (e2e_bridge_release of helpers.bash).
+# script, the pause processes of its stores stopped first, the files of the
+# containers' sub ids too: what the user cannot remove is removed in the
+# rootless namespaces (e2e_unshare_rm, VELARX... the command line of the
+# script's store); as root its bridge slot is freed (e2e_bridge_release of
+# helpers.bash).
 e2e_remove_workdir () {
     local dir=$1 i api
     shift
@@ -95,6 +134,7 @@ e2e_remove_workdir () {
     # (the velarx-api of the file, started by e2e_start_api, goes first)
     api=$(cat "$dir/api.pid" 2> /dev/null)
     [ -z "$api" ] || kill "$api" 2> /dev/null
+    e2e_stop_pauses "$dir"
     # (a process of the store that is still going away, a monitor that
     # removes its container, may write in it meanwhile: again, for a few
     # seconds)
@@ -103,7 +143,7 @@ e2e_remove_workdir () {
         chmod -R u+rwX "$dir" 2> /dev/null
         rm -rf "$dir" 2> /dev/null && return 0
         if test $# -gt 0 && test "$(id -u)" != 0; then
-            "$@" unshare rm -rf "$dir" > /dev/null 2>&1
+            e2e_unshare_rm "$dir" "$@" > /dev/null 2>&1
         fi
         rm -rf "$dir" 2> /dev/null && return 0
         sleep 1

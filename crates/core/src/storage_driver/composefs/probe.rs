@@ -40,7 +40,7 @@ pub(super) fn native_availability(run_root: &Path, images: &Path) -> Result<bool
     // (an answer is about the file system of the images, in this boot)
     let key = format!(
         "{} {}",
-        velarx_nsid::store::boot_id().unwrap_or_default(),
+        velarx_nsid::boot_id().unwrap_or_default(),
         images.display()
     );
     file_backed(run_root, &key, || file_backed_erofs(images))?;

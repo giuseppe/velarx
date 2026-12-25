@@ -1873,6 +1873,22 @@ pub fn built_binary(name: &str) -> Option<std::path::PathBuf> {
     velarx_base::testing::built_binary(name)
 }
 
+/// Stops, when it is dropped, the pause process of the rootless namespaces
+/// of the store whose state directory is `state`
+/// (`velarx_runtime::userns::pair::stop`): the first engine or command of a
+/// store starts one, which lives until it is stopped, whether the test
+/// passed or not.  Made before anything starts on the store, and dropped
+/// before the directory of the store is removed.
+pub struct StopPause(pub std::path::PathBuf);
+
+impl Drop for StopPause {
+    fn drop(&mut self) {
+        if let Err(e) = velarx_runtime::userns::pair::stop(&self.0) {
+            eprintln!("cannot stop the pause process of {}: {e}", self.0.display());
+        }
+    }
+}
+
 /// The daemon binary of this package (its build workers too), from
 /// `VELARX_TEST_WORKER` when set (a copy that another build cannot replace
 /// while the tests run), else the one cargo built.  A run of these tests

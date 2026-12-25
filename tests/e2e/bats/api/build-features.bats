@@ -176,7 +176,7 @@ EOT
     # (the RUN containers' records: the variable of TOK is the spec's only)
     check "not in the database" 0 "$(find "$t" -name 'db.sqlite*' -exec cat {} + 2> /dev/null | grep -ac "$mark")"
     # (the store holds files of the user namespace)
-    VELARX_SOCKET= "$BIN/velarx" --config "$t/config.toml" unshare rm -rf "$t" > /dev/null 2>&1
+    VELARX_SOCKET= e2e_unshare_rm "$t" "$BIN/velarx" --config "$t/config.toml" > /dev/null 2>&1
     check "no secret file is left in the state directory" "" "$(find "$XDG_RUNTIME_DIR/velarx/build" -type f 2> /dev/null)"
     # the same through podman's route
     out=$(SECRET_ENV=$mark pm build --tls-verify=false --secret id=tok,src="$WORKDIR/secret.txt" --secret id=fromenv,env=SECRET_ENV -t localhost/bm:secret-remote "$c" 2>&1)

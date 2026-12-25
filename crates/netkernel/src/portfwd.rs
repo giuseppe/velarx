@@ -51,15 +51,7 @@ pub fn start(
     // The process forks the forwarder and exits.
     let _ = child.wait();
     match line.trim() {
-        "ok" => {
-            if let Some(pid) = std::fs::read_to_string(pid_file)
-                .ok()
-                .and_then(|s| s.trim().parse().ok())
-            {
-                velarx_nsid::tree::register_holder(pid, "port-forward");
-            }
-            Ok(())
-        }
+        "ok" => Ok(()),
         "" => Err(io::Error::other("the port forwarder did not start")),
         e => Err(io::Error::new(io::ErrorKind::AddrInUse, e.to_string())),
     }

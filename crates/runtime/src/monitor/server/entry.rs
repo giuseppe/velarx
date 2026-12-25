@@ -553,7 +553,7 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
         health_due: false,
         health_run: None,
         health_log_dir,
-        bridge_netns,
+        _bridge_netns: bridge_netns,
         pod_ns,
         shm,
         health_waiters: Vec::new(),
@@ -601,7 +601,6 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
     if m.restored {
         m.mark_started();
     }
-    m.join_bridge_netns();
     m.event_loop();
     // Before the socket goes: a client that sees the monitor gone may start
     // the container again on the same mount points.

@@ -237,23 +237,6 @@ impl Monitor {
         self.done = true;
     }
 
-    /// The monitor holds the rootless namespace of the bridge networks: it
-    /// is one of its holders, which keep it when the holder process is
-    /// killed.
-    pub(super) fn join_bridge_netns(&self) {
-        let (Some(_), Some(plan)) = (&self.bridge_netns, self.settler.plan()) else {
-            return;
-        };
-        if let Err(e) = velarx_netkernel::rootless_netns::add_monitor_holder(
-            &plan.network.db,
-            std::process::id() as i32,
-        ) {
-            diag(&format!(
-                "cannot record the monitor as a holder of the network namespace: {e}"
-            ));
-        }
-    }
-
     /// The very end: the monitor is the last process in the cgroups of its
     /// container; it leaves them and removes them.
     pub(super) fn leave_cgroups(&self) {

@@ -12,8 +12,8 @@ use velarx_config::UserNamespaceConfig;
 use velarx_db::{Database, UsernsAllocation as DbUsernsAllocation};
 use velarx_wire::request::UsernsChoice;
 
+pub mod pair;
 pub mod rootless;
-pub mod tree;
 
 use thiserror::Error;
 use tokio::sync::Mutex;

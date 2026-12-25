@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 use velarx_db::RecordState;
 
-use velarx_nsid::store::boot_id as current_boot_id;
+use velarx_nsid::boot_id as current_boot_id;
 
 /// Whether the marker in `state_dir` says another boot (or there is none).
 fn is_new_boot(state_dir: &Path, boot_id: &str) -> bool {

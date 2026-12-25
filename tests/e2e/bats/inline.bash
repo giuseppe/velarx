@@ -119,7 +119,7 @@ inline_teardown_file () {
         chmod -R u+rwX "$WORKDIR" 2> /dev/null
         if [ "$(id -u)" != 0 ]; then
             # (the files of user namespaces of containers)
-            "$BIN/velarx" unshare rm -rf "$WORKDIR" 2> /dev/null
+            e2e_unshare_rm "$WORKDIR" "$BIN/velarx" 2> /dev/null
         fi
     fi
     e2e_teardown_file
@@ -188,6 +188,7 @@ inline_use () {
 # inline_fresh NAME [STORAGE_LINES [PULL_LINES [STORE_LINES]]]: a store with nothing in it
 inline_fresh () {
     inline_stop
+    e2e_stop_pauses "$WORKDIR/$1-state"
     rm -rf "$WORKDIR/$1.toml" "${INLINE_ROOT:-$WORKDIR}/$1-store" "$WORKDIR/$1-root" "$WORKDIR/$1-state"
     inline_use "$@"
 }

@@ -144,7 +144,7 @@ impl Records {
     pub fn new(db: &Path) -> Self {
         Self {
             db: db.to_path_buf(),
-            boot_id: velarx_nsid::store::boot_id().ok(),
+            boot_id: velarx_nsid::boot_id().ok(),
             conn: Arc::default(),
         }
     }

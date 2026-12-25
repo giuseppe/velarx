@@ -1008,7 +1008,6 @@ impl NetDriver for Bridge {
                 }
             };
             if let (Some(r), Some(held)) = (rootless, held) {
-                r.leave();
                 r.release_held(held);
             }
             detached

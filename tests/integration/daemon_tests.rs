@@ -70,6 +70,7 @@ fn stop_a_daemon(program: &Path, args: &[&str]) -> String {
         .tempdir_in("/var/tmp")
         .unwrap();
     let base = work.path();
+    let _pause = crate::common::StopPause(base.join("state"));
     let (home, run) = (base.join("home"), base.join("run"));
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&run).unwrap();
@@ -133,6 +134,8 @@ fn stop_a_daemon(program: &Path, args: &[&str]) -> String {
 /// A store of its own in a scratch directory, and a daemon started on it in
 /// a process group of its own.
 struct Store {
+    /// (dropped before the directory is removed)
+    _pause: crate::common::StopPause,
     work: tempfile::TempDir,
     daemon: Child,
 }
@@ -144,6 +147,7 @@ impl Store {
             .tempdir_in("/var/tmp")
             .unwrap();
         let base = work.path();
+        let pause = crate::common::StopPause(base.join("state"));
         let (home, run) = (base.join("home"), base.join("run"));
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&run).unwrap();
@@ -184,7 +188,11 @@ impl Store {
             std::fs::read_to_string(base.join("daemon.log")).unwrap_or_default()
         );
         assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
-        Self { work, daemon }
+        Self {
+            _pause: pause,
+            work,
+            daemon,
+        }
     }
 
     /// The processes of this store: their pid and name.

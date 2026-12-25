@@ -73,23 +73,8 @@ pub fn run(cli: DaemonCli, startup: &velarx_sys::fd::Startup) -> anyhow::Result<
 
     // An unprivileged daemon or engine runs in a user namespace where it is
     // root: this has to happen before any thread is started.
-    let role = match cli.command {
-        DaemonCommand::Daemon { .. } => "daemon",
-        DaemonCommand::Container(_) => "engine",
-    };
-    // (a command that only reads writes nothing for the namespaces)
-    let registers = match &cli.command {
-        DaemonCommand::Container(cmd) => cli::container_starts_processes(cmd),
-        DaemonCommand::Daemon { .. } => true,
-    };
-    match userns::rootless::join(&cli.config, role, registers) {
-        Ok(()) => {
-            if registers {
-                // it lives as long as its containers or longer: the next
-                // command joins the namespaces through it
-                velarx_nsid::tree::register_holder(std::process::id(), role);
-            }
-        }
+    match userns::rootless::join(&cli.config) {
+        Ok(()) => {}
         // the engine of a command does nothing outside of them; nor does a
         // process that cannot tell who it is
         Err(e)

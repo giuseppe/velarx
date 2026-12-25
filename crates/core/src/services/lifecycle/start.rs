@@ -3113,12 +3113,6 @@ impl ContainerService {
                 own_monitor = true;
                 // What podman calls the ConmonPidFile
                 if let Some(pid) = pid {
-                    // it outlives the engine that started it: the next
-                    // command joins the namespaces through it
-                    let _ = tokio::task::spawn_blocking(move || {
-                        velarx_nsid::tree::register_holder(pid, "monitor")
-                    })
-                    .await;
                     if let Err(e) = std::fs::write(dir.join(MONITOR_PID_FILE), pid.to_string()) {
                         debug!(
                             "Cannot write the pid of the monitor of {}: {}",

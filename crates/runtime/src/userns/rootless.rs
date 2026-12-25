@@ -196,28 +196,20 @@ pub(super) fn write_maps(pid: u32) -> io::Result<()> {
 
 /// Put the process in the namespaces of the rootless user of the store that
 /// the configuration file `config` describes, if it is not root and not in
-/// them already; `role` says what the process is, and `register` that it
-/// is recorded as a holder of them from its join on (it starts processes
-/// that outlive it): else it writes nothing when the namespaces exist.
-/// Before any thread.
-/// Either way the processes it starts can be recorded as members
-/// (`tree::register_holder`).
-pub fn join(config: &Path, role: &str, register: bool) -> io::Result<()> {
-    // A process started in the namespaces (a command run by `velarx
-    // unshare`) is root there: it is in them, and
-    // what it starts (a restarted container's monitor) must be recorded
-    // like what any other process of them starts.
+/// them already (`pair::join`); a process started in them (a command run by
+/// `velarx unshare`, an engine executed again) makes sure that a pause
+/// process keeps them (`pair::keep`).  Before any thread.
+pub fn join(config: &Path) -> io::Result<()> {
     let inside = marked() && in_user_namespace().map_err(io::Error::other)?;
     if rustix::process::geteuid().is_root() && !inside {
         return Ok(());
     }
     let config = velarx_config::Config::load_or_default(config).map_err(io::Error::other)?;
-    let db = config.paths().database();
+    let run = &config.server.state_dir;
     if inside {
-        velarx_nsid::tree::remember(db)?;
+        super::pair::keep(run)?;
     } else {
-        // (its close costs no sync once the engine's connection is open)
-        velarx_db::volatile::keep(&db, super::tree::enter(&db, role, register)?);
+        super::pair::join(run)?;
     }
     velarx_base::trace::point("userns joined");
     Ok(())
@@ -225,17 +217,16 @@ pub fn join(config: &Path, role: &str, register: bool) -> io::Result<()> {
 
 /// `velarx unshare`: run `argv` (a program found in PATH) in the user and
 /// mount namespaces of the rootless user,
-/// made if no process lives in them; with `netns_run`, in the
-/// rootless network namespace of the networks in that directory too
-/// (`--rootless-netns`; looked for once in the mount namespace, where the
-/// pin of the namespace is).  `env` is added
+/// made if none live; with `rootless_netns`, in the rootless network
+/// namespace of the bridge networks of the store too (`--rootless-netns`).  `env` is added
 /// to the environment.  The command replaces this process: it returns only
 /// with the error.  Must be called before any thread is started.
 pub fn unshare(
+    run: &Path,
     db: &Path,
     argv: &[std::ffi::OsString],
     env: &[(String, std::ffi::OsString)],
-    netns_run: Option<&Path>,
+    rootless_netns: bool,
 ) -> io::Error {
     use std::os::unix::process::CommandExt;
     if rustix::process::geteuid().is_root() {
@@ -246,13 +237,11 @@ pub fn unshare(
     let Some((program, args)) = argv.split_first() else {
         return io::Error::other("no command");
     };
-    // (the program it runs may live on, a shell that starts containers: it
-    // is a holder)
-    if let Err(e) = super::tree::enter(db, "unshare", true) {
+    if let Err(e) = super::pair::join(run) {
         return io::Error::other(format!("velarx unshare: {e}"));
     }
-    if let Some(run) = netns_run {
-        let path = match velarx_netkernel::rootless_netns::path_in(run, db, velarx_nsid::tree::members) {
+    if rootless_netns {
+        let path = match velarx_netkernel::rootless_netns::path_in(&run.join("networks"), db) {
             Ok(Some(path)) => path,
             Ok(None) => {
                 return io::Error::other(

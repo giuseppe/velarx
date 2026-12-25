@@ -4,6 +4,14 @@ fn main() {
     // (a monitor waits for its container for as long as it runs: one heap)
     velarx_sys::system::malloc_arenas(1);
     let mut args = std::env::args_os().skip(1);
+    // (the pause process of the rootless namespaces: `--pause RUN`)
+    if args
+        .next()
+        .is_some_and(|a| a == velarx_runtime::userns::pair::PAUSE_ARG)
+    {
+        velarx_runtime::userns::pair::pause_main(&startup);
+    }
+    let mut args = std::env::args_os().skip(1);
     if let (Some(a), None) = (args.next(), args.next()) {
         if a == "--version" || a == "-V" {
             println!(

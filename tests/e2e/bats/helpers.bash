@@ -24,6 +24,7 @@
 
 E2E_HELPERS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$E2E_HELPERS_DIR/wait.bash"
+. "$E2E_HELPERS_DIR/../cleanup.sh"
 
 # The registry of the images of the tests (host:port, plain HTTP; default
 # localhost:5000) and the TLS one of the --cert-dir checks (default
@@ -303,6 +304,8 @@ e2e_make_image () {
 # business (its teardown_file).  A rootless podman of the file (`podman
 # unshare`) has left its pause process, whose pid is in the run directory of
 # the file ($WORKDIR/run, never the one of the session): it ends with it.
+# The pause processes of the rootless namespaces of the stores below the
+# work directory are stopped before it is removed (e2e_stop_pauses).
 e2e_teardown_file () {
     [ -n "${WORKDIR:-}" ] || return 0
     local pid
@@ -319,6 +322,7 @@ e2e_teardown_file () {
     fi
     e2e_bridge_release "$WORKDIR"
     if [ -z "${E2E_KEEP:-}" ]; then
+        e2e_stop_pauses "$WORKDIR"
         chmod -R u+rwX "$WORKDIR" 2> /dev/null
         rm -rf "$WORKDIR"
     else

@@ -1748,6 +1748,7 @@ async fn test_the_credentials_of_a_lazy_pull_outlive_the_engine_in_the_fd_store(
         .prefix("fdstore-")
         .tempdir_in("/var/tmp")
         .unwrap();
+    let _pause = crate::common::StopPause(work.path().join("state"));
     let ended = tokio::task::spawn_blocking({
         let base = work.path().to_path_buf();
         let (sent, creds) = (sent.clone(), creds.clone());

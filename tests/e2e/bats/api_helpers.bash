@@ -111,6 +111,7 @@ api_teardown_file () {
         echo "# kept $WORKDIR" >&3
         return 0
     fi
+    e2e_stop_pauses "$WORKDIR"
     # the stores hold files of the user namespace
     chmod -R u+rwX "$WORKDIR" 2> /dev/null
     rm -rf "$WORKDIR"

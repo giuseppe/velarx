@@ -5219,9 +5219,6 @@ version = "0.1.0"
 [[package]]
 name = "velarx-lock-core"
 version = "0.1.0"
-dependencies = [
- "velarx-tree-core",
-]
 
 [[package]]
 name = "velarx-manifest-core"
@@ -5335,12 +5332,9 @@ dependencies = [
  "rusqlite",
  "rustix",
  "tempfile",
- "tracing",
  "velarx-base",
  "velarx-db",
- "velarx-lock-core",
  "velarx-sys",
- "velarx-tree-core",
 ]
 
 [[package]]
@@ -5667,7 +5661,6 @@ dependencies = [
  "velarx-restart-core",
  "velarx-storage",
  "velarx-sys",
- "velarx-tree-core",
  "velarx-types",
  "velarx-user-core",
  "velarx-wire",
@@ -5827,10 +5820,6 @@ version = "0.1.0"
 
 [[package]]
 name = "velarx-toc-core"
-version = "0.1.0"
-
-[[package]]
-name = "velarx-tree-core"
 version = "0.1.0"
 
 [[package]]

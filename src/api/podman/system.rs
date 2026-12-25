@@ -1111,12 +1111,27 @@ pub(crate) async fn refuse_reset_of(state: &Arc<AppState>) -> ApiResult<()> {
 /// `SystemReset`: everything the engine keeps removed, as a prune of all
 /// with the volumes does, the secrets (their data is not in the store) and
 /// the artifacts, then what the storage driver keeps and the engine's
-/// state in the store.  The caller asked [`refuse_reset_of`] first.
+/// state in the store, and, outside the engine service, the pause process
+/// of the rootless namespaces.  The caller asked [`refuse_reset_of`] first.
 pub(crate) async fn reset_of(state: &Arc<AppState>) -> ApiResult<()> {
     remove_all_of(state).await?;
-    velarx_core::services::reset_store(&state.config.paths(), state.image_service.storage().clone())
-        .await
-        .map_err(|e| ApiError::internal(format!("cannot reset the store: {e}")))
+    velarx_core::services::reset_store(
+        &state.config.paths(),
+        state.image_service.storage().clone(),
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("cannot reset the store: {e}")))?;
+    // (the rootless namespaces end with the last process in them: the next
+    // command makes new ones.  The engine service lives on in them and
+    // serves the containers made next: its pair stays)
+    if !state.container_service.outlives_the_call() {
+        let run = state.config.server.state_dir.clone();
+        tokio::task::spawn_blocking(move || velarx_runtime::userns::pair::stop(&run))
+            .await
+            .map_err(|e| ApiError::internal(format!("the stop of the pause process: {e}")))?
+            .map_err(|e| ApiError::internal(format!("cannot stop the pause process: {e}")))?;
+    }
+    Ok(())
 }
 
 /// What a reset removes through the engine: the containers, pods,

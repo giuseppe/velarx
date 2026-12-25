@@ -14,7 +14,17 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 pub mod store;
-pub mod tree;
+
+/// The directory of the records of the namespaces, below the run
+/// directory (`<run>/ns`).
+pub const RUN_DIR: &str = "ns";
+
+/// The boot id of the running kernel.
+pub fn boot_id() -> io::Result<String> {
+    Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+        .trim()
+        .to_string())
+}
 
 /// The kinds of namespace, named as in `/proc/PID/ns/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -91,6 +101,46 @@ impl NamespaceId {
     }
 }
 
+impl NamespaceId {
+    /// The fields of the records of the run directory: `DEV INO TYPE
+    /// MOUNT HANDLE` (the handle in hexadecimal), `-` for each of the last
+    /// three when there is no handle.
+    pub fn to_fields(&self) -> String {
+        match &self.handle {
+            Some(h) => format!(
+                "{} {} {} {} {}",
+                self.dev,
+                self.ino,
+                h.handle_type,
+                h.mount_id,
+                h.bytes
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            ),
+            None => format!("{} {} - - -", self.dev, self.ino),
+        }
+    }
+
+    /// The namespace of the next five `fields` ([`NamespaceId::to_fields`]).
+    pub fn from_fields<'a>(fields: &mut impl Iterator<Item = &'a str>) -> Option<Self> {
+        let dev = fields.next()?.parse().ok()?;
+        let ino = fields.next()?.parse().ok()?;
+        let handle = match (fields.next()?, fields.next()?, fields.next()?) {
+            ("-", "-", "-") => None,
+            (t, m, hex) => Some(Handle {
+                handle_type: t.parse().ok()?,
+                mount_id: m.parse().ok()?,
+                bytes: (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+                    .collect::<Option<_>>()?,
+            }),
+        };
+        Some(NamespaceId { dev, ino, handle })
+    }
+}
+
 /// A process that lives in the namespaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder {
@@ -102,7 +152,8 @@ pub struct Holder {
     pub role: String,
 }
 
-/// What is recorded for a boot.
+/// What is recorded for a scope: its namespaces and the processes that
+/// live in them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Stored {
     pub namespaces: Vec<(Kind, NamespaceId)>,
