@@ -257,14 +257,17 @@ impl Engine for Mock {
                     recursive_read_only_mounts: true,
                     user_namespaces: true,
                     allowed_annotations: Vec::new(),
+                    ..Default::default()
                 },
                 velarx_proto::engine::RuntimeHandlerSupport {
                     name: "kata".into(),
                     recursive_read_only_mounts: true,
                     user_namespaces: false,
                     allowed_annotations: vec!["io.katacontainers.*".into()],
+                    ..Default::default()
                 },
             ],
+            workloads: Vec::new(),
             cgroup_controllers: s.controllers.clone(),
             infra_image: s.infra_image.clone(),
         })

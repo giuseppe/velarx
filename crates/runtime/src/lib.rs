@@ -6,6 +6,7 @@
 
 pub mod cdi;
 pub mod container;
+pub mod cputune;
 pub mod fsdir;
 #[cfg(feature = "fuse")]
 pub mod imagemount;

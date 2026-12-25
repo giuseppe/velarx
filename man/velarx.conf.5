@@ -380,6 +380,38 @@ reads the settings of the source named
 its keys are in
 .BR config.toml.example .
 .TP
+.B cpu
+The CPUs of a low latency node: those of the infra containers and the monitors
+.RB ( infra_ctr_cpuset ),
+those a container with exclusive CPUs may share
+.RB ( shared_cpuset ),
+the configuration and the unit of irqbalance
+.RB ( irqbalance_config_file ", " irqbalance_config_restore_file ", " irqbalance_service )
+and where sysfs and procfs are
+.RB ( sysfs ", " procfs ).
+The engine, as root, tunes the CPUs of a container when a runtime handler whose
+.B allowed_annotations
+name CRI-O\(aqs annotations
+.RB ( cpu\-load\-balancing.crio.io ", " cpu\-quota.crio.io ", " irq\-load\-balancing.crio.io ,
+.BR cpu\-c\-states.crio.io ", " cpu\-freq\-governor.crio.io ", " cpu\-shared.crio.io )
+lets a pod ask for it, and undoes it when the container ends; a runtime\(aqs
+.B exec_cpu_affinity = \(dqfirst\(dq
+runs the execs of those containers on one of their CPUs.
+.TP
+.B workloads
+The workloads of the node (CRI-O\(aqs, OpenShift\(aqs workload partitioning), by name:
+the annotation that puts a pod in one
+.RB ( activation_annotation ),
+the prefix of the annotations with the resources of its containers
+.RB ( annotation_prefix ),
+more annotations its pods pass on
+.RB ( allowed_annotations )
+and the resources of its containers
+.RB ( resources :
+.BR cpushares ", " cpuset ", " cpuquota ", " cpuperiod ", " cpulimit ).
+.BR velarx\-cri
+applies them.
+.TP
 .B nri
 What the engine lets the NRI plugins of
 .BR velarx\-cri

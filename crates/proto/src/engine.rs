@@ -376,6 +376,26 @@ pub struct RuntimeHandlerSupport {
     /// (`allowed_annotations` of the runtime in `[runtimes]`)
     #[serde(default)]
     pub allowed_annotations: Vec<String>,
+    /// `first`: the execs of a container with exclusive CPUs run on one
+    /// (`exec_cpu_affinity` of the runtime in `[runtimes]`)
+    #[serde(default)]
+    pub exec_cpu_affinity: String,
+}
+
+/// A workload of the node (`[workloads.NAME]`): the pods with its
+/// activation annotation get its resources.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+pub struct Workload {
+    pub name: String,
+    /// The pod annotation that puts a pod in it
+    pub activation_annotation: String,
+    /// The prefix of the pod annotations `PREFIX/CONTAINER` with the
+    /// resources of a container (JSON)
+    pub annotation_prefix: String,
+    /// The pod annotations its pods pass on to their containers
+    pub allowed_annotations: Vec<String>,
+    /// The resources of its containers that no annotation gives
+    pub resources: crate::request::WorkloadResources,
 }
 
 /// What `RuntimeInspect` answers.
@@ -399,6 +419,9 @@ pub struct RuntimeInfo {
     /// The image of the infra container of a pod that names none: the
     /// configured one, else the local pause image
     pub infra_image: String,
+    /// The workloads of the node
+    #[serde(default)]
+    pub workloads: Vec<Workload>,
 }
 
 /// When a pull fetches the image (none: `always`).

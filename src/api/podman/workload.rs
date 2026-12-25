@@ -87,6 +87,9 @@ fn handler_support(
         allowed_annotations: table
             .map(|t| t.allowed_annotations.clone())
             .unwrap_or_default(),
+        exec_cpu_affinity: table
+            .map(|t| t.exec_cpu_affinity.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -121,6 +124,18 @@ pub(crate) async fn runtime_info(state: &AppState) -> ApiResult<RuntimeInfo> {
             .containers
             .infra_image
             .as_deref()]),
+        workloads: state
+            .config
+            .workloads
+            .iter()
+            .map(|(name, w)| velarx_proto::engine::Workload {
+                name: name.clone(),
+                activation_annotation: w.activation_annotation.clone(),
+                annotation_prefix: w.annotation_prefix.clone(),
+                allowed_annotations: w.allowed_annotations.clone(),
+                resources: w.resources.clone(),
+            })
+            .collect(),
     })
 }
 

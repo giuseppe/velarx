@@ -1407,7 +1407,18 @@ type PodSpec (
 	# this user of /etc/subgid
 	subgidname: ?string,
 	# The command line that made the pod (podman's `CreateCommand`)
-	create_command: []string
+	create_command: []string,
+	# The CPUs of the infra container; unset: `[cpu] infra_ctr_cpuset`
+	infra_cpuset: ?string,
+	# The CPU shares of the infra container
+	infra_cpu_shares: ?int,
+	# The CFS quota of the infra container, microseconds
+	infra_cpu_quota: ?int,
+	# The CFS period of the infra container, microseconds
+	infra_cpu_period: ?int,
+	# The CPUs of the monitor of the infra container; unset: `[cpu]
+	# infra_ctr_cpuset`
+	monitor_cpuset: ?string
 )
 
 # What a pod does when all its containers exited.
@@ -2803,6 +2814,12 @@ type CreateContainerRequest (
 	host_users: []string,
 	# `--rdt-class`: the class of service of Intel RDT
 	rdt_class: ?string,
+	# The tuning of the CPUs of the container for low latency (the
+	# high-performance annotations of the CRI): root only, for a container
+	# with a cpuset
+	cpu_tuning: ?CpuTuning,
+	# The CPUs its monitor runs on, in place of `[cpu] infra_ctr_cpuset`
+	monitor_cpuset: ?string,
 	# `--seccomp-policy`: `default`, or `image` (the profile named by the
 	# label `io.containers.seccomp.profile` of the image)
 	seccomp_policy: ?string,
@@ -3324,6 +3341,54 @@ type RequestDeviceRule (
 # The user and the group that own a file.
 type RequestOwner (uid: int, gid: int)
 
+# What the engine does to the CPUs of a container for low latency, when it
+# starts (undone when it ends): CRI-O's high-performance hooks.
+type CpuTuning (
+	# Its exclusive CPUs are an isolated cpuset partition: out of the
+	# load balancing of the scheduler
+	no_load_balancing: bool,
+	# No CFS quota in its cgroup and its pod's
+	no_cfs_quota: bool,
+	# The interrupts of its exclusive CPUs
+	irq: IrqBalancing,
+	# The `pm_qos_resume_latency_us` of its exclusive CPUs (`0`, `n/a` or
+	# microseconds)
+	c_states: ?string,
+	# The cpufreq governor of its exclusive CPUs
+	freq_governor: ?string,
+	# The shared CPUs of the node (`[cpu] shared_cpuset`) are added to its
+	# cpuset
+	shared_cpus: bool,
+	# The processes of its execs run on one CPU: the first shared one, or
+	# its first
+	exec_first_cpu: bool
+)
+
+# Where the interrupts of the exclusive CPUs of a container go.
+type IrqBalancing (
+	# As anywhere
+	balanced,
+	# Elsewhere: out of the default IRQ affinity and banned for irqbalance
+	off,
+	# Elsewhere, but to the threads of the core of its first CPU
+	housekeeping
+)
+
+# The resources of a workload (zero, empty: not set), as CRI-O names them
+# in its configuration and in the annotations of a pod.
+type WorkloadResources (
+	# CPU shares
+	cpushares: int,
+	# CFS quota, microseconds
+	cpuquota: int,
+	# CFS period, microseconds
+	cpuperiod: int,
+	# A list of CPUs
+	cpuset: string,
+	# The limit in millicores (the quota of the period)
+	cpulimit: int
+)
+
 # The engine lives while the other end of the socket this call
 # carries is open (an engine a frontend started, with no service
 # manager, is held by the other frontends that use it).
@@ -3791,13 +3856,29 @@ method RuntimeInspect() -> (
 		user_namespaces: bool,
 		# The patterns of the annotations of a pod that go to its containers
 		# (`allowed_annotations` of the runtime in `[runtimes]`)
-		allowed_annotations: []string
+		allowed_annotations: []string,
+		# `first`: the execs of a container with exclusive CPUs run on one
+		# (`exec_cpu_affinity` of the runtime in `[runtimes]`)
+		exec_cpu_affinity: string
 	),
 	# The cgroup controllers the containers can have (`hugetlb`...)
 	cgroup_controllers: []string,
 	# The image of the infra container of a pod that names none: the
 	# configured one, else the local pause image
-	infra_image: string
+	infra_image: string,
+	# The workloads of the node
+	workloads: [](
+		name: string,
+		# The pod annotation that puts a pod in it
+		activation_annotation: string,
+		# The prefix of the pod annotations `PREFIX/CONTAINER` with the
+		# resources of a container (JSON)
+		annotation_prefix: string,
+		# The pod annotations its pods pass on to their containers
+		allowed_annotations: []string,
+		# The resources of its containers that no annotation gives
+		resources: WorkloadResources
+	)
 )
 
 # Create a container (the one creation record of the command line

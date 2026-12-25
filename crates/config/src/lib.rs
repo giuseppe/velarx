@@ -79,6 +79,15 @@ pub struct Config {
     /// runtime_args` go to every runtime.
     #[serde(default)]
     pub runtimes: std::collections::BTreeMap<String, RuntimePaths>,
+    /// The CPUs of the node for low latency: the reserved ones, the shared
+    /// ones, and where the tuning of the CPUs of a container writes
+    #[serde(default)]
+    pub cpu: CpuConfig,
+    /// The workloads of the node (CRI-O's `workloads`, OpenShift's workload
+    /// partitioning): the pods with the activation annotation get these
+    /// resources, by name of the workload.  `velarx-cri` applies them.
+    #[serde(default)]
+    pub workloads: std::collections::BTreeMap<String, WorkloadConfig>,
     /// The file this configuration was read from, when there was one.
     #[serde(skip)]
     pub source: Option<std::path::PathBuf>,
@@ -974,6 +983,117 @@ pub struct RuntimeTable {
     /// sandboxes); unset: yes unless the runtime is crun, runc or youki
     #[serde(default)]
     pub infra_container: Option<bool>,
+    /// `first`: the processes of the execs of a container with exclusive
+    /// CPUs run on its first CPU (the first shared one, when it has shared
+    /// CPUs) (CRI-O's `exec_cpu_affinity`); empty: on all of its CPUs
+    #[serde(default)]
+    pub exec_cpu_affinity: String,
+}
+
+/// `[cpu]`: the CPUs of the node for low latency (CRI-O's
+/// `infra_ctr_cpuset`, `shared_cpuset` and irqbalance settings), and the
+/// files of the host the tuning of a container's CPUs writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpuConfig {
+    /// The CPUs the infra containers and the monitors run on (the reserved
+    /// CPUs of the kubelet); empty: all
+    #[serde(default)]
+    pub infra_ctr_cpuset: String,
+    /// The CPUs a container with exclusive CPUs may get beside them
+    /// (`cpu-shared.crio.io`); empty: none
+    #[serde(default)]
+    pub shared_cpuset: String,
+    /// The configuration file of irqbalance, whose banned CPUs follow the
+    /// containers that take their CPUs out of the interrupts
+    #[serde(default = "default_irqbalance_file")]
+    pub irqbalance_config_file: PathBuf,
+    /// Where the banned CPUs of irqbalance of the host are kept, to be put
+    /// back at the first start after a boot; `disable`: never
+    #[serde(default = "default_irqbalance_restore_file")]
+    pub irqbalance_config_restore_file: String,
+    /// The unit of irqbalance restarted (when it runs) after its banned
+    /// CPUs change; empty: none
+    #[serde(default = "default_irqbalance_service")]
+    pub irqbalance_service: String,
+    /// The mount of sysfs (`devices/system/cpu` below it)
+    #[serde(default = "default_sysfs")]
+    pub sysfs: PathBuf,
+    /// The mount of procfs (`irq/default_smp_affinity` below it)
+    #[serde(default = "default_procfs")]
+    pub procfs: PathBuf,
+}
+
+fn default_irqbalance_file() -> PathBuf {
+    PathBuf::from("/etc/sysconfig/irqbalance")
+}
+
+fn default_irqbalance_restore_file() -> String {
+    "/etc/sysconfig/orig_irq_banned_cpus".into()
+}
+
+fn default_irqbalance_service() -> String {
+    "irqbalance.service".into()
+}
+
+fn default_sysfs() -> PathBuf {
+    PathBuf::from("/sys")
+}
+
+fn default_procfs() -> PathBuf {
+    PathBuf::from("/proc")
+}
+
+impl Default for CpuConfig {
+    fn default() -> Self {
+        Self {
+            infra_ctr_cpuset: String::new(),
+            shared_cpuset: String::new(),
+            irqbalance_config_file: default_irqbalance_file(),
+            irqbalance_config_restore_file: default_irqbalance_restore_file(),
+            irqbalance_service: default_irqbalance_service(),
+            sysfs: default_sysfs(),
+            procfs: default_procfs(),
+        }
+    }
+}
+
+impl CpuConfig {
+    /// The file the banned CPUs of irqbalance are saved in, unless `disable`.
+    pub fn irqbalance_restore_file(&self) -> Option<&Path> {
+        match self.irqbalance_config_restore_file.as_str() {
+            "disable" | "" => None,
+            f => Some(Path::new(f)),
+        }
+    }
+}
+
+/// A workload of `[workloads.NAME]` (CRI-O's `[crio.runtime.workloads.NAME]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadConfig {
+    /// The pod annotation that puts a pod in the workload (whatever its value)
+    #[serde(default)]
+    pub activation_annotation: String,
+    /// The prefix of the pod annotation `PREFIX/CONTAINER` whose JSON value
+    /// (`{"cpushares": 400, "cpuset": "0-1"}`) replaces the resources of the
+    /// container `CONTAINER` (`POD`: of the monitors of the pod)
+    #[serde(default)]
+    pub annotation_prefix: String,
+    /// More pod annotations a pod of the workload passes on (as the
+    /// `allowed_annotations` of a runtime)
+    #[serde(default)]
+    pub allowed_annotations: Vec<String>,
+    /// The resources of the containers of the workload that its annotation
+    /// does not give
+    #[serde(default)]
+    pub resources: velarx_proto::request::WorkloadResources,
+}
+
+/// Whether `list` is a list of CPUs (`0-3,7`).
+fn is_cpu_list(list: &str) -> bool {
+    let mut mask = [0u8; velarx_limit_core::MASK_BYTES];
+    velarx_limit_core::cpuset_mask(list.as_bytes(), &mut mask).is_some()
 }
 
 /// One path or a list of them.
@@ -1884,11 +2004,61 @@ impl Config {
                 "[pull] idle_timeout_secs must not be 0".into(),
             ));
         }
+        self.validate_cpu()?;
         self.kube.validate()?;
         self.validate_network_drivers()?;
         self.validate_cni()?;
         self.validate_sources()?;
         self.validate_sinks()
+    }
+
+    fn validate_cpu(&self) -> Result<(), ConfigError> {
+        let invalid = |msg: String| Err(ConfigError::Invalid(msg));
+        for (key, list) in [
+            ("infra_ctr_cpuset", &self.cpu.infra_ctr_cpuset),
+            ("shared_cpuset", &self.cpu.shared_cpuset),
+        ] {
+            if !is_cpu_list(list) {
+                return invalid(format!("[cpu] {key} = {list:?}: a list of CPUs (0-3,7)"));
+            }
+        }
+        for (name, entry) in &self.runtimes {
+            if let RuntimePaths::Table(t) = entry {
+                if !matches!(t.exec_cpu_affinity.as_str(), "" | "first") {
+                    return invalid(format!(
+                        "[runtimes.{name}] exec_cpu_affinity = {:?}: \"first\" or empty",
+                        t.exec_cpu_affinity
+                    ));
+                }
+            }
+        }
+        for (name, w) in &self.workloads {
+            if w.activation_annotation.is_empty() {
+                return invalid(format!(
+                    "[workloads.{name}] activation_annotation: the annotation must be given"
+                ));
+            }
+            let r = &w.resources;
+            if !is_cpu_list(&r.cpuset) {
+                return invalid(format!(
+                    "[workloads.{name}.resources] cpuset = {:?}: a list of CPUs (0-3,7)",
+                    r.cpuset
+                ));
+            }
+            if r.cpuquota != 0 && r.cpuquota < r.cpushares as i64 {
+                return invalid(format!(
+                    "[workloads.{name}.resources] cpuquota {} cannot be less than cpushares {}",
+                    r.cpuquota, r.cpushares
+                ));
+            }
+            if r.cpuperiod != 0 && r.cpuperiod < 1000 {
+                return invalid(format!(
+                    "[workloads.{name}.resources] cpuperiod {} cannot be less than 1000 microseconds",
+                    r.cpuperiod
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn validate_cni(&self) -> Result<(), ConfigError> {
@@ -2361,6 +2531,38 @@ mode = "ro"
         let config: Config = toml::from_str(text)?;
         config.validate()?;
         Ok(config)
+    }
+
+    #[test]
+    fn the_cpus_and_the_workloads_are_checked() {
+        let c = parse(
+            "[cpu]\ninfra_ctr_cpuset = \"0-1\"\nshared_cpuset = \"6,7\"\n\
+             [runtimes.hp]\npath = \"/usr/bin/crun\"\nexec_cpu_affinity = \"first\"\n\
+             [workloads.management]\nactivation_annotation = \"target.workload.openshift.io/management\"\n\
+             annotation_prefix = \"resources.workload.openshift.io\"\n\
+             [workloads.management.resources]\ncpushares = 2\ncpuset = \"0-1\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.cpu.infra_ctr_cpuset, "0-1");
+        assert_eq!(c.workloads["management"].resources.cpushares, 2);
+        assert_eq!(
+            c.cpu.irqbalance_restore_file(),
+            Some(Path::new("/etc/sysconfig/orig_irq_banned_cpus"))
+        );
+        for bad in [
+            "[cpu]\nshared_cpuset = \"x\"\n",
+            "[cpu]\ninfra_ctr_cpuset = \"3-1\"\n",
+            "[runtimes.hp]\npath = \"/c\"\nexec_cpu_affinity = \"last\"\n",
+            "[workloads.w]\nannotation_prefix = \"p\"\n",
+            "[workloads.w]\nactivation_annotation = \"a\"\n[workloads.w.resources]\ncpuset = \"a\"\n",
+            "[workloads.w]\nactivation_annotation = \"a\"\n[workloads.w.resources]\ncpushares = 10\ncpuquota = 5\n",
+            "[workloads.w]\nactivation_annotation = \"a\"\n[workloads.w.resources]\ncpuperiod = 999\n",
+            "[workloads.w]\nactivation_annotation = \"a\"\n[workloads.w.resources]\nshares = 1\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let c = parse("[cpu]\nirqbalance_config_restore_file = \"disable\"\n").unwrap();
+        assert_eq!(c.cpu.irqbalance_restore_file(), None);
     }
 
     #[test]

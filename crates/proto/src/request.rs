@@ -220,6 +220,14 @@ pub struct CreateContainerRequest {
     /// `--rdt-class`: the class of service of Intel RDT
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdt_class: Option<String>,
+    /// The tuning of the CPUs of the container for low latency (the
+    /// high-performance annotations of the CRI): root only, for a container
+    /// with a cpuset
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_tuning: Option<CpuTuning>,
+    /// The CPUs its monitor runs on, in place of `[cpu] infra_ctr_cpuset`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_cpuset: Option<String>,
     /// `--seccomp-policy`: `default`, or `image` (the profile named by the
     /// label `io.containers.seccomp.profile` of the image)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -700,6 +708,76 @@ impl SecurityOptions {
         }
         Ok(())
     }
+}
+
+/// The resources of a workload (zero, empty: not set), as CRI-O names them
+/// in its configuration and in the annotations of a pod.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "proxy", derive(zlink::introspect::CustomType))]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadResources {
+    /// CPU shares
+    #[serde(default)]
+    pub cpushares: u64,
+    /// CFS quota, microseconds
+    #[serde(default)]
+    pub cpuquota: i64,
+    /// CFS period, microseconds
+    #[serde(default)]
+    pub cpuperiod: u64,
+    /// A list of CPUs
+    #[serde(default)]
+    pub cpuset: String,
+    /// The limit in millicores (the quota of the period)
+    #[serde(default)]
+    pub cpulimit: i64,
+}
+
+/// What the engine does to the CPUs of a container for low latency, when it
+/// starts (undone when it ends): CRI-O's high-performance hooks.
+#[cfg_attr(feature = "proxy", derive(zlink::introspect::CustomType))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuTuning {
+    /// Its exclusive CPUs are an isolated cpuset partition: out of the
+    /// load balancing of the scheduler
+    #[serde(default)]
+    pub no_load_balancing: bool,
+    /// No CFS quota in its cgroup and its pod's
+    #[serde(default)]
+    pub no_cfs_quota: bool,
+    /// The interrupts of its exclusive CPUs
+    #[serde(default)]
+    pub irq: IrqBalancing,
+    /// The `pm_qos_resume_latency_us` of its exclusive CPUs (`0`, `n/a` or
+    /// microseconds)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_states: Option<String>,
+    /// The cpufreq governor of its exclusive CPUs
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freq_governor: Option<String>,
+    /// The shared CPUs of the node (`[cpu] shared_cpuset`) are added to its
+    /// cpuset
+    #[serde(default)]
+    pub shared_cpus: bool,
+    /// The processes of its execs run on one CPU: the first shared one, or
+    /// its first
+    #[serde(default)]
+    pub exec_first_cpu: bool,
+}
+
+/// Where the interrupts of the exclusive CPUs of a container go.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "proxy", derive(zlink::introspect::CustomType))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "proxy", zlink(rename_all = "snake_case"))]
+pub enum IrqBalancing {
+    /// As anywhere
+    #[default]
+    Balanced,
+    /// Elsewhere: out of the default IRQ affinity and banned for irqbalance
+    Off,
+    /// Elsewhere, but to the threads of the core of its first CPU
+    Housekeeping,
 }
 
 /// Resource limits for container
