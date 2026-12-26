@@ -668,7 +668,7 @@ impl Monitor {
                 if let Some(fd) = &e.out_r {
                     set.add(Src::ExecOut(e.client), fd.as_fd(), PollFlags::IN);
                 }
-                if let Some(fd) = &e.err_r {
+                if let Some(fd) = e.err_r.as_ref().filter(|_| !e.holds_stderr()) {
                     set.add(Src::ExecErr(e.client), fd.as_fd(), PollFlags::IN);
                 }
             }

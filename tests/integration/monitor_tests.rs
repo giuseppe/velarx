@@ -170,6 +170,29 @@ fn a_command_that_exits_before_the_runtime_does_keeps_its_status() {
     stop(&fx, m);
 }
 
+/// What the command writes to its standard error before the runtime
+/// exits, which shares that pipe, is the command's once the runtime
+/// exited with success: all of it reaches the client, not the few
+/// kilobytes kept of a runtime's error.
+#[test]
+fn the_errors_of_a_command_before_the_runtime_exits_are_passed_on_whole() {
+    let (fx, m) = running_fixture();
+    // (the command writes it all and exits, then the runtime does)
+    std::fs::write(fx.root.join("exec.early"), "").unwrap();
+    let conn = open_exec(
+        &fx,
+        &exec_request(&["sh", "-c", "head -c 200000 /dev/zero >&2; exit 3"]),
+    )
+    .unwrap();
+    let (out, err, got, reason) = finish_exec(conn);
+    assert_eq!(out, "");
+    assert_eq!(err.len(), 200_000);
+    assert!(err.bytes().all(|b| b == 0));
+    assert_eq!(reason, ExecReason::Exited);
+    assert_eq!(got, 3);
+    stop(&fx, m);
+}
+
 #[test]
 fn a_status_that_cannot_be_had_is_an_error_not_a_code() {
     let (fx, m) = running_fixture();

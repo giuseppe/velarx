@@ -33,6 +33,10 @@ const STDIN_PIPE: usize = 256 * 1024;
 const STDIN_LIMIT: usize = 256 * 1024;
 /// How much of the standard error is kept to tell why a command did not run.
 const STDERR_TAIL: usize = 4096;
+/// How much of the standard error is held while the runtime runs: the
+/// pipe is not read beyond it, the command waits (as for a client that
+/// does not read).
+const HELD_STDERR: usize = 256 * 1024;
 
 /// Why a session ended other than by the exit of its command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,9 +123,10 @@ pub struct ExecSession {
     pub start_seen: bool,
     /// The client asked to be told when the command starts.
     pub notify_start: bool,
-    /// What the runtime said on the standard error before the command
-    /// started: it may be its failure, which the client is told in
-    /// podman's words once it is known.
+    /// What was said on the standard error before the command started:
+    /// the runtime's failure, which the client is told in podman's words
+    /// once it is known, or, the runtime having exited with success, the
+    /// command's first output (it runs before the runtime exits).
     held_err: Vec<u8>,
 }
 
@@ -841,17 +846,27 @@ impl ExecSession {
     }
 
     /// Standard error of the session: kept while the command has not
-    /// started (it is the runtime's), passed on when it has.
+    /// started (it is the runtime's, or the command's once the runtime
+    /// exits with success), passed on when it has.
     pub fn pass_stderr(&mut self, data: Vec<u8>) -> Option<Vec<u8>> {
         if self.command_started() {
             let mut all = std::mem::take(&mut self.held_err);
             all.extend(data);
             return Some(all);
         }
-        let room = STDERR_TAIL.saturating_sub(self.held_err.len());
+        // (only a runtime that failed and exited says more: the end of the
+        // pipe is read whatever is held)
+        let room = HELD_STDERR.saturating_sub(self.held_err.len());
         self.held_err
             .extend_from_slice(&data[..data.len().min(room)]);
         None
+    }
+
+    /// Whether the standard error is not read: while the runtime runs, a
+    /// read would not fit in what is held.
+    pub fn holds_stderr(&self) -> bool {
+        matches!(self.phase, Phase::Starting { .. })
+            && self.held_err.len() + READ_CHUNK > HELD_STDERR
     }
 
     /// What was kept of the standard error, for the client once the command
