@@ -197,7 +197,10 @@ h1" --hostname h1 -- sh -c 'hostname; cat /etc/hostname'
 @test "ulimit, oom score, shm, read-only, host namespaces, personality and devices" {
     run_ctr "ulimit" "100
 200" --ulimit nofile=100:200 -- sh -c 'ulimit -n; ulimit -Hn'
-    run_ctr "oom-score-adj" "200" --oom-score-adj 200 -- cat /proc/self/oom_score_adj
+    # (a user cannot lower the score below the one he has: a score above it)
+    local adj=$(($(cat /proc/self/oom_score_adj) + 200))
+    [ "$adj" -le 1000 ] || adj=1000
+    run_ctr "oom-score-adj" "$adj" --oom-score-adj "$adj" -- cat /proc/self/oom_score_adj
     run_ctr "shm-size" "1.0M" --shm-size 1m -- sh -c "df -h /dev/shm | tail -1 | awk '{print \$2}'"
     run_ctr "read-only rootfs with tmpfs" "tmpfs
 tmpfs
