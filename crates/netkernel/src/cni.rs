@@ -377,8 +377,17 @@ const BANDWIDTH_ANNOTATIONS: [(&str, &str, &str); 2] = [
 
 /// What the pod asks for that the plugins of NET must be able to give: an
 /// invalid bandwidth, or one that no plugin of the network has the
-/// capability for, is refused (the limit would be silently absent).
+/// capability for, and a port published on the host with no plugin that
+/// has `portMappings`, is refused (the limit or the port would be silently
+/// absent).
 pub fn check_requests(net: &Network, a: &Attachment) -> CniResult<()> {
+    let has = |cap: &str| {
+        net.plugins.iter().any(|p| {
+            p.pointer(&format!("/capabilities/{cap}"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+    };
     for (key, v) in [
         ("K8S_POD_NAMESPACE", &a.pod_namespace),
         ("K8S_POD_NAME", &a.pod_name),
@@ -400,18 +409,22 @@ pub fn check_requests(net: &Network, a: &Attachment) -> CniResult<()> {
                 "annotation {key}: {text:?} is not a positive quantity"
             )));
         }
-        let has = net.plugins.iter().any(|p| {
-            p.pointer("/capabilities/bandwidth")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        });
-        if !has {
+        if !has("bandwidth") {
             return Err(invalid(format!(
                 "the pod sets {key} and no plugin of the CNI network {:?} has the `bandwidth` capability (add the bandwidth plugin to the configuration {})",
                 net.name,
                 net.file.display()
             )));
         }
+    }
+    if let (Some(m), false) = (a.port_mappings.first(), has("portMappings")) {
+        return Err(invalid(format!(
+            "the pod publishes its port {}/{} on the host and no plugin of the CNI network {:?} has the `portMappings` capability (add the portmap plugin to the configuration {})",
+            m.container_port,
+            m.protocol,
+            net.name,
+            net.file.display()
+        )));
     }
     Ok(())
 }
@@ -1325,6 +1338,40 @@ mod tests {
         let e = check_requests(&net(json!({"bandwidth":true})), &with("fast")).unwrap_err();
         assert!(e.to_string().contains("not a positive quantity"), "{e}");
         assert!(check_requests(&net(json!({"bandwidth":true})), &with("0")).is_err());
+    }
+
+    /// A port published on the host needs a plugin with `portMappings`:
+    /// without one the port would not be published, and nothing would say so.
+    #[test]
+    fn a_host_port_needs_a_plugin_with_port_mappings() {
+        let net = |caps: Value| Network {
+            file: "/etc/cni/net.d/10.conflist".into(),
+            name: "k8s".into(),
+            cni_version: "1.0.0".into(),
+            plugins: vec![
+                json!({"type":"bridge"}),
+                json!({"type":"portmap","capabilities":caps}),
+            ],
+            text: String::new(),
+        };
+        let published = Attachment {
+            port_mappings: vec![PortMapping {
+                host_port: 8080,
+                container_port: 80,
+                protocol: "tcp".into(),
+                host_ip: String::new(),
+            }],
+            ..Attachment::default()
+        };
+        assert!(check_requests(&net(json!({"portMappings":true})), &published).is_ok());
+        assert!(check_requests(&net(json!({})), &Attachment::default()).is_ok());
+        let e = check_requests(&net(json!({})), &published).unwrap_err();
+        let e = e.to_string();
+        assert!(
+            e.contains("80/tcp") && e.contains("`portMappings` capability"),
+            "{e}"
+        );
+        assert!(e.contains("/etc/cni/net.d/10.conflist"), "{e}");
     }
 
     #[test]

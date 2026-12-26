@@ -48,6 +48,15 @@ fn attachment(id: &str) -> Attachment {
     }
 }
 
+/// An attachment that publishes no port, for a network with no plugin that
+/// has the `portMappings` capability.
+fn portless(id: &str) -> Attachment {
+    Attachment {
+        port_mappings: Vec::new(),
+        ..attachment(id)
+    }
+}
+
 fn log(dir: &Path) -> String {
     std::fs::read_to_string(dir.join("log")).unwrap_or_default()
 }
@@ -380,7 +389,7 @@ fn a_plugin_that_does_not_answer_is_killed_and_one_that_is_not_there_is_an_error
     let (tx, rx) = std::sync::mpsc::channel();
     let c = cfg.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(cni::add(&c, &slow, &attachment("cccc")));
+        let _ = tx.send(cni::add(&c, &slow, &portless("cccc")));
     });
     let e = rx
         .recv_timeout(Duration::from_secs(300))
@@ -389,7 +398,7 @@ fn a_plugin_that_does_not_answer_is_killed_and_one_that_is_not_there_is_an_error
         .to_string();
     assert!(e.contains("did not answer"), "{e}");
     let m = cni::load(&cfg, Some("missing")).unwrap();
-    let e = cni::add(&cfg, &m, &attachment("dddd"))
+    let e = cni::add(&cfg, &m, &portless("dddd"))
         .unwrap_err()
         .to_string();
     assert!(e.contains("cannot find the CNI plugin"), "{e}");

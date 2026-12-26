@@ -1611,8 +1611,15 @@ JSON
     cat > "$WORKDIR/cctr.json" <<JSON
 {"metadata": {"name": "cnictr"}, "image": {"image": "$IMAGE"}, "log_path": "cnictr.log", "command": ["sleep", "300"]}
 JSON
+    # a host port that no plugin publishes is refused, not lost
+    cn runp "$WORKDIR/cpod.json" > /dev/null
+    check "a host port with no plugin that has portMappings is refused" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "and says so" "port 80/tcp on the host.*portMappings" "$(cat "$WORKDIR/crictl.err")"
+    check "and no plugin ran for it" 0 "$(grep -c "^ADD " "$WORKDIR/cni/log")"
+    echo '{"cniVersion":"1.1.0","name":"testnet","plugins":[{"type":"testplugin","capabilities":{"bandwidth":true,"ipRanges":true,"portMappings":true,"io.kubernetes.cri.pod-annotations":true}}]}' > "$WORKDIR/cni/conf/10-test.conflist"
     pod=$(cn runp "$WORKDIR/cpod.json")
     check "runp on the CNI network" 0 $?
+    check_match "the plugin got the host port" '"portMappings":\[\{[^]]*"hostPort":18080' "$(cat "$WORKDIR/cni/log")"
     check "the pod IP is the address of the plugin" 10.99.0.7 \
         "$(cn inspectp "$pod" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["status"]["network"]["ip"])')"
     check_match "the plugin was told the pod" "K8S_POD_NAME=cnipod;.*K8S_POD_NAMESPACE=default|K8S_POD_NAMESPACE=default;K8S_POD_NAME=cnipod" "$(cat "$WORKDIR/cni/log")"

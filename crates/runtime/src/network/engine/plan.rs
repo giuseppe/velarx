@@ -667,6 +667,15 @@ impl ContainerNetworks {
                     .iter()
                     .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
                     .collect(),
+                port_mappings: ports
+                    .iter()
+                    .map(|p| velarx_netkernel::cni::PortMapping {
+                        host_port: p.host_port,
+                        container_port: p.container_port,
+                        protocol: p.proto.as_str().to_string(),
+                        host_ip: String::new(),
+                    })
+                    .collect(),
                 ..Default::default()
             };
             tokio::task::spawn_blocking(move || {

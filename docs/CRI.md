@@ -447,6 +447,18 @@ sandbox annotations, the bandwidth annotations
 or that is not a positive quantity, refuses the sandbox; a pod CIDR is
 refused when the pods are on the engine's own networks.
 
+The `hostPort`s of a pod are published by the plugin of the configuration
+that has the `portMappings` capability (the reference `portmap` plugin): a
+pod with a host port on a configuration that has none is refused, naming the
+port and the file, before any plugin runs.  CRI-O publishes them itself when
+no plugin does (its `internal/hostport`, unless `disable_hostport_mapping`);
+velarx does not: the engine's port publishing belongs to its own bridge
+networks (their forward, masquerade and hairpin rules are keyed by the
+bridge and its subnet, which a CNI plugin owns here), and a second set of
+DNAT rules beside the plugins' would be rules for the same ports in two
+places.  Add `{"type": "portmap", "capabilities": {"portMappings": true}}`
+to the list of plugins (`contrib/velarx-kubeadm` writes it).
+
 ## Images and OCI artifacts
 
 `PullImage` takes a reference whose manifest is an OCI artifact (one
@@ -1133,6 +1145,8 @@ Nothing that cannot be given is ignored (but the OOM score of an update, see
   `PROPAGATION_PRIVATE` (the runtime must know `rro`: crun does, with
   `mount_setattr`);
 * `PortForward` to a port that is not a TCP port;
+* a host port of a pod on a CNI configuration with no plugin that has the
+  `portMappings` capability (see "CNI");
 * an SCTP port published on the host (`host_port` set; an SCTP container
   port that is only declared is accepted, as the kubelet sends every one);
 * `PullImage` and `ImageStatus` for a `runtime_handler` the engine does not
