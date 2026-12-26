@@ -151,11 +151,11 @@ impl ContainerService {
                             self.db
                                 .update_container_state(
                                     &container.id,
-                                    RecordState::Stopped,
-                                    None,
-                                    None,
-                                    None,
-                                    Some(255),
+                                    container.seen(),
+                                    velarx_db::StateChange {
+                                        exit_code: Some(255),
+                                        ..velarx_db::StateChange::to(RecordState::Stopped)
+                                    },
                                 )
                                 .await?;
                             velarx_lock_core::traced!(did_start(
@@ -183,11 +183,12 @@ impl ContainerService {
                             self.db
                                 .update_container_state(
                                     &container.id,
-                                    RecordState::Running,
-                                    status.pid,
-                                    status.started_ns.map(rfc3339),
-                                    None,
-                                    None,
+                                    container.seen(),
+                                    velarx_db::StateChange {
+                                        pid: status.pid,
+                                        started_at: status.started_ns.map(rfc3339),
+                                        ..velarx_db::StateChange::to(RecordState::Running)
+                                    },
                                 )
                                 .await?;
                         }

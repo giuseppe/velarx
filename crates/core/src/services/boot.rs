@@ -154,14 +154,19 @@ impl ContainerService {
         let ran = c.state.is_alive();
         if ran {
             let now = chrono::Utc::now().to_rfc3339();
+            let ended = velarx_db::StateChange {
+                finished_at: Some(now),
+                ..velarx_db::StateChange::to(RecordState::Stopped)
+            };
             self.db
-                .update_container_state(&c.id, RecordState::Stopped, None, None, Some(now), None)
+                .update_container_state(&c.id, c.seen(), ended)
                 .await?;
         } else if c.state == RecordState::Initialized {
             // (`container init`: the runtime's container went with the boot,
             // it is created again, as podman's Created becomes Configured)
+            let created = velarx_db::StateChange::to(RecordState::Created);
             self.db
-                .update_container_state(&c.id, RecordState::Created, None, None, None, None)
+                .update_container_state(&c.id, c.seen(), created)
                 .await?;
         }
         let config = stored_config(c)?;

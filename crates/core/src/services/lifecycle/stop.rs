@@ -344,15 +344,9 @@ impl ContainerService {
                 self.wait_monitor_gone(&dir).await?;
                 if container.state == RecordState::Initialized {
                     self.release_network(container).await;
+                    let created = velarx_db::StateChange::to(RecordState::Created);
                     self.db
-                        .update_container_state(
-                            &container.id,
-                            RecordState::Created,
-                            None,
-                            None,
-                            None,
-                            None,
-                        )
+                        .update_container_state(&container.id, container.seen(), created)
                         .await?;
                 }
                 Ok(MonitorStop::Nothing)

@@ -1218,7 +1218,7 @@ async fn test_the_service_does_not_take_a_container_a_starter_is_starting() {
     );
 
     // The starter is done.
-    e.db.update_container_state(&id, RecordState::Running, Some(1), None, None, None)
+    e.db.set_container_state(&id, RecordState::Running, Some(1), None, None, None)
         .await
         .unwrap();
     drop(starter);
@@ -1275,7 +1275,7 @@ async fn adoption_record(
     match meanwhile {
         Meanwhile::Nothing => {}
         Meanwhile::Started => {
-            e.db.update_container_state(&id, RecordState::Running, Some(1), None, None, None)
+            e.db.set_container_state(&id, RecordState::Running, Some(1), None, None, None)
                 .await
                 .unwrap()
         }
@@ -2104,7 +2104,7 @@ async fn the_staging_of_a_checkpoint_holds_the_start_lock_of_the_container() {
         async move { svc.stage_restore("started", file, false).await }
     });
     until_lock_waited(told).await;
-    e.db.update_container_state("started", RecordState::Running, Some(1), None, None, None)
+    e.db.set_container_state("started", RecordState::Running, Some(1), None, None, None)
         .await
         .unwrap();
     drop(start);

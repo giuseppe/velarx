@@ -3184,7 +3184,7 @@ mod tests {
         test_store::container(&state, "c1", "img-a", &config).await;
         state
             .db
-            .update_container_state(
+            .set_container_state(
                 "c1",
                 velarx_db::RecordState::Running,
                 Some(1),

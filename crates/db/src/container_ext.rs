@@ -360,7 +360,7 @@ mod tests {
             .await
             .unwrap();
         let at = |s: u32, ns: u32| format!("2026-10-30T10:00:0{s}.{ns:09}+00:00");
-        db.update_container_state(
+        db.set_container_state(
             "c1",
             RecordState::Running,
             Some(7),
@@ -388,7 +388,7 @@ mod tests {
         assert_eq!((c.state, c.exit_code), (RecordState::Stopped, Some(4)));
         // (a start recorded a moment before the monitor's own: a monitor
         // that waited for a client to start the container)
-        db.update_container_state(
+        db.set_container_state(
             "c1",
             RecordState::Running,
             Some(8),
@@ -403,7 +403,7 @@ mod tests {
             .await
             .unwrap());
         // (an end nobody saw has no run)
-        db.update_container_state(
+        db.set_container_state(
             "c1",
             RecordState::Running,
             Some(9),
@@ -436,7 +436,7 @@ mod tests {
             })
             .await
             .unwrap();
-        db.update_container_state("c1", RecordState::Running, Some(7), None, None, None)
+        db.set_container_state("c1", RecordState::Running, Some(7), None, None, None)
             .await
             .unwrap();
         let state_seen_by_another = {
@@ -486,7 +486,7 @@ mod tests {
         assert!(!again);
         assert!(rx.try_recv().is_err());
         // a restart by the policy is announced the same way
-        db.update_container_state("c1", RecordState::Running, Some(8), None, None, None)
+        db.set_container_state("c1", RecordState::Running, Some(8), None, None, None)
             .await
             .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -535,7 +535,7 @@ mod tests {
             .unwrap();
         assert!(db.removals_pending().await.unwrap().is_empty());
         // (the mark is of the exit: another one sets it again)
-        db.update_container_state("c1", RecordState::Running, Some(2), None, None, None)
+        db.set_container_state("c1", RecordState::Running, Some(2), None, None, None)
             .await
             .unwrap();
         db.record_container_exit_announcing("c1", "t".into(), 0, None, true, Box::new(|| {}))

@@ -998,7 +998,7 @@ mod tests {
                 serde_json::to_string(&state).unwrap(),
                 format!("\"{word}\"")
             );
-            db.update_container_state("c1", state, None, None, None, None)
+            db.set_container_state("c1", state, None, None, None, None)
                 .await
                 .unwrap();
             assert_eq!(db.get_container("c1").await.unwrap().state, state);

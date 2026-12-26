@@ -211,18 +211,13 @@ pub fn started(
     let Some(container) = row(a, &plan.id)? else {
         return Ok(());
     };
-    let (id, at) = (plan.id.clone(), rfc3339(started_ns));
-    a.call(move |c| {
-        velarx_db::update_container_state(
-            c,
-            &id,
-            RecordState::Running,
-            Some(pid),
-            Some(at),
-            None,
-            None,
-        )
-    })?;
+    let (id, at, seen) = (plan.id.clone(), rfc3339(started_ns), container.seen());
+    let change = velarx_db::StateChange {
+        pid: Some(pid),
+        started_at: Some(at),
+        ..velarx_db::StateChange::to(RecordState::Running)
+    };
+    a.call(move |c| velarx_db::update_container_state(c, &id, &seen, change))?;
     update_ext(a, &plan.id, move |e| {
         e.restart_count = restart_count;
         e.oom_killed = false;

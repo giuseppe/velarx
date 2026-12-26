@@ -225,22 +225,21 @@ impl Database {
         .await
     }
 
+    /// Change the state of the container `id` from the one the caller read
+    /// (`seen`) to `change`: compare and set.  False when the row is no
+    /// longer in the state that was read (an exit, a start or a removal was
+    /// recorded since): nothing is written, what was recorded later stays.
     pub async fn update_container_state(
         &self,
         id: &str,
-        state: RecordState,
-        pid: Option<i32>,
-        started_at: Option<String>,
-        finished_at: Option<String>,
-        exit_code: Option<i32>,
-    ) -> DbResult<()> {
+        seen: SeenState,
+        change: StateChange,
+    ) -> DbResult<bool> {
         let id = id.to_string();
-        self.conn
-            .call(move |conn| {
-                update_container_state(conn, &id, state, pid, started_at, finished_at, exit_code)
-            })
-            .await?;
-        Ok(())
+        Ok(self
+            .conn
+            .call(move |conn| update_container_state(conn, &id, &seen, change))
+            .await?)
     }
 
     /// A container that exited and starts again by its restart policy is
@@ -510,38 +509,92 @@ pub fn image_in_use(
         .query_row([image_id], |row| row.get(0))?)
 }
 
-/// The SQL of `Database::update_container_state`, for a connection of any kind.
+/// The state of a container as a caller read it, which a change of its
+/// state is written over ([`update_container_state`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenState {
+    pub state: RecordState,
+    /// The start of the run it was in (none: never started)
+    pub started_at: Option<String>,
+}
+
+impl ContainerRecord {
+    /// The state of this record, to change it from.
+    pub fn seen(&self) -> SeenState {
+        SeenState {
+            state: self.state,
+            started_at: self.started_at.clone(),
+        }
+    }
+}
+
+/// A change of the state of a container: the fields that are None keep
+/// what the row has, but the pid, which is the new state's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StateChange {
+    pub state: RecordState,
+    pub pid: Option<i32>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub exit_code: Option<i32>,
+}
+
+impl StateChange {
+    /// To `state`, with no pid and nothing else changed.
+    pub fn to(state: RecordState) -> Self {
+        Self {
+            state,
+            ..Default::default()
+        }
+    }
+}
+
+/// The SQL of `Database::update_container_state`, for a connection of any
+/// kind: true when the row was in the state `seen` and is now `change`.
 pub fn update_container_state(
     conn: &mut rusqlite::Connection,
     id: &str,
-    state: RecordState,
-    pid: Option<i32>,
-    started_at: Option<String>,
-    finished_at: Option<String>,
-    exit_code: Option<i32>,
-) -> Result<(), velarx_types::SqlError> {
+    seen: &SeenState,
+    change: StateChange,
+) -> Result<bool, velarx_types::SqlError> {
     let volatile = volatile::container(conn, id);
     volatile::run(conn, volatile, |conn| {
-        update_container_state_in(conn, id, state, pid, started_at, finished_at, exit_code)
+        update_container_state_in(conn, id, Some(seen), change)
     })
 }
 
-fn update_container_state_in(
+/// The change of the state of `id`, over the state `seen` when given.
+pub(crate) fn update_container_state_in(
     conn: &mut rusqlite::Connection,
     id: &str,
-    state: RecordState,
-    pid: Option<i32>,
-    started_at: Option<String>,
-    finished_at: Option<String>,
-    exit_code: Option<i32>,
-) -> Result<(), velarx_types::SqlError> {
-    conn.execute(
-        "UPDATE containers SET state = ?2, pid = ?3, started_at = COALESCE(?4, started_at),
-             finished_at = COALESCE(?5, finished_at), exit_code = COALESCE(?6, exit_code)
-             WHERE id = ?1",
-        rusqlite::params![id, state, pid, started_at, finished_at, exit_code],
-    )?;
-    Ok(())
+    seen: Option<&SeenState>,
+    change: StateChange,
+) -> Result<bool, velarx_types::SqlError> {
+    let StateChange {
+        state,
+        pid,
+        started_at,
+        finished_at,
+        exit_code,
+    } = change;
+    let n = conn
+        .prepare_cached(
+            "UPDATE containers SET state = ?2, pid = ?3, started_at = COALESCE(?4, started_at),
+                 finished_at = COALESCE(?5, finished_at), exit_code = COALESCE(?6, exit_code)
+                 WHERE id = ?1 AND (?7 = 0 OR (state = ?8 AND started_at IS ?9))",
+        )?
+        .execute(rusqlite::params![
+            id,
+            state,
+            pid,
+            started_at,
+            finished_at,
+            exit_code,
+            seen.is_some(),
+            seen.map(|s| s.state),
+            seen.and_then(|s| s.started_at.as_deref()),
+        ])?;
+    Ok(n > 0)
 }
 
 /// The SQL of `Database::record_container_restarting`, for a connection of any kind.
@@ -888,6 +941,64 @@ mod tests {
             .unwrap()
             .contains_key("mounted"));
         db.delete_image("mounted").await.unwrap();
+    }
+
+    /// A change of state is written only over the state that was read: an
+    /// exit recorded after a listing read the container running stays, and
+    /// so does a new run after the read of an older one.
+    #[tokio::test]
+    async fn a_state_is_changed_only_from_the_one_that_was_read() {
+        let db = Database::open_in_memory().await.unwrap();
+        crate::testing::insert_container(&db, &crate::testing::container("c", "base")).await;
+        let created = db.get_container("c").await.unwrap().seen();
+        let run = |at: &str| StateChange {
+            pid: Some(7),
+            started_at: Some(at.into()),
+            ..StateChange::to(RecordState::Running)
+        };
+        assert!(db
+            .update_container_state("c", created.clone(), run("2026-01-01T00:00:01Z"))
+            .await
+            .unwrap());
+        let running = db.get_container("c").await.unwrap().seen();
+        // (the same change again, from the state it replaced: refused)
+        assert!(!db
+            .update_container_state("c", created, run("2026-01-01T00:00:01Z"))
+            .await
+            .unwrap());
+        // the monitor records the exit; a listing that read it running
+        // writes `paused` from what it read: the exit stays
+        assert!(db
+            .record_container_exit("c", "2026-01-01T00:00:02Z".into(), 3, None)
+            .await
+            .unwrap());
+        let paused = StateChange {
+            pid: Some(7),
+            ..StateChange::to(RecordState::Paused)
+        };
+        assert!(!db
+            .update_container_state("c", running.clone(), paused.clone())
+            .await
+            .unwrap());
+        let row = db.get_container("c").await.unwrap();
+        assert_eq!(
+            (row.state, row.pid, row.exit_code),
+            (RecordState::Stopped, None, Some(3))
+        );
+        // a new run: the state read of the older one changes nothing
+        let stopped = row.seen();
+        assert!(db
+            .update_container_state("c", stopped, run("2026-01-01T00:00:03Z"))
+            .await
+            .unwrap());
+        assert!(!db
+            .update_container_state("c", running, paused)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.get_container("c").await.unwrap().state,
+            RecordState::Running
+        );
     }
 
     /// A lookup by an exact ID finds no container of that name: the name of

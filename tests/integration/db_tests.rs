@@ -61,7 +61,7 @@ async fn test_container_crud() {
     let by_name = db.get_container("test-container").await.unwrap();
     assert_eq!(by_name.id, "test123");
 
-    db.update_container_state(
+    db.set_container_state(
         "test123",
         RecordState::Running,
         Some(12345),
@@ -674,7 +674,7 @@ async fn test_a_change_of_a_container_wakes_the_watcher_of_another_connection() 
     );
 
     writer
-        .update_container_state("c1", RecordState::Running, Some(7), None, None, None)
+        .set_container_state("c1", RecordState::Running, Some(7), None, None, None)
         .await
         .unwrap();
     watch.changed().await.unwrap();
@@ -712,7 +712,7 @@ async fn test_a_watch_made_before_a_change_sees_it_whenever_it_is_read() {
         ..Default::default()
     };
     db.insert_container(&record).await.unwrap();
-    db.update_container_state("c2", RecordState::Running, None, None, None, None)
+    db.set_container_state("c2", RecordState::Running, None, None, None, None)
         .await
         .unwrap();
     // two changes before the first look: one wake-up or two (the watch of

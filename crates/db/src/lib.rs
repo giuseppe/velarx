@@ -38,7 +38,7 @@ pub use containers::{
     clear_removal, container_dependents, containers_using_image, delete_container,
     delete_container_then, get_container, image_in_use, list_containers,
     record_container_exit_announcing, record_container_restarting, removal_pending,
-    removals_pending, update_container_state, NewContainer,
+    removals_pending, update_container_state, NewContainer, SeenState, StateChange,
 };
 pub use images::{
     delete_image, delete_image_digest_name, delete_image_rows, delete_image_tag, gc_pending,
