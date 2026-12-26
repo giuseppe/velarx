@@ -1426,7 +1426,9 @@ impl Change {
 }
 
 /// The changes in `dir`, sorted by path (`/etc/motd`).  A path that is in
-/// the image below (`opts.lower`) is modified, else added.
+/// the image below (`opts.lower`) is modified, else added.  A directory that
+/// is as the image has it, there only for what changed below it, is no
+/// change (as podman's).
 pub fn changes(dir: BorrowedFd<'_>, opts: &Options) -> io::Result<Vec<(String, Change)>> {
     let mut walk = ChangesWalk {
         opts,
@@ -1437,6 +1439,7 @@ pub fn changes(dir: BorrowedFd<'_>, opts: &Options) -> io::Result<Vec<(String, C
         any: false,
         at: 0,
         change: Change::Modified,
+        unchanged: false,
     };
     WALK.run(dir.try_clone_to_owned()?, root, &mut walk)?;
     let mut out = walk.out;
@@ -1453,6 +1456,8 @@ struct ChangesDir {
     /// its place in the list, and what it is
     at: usize,
     change: Change,
+    /// it is as the image has it
+    unchanged: bool,
 }
 
 /// The walk of the list of changes of an upper directory.
@@ -1514,8 +1519,8 @@ impl Visit for ChangesWalk<'_> {
             }
             return Ok(None);
         }
-        let in_image = opts.lower.as_ref().is_some_and(|l| l.node(&path).is_some());
-        let change = if in_image {
+        let node = opts.lower.as_ref().and_then(|l| l.node(&path));
+        let change = if node.is_some() {
             Change::Modified
         } else {
             Change::Added
@@ -1541,6 +1546,20 @@ impl Visit for ChangesWalk<'_> {
             _ => None,
         };
         let redirected = attrs.redirect.is_some();
+        // (the overlay copies a directory up with its owner, mode, time and
+        // attributes: all the same, nothing of it was changed)
+        let unchanged = !renamed
+            && !redirected
+            && !attrs.opaque
+            && node.is_some_and(|(_, n)| {
+                let e = &n.entry;
+                e.kind == BelowKind::Dir
+                    && e.mode & 0o7777 == st.st_mode & 0o7777
+                    && e.mtime == st.st_mtime
+                    && map_id(st.st_uid, &opts.uid_map, "uid").ok() == Some(e.uid)
+                    && map_id(st.st_gid, &opts.gid_map, "gid").ok() == Some(e.gid)
+                    && e.xattrs == attrs.xattrs
+            });
         Ok(Some(ChangesDir {
             upper: UpperDir {
                 prefix: format!("{path}/"),
@@ -1555,6 +1574,7 @@ impl Visit for ChangesWalk<'_> {
             any: false,
             at,
             change,
+            unchanged,
         }))
     }
 
@@ -1583,9 +1603,15 @@ impl Visit for ChangesWalk<'_> {
         _: OwnedFd,
         at: ChangesDir,
     ) -> io::Result<()> {
-        // A directory changed only by the engine files is not a change.
-        if !at.any && at.change == Change::Modified && self.opts.holds_excluded(&at.upper.prefix) {
+        // A directory changed only by the engine files is not a change, nor
+        // one that is as the image has it.
+        if at.unchanged
+            || !at.any
+                && at.change == Change::Modified
+                && self.opts.holds_excluded(&at.upper.prefix)
+        {
             self.out.remove(at.at);
+            parent.any |= at.any;
         } else {
             parent.any = true;
         }

@@ -447,6 +447,49 @@ mod tests {
     }
 
     #[test]
+    fn test_a_directory_as_the_image_has_it_is_not_a_change() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        std::fs::create_dir_all(p.join("opt/d")).unwrap();
+        std::fs::write(p.join("opt/d/a"), "new").unwrap();
+        // as the overlay copies them up: the mode and time of the image
+        for dir in ["opt/d", "opt"] {
+            std::fs::set_permissions(p.join(dir), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let f = std::fs::File::open(p.join(dir)).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        let store_dir = tempfile::tempdir().unwrap();
+        let (below, _) = lower(store_dir.path());
+        let meta = std::fs::metadata(p).unwrap();
+        let root = |host| {
+            vec![IdRange {
+                container: 0,
+                host,
+                size: 1,
+            }]
+        };
+        let opts = Options {
+            lower: Some(below),
+            uid_map: root(meta.uid()),
+            gid_map: root(meta.gid()),
+            ..Default::default()
+        };
+        let list = changes(open(p).as_fd(), &opts).unwrap();
+        assert_eq!(list, [("/opt/d/a".to_string(), Change::Modified)]);
+        // another mode is a change of the directory
+        std::fs::set_permissions(p.join("opt"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let list = changes(open(p).as_fd(), &opts).unwrap();
+        assert_eq!(
+            list,
+            [
+                ("/opt".to_string(), Change::Modified),
+                ("/opt/d/a".to_string(), Change::Modified)
+            ]
+        );
+    }
+
+    #[test]
     fn test_long_names_and_the_layer_writer() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path();
