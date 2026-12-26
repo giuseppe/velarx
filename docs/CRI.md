@@ -719,6 +719,32 @@ tracker's gap analysis.
   denied calls get `ENOSYS` and its `exec`s fail.  A call is named for x86-64 and
   aarch64 (`syscall N` elsewhere); CRI-O's kill after a delay of a container that went on calling is not done:
   `stop` stops at the first call.
+* CRI-O's annotations of a pod (pkg/annotations/v2/annotations.go; the
+  names `*.crio.io`, and the older `io.kubernetes.cri-o.*` names, the
+  newer winning as CRI-O's GetAnnotationValue, 216-258) are taken where the
+  `allowed_annotations` of the node, of the runtime handler or of the
+  workload list them; one that is not allowed is ignored, as CRI-O drops
+  it (FilterDisallowedAnnotations, server/utils.go:247), and `velarx-cri`
+  logs it at the debug level:
+  - `shm-size.crio.io` (`io.kubernetes.cri-o.ShmSize`): the size of the
+    pod's `/dev/shm`, a quantity (`64Mi`, `1G`, bytes) as CRI-O
+    (server/sandbox_run_linux.go:1316).
+  - `umask.crio.io` (`io.kubernetes.cri-o.umask`): the umask of the
+    processes of the containers, octal (server/container_create.go:1938).
+  - `devices.crio.io` (`io.kubernetes.cri-o.Devices`): devices of the
+    containers, `HOST[:CONTAINER[:PERMISSIONS]]` separated by commas, each
+    one a device of `[cri] allowed_devices`, else the container is refused
+    (internal/config/device/device_linux.go:56-96).  CRI-O's default handler
+    allows this annotation (pkg/config/config.go:1743); here no annotation
+    is allowed unless listed.
+  - `unified-cgroup.crio.io/CONTAINER` (`io.kubernetes.cri-o.UnifiedCgroup/CONTAINER`):
+    files of the container's cgroup v2, `FILE=VALUE` separated by `;`, the
+    value base64 or plain (internal/factory/container/container.go:584).
+  - `try-skip-volume-selinux-label.crio.io` (`true` or `false`): taken and
+    checked, nothing more: CRI-O skips the relabel of a volume whose top
+    already has the label (server/container_create.go:1567), and the
+    engine relabels the volumes of a container when it creates it, which
+    leaves the same labels, a cost and no difference.
 * The CPUs of low latency pods, as CRI-O's high-performance hooks: a pod of
   a runtime handler whose `allowed_annotations` name them (as patterns:
   `"*.crio.io"`) asks with `cpu-load-balancing.crio.io`, `cpu-quota.crio.io`,
@@ -1175,7 +1201,9 @@ Nothing that cannot be given is ignored (but the OOM score of an update, see
   `memory.low` (and `memory.oom.group`, not written), and any of its overhead
   but `memory.oom.group`;
 * an ID-mapped mount with uid mappings and no gid mappings (or the reverse),
-  or a mapping of length 0.
+  or a mapping of length 0;
+* a value of an annotation of CRI-O the node allows that is not one, and
+  a device of `devices.crio.io` that is not in `[cri] allowed_devices`.
 
 ## Confinement
 

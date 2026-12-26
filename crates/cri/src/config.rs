@@ -39,6 +39,7 @@ struct Section {
     pinned_images: Vec<String>,
     default_capabilities: Vec<String>,
     additional_devices: Vec<String>,
+    allowed_devices: Vec<String>,
     default_mounts_file: Option<PathBuf>,
     hostnetwork_disable_selinux: bool,
 }
@@ -50,6 +51,7 @@ impl Default for Section {
             pinned_images: Vec::new(),
             default_capabilities: DEFAULT_CAPABILITIES.map(String::from).to_vec(),
             additional_devices: Vec::new(),
+            allowed_devices: vec!["/dev/fuse".into(), "/dev/net/tun".into()],
             default_mounts_file: None,
             hostnetwork_disable_selinux: true,
         }
@@ -76,6 +78,9 @@ pub struct Settings {
     pub default_capabilities: Vec<String>,
     /// The devices of every container (CRI-O's `additional_devices`)
     pub additional_devices: Vec<DeviceMapping>,
+    /// The devices the annotation of a pod may name (CRI-O's
+    /// `allowed_devices`)
+    pub allowed_devices: Vec<String>,
     /// The file the default mounts were read from, if one was there
     pub mounts_file: Option<PathBuf>,
     /// The bind mounts of every container whose source was there when the
@@ -122,6 +127,11 @@ impl Settings {
             .iter()
             .map(|d| device(d).map_err(|e| format!("additional_devices: {e}")))
             .collect::<Result<_, _>>()?;
+        for d in &s.allowed_devices {
+            if !d.starts_with("/dev/") {
+                return Err(format!("allowed_devices: {d:?} is not a path below /dev"));
+            }
+        }
         let candidates: Vec<PathBuf> = match &s.default_mounts_file {
             Some(f) if !f.is_absolute() => {
                 return Err(format!(
@@ -147,6 +157,7 @@ impl Settings {
             pinned_images: s.pinned_images,
             default_capabilities,
             additional_devices,
+            allowed_devices: s.allowed_devices,
             mounts_file,
             default_mounts,
             hostnetwork_disable_selinux: s.hostnetwork_disable_selinux,
@@ -258,6 +269,7 @@ mod tests {
         let s = of("").unwrap();
         assert_eq!(format!("{s:?}"), format!("{:?}", Settings::default()));
         assert_eq!(s.default_capabilities, DEFAULT_CAPABILITIES);
+        assert_eq!(s.allowed_devices, ["/dev/fuse", "/dev/net/tun"]);
         assert!(s.hostnetwork_disable_selinux);
     }
 
@@ -299,6 +311,7 @@ socket = \"/e.sock\"",
             "[cri]\nadditional_devices = [\"/etc/passwd\"]",
             "[cri]\nadditional_devices = [\"/dev/../etc/x\"]",
             "[cri]\nadditional_devices = [\"/dev/fuse:/dev/fuse:rwx\"]",
+            "[cri]\nallowed_devices = [\"/tmp/x\"]",
             "[cri]\ndefault_mounts_file = \"mounts.conf\"",
         ] {
             assert!(of(bad).is_err(), "{bad}");

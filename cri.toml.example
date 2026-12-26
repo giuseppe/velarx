@@ -21,6 +21,9 @@
 # The devices of every container, HOST[:CONTAINER[:PERMISSIONS]] (CRI-O's
 # additional_devices); the permissions are some of rwm (default all)
 # additional_devices = []
+# The devices the annotation devices.crio.io may give a container, when the
+# runtime handler allows that annotation (CRI-O's allowed_devices)
+# allowed_devices = ["/dev/fuse", "/dev/net/tun"]
 # The file of the mounts of every container, SOURCE:DESTINATION a line, read
 # only bind mounts of the host's files (CRI-O's default_mounts_file); a
 # source that is not there is left out.  Default: the first of

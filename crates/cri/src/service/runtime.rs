@@ -430,6 +430,15 @@ impl<E: Engine> Cri<E> {
             spec.security_opts.retain(|o| !o.starts_with("label="));
             spec.security_opts.push("label=disable".into());
         }
+        super::crio::apply(
+            &super::crio::PodAnnotations {
+                annotations: &sm.annotations,
+                allowed: &allowed,
+            },
+            ctr_name,
+            &settings.allowed_devices,
+            &mut spec,
+        )?;
         // (the node's devices and mounts, after what the request has at the
         // same paths)
         let (uid, gid) = device_owner_of(cfg)?;
@@ -1068,6 +1077,10 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             .allowed_annotations_of(&r.runtime_handler, &sm.annotations)
             .await?;
         spec.infra_annotations = allowed_pod_annotations(&sm.annotations, &allowed);
+        spec.shm_size = super::crio::shm_size_of(&super::crio::PodAnnotations {
+            annotations: &sm.annotations,
+            allowed: &allowed,
+        })?;
         // (a pod of a workload: its infra container and the monitors of its
         // containers on the CPUs of the workload's `POD`)
         let handlers = self.handlers().await?;

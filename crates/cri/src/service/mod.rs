@@ -6,6 +6,7 @@ pub(crate) mod cputune;
 pub use convert::host_name;
 use velarx_base::sync::Locked;
 mod creation;
+mod crio;
 mod image;
 mod runtime;
 

@@ -3692,10 +3692,12 @@ async fn high_performance_pod(
     (pod, config)
 }
 
-/// The node's devices and mounts and its default capabilities go to every
-/// container.
+/// CRI-O's annotations of a pod, where its handler allows them: the size
+/// of `/dev/shm`, the umask, devices of `allowed_devices`, files of the
+/// cgroup; where it does not, they are ignored.  The node's devices and
+/// mounts and its default capabilities go to every container.
 #[tokio::test]
-async fn the_node_defaults() {
+async fn the_crio_annotations_and_the_node_defaults() {
     let (mock, cri) = Mock::cri_with(|cri| {
         cri.with_settings(velarx_cri::config::Settings {
             default_capabilities: vec!["CHOWN".into()],
@@ -3707,7 +3709,24 @@ async fn the_node_defaults() {
             ..crate::mock::settings()
         })
     });
-    let pod = run_pod(&cri).await;
+    let (pod, config) = high_performance_pod(
+        &cri,
+        &[
+            ("shm-size.crio.io", "128Mi"),
+            ("io.kubernetes.cri-o.umask", "0027"),
+            ("devices.crio.io", "/dev/fuse"),
+            (
+                "unified-cgroup.crio.io/main",
+                "memory.high=1048576;pids.max=bWF4",
+            ),
+            ("try-skip-volume-selinux-label.crio.io", "true"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        mock.st.lock().unwrap().pod_creates[0].shm_size,
+        Some(128 << 20)
+    );
     // (a security context that names no capability)
     let mut ctr = container_config();
     let sc = ctr
@@ -3721,27 +3740,60 @@ async fn the_node_defaults() {
     cri.create_container(Request::new(CreateContainerRequest {
         pod_sandbox_id: pod,
         config: Some(ctr),
-        sandbox_config: Some(sandbox_config()),
+        sandbox_config: Some(config),
     }))
     .await
     .unwrap();
-    let s = mock.st.lock().unwrap();
-    let c = s.container_creates.last().unwrap();
-    let devices: Vec<_> = c
-        .devices
-        .iter()
-        .map(|d| (d.path_on_host.as_str(), d.cgroup_permissions.as_str()))
-        .collect();
-    assert_eq!(devices, [("/dev/kvm", "r")]);
-    assert_eq!(c.cap_add, ["CHOWN"]);
-    let m = c
-        .bind_mounts
-        .iter()
-        .find(|m| m.target == "/run/secrets")
-        .unwrap();
-    assert_eq!(m.source, "/usr/share/rhel/secrets");
-    assert_eq!(m.options, ["ro"]);
-    assert!(!m.create_absent);
+    {
+        let s = mock.st.lock().unwrap();
+        let c = s.container_creates.last().unwrap();
+        assert_eq!(c.umask.as_deref(), Some("0027"));
+        let devices: Vec<_> = c
+            .devices
+            .iter()
+            .map(|d| (d.path_on_host.as_str(), d.cgroup_permissions.as_str()))
+            .collect();
+        assert_eq!(devices, [("/dev/fuse", "rwm"), ("/dev/kvm", "r")]);
+        let unified = c.resources.as_ref().unwrap().cgroup_conf.as_ref().unwrap();
+        assert_eq!(unified["memory.high"], "1048576");
+        assert_eq!(unified["pids.max"], "max");
+        assert_eq!(c.cap_add, ["CHOWN"]);
+        let m = c
+            .bind_mounts
+            .iter()
+            .find(|m| m.target == "/run/secrets")
+            .unwrap();
+        assert_eq!(m.source, "/usr/share/rhel/secrets");
+        assert_eq!(m.options, ["ro"]);
+        assert!(!m.create_absent);
+    }
+    // a device that allowed_devices does not list
+    let (pod, config) = high_performance_pod(&cri, &[("devices.crio.io", "/dev/sda")]).await;
+    let e = cri
+        .create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod,
+            config: Some(container_config()),
+            sandbox_config: Some(config),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied);
+    assert!(e.message().contains("/dev/sda"), "{}", e.message());
+    // a handler that does not allow them: they are ignored, as by CRI-O
+    let mut config = sandbox_config();
+    config
+        .annotations
+        .insert("shm-size.crio.io".into(), "1Gi".into());
+    cri.run_pod_sandbox(Request::new(RunPodSandboxRequest {
+        config: Some(config),
+        runtime_handler: String::new(),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        mock.st.lock().unwrap().pod_creates.last().unwrap().shm_size,
+        None
+    );
 }
 
 fn exclusive_container(name: &str, cpus: &str) -> ContainerConfig {

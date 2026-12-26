@@ -475,6 +475,7 @@ pub fn pod_spec(s: &PodCreate) -> Result<PodSpec> {
         monitor_cpuset: s.infra_cpu.monitor_cpuset.clone(),
         infra_read_only: s.infra.read_only_rootfs,
         infra_privileged: s.infra.privileged,
+        shm_size: s.shm_size,
         ..PodSpec::default()
     };
     spec.dns.servers = s.dns_servers.clone();

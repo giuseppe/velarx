@@ -147,6 +147,8 @@ pub struct PodCreate {
     pub resources: Resources,
     /// The CPUs of the infra container and of the monitors (a workload's)
     pub infra_cpu: InfraCpu,
+    /// The size of the `/dev/shm` of the pod; unset: the engine's
+    pub shm_size: Option<u64>,
 }
 
 /// The CPUs of the infra container of a pod of a workload, and of the
