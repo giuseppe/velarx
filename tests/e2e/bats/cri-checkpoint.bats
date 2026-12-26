@@ -75,6 +75,8 @@ setup_file () {
         printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$r"
     done > "$XDG_CONFIG_HOME/velarx/registries.conf"
     export VELARX_REGISTRIES_CONF=$XDG_CONFIG_HOME/velarx/registries.conf
+    # (the restores are off by default, as in CRI-O)
+    printf '[cri]\ncheckpoint_restore = "checkpoint_restore"\n' > "$XDG_CONFIG_HOME/velarx/cri.toml"
     # the engine of the test (root does not read $XDG_CONFIG_HOME: told), and
     # the frontend on its socket and on the checkpoint directory of the test
     e2e_start_daemon
@@ -298,6 +300,81 @@ JSON
     check_match "names what differs" "command" "$(cat "$WORKDIR/crictl.err")"
     cc stopp "$pod4" > /dev/null
     cc rmp "$pod4" > /dev/null
+}
+
+# checkpoint_image ARCHIVE: the id of an OCI image whose one layer is the
+# archive ARCHIVE, with the annotation of CRI-O's checkpoint images, pulled
+# from an OCI layout (the image `buildah` makes in the Kubernetes documents)
+checkpoint_image () {
+    rm -rf "$WORKDIR/ckpt-oci"
+    python3 -I - "$1" "$WORKDIR/ckpt-oci" <<'PY'
+import hashlib, json, os, platform, sys
+src, out = sys.argv[1:]
+os.makedirs(out + "/blobs/sha256")
+def blob(data, media):
+    d = "sha256:" + hashlib.sha256(data).hexdigest()
+    with open(out + "/blobs/sha256/" + d[7:], "wb") as f:
+        f.write(data)
+    return {"mediaType": media, "digest": d, "size": len(data)}
+with open(src, "rb") as f:
+    layer = blob(f.read(), "application/vnd.oci.image.layer.v1.tar")
+arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
+config = blob(json.dumps({"architecture": arch, "os": "linux", "config": {},
+                          "rootfs": {"type": "layers", "diff_ids": [layer["digest"]]}}).encode(),
+              "application/vnd.oci.image.config.v1+json")
+manifest = blob(json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                            "config": config, "layers": [layer],
+                            "annotations": {"io.kubernetes.cri-o.annotations.checkpoint.name": "main"}}).encode(),
+                "application/vnd.oci.image.manifest.v1+json")
+manifest["annotations"] = {"org.opencontainers.image.ref.name": "ckpt"}
+with open(out + "/index.json", "w") as f:
+    json.dump({"schemaVersion": 2, "manifests": [manifest]}, f)
+with open(out + "/oci-layout", "w") as f:
+    json.dump({"imageLayoutVersion": "1.0.0"}, f)
+PY
+    $SH image pull "oci:$WORKDIR/ckpt-oci:ckpt" 2>&1
+}
+
+@test "CreateContainer with a checkpoint image restores the container its layer is the archive of" {
+    cat > "$WORKDIR/pod7.json" <<JSON
+{"metadata": {"name": "imaged", "namespace": "default", "uid": "u7", "attempt": 0}, "log_directory": "$WORKDIR/logs"}
+JSON
+    sed 's/"u7"/"u8"/' "$WORKDIR/pod7.json" > "$WORKDIR/pod8.json"
+    pod7=$(cc runp "$WORKDIR/pod7.json")
+    check "runp" 0 $?
+    ctr=$(cc create "$pod7" "$WORKDIR/main.json" "$WORKDIR/pod7.json")
+    before=$(logged)
+    cc start "$ctr" > /dev/null
+    wait_logged "${before:-0}" 5
+    cc checkpoint --export="$CKDIR/imaged.tar" "$ctr" > /dev/null
+    check "checkpoint" 0 $?
+    at=$(cc exec -s "$ctr" cat /tmp/n)
+    cc stopp "$pod7" > /dev/null
+    cc rmp "$pod7" > /dev/null
+    img=$(checkpoint_image "$CKDIR/imaged.tar")
+    check "the checkpoint image is pulled" 0 $?
+    rm "$CKDIR/imaged.tar"
+    pod8=$(cc runp "$WORKDIR/pod8.json")
+    files=$(ls -A "$CKDIR" | wc -l)
+    sed "s#\"image\": {\"image\": \"$IMAGE\"}#\"image\": {\"image\": \"$img\"}#" "$WORKDIR/main.json" > "$WORKDIR/main-image.json"
+    r=$(cc create "$pod8" "$WORKDIR/main-image.json" "$WORKDIR/pod8.json")
+    st=$?
+    [ "$st" = 0 ] || cat "$WORKDIR/crictl.err" >&2
+    check "a container is created from the checkpoint image" 0 $st
+    check "its image is the container's own" "$IMAGE" "$(cc inspect "$r" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["image"]["image"])')"
+    check "no file is left in the checkpoint directory" "$files" "$(ls -A "$CKDIR" | wc -l)"
+    before=$(logged "$at")
+    cc start "$r" > /dev/null
+    check "start" 0 $?
+    check "the start restored it" true "$($SH inspect "$r" --format '{{.State.Restored}}')"
+    wait_logged "${before:-0}" 1 "$at"
+    n=$(cc exec -s "$r" cat /tmp/n)
+    test "${n:-0}" -gt "$at"
+    check "it counts on from the checkpoint ($at, then $n)" 0 $?
+    cc stopp "$pod8" > /dev/null
+    cc rmp "$pod8" > /dev/null
+    $SH rmi "$img" > /dev/null
+    check "the container that read the image is gone (its image is removed)" 0 $?
 }
 
 # gone_with_frontend ENGINE: the engine ENGINE, which was told to end, and

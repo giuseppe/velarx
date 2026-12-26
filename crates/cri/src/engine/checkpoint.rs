@@ -464,6 +464,26 @@ impl Checkpoints {
     pub async fn restore_staged(&self, container: &str, path: &str, archive: &str) -> Result<()> {
         let dir = self.open_dir(path)?;
         let file = self.open_in(&dir, archive)?;
+        self.restore_staged_file(container, file).await
+    }
+
+    /// A file without a name in the directory, to read and write: what the
+    /// archive of a checkpoint image is written to.
+    pub fn scratch(&self) -> Result<std::fs::File> {
+        velarx_sys::unnamed::open(
+            self.dir.as_fd(),
+            ".",
+            OFlags::RDWR,
+            Mode::from_raw_mode(0o600),
+            false,
+        )
+        .map(velarx_sys::unnamed::Unnamed::into_file)
+        .map_err(|e| EngineError::Other(format!("a file in {}: {e}", self.path.display())))
+    }
+
+    /// Stage the archive open as `file` in the container `container`, which
+    /// was never started: its start restores it.
+    pub async fn restore_staged_file(&self, container: &str, file: OwnedFd) -> Result<()> {
         let flags = velarx_proto::engine::RestoreFlags::default();
         check_args("container_restore", &(container, &flags))?;
         let mut conn = self.connect().await?;
@@ -477,6 +497,44 @@ impl Checkpoints {
 
 /// The most `config.dump` of an archive may be (the engine's limit for it).
 const MAX_CONFIG_DUMP: u64 = 16 << 20;
+
+/// What `config.dump` of the archive open as `file` holds, from its start.
+pub fn config_dump(mut file: std::fs::File) -> Result<Vec<u8>> {
+    use std::io::Seek;
+    file.rewind()
+        .map_err(|e| EngineError::Other(format!("the archive: {e}")))?;
+    config_dump_of(file, MAX_CONFIG_DUMP).map_err(EngineError::Invalid)
+}
+
+/// Copy the frames of a download of the engine (a length of 4 bytes, big
+/// endian, and as many bytes; 0 ends it, `u32::MAX` and a length are the
+/// text of the error that cut it) from `from` to `to`.
+pub fn unframe(mut from: impl Read, to: &mut impl std::io::Write) -> Result<()> {
+    let io = |e: std::io::Error| EngineError::Other(format!("the download of the engine: {e}"));
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let mut head = [0u8; 4];
+        from.read_exact(&mut head).map_err(io)?;
+        let mut n = u32::from_be_bytes(head);
+        if n == 0 {
+            return Ok(());
+        }
+        if n == u32::MAX {
+            from.read_exact(&mut head).map_err(io)?;
+            let mut text = vec![0u8; u32::from_be_bytes(head).min(1 << 16) as usize];
+            from.read_exact(&mut text).map_err(io)?;
+            return Err(EngineError::Other(
+                String::from_utf8_lossy(&text).into_owned(),
+            ));
+        }
+        while n > 0 {
+            let part = (n as usize).min(buf.len());
+            from.read_exact(&mut buf[..part]).map_err(io)?;
+            to.write_all(&buf[..part]).map_err(io)?;
+            n -= part as u32;
+        }
+    }
+}
 
 /// The content of `config.dump`, the first entry of that name of the tar
 /// `archive`, which has to be uncompressed (the archives of the CRI are: the

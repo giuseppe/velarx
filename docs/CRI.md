@@ -224,6 +224,25 @@ The keys, their defaults and what they are of CRI-O's are in
   log path, labels and annotations) is the request's.  The container is
   staged: its start restores it, as with `RestorePod`.  An archive that is
   compressed, or from a container that did not come from the CRI, is refused.
+  The image may be a checkpoint image too, the Kubernetes way to restore
+  ("forensic container checkpointing"): an OCI image whose layer is the
+  files of such an archive, with the annotation
+  `org.criu.checkpoint.container.name` or
+  `io.kubernetes.cri-o.annotations.checkpoint.name` (CRI-O's
+  checkIfCheckpointOCIImage, server/container_restore.go:24-56).  It is
+  pulled as any image; the frontend has the engine make a container of it
+  that never runs, exports its files as an archive into a file without a
+  name of the checkpoint directory, removes that container, and restores
+  from the archive as above.
+* `[cri] checkpoint_restore` is CRI-O's `container_level_enabled`
+  (pkg/config/config.go:406-440, CheckpointContainerEnabled and
+  RestoreContainerEnabled at 2015-2029): `none` refuses
+  `CheckpointContainer` and `CheckpointPod`, `checkpoint_only`, the default
+  as in CRI-O (1196), allows them and refuses every restore (an archive as
+  the image, `RestorePod`), and `checkpoint_restore` allows both.  A refusal
+  is `FailedPrecondition` naming the key.  A checkpoint image is looked for
+  only when restores are on, as CRI-O (server/container_create.go:450-470):
+  otherwise it is made as any image.
 * `--stream-tls-cert FILE`, `--stream-tls-key FILE` and `--stream-tls-ca FILE`
   are CRI-O's `stream_tls_cert`, `stream_tls_key` and `stream_tls_ca`: with a
   certificate and its key (PEM, read at the start) the streaming server speaks
@@ -1222,7 +1241,9 @@ Nothing that cannot be given is ignored (but the OOM score of an update, see
 * an ID-mapped mount with uid mappings and no gid mappings (or the reverse),
   or a mapping of length 0;
 * a value of an annotation of CRI-O the node allows that is not one, and
-  a device of `devices.crio.io` that is not in `[cri] allowed_devices`.
+  a device of `devices.crio.io` that is not in `[cri] allowed_devices`;
+* a checkpoint, or a restore, that `[cri] checkpoint_restore` does not
+  allow.
 
 ## Confinement
 

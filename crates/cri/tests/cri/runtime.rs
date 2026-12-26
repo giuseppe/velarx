@@ -2961,6 +2961,102 @@ async fn a_container_is_restored_from_the_archive_that_is_its_image() {
         "the container that could not be staged is removed"
     );
 }
+
+/// A checkpoint image (an image with the annotation of CRI-O's checkpoint
+/// images) is restored as the archive its layer holds; with restores off it
+/// is an image as any other, and archives and `RestorePod` are refused.
+#[tokio::test]
+async fn a_container_is_restored_from_a_checkpoint_image() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let create = |config: ContainerConfig| {
+        cri.create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod.clone(),
+            config: Some(config),
+            sandbox_config: Some(sandbox_config()),
+        }))
+    };
+    create(container_config()).await.unwrap();
+    let labels = mock.st.lock().unwrap().container_creates[0].labels.clone();
+    let dump = serde_json::json!({"version": 1, "request": {"labels": labels}});
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.archives
+            .insert("image:ckptid".into(), dump.to_string().into_bytes());
+        s.images.push(velarx_proto::workload::ImageRecord {
+            id: "ckptid".into(),
+            names: vec!["localhost/ckpt:latest".into()],
+            annotations: [(
+                "io.kubernetes.cri-o.annotations.checkpoint.name".to_string(),
+                "main".to_string(),
+            )]
+            .into(),
+            ..Default::default()
+        });
+    }
+    let mut config = container_config();
+    config.image = Some(ImageSpec {
+        image: "localhost/ckpt:latest".into(),
+        ..Default::default()
+    });
+    let id = create(config.clone())
+        .await
+        .unwrap()
+        .into_inner()
+        .container_id;
+    {
+        let s = mock.st.lock().unwrap();
+        assert_eq!(s.container_creates[1].image, "busybox");
+        assert_eq!(s.staged, [(id, "image:".to_string(), "ckptid".to_string())]);
+    }
+    // checkpoint_only, the default: the image is made as any image, an
+    // archive and a restore of a pod are refused
+    cri.reload(velarx_cri::config::Settings::default());
+    create(config).await.unwrap();
+    assert_eq!(
+        mock.st
+            .lock()
+            .unwrap()
+            .container_creates
+            .last()
+            .unwrap()
+            .image,
+        "localhost/ckpt:latest"
+    );
+    let mut config = container_config();
+    config.image = Some(ImageSpec {
+        image: "/ckpt/main.tar".into(),
+        ..Default::default()
+    });
+    let e = create(config).await.unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition);
+    assert!(
+        e.message().contains("checkpoint_restore"),
+        "{}",
+        e.message()
+    );
+    let e = cri
+        .restore_pod(Request::new(RestorePodRequest::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition);
+    // none: no checkpoint either
+    cri.reload(velarx_cri::config::Settings {
+        checkpoint_restore: velarx_cri::config::CheckpointRestore::None,
+        ..Default::default()
+    });
+    let e = cri
+        .checkpoint_container(Request::new(CheckpointContainerRequest {
+            container_id: "ctr1".into(),
+            location: "/ckpt/x.tar".into(),
+            timeout: 0,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition);
+    assert!(e.message().contains("\"none\""), "{}", e.message());
+}
+
 /// A create from an archive that the kubelet gives up while the restore is
 /// staged leaves no container when it does not ask again.
 #[tokio::test(start_paused = true)]

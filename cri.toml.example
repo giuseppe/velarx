@@ -35,3 +35,7 @@
 # A pod on the host network runs without an SELinux label (label=disable),
 # and its containers (CRI-O's hostnetwork_disable_selinux)
 # hostnetwork_disable_selinux = true
+# What the CRI may do of checkpoints (CRI-O's container_level_enabled):
+# "none", "checkpoint_only" (the kubelet's forensic checkpoints) or
+# "checkpoint_restore" (and the restore of an archive or a checkpoint image)
+# checkpoint_restore = "checkpoint_only"

@@ -31,6 +31,20 @@ struct File {
     cri: Section,
 }
 
+/// How far containers are checkpointed and restored (CRI-O's
+/// `container_level_enabled`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointRestore {
+    /// No checkpoint and no restore
+    None,
+    /// Checkpoints (the kubelet's forensic checkpoints), no restore
+    #[default]
+    CheckpointOnly,
+    /// Both
+    CheckpointRestore,
+}
+
 /// `[cri]` as written.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -43,6 +57,7 @@ struct Section {
     allowed_devices: Vec<String>,
     default_mounts_file: Option<PathBuf>,
     hostnetwork_disable_selinux: bool,
+    checkpoint_restore: CheckpointRestore,
 }
 
 impl Default for Section {
@@ -56,6 +71,7 @@ impl Default for Section {
             allowed_devices: vec!["/dev/fuse".into(), "/dev/net/tun".into()],
             default_mounts_file: None,
             hostnetwork_disable_selinux: true,
+            checkpoint_restore: CheckpointRestore::default(),
         }
     }
 }
@@ -92,6 +108,7 @@ pub struct Settings {
     pub default_mounts: Vec<DefaultMount>,
     /// A pod on the host network has no SELinux label, nor its containers
     pub hostnetwork_disable_selinux: bool,
+    pub checkpoint_restore: CheckpointRestore,
 }
 
 impl Default for Settings {
@@ -187,6 +204,7 @@ impl Settings {
             mounts_file,
             default_mounts,
             hostnetwork_disable_selinux: s.hostnetwork_disable_selinux,
+            checkpoint_restore: s.checkpoint_restore,
         })
     }
 }
@@ -284,10 +302,7 @@ mod tests {
             .collect();
         let s = of(&section).unwrap();
         assert_eq!(format!("{s:?}"), format!("{:?}", Settings::default()));
-        assert!(
-            section.contains("hostnetwork_disable_selinux ="),
-            "{section}"
-        );
+        assert!(section.contains("checkpoint_restore ="), "{section}");
     }
 
     #[test]
@@ -297,6 +312,7 @@ mod tests {
         assert_eq!(s.default_capabilities, DEFAULT_CAPABILITIES);
         assert_eq!(s.allowed_devices, ["/dev/fuse", "/dev/net/tun"]);
         assert!(s.hostnetwork_disable_selinux);
+        assert_eq!(s.checkpoint_restore, CheckpointRestore::CheckpointOnly);
         assert_eq!(s.log_level, tracing::Level::WARN);
     }
 
@@ -307,6 +323,7 @@ log_level = "debug"
 default_capabilities = ["cap_chown", "KILL"]
 additional_devices = ["/dev/fuse", "/dev/sda:/dev/xvda:r", "/dev/kvm:rw"]
 hostnetwork_disable_selinux = false
+checkpoint_restore = "checkpoint_restore"
 "#)
         .unwrap();
         assert_eq!(s.log_level, tracing::Level::DEBUG);
@@ -331,6 +348,7 @@ hostnetwork_disable_selinux = false
             ]
         );
         assert!(!s.hostnetwork_disable_selinux);
+        assert_eq!(s.checkpoint_restore, CheckpointRestore::CheckpointRestore);
         for bad in [
             "[cri]
 nope = 1",
@@ -342,6 +360,7 @@ socket = \"/e.sock\"",
             "[cri]\nadditional_devices = [\"/dev/../etc/x\"]",
             "[cri]\nadditional_devices = [\"/dev/fuse:/dev/fuse:rwx\"]",
             "[cri]\nallowed_devices = [\"/tmp/x\"]",
+            "[cri]\ncheckpoint_restore = \"restore_only\"",
             "[cri]\ndefault_mounts_file = \"mounts.conf\"",
         ] {
             assert!(of(bad).is_err(), "{bad}");

@@ -104,9 +104,11 @@ pub struct State {
     pub pod_checkpoints: Vec<(Vec<String>, String)>,
     /// The manifests written, by directory
     pub manifests: std::collections::HashMap<String, Vec<u8>>,
-    /// The `config.dump` of the archives, by path
+    /// The `config.dump` of the archives, by path (`image:ID` for a
+    /// checkpoint image)
     pub archives: std::collections::HashMap<String, Vec<u8>>,
     /// `container_restore_staged`: the container, the directory, the archive
+    /// (`image:` and the id of a checkpoint image)
     pub staged: Vec<(String, String, String)>,
     /// The container whose staging fails
     pub stage_fails: Option<String>,
@@ -176,10 +178,11 @@ pub struct Mock {
     pub events_held: tokio::sync::Notify,
 }
 
-/// The settings of `[cri]` of the tests: the defaults, but a pod on the
-/// host network keeps its SELinux label.
+/// The settings of `[cri]` of the tests: the defaults, but restores are
+/// allowed and a pod on the host network keeps its SELinux label.
 pub fn settings() -> velarx_cri::config::Settings {
     velarx_cri::config::Settings {
+        checkpoint_restore: velarx_cri::config::CheckpointRestore::CheckpointRestore,
         hostnetwork_disable_selinux: false,
         ..Default::default()
     }
@@ -714,6 +717,15 @@ impl Engine for Mock {
         s.staged
             .push((id.to_string(), path.to_string(), archive.to_string()));
         Ok(())
+    }
+
+    async fn checkpoint_image_config(&self, image: &str) -> Result<Vec<u8>> {
+        self.checkpoint_archive_config(&format!("image:{image}"))
+            .await
+    }
+
+    async fn container_restore_staged_image(&self, id: &str, image: &str) -> Result<()> {
+        self.container_restore_staged(id, "image:", image).await
     }
 
     async fn container_reopen_log(&self, id: &str) -> Result<()> {

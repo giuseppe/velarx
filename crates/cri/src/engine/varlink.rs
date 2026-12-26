@@ -285,6 +285,42 @@ impl Varlink {
             })
     }
 
+    /// The archive of the checkpoint image `image`, in a file without a
+    /// name of the checkpoint directory: the root file system of a
+    /// container made from the image, never started and removed then.
+    async fn checkpoint_image_archive(&self, image: &str) -> Result<std::fs::File> {
+        let dir = self.checkpoint_dir()?;
+        let spec = CreateContainerRequest {
+            image: image.to_string(),
+            // (never run: the image has the files of a checkpoint only)
+            entrypoint: vec!["/config.dump".into()],
+            ..Default::default()
+        };
+        let id = self.container_create(&spec).await?;
+        let exported = async {
+            let (_, fds) = fds_call!(self.container_export(id.as_str()));
+            let pipe = connect::take_fd(fds, 0)
+                .ok_or_else(|| EngineError::Other("the export has no pipe".into()))?;
+            // (read in a thread of its own, blocking)
+            rustix::fs::fcntl_setfl(&pipe, rustix::fs::OFlags::empty()).map_err(other)?;
+            let mut file = dir.scratch()?;
+            tokio::task::spawn_blocking(move || {
+                use std::io::Seek;
+                super::checkpoint::unframe(std::fs::File::from(pipe), &mut file)?;
+                // (read from its start by whoever takes it)
+                file.rewind().map_err(other)?;
+                Ok(file)
+            })
+            .await
+            .map_err(other)?
+        }
+        .await;
+        if let Err(e) = self.container_remove(&id).await {
+            tracing::warn!("the container {id} of the checkpoint image {image}: {e}");
+        }
+        exported
+    }
+
     /// Run a command in a container and wait for it: what it wrote, and
     /// how it ended.
     async fn exec_run(&self, id: &str, cmd: &[String]) -> Result<(String, tokio::net::UnixStream)> {
@@ -741,6 +777,20 @@ impl Engine for Varlink {
     async fn container_restore_staged(&self, id: &str, path: &str, archive: &str) -> Result<()> {
         self.checkpoint_dir()?
             .restore_staged(id, path, archive)
+            .await
+    }
+
+    async fn checkpoint_image_config(&self, image: &str) -> Result<Vec<u8>> {
+        let file = self.checkpoint_image_archive(image).await?;
+        tokio::task::spawn_blocking(move || super::checkpoint::config_dump(file))
+            .await
+            .map_err(other)?
+    }
+
+    async fn container_restore_staged_image(&self, id: &str, image: &str) -> Result<()> {
+        let file = self.checkpoint_image_archive(image).await?;
+        self.checkpoint_dir()?
+            .restore_staged_file(id, file.into())
             .await
     }
 
