@@ -17,6 +17,7 @@ use velarx_proto::confine::{self, Reach};
 struct Args {
     /// The configuration file of this process (`cri.toml` next to the
     /// engine's `config.toml`: /etc/velarx/cri.toml), read at the start
+    /// and at `SIGHUP`
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
     /// The unix socket the CRI is served on
@@ -290,13 +291,59 @@ struct Overrides {
     pinned_images: Vec<String>,
 }
 
+/// Read `[cri]` again, and the certificates of the streaming server, at
+/// each `SIGHUP`: what cannot be read is logged and the settings stay what
+/// they were.  The calls that are served go on with what they started with.
+async fn reload_on_hangup(
+    cri: Arc<Cri<Varlink>>,
+    config: PathBuf,
+    overrides: Overrides,
+    level: LogLevel,
+    tls: Option<velarx_cri::tls::Tls>,
+) {
+    let mut hangup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!("cannot handle SIGHUP: {e}");
+            return;
+        }
+    };
+    while hangup.recv().await.is_some() {
+        if let Some(tls) = &tls {
+            if let Err(e) = tls.reload() {
+                tracing::error!("the TLS of the streaming server is not reloaded: {e}");
+            }
+        }
+        match settings_of(&config, &overrides) {
+            Ok(s) => {
+                if let Err(e) = level.modify(|f| *f = s.log_level.into()) {
+                    tracing::warn!("the log level: {e}");
+                }
+                cri.reload(s);
+                tracing::info!("reloaded {}", config.display());
+            }
+            Err(e) => tracing::error!("the configuration is not reloaded: {e:#}"),
+        }
+    }
+}
+
+/// The level of the log, which a reload changes.
+type LogLevel = tracing_subscriber::reload::Handle<
+    tracing_subscriber::filter::LevelFilter,
+    tracing_subscriber::Registry,
+>;
+
 fn main() -> anyhow::Result<()> {
     let startup = velarx_sys::fd::Startup::take().expect("main is the first to take it");
     // (first: nothing of this process owns a descriptor yet)
     let activated = activated(&startup)?;
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(std::io::stderr)
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    let (level, log_level) =
+        tracing_subscriber::reload::Layer::new(tracing_subscriber::filter::LevelFilter::WARN);
+    tracing_subscriber::registry()
+        .with(level)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
     let mut args = Args::parse();
     let config = match args.config.clone() {
@@ -310,6 +357,9 @@ fn main() -> anyhow::Result<()> {
         pinned_images: args.pinned_images.clone(),
     };
     let settings = settings_of(&config, &overrides)?;
+    log_level
+        .modify(|f| *f = settings.log_level.into())
+        .map_err(|e| anyhow::anyhow!("the log level: {e}"))?;
     if args.pod_network == "cni" {
         args.pod_network = "cni:".into();
     }
@@ -388,7 +438,7 @@ fn main() -> anyhow::Result<()> {
     };
     let stream_tls = match (&args.stream_tls_cert, &args.stream_tls_key) {
         (Some(cert), Some(key)) => Some(
-            velarx_cri::tls::acceptor(cert, key, args.stream_tls_ca.as_deref())
+            velarx_cri::tls::Tls::load(cert, key, args.stream_tls_ca.as_deref())
                 .map_err(|e| anyhow::anyhow!("the TLS of the streaming server: {e}"))?,
         ),
         _ => None,
@@ -410,6 +460,15 @@ fn main() -> anyhow::Result<()> {
     if let Some(address) = args.tracing_endpoint {
         reach.connect_tcp.push(address.port());
     }
+    // (what a reload reads again: the configuration file, the mounts file,
+    // the certificates of the streaming server)
+    let mut again = Settings::read_dirs(&config, settings.mounts_file.as_deref());
+    if let Some(tls) = &stream_tls {
+        again.extend(tls.dirs());
+    }
+    again.sort();
+    again.dedup();
+    reach.read.extend(again.into_iter().filter(|d| d.is_dir()));
     // (the configuration of the plugins, when there is a directory of it)
     if !args.no_nri && args.nri_plugin_config_dir.is_dir() {
         reach.read.push(args.nri_plugin_config_dir.clone());
@@ -536,6 +595,13 @@ fn main() -> anyhow::Result<()> {
             }
             let cri = Arc::new(cri);
             cri.watch_events();
+            tokio::spawn(reload_on_hangup(
+                cri.clone(),
+                config,
+                overrides,
+                log_level,
+                stream_tls,
+            ));
             // (the socket stays when this process ends: it may remove no file,
             // and the next start replaces a socket that nobody serves)
             let incoming =

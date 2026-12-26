@@ -13,6 +13,8 @@ StartLimitIntervalSec=0
 [Service]
 # (a rootless engine runs no CNI plugins: the pods are on its own network)
 ExecStart=/usr/bin/velarx-cri --pod-network=
+# reads [cri] of the configuration and the certificates again
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=1
 NoNewPrivileges=yes

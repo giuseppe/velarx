@@ -1799,6 +1799,38 @@ JSON
     cc rmp "$pod" > /dev/null
 }
 
+@test "SIGHUP: the frontend reads [cri] again, an error leaves it as it was, the calls go on" {
+    local cfg=$XDG_CONFIG_HOME/velarx/cri.toml
+    cp "$cfg" "$WORKDIR/config.saved"
+    CRI_PID=$(cat "$WORKDIR/cri.pid")
+    sandbox () { cc info | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["config"].get("sandboxImage", ""))'; }
+    check "no sandbox image of its own" "" "$(sandbox)"
+    # (a pod made while the reload comes)
+    pod=$(cc runp "$WORKDIR/pod.json")
+    printf 'log_level = "info"\nsandbox_image = "registry.k8s.io/pause:3.10.2"\n' >> "$cfg"
+    n=$(grep -c "reloaded " "$WORKDIR/cri.log")
+    kill -HUP "$CRI_PID"
+    e2e_wait_line "$WORKDIR/cri.log" "reloaded " 30 $((n + 1))
+    check "reloaded" 0 $?
+    check "the sandbox image of the file" "registry.k8s.io/pause:3.10.2" "$(sandbox)"
+    check "the pod is there" "$pod" "$(cc pods -q)"
+    printf 'no_such_key = 1\n' >> "$cfg"
+    kill -HUP "$CRI_PID"
+    e2e_wait_line "$WORKDIR/cri.log" "the configuration is not reloaded" 30
+    check "a key it does not know is logged" 0 $?
+    check "and the settings stay" "registry.k8s.io/pause:3.10.2" "$(sandbox)"
+    # (info still: the line of the reload is logged)
+    cp "$WORKDIR/config.saved" "$cfg"
+    printf 'log_level = "info"\n' >> "$cfg"
+    kill -HUP "$CRI_PID"
+    e2e_wait_line "$WORKDIR/cri.log" "reloaded " 30 $((n + 2))
+    check "back" "" "$(sandbox)"
+    cp "$WORKDIR/config.saved" "$cfg"
+    kill -HUP "$CRI_PID"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+}
+
 @test "the retry of a create the kubelet gave up gets its container" {
     local client first
     cat > "$WORKDIR/gpod.json" <<JSON

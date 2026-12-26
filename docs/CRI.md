@@ -80,6 +80,23 @@ The keys, their defaults and what they are of CRI-O's are in
 `cri.toml.example`.  A file that is not there is the defaults; a key
 `velarx-cri` does not know, or a value it cannot take, stops its start.
 
+* Reload: `systemctl reload velarx-cri` (`SIGHUP`) reads `[cri]` again,
+  and the certificates of the streaming server (`--stream-tls-*`), as
+  CRI-O reloads at `SIGHUP` (pkg/config/reload.go:23-98,
+  server/server.go:692-737).  The calls in progress end with the settings
+  they started with; a file that cannot be read or checked is logged and
+  everything stays as it was.  A reload asks the engine again for its
+  runtime handlers and its infra image.  The engine's own settings (the
+  signature policy, the registries, the seccomp and AppArmor profiles, the
+  CDI directories, the runtime handlers) are reloaded by `systemctl reload
+  velarx-engine`, which executes the engine again on the same socket (the
+  connections that come meanwhile wait in its backlog); reload both, the
+  engine first.  The command line options are
+  read at the start only, and so are the directories a reload may read
+  (the process confines itself then: those of the configuration file, of
+  the mounts file and of the certificates).
+* `log_level` (`error`, `warn`, `info`, `debug`, `trace`; `warn`) is the
+  level of the log, CRI-O's `log_level`.
 * `sandbox_image` (or `--sandbox-image IMAGE`, which takes its place) is
   containerd's `sandbox_image`, CRI-O's `pause_image`: the infra image of
   every sandbox, pulled when missing, kept by the kubelet's image garbage
@@ -211,8 +228,10 @@ The keys, their defaults and what they are of CRI-O's are in
   are CRI-O's `stream_tls_cert`, `stream_tls_key` and `stream_tls_ca`: with a
   certificate and its key (PEM, read at the start) the streaming server speaks
   TLS 1.3 only and its URLs are `https`; with a CA only clients whose
-  certificate it signed are served.  The files are not read again: a new
-  certificate needs a restart of `velarx-cri`.
+  certificate it signed are served.  A reload reads the files again (a
+  connection is accepted with the certificate of the instant it comes, as
+  CRI-O's `GetConfigForClient`, server/server.go:595-616); files that cannot
+  be read leave the old certificate in use.
 * `--nri-tolerate-missing-annotation KEY` is CRI-O's
   `tolerate_missing_plugins_annotation`: a pod that has the annotation KEY
   lists, separated by commas, the required NRI plugins that may be missing when
@@ -673,7 +692,7 @@ tracker's gap analysis.
   `privileged_without_host_devices` and `default_seccomp_profile`, as CRI-O's
   runtime tables have them; the table of `[server] runtime` is the default
   handler's.  `velarx-cri` reads the `allowed_annotations` of the handlers
-  once, at its first need: a change of `[runtimes]` needs a restart of it.  They are the engine's, so they hold for every container made
+  at its first need and again after a reload (`SIGHUP`).  They are the engine's, so they hold for every container made
   with that runtime, not only those of the CRI.  `runtime_type` is not there:
   a handler is an OCI runtime, and a virtual machine one (Kata) is one whose
   binary is the runtime.
@@ -1213,7 +1232,9 @@ capability; Landlock lets it reach only the directory of the engine's socket
 (no `execve`, no new process, no `mount`, sockets of UNIX, IPv4 and IPv6
 only; the NRI socket is bound before, and only read for the configuration
 of the plugins from `--nri-plugin-config-dir`, when that directory is there
-at start).  A kernel without Landlock does not run it.
+at start).  It reads, for a reload, the directories of its configuration
+file, of the mounts file and of the certificates of the streaming server
+that are there at start.  A kernel without Landlock does not run it.
 
 The pre-installed NRI plugins (the executable files `NN-name` of
 `--nri-plugin-dir`, `/opt/nri/plugins`) are started by a helper that is

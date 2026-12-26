@@ -4,9 +4,12 @@
 # engine's config.toml; --config FILE names another).  The engine never
 # reads it.  A file that is not there is the defaults below; a key that is
 # not known, or a value that cannot be taken, stops the start.
-# velarx-cri reads it at its start.
+# velarx-cri reads it at its start and again at SIGHUP (`systemctl reload
+# velarx-cri`), without stopping the calls it serves.
 
 [cri]
+# The level of its log: error, warn, info, debug or trace
+# log_level = "warn"
 # The infra image of the sandboxes (CRI-O's pause_image, what `crictl info`
 # shows as sandboxImage); empty: [containers] infra_image.  --sandbox-image
 # takes its place

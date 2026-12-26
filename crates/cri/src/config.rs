@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `cri.toml`, the configuration of `velarx-cri` (its `[cri]` table): read
-//! when it starts.  The engine never reads
+//! when it starts and again at `SIGHUP`.  The engine never reads
 //! it.
 
 use serde::Deserialize;
@@ -35,6 +35,7 @@ struct File {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Section {
+    log_level: String,
     sandbox_image: String,
     pinned_images: Vec<String>,
     default_capabilities: Vec<String>,
@@ -47,6 +48,7 @@ struct Section {
 impl Default for Section {
     fn default() -> Self {
         Self {
+            log_level: "warn".into(),
             sandbox_image: String::new(),
             pinned_images: Vec::new(),
             default_capabilities: DEFAULT_CAPABILITIES.map(String::from).to_vec(),
@@ -69,6 +71,8 @@ pub struct DefaultMount {
 /// The settings, read and checked.
 #[derive(Debug, Clone)]
 pub struct Settings {
+    /// The level of the log (`error`, `warn`, `info`, `debug`, `trace`)
+    pub log_level: tracing::Level,
     /// The infra image of the sandboxes (containerd's `sandbox_image`);
     /// empty: the engine's `infra_image`
     pub sandbox_image: String,
@@ -113,10 +117,31 @@ impl Settings {
         .map_err(|e| format!("{}: [cri] {e}", path.display()))
     }
 
+    /// The directories `velarx-cri` reads again when it reloads: those of the
+    /// configuration file and of the mounts files.
+    pub fn read_dirs(config: &Path, mounts_file: Option<&Path>) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = std::iter::once(config)
+            .chain(match mounts_file {
+                Some(f) => vec![f],
+                None => MOUNTS_FILES.iter().map(Path::new).collect(),
+            })
+            .filter_map(Path::parent)
+            .map(Path::to_path_buf)
+            .collect();
+        dirs.dedup();
+        dirs
+    }
+
     fn of(
         s: Section,
         read: &dyn Fn(&Path) -> Option<Result<String, String>>,
     ) -> Result<Self, String> {
+        let log_level = s.log_level.parse().map_err(|_| {
+            format!(
+                "log_level {:?}: error, warn, info, debug or trace",
+                s.log_level
+            )
+        })?;
         let default_capabilities = s
             .default_capabilities
             .iter()
@@ -153,6 +178,7 @@ impl Settings {
             }
         }
         Ok(Self {
+            log_level,
             sandbox_image: s.sandbox_image,
             pinned_images: s.pinned_images,
             default_capabilities,
@@ -271,16 +297,19 @@ mod tests {
         assert_eq!(s.default_capabilities, DEFAULT_CAPABILITIES);
         assert_eq!(s.allowed_devices, ["/dev/fuse", "/dev/net/tun"]);
         assert!(s.hostnetwork_disable_selinux);
+        assert_eq!(s.log_level, tracing::Level::WARN);
     }
 
     #[test]
     fn the_keys_are_read_and_checked() {
         let s = of(r#"[cri]
+log_level = "debug"
 default_capabilities = ["cap_chown", "KILL"]
 additional_devices = ["/dev/fuse", "/dev/sda:/dev/xvda:r", "/dev/kvm:rw"]
 hostnetwork_disable_selinux = false
 "#)
         .unwrap();
+        assert_eq!(s.log_level, tracing::Level::DEBUG);
         assert_eq!(s.default_capabilities, ["CHOWN", "KILL"]);
         let d: Vec<_> = s
             .additional_devices
@@ -307,6 +336,7 @@ hostnetwork_disable_selinux = false
 nope = 1",
             "[engine]
 socket = \"/e.sock\"",
+            "[cri]\nlog_level = \"loud\"",
             "[cri]\ndefault_capabilities = [\"CAP CHOWN\"]",
             "[cri]\nadditional_devices = [\"/etc/passwd\"]",
             "[cri]\nadditional_devices = [\"/dev/../etc/x\"]",
@@ -353,5 +383,20 @@ socket = \"/e.sock\"",
         };
         let s = Settings::of(named, &read).unwrap();
         assert!(s.mounts_file.is_none() && s.default_mounts.is_empty());
+    }
+
+    #[test]
+    fn the_directories_read_again() {
+        assert_eq!(
+            Settings::read_dirs(Path::new("/etc/velarx/config.toml"), None),
+            [PathBuf::from("/etc/velarx"), "/usr/share/velarx".into()]
+        );
+        assert_eq!(
+            Settings::read_dirs(
+                Path::new("/etc/velarx/config.toml"),
+                Some(Path::new("/etc/velarx/mounts.conf"))
+            ),
+            [PathBuf::from("/etc/velarx")]
+        );
     }
 }

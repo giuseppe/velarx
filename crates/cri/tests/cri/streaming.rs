@@ -668,7 +668,7 @@ async fn the_streaming_server_speaks_tls() {
         .with_root_certificates(roots)
         .with_no_client_auth();
     let (connector, addr, listener) = connect(client).await;
-    let acceptor = velarx_cri::tls::acceptor(&cert, &key, None).unwrap();
+    let acceptor = velarx_cri::tls::Tls::load(&cert, &key, None).unwrap();
     let server = Arc::new(StreamServer {
         engine: mock.clone(),
         sessions: Arc::new(Sessions::default()),
@@ -691,7 +691,7 @@ async fn the_streaming_server_speaks_tls() {
     task.abort();
 
     // with a client CA, a client with no certificate is refused
-    let acceptor = velarx_cri::tls::acceptor(&cert, &key, Some(&cert)).unwrap();
+    let acceptor = velarx_cri::tls::Tls::load(&cert, &key, Some(&cert)).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = Arc::new(StreamServer {
