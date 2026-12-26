@@ -4,7 +4,112 @@
 
 use super::*;
 
+/// Forget the layer `key` if nothing uses it now, in the write transaction
+/// `tx` (the verdict was made from an earlier read; the store lock is what
+/// keeps a pull or a create from naming it since, and it is checked again
+/// here: no image has it, no container keeps it): its files' references,
+/// the repositories of its blob when no other layer is of that blob (a layer
+/// of its TOC and one pulled whole may be), and its row, which the key of
+/// `image_layers` refuses to delete while an image has it.  Whether it was
+/// forgotten.  Its directory goes with the sweep of the collector, which
+/// every removal of layers ends in.
+pub fn forget_layer(tx: &rusqlite::Connection, key: &str) -> rusqlite::Result<bool> {
+    let unused: bool = tx
+        .prepare_cached(
+            "SELECT NOT EXISTS (SELECT 1 FROM image_layers WHERE layer_id = ?1)
+                AND NOT EXISTS (SELECT 1 FROM container_layers WHERE layer_id = ?1)",
+        )?
+        .query_row([key], |r| r.get(0))?;
+    if !unused {
+        return Ok(false);
+    }
+    // (by hand: the cascade of the row deletes them a row at a time, as
+    // triggers, and took twice the time on a store of 2000 layers)
+    for sql in [
+        "DELETE FROM file_refs WHERE layer_id = ?1",
+        "DELETE FROM blob_sources WHERE digest = (SELECT blob FROM layers WHERE id = ?1)
+             AND NOT EXISTS (SELECT 1 FROM layers WHERE blob = blob_sources.digest AND id != ?1)",
+    ] {
+        tx.prepare_cached(sql)?.execute([key])?;
+    }
+    Ok(tx
+        .prepare_cached("DELETE FROM layers WHERE id = ?1")?
+        .execute([key])?
+        > 0)
+}
+
+/// The digests of the files the layer `key` references.
+pub fn layer_file_digests(tx: &rusqlite::Connection, key: &str) -> rusqlite::Result<Vec<String>> {
+    tx.prepare_cached("SELECT file_digest FROM file_refs WHERE layer_id = ?1")?
+        .query_map([key], |row| row.get(0))?
+        .collect()
+}
+
+/// Forget, in the write transaction `tx`, the files of `digests` that no
+/// layer references: their chunk locations and their rows.  The files whose
+/// rows went, whose objects are to be removed next.
+pub fn forget_unreferenced_files(
+    tx: &rusqlite::Connection,
+    digests: &[String],
+) -> rusqlite::Result<Vec<String>> {
+    let mut removed = Vec::new();
+    let mut used =
+        tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM file_refs WHERE file_digest = ?1)")?;
+    let mut chunks = tx.prepare_cached("DELETE FROM chunk_locations WHERE file_digest = ?1")?;
+    let mut files = tx.prepare_cached(
+        "DELETE FROM files WHERE digest = ?1
+             AND NOT EXISTS (SELECT 1 FROM file_refs WHERE file_digest = ?1)",
+    )?;
+    for d in digests {
+        if used.query_row([d], |row| row.get::<_, bool>(0))? {
+            continue;
+        }
+        chunks.execute([d])?;
+        if files.execute([d])? > 0 {
+            removed.push(d.clone());
+        }
+    }
+    Ok(removed)
+}
+
 impl Database {
+    /// The files the layers reference, but for the layers `leaving`.
+    pub async fn referenced_files(
+        &self,
+        leaving: std::collections::HashSet<String>,
+    ) -> DbResult<std::collections::HashSet<String>> {
+        Ok(self
+            .conn
+            .call(move |conn| {
+                let mut stmt = conn.prepare("SELECT layer_id, file_digest FROM file_refs")?;
+                let mut digests = std::collections::HashSet::new();
+                for row in stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })? {
+                    let (layer, file) = row?;
+                    if !leaving.contains(&layer) {
+                        digests.insert(file);
+                    }
+                }
+                Ok(digests)
+            })
+            .await?)
+    }
+
+    /// The digests of every file the store has a row for.
+    pub async fn file_digests(&self) -> DbResult<Vec<String>> {
+        Ok(self
+            .conn
+            .call(|conn| {
+                let mut stmt = conn.prepare("SELECT digest FROM files")?;
+                let rows = stmt
+                    .query_map([], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await?)
+    }
+
     /// List all files
     pub async fn list_files(&self) -> DbResult<Vec<FileRecord>> {
         self.call(move |conn| {

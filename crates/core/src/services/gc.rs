@@ -97,40 +97,6 @@ const LAYERS: &str = "SELECT l.id, l.stream_size,
             EXISTS (SELECT 1 FROM container_layers cl WHERE cl.layer_id = l.id)
      FROM layers l";
 
-/// Forget the layer `key` if nothing uses it now, in the write transaction
-/// `tx` (the verdict was made from an earlier read; the store lock is what
-/// keeps a pull or a create from naming it since, and it is checked again
-/// here: no image has it, no container keeps it): its files' references,
-/// the repositories of its blob when no other layer is of that blob (a layer
-/// of its TOC and one pulled whole may be), and its row, which the key of
-/// `image_layers` refuses to delete while an image has it.  Whether it was
-/// forgotten.  Its directory goes with the sweep of
-/// [`GcService::collect_storage`], which every removal of layers ends in.
-fn forget_layer(tx: &rusqlite::Connection, key: &str) -> rusqlite::Result<bool> {
-    let unused: bool = tx
-        .prepare_cached(
-            "SELECT NOT EXISTS (SELECT 1 FROM image_layers WHERE layer_id = ?1)
-                AND NOT EXISTS (SELECT 1 FROM container_layers WHERE layer_id = ?1)",
-        )?
-        .query_row([key], |r| r.get(0))?;
-    if !unused {
-        return Ok(false);
-    }
-    // (by hand: the cascade of the row deletes them a row at a time, as
-    // triggers, and took twice the time on a store of 2000 layers)
-    for sql in [
-        "DELETE FROM file_refs WHERE layer_id = ?1",
-        "DELETE FROM blob_sources WHERE digest = (SELECT blob FROM layers WHERE id = ?1)
-             AND NOT EXISTS (SELECT 1 FROM layers WHERE blob = blob_sources.digest AND id != ?1)",
-    ] {
-        tx.prepare_cached(sql)?.execute([key])?;
-    }
-    Ok(tx
-        .prepare_cached("DELETE FROM layers WHERE id = ?1")?
-        .execute([key])?
-        > 0)
-}
-
 /// The most files or layers one transaction of the collector removes: the
 /// store is locked meanwhile, and a transaction per file costs a round trip
 /// each.
@@ -314,14 +280,8 @@ impl GcService {
                     let mut files = HashSet::new();
                     let mut forgotten = HashSet::new();
                     for d in &digests {
-                        let mut stmt = tx.prepare_cached(
-                            "SELECT file_digest FROM file_refs WHERE layer_id = ?1",
-                        )?;
-                        let of_layer = stmt
-                            .query_map([d], |row| row.get::<_, String>(0))?
-                            .collect::<Result<Vec<_>, _>>()?;
-                        drop(stmt);
-                        if forget_layer(&tx, d)? {
+                        let of_layer = velarx_db::layer_file_digests(&tx, d)?;
+                        if velarx_db::forget_layer(&tx, d)? {
                             files.extend(of_layer);
                             forgotten.insert(d.clone());
                         }
@@ -361,27 +321,7 @@ impl GcService {
                     durably(conn, |conn| {
                         let tx = conn
                             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                        let mut removed = Vec::new();
-                        {
-                            let mut used = tx.prepare(
-                                "SELECT EXISTS (SELECT 1 FROM file_refs WHERE file_digest = ?1)",
-                            )?;
-                            let mut chunks =
-                                tx.prepare("DELETE FROM chunk_locations WHERE file_digest = ?1")?;
-                            let mut files = tx.prepare(
-                                "DELETE FROM files WHERE digest = ?1
-                                     AND NOT EXISTS (SELECT 1 FROM file_refs WHERE file_digest = ?1)",
-                            )?;
-                            for d in &digests {
-                                if used.query_row([d], |row| row.get::<_, i64>(0))? != 0 {
-                                    continue;
-                                }
-                                chunks.execute([d])?;
-                                if files.execute([d])? > 0 {
-                                    removed.push(d.clone());
-                                }
-                            }
-                        }
+                        let removed = velarx_db::forget_unreferenced_files(&tx, &digests)?;
                         tx.commit()?;
                         Ok(removed)
                     })
@@ -650,7 +590,7 @@ impl GcService {
                             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                         let mut forgotten = HashSet::new();
                         for (d, _) in &layers {
-                            if forget_layer(&tx, d)? {
+                            if velarx_db::forget_layer(&tx, d)? {
                                 forgotten.insert(d.clone());
                             }
                         }
@@ -684,41 +624,9 @@ impl GcService {
     /// (without those of the layers `leaving`, which a dry run did not
     /// remove)
     async fn referenced_files(&self, leaving: &HashSet<String>) -> GcResult<HashSet<String>> {
-        let leaving = leaving.clone();
-        let mut digests = self
-            .db
-            .conn()
-            .call(move |conn| {
-                let mut stmt = conn.prepare("SELECT layer_id, file_digest FROM file_refs")?;
-                let mut digests = HashSet::new();
-                for row in stmt.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })? {
-                    let (layer, file) = row?;
-                    if !leaving.contains(&layer) {
-                        digests.insert(file);
-                    }
-                }
-                Ok(digests)
-            })
-            .await?;
+        let mut digests = self.db.referenced_files(leaving.clone()).await?;
         digests.extend(self.kept_files()?);
         Ok(digests)
-    }
-
-    /// The files the store has rows for, with their sizes.
-    async fn file_rows(&self) -> GcResult<Vec<(String, i64)>> {
-        Ok(self
-            .db
-            .conn()
-            .call(|conn| {
-                let mut stmt = conn.prepare("SELECT digest, size FROM files")?;
-                let rows = stmt
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            })
-            .await?)
     }
 
     /// Remove the files no layer references, their rows and their chunk
@@ -735,16 +643,16 @@ impl GcService {
         // scan finds)
         if !options.dry_run {
             let unreferenced: Vec<String> = self
-                .file_rows()
+                .db
+                .file_digests()
                 .await?
                 .into_iter()
-                .map(|(d, _)| d)
                 .filter(|d| !live.contains(d))
                 .collect();
             self.forget_unused_files(unreferenced, report).await?;
             // the objects with no row (a pull that died after the commit):
             // a file whose row stays is kept
-            live.extend(self.file_rows().await?.into_iter().map(|(d, _)| d));
+            live.extend(self.db.file_digests().await?);
         }
         let (storage, dry_run) = (self.storage.clone(), options.dry_run);
         match crate::off_thread(move || Ok(storage.sweep(&live, dry_run))).await? {
@@ -965,14 +873,14 @@ mod tests {
         let (by_image, unchecked, by_container, unused) = db
             .conn()
             .call(move |conn| {
-                let by_image = forget_layer(conn, &k)?;
+                let by_image = velarx_db::forget_layer(conn, &k)?;
                 let unchecked = conn
                     .execute("DELETE FROM layers WHERE id = ?1", [&k])
                     .map_err(|e| e.sqlite_error_code());
                 conn.execute("DELETE FROM images WHERE id = 'img'", [])?;
-                let by_container = forget_layer(conn, &k)?;
+                let by_container = velarx_db::forget_layer(conn, &k)?;
                 conn.execute("DELETE FROM containers WHERE id = 'c'", [])?;
-                let unused = forget_layer(conn, &k)?;
+                let unused = velarx_db::forget_layer(conn, &k)?;
                 Ok((by_image, unchecked, by_container, unused))
             })
             .await

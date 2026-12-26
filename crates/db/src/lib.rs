@@ -42,6 +42,7 @@ pub use containers::{
     removals_pending, sync_commits_of, update_container_state, NewContainer, SeenState,
     StateChange,
 };
+pub use files::{forget_layer, forget_unreferenced_files, layer_file_digests};
 pub use images::{
     delete_image, delete_image_digest_name, delete_image_rows, delete_image_tag, gc_pending,
     get_digest_names_for_image, image_tags, set_gc_pending, store_setting,
