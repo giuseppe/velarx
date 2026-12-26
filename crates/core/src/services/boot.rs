@@ -170,6 +170,16 @@ impl ContainerService {
                 .await?;
         }
         let config = stored_config(c)?;
+        // (the row of a container thrown away is not synced, nor are its
+        // files: after a crash of the machine the row may be there with
+        // files that are not, a claim the pass checks and drops)
+        if config.throw_away() && !ran {
+            let spec = self.bundle_dir(&c.id).join("config.json");
+            if !crate::off_thread(move || Ok(spec.exists())).await? {
+                info!("Container {} lost its files with the boot: removed", c.id);
+                return self.delete_with_volumes(&c.id, true, true).await;
+            }
+        }
         self.clean_runtime_state(c).await?;
         // (an `--rm` container goes when it had exited, not when it was only
         // created)
