@@ -681,7 +681,6 @@ mod tests {
                 owners: Some("[]".into()),
             },
             files: vec![],
-            refs: vec![],
             chunks: vec![],
             toc_digest: sha(b"toc"),
             tarsplit: None,

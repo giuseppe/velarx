@@ -60,11 +60,10 @@ async fn keys_of(e: &Env, id: &str) -> Vec<LayerKey> {
 
 /// The digests of the files the layer `key` holds.
 async fn files_of(e: &Env, key: &LayerKey) -> std::collections::BTreeSet<String> {
-    e.db.get_layer_file_refs(key)
+    e.db.files_of_layer(key)
         .await
         .unwrap()
         .into_iter()
-        .map(|r| r.file_digest)
         .collect()
 }
 
@@ -635,8 +634,6 @@ async fn test_lazy_and_eager_pulls_of_one_image_make_one_layer() {
         assert_eq!(first.id, again.id);
         assert_eq!(keys_of(&e, &again.id).await, [layer.key()]);
         assert_eq!(e.db.list_layers().await.unwrap().len(), 1);
-        let refs = e.db.get_layer_file_refs(&layer.key()).await.unwrap();
-        assert!(refs.iter().all(|r| r.ref_count >= 1));
         assert!(!e.service.get(&again.id).await.unwrap().is_lazy);
         let erofs =
             velarx_fuse::composefs::layer_image_path(e.store.root(), &layer.key().file_stem());

@@ -2486,7 +2486,6 @@ mod stored_tests {
                 owners: None,
             },
             files: vec![],
-            refs: vec![],
             chunks: vec![],
             toc_digest: digest(toc),
             tarsplit: Some(Digest::of(Algorithm::Sha256, tarsplit)),
@@ -2959,19 +2958,17 @@ mod stored_tests {
     }
 
     /// The files the image of a layer holds are no objects of the layer:
-    /// its record says the threshold and the extents, and its files and
-    /// references leave them out.
+    /// its record says the threshold and the extents, and its files leave
+    /// them out.
     #[test]
     fn the_files_an_image_holds_are_not_the_objects_of_its_layer() {
         let file = |n: u8| velarx_db::FileRecord {
             digest: format!("fsverity-sha256-12:{}", format!("{n:02x}").repeat(32)),
             size: 3,
-            created_at: "2026-01-01T00:00:00Z".into(),
             checked: false,
         };
         let mut c = commit(1, "{}", b"ts");
         c.files = vec![file(1), file(2)];
-        c.refs = c.files.iter().map(|f| (f.digest.clone(), 1)).collect();
         let key = c.record.key;
         let held = velarx_db::InlinedFile {
             digest: file(1).digest,
@@ -2993,7 +2990,6 @@ mod stored_tests {
             c.files.iter().map(|f| &f.digest).collect::<Vec<_>>(),
             [&file(2).digest]
         );
-        assert_eq!(c.refs, [(file(2).digest, 1)]);
         // (a layer the engine made no image for is as it was)
         let c = super::storage::with_image(commit(2, "{}", b"ts"), &made, &inlining, true);
         assert_eq!(c.record.inline, 0);

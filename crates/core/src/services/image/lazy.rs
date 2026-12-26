@@ -1773,7 +1773,6 @@ mod tests {
                     owners: None,
                 },
                 files: vec![],
-                refs: vec![],
                 chunks: vec![],
                 toc_digest: sha("{}"),
                 sealed: false,

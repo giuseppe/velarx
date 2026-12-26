@@ -31,7 +31,6 @@ pub(super) fn with_image(
         let held: std::collections::HashSet<&str> =
             i.files.iter().map(|f| f.digest.as_str()).collect();
         commit.files.retain(|f| !held.contains(f.digest.as_str()));
-        commit.refs.retain(|(d, _)| !held.contains(d.as_str()));
         commit.record.inline = i.threshold;
         commit.inlined = i.files.clone();
     }
