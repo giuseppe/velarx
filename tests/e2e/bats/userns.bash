@@ -9,8 +9,8 @@
 #   teardown_file () { userns_teardown_file; }
 #
 # Run as a user (a rootless daemon in its own user namespace, needs newuidmap
-# and /etc/subuid) or as root (the sub ids of `containers` in /etc/subuid, or
-# [userns] ranges): the checks adapt.  E2E_IMAGE is an image of a registry
+# and /etc/subuid) or as root (with [userns] ranges of its own): the checks
+# adapt.  E2E_IMAGE is an image of a registry
 # the daemon can pull from (default localhost:5000/alpine:chunked, plain HTTP
 # is enabled for its host).
 
@@ -44,6 +44,11 @@ shutdown_timeout_secs = 5
 root = "$WORKDIR/storage"
 [containers]
 log_driver = "k8s-file"
+# (a root daemon takes the ids of \`--userns auto\` from these, whatever the
+# host delegates to the user \`containers\`; a rootless one has its own)
+[userns]
+uid_ranges = ["655360-720895"]
+gid_ranges = ["655360-720895"]
 EOT
     cat > "$XDG_CONFIG_HOME/velarx/registries.conf" <<EOT
 [[registry]]

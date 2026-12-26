@@ -271,12 +271,14 @@ pub fn start_lists(
     })
 }
 
-/// The error of a stored image that is not what its digests name (`why`),
-/// with what repairs it.
+/// What every error of a stored image that is not what its digests name ends
+/// with: what happened and what repairs it, whatever the image came from.
+pub(super) const MODIFIED: &str =
+    "the store was modified; pull or load the image again, or build it with --no-cache";
+
+/// The error of a stored image that is not what its digests name (`why`).
 fn modified(why: String) -> ImageError {
-    ImageError::Invalid(format!(
-        "{why}: the store was modified; pull or load the image again, or build it with --no-cache"
-    ))
+    ImageError::Invalid(format!("{why}: {MODIFIED}"))
 }
 
 /// The manifest of the stored image `id`, hashed: it has the digest recorded

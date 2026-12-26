@@ -16,6 +16,7 @@
 //! settings of the container that the image decided are held against the
 //! configuration so verified ([`check_taken`]).
 
+use super::seal::MODIFIED;
 use super::*;
 use crate::container::{ContainerConfig, TakenSettings};
 use velarx_db::LayerRecord;
@@ -116,7 +117,7 @@ impl Search<'_> {
         if have != *digest {
             chain.broken(|| ("index".into(), digest.to_string(), have.to_string()));
             return Err(refuse(format!(
-                "the stored index {digest} hashes to {have}: the store was modified; pull the image again"
+                "the stored index {digest} hashes to {have}: {MODIFIED}"
             )));
         }
         let value: serde_json::Value = serde_json::from_str(bytes).map_err(|e| {
@@ -376,7 +377,7 @@ fn verify_links(
         if let (None, Some((index, first))) = (&listed, search.other) {
             chain.broken(|| (format!("{index} index"), have.to_string(), first.clone()));
             return Err(refuse(format!(
-                "the index {index} lists {first} first for the platform of the stored manifest {have}: the store was modified; pull the image again"
+                "the index {index} lists {first} first for the platform of the stored manifest {have}: {MODIFIED}"
             )));
         }
         match listed {
@@ -393,13 +394,13 @@ fn verify_links(
             None if indexes.contains_key(root) => {
                 chain.broken(|| (format!("{root} index"), have.to_string(), "none".into()));
                 return Err(refuse(format!(
-                    "the stored manifest hashes to {have}, which the index {root} of the reference does not list: the store was modified; pull the image again"
+                    "the stored manifest hashes to {have}, which the index {root} of the reference does not list: {MODIFIED}"
                 )));
             }
             None => {
                 chain.broken(|| ("manifest".into(), root.to_string(), have.to_string()));
                 return Err(refuse(format!(
-                    "the stored manifest hashes to {have}, not {root}, the digest of the reference (and the store has no index {root}): the store was modified; pull the image again"
+                    "the stored manifest hashes to {have}, not {root}, the digest of the reference (and the store has no index {root}): {MODIFIED}"
                 )));
             }
         }
@@ -424,7 +425,7 @@ fn verify_links(
             ),
         });
         return Err(refuse(format!(
-            "the stored configuration hashes to {config_have} ({} bytes), the manifest says {} ({} bytes): the store was modified; pull the image again",
+            "the stored configuration hashes to {config_have} ({} bytes), the manifest says {} ({} bytes): {MODIFIED}",
             image.config.len(),
             manifest.config.digest,
             manifest.config.size
@@ -529,9 +530,7 @@ pub fn layers_differ(
     layers: &[LayerRecord],
     chain: &Chain,
 ) -> Option<String> {
-    let error = || {
-        "the layers of the image are not those of its manifest: the store was modified; pull the image again".to_string()
-    };
+    let error = || format!("the layers of the image are not those of its manifest: {MODIFIED}");
     if manifest.layers.len() != layers.len() {
         chain.broken(|| {
             (
@@ -1214,7 +1213,7 @@ mod tests {
             let e = check(&entries).err().unwrap();
             assert!(
                 e.contains(&format!(
-                    "lists {} first for the platform of the stored manifest {own}: the store was modified; pull the image again",
+                    "lists {} first for the platform of the stored manifest {own}: {MODIFIED}",
                     numbered(first)
                 )),
                 "{entries:?}: {e}"

@@ -593,8 +593,11 @@ $(echo "$want" | sed -n 2p) unpacked/dir/data-hole
             strace -f -o "$WORKDIR/dl-strace" -e trace=connect,mkdir,mkdirat,openat,execve \
                 "$SH" run --rm --cgroups=disabled --network none \
                 "$IMAGE" true > /dev/null 2>&1
+            # (but the cpu.max of its own cgroup and those above, which the
+            # Rust library of every program reads for its number of threads,
+            # in cgroups that may have velarx in their names)
             check "no server: --cgroups=disabled opens no cgroup file" 0 \
-                "$(grep -c '/sys/fs/cgroup/[^"]*\(cgroup\.\|velarx\)' "$WORKDIR/dl-strace")"
+                "$(grep '/sys/fs/cgroup/[^"]*\(cgroup\.\|velarx\)' "$WORKDIR/dl-strace" | grep -vc '/cpu\.max"')"
             check "no server: and no connection to a manager" 0 \
                 "$(grep -c 'connect(.*\(systemd/private\|/bus\|system_bus_socket\)' "$WORKDIR/dl-strace")"
             # (what the monitor does when the container ends, in its own
@@ -614,7 +617,7 @@ $(echo "$want" | sed -n 2p) unpacked/dir/data-hole
             strace -f -o "$WORKDIR/dl-strace.rm" -e trace=connect,mkdir,mkdirat,openat \
                 "$SH" rm -f dld > /dev/null 2>&1
             check "no server: inspect and rm of a --cgroups=disabled container touch no cgroup" 0 \
-                "$(cat "$WORKDIR"/dl-strace* | grep -c '/sys/fs/cgroup/[^"]*\(cgroup\.\|velarx\)')"
+                "$(cat "$WORKDIR"/dl-strace* | grep '/sys/fs/cgroup/[^"]*\(cgroup\.\|velarx\)' | grep -vc '/cpu\.max"')"
             check "no server: and connect to no manager" 0 \
                 "$(cat "$WORKDIR"/dl-strace* | grep -c 'connect(.*\(systemd/private\|/bus\|system_bus_socket\)')"
         fi
