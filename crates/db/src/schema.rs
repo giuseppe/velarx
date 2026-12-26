@@ -28,34 +28,17 @@ pub enum SchemaError {
     Sqlite(#[from] rusqlite::Error),
 }
 
-/// The indexes made at every open, for a database that has the tables
-/// too (the version is the same): the rows of one layer of `inlined_files`
-/// (what the image of a layer replaces, and what its deletion takes away),
-/// the images by the digest of their configuration, the layers by their
-/// blob and the secrets by their container; and the indexes that repeat the
-/// one of a UNIQUE column, which every write of a row kept up for nothing.
-const INDEXES: &str = "
-CREATE INDEX IF NOT EXISTS idx_inlined_files_layer ON inlined_files(layer_id);
-CREATE INDEX IF NOT EXISTS idx_images_config_digest ON images(config_digest);
-CREATE INDEX IF NOT EXISTS idx_layers_blob ON layers(blob);
-CREATE INDEX IF NOT EXISTS idx_secret_users_container ON secret_users(container_id);
-DROP INDEX IF EXISTS idx_images_manifest_digest;
-DROP INDEX IF EXISTS idx_containers_name;
-DROP INDEX IF EXISTS idx_networks_name;
-";
-
 /// The tables of the database.  `PRAGMA user_version` is 0 for a file with
 /// no table of ours; it is then made, in one transaction that the processes
 /// opening it together wait for.
 pub(super) fn init(conn: &mut Connection) -> Result<(), SchemaError> {
     let found: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if found == SCHEMA_VERSION {
-        return Ok(conn.execute_batch(INDEXES)?);
+        return Ok(());
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let found: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if found == SCHEMA_VERSION {
-        tx.execute_batch(INDEXES)?;
         return Ok(tx.commit()?);
     }
     let tables: i64 = tx.query_row(
@@ -69,7 +52,6 @@ pub(super) fn init(conn: &mut Connection) -> Result<(), SchemaError> {
     for sql in SCHEMAS {
         tx.execute_batch(sql)?;
     }
-    tx.execute_batch(INDEXES)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     tx.commit()?;
     // (no row was counted: the tables are a write that must survive)
@@ -93,7 +75,7 @@ pub(super) const SCHEMAS: [&str; 7] = [
 /// The secrets (velarx_core's `SecretStore`): their data is in files of the
 /// store, by id.
 const SECRETS: &str = "
-CREATE TABLE IF NOT EXISTS secrets (
+CREATE TABLE secrets (
     id TEXT PRIMARY KEY,
     name TEXT UNIQUE NOT NULL,
     driver TEXT,
@@ -105,15 +87,16 @@ CREATE TABLE IF NOT EXISTS secrets (
     -- removed its data yet: a secret rm again does
     deleting INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS secret_users (
+CREATE TABLE secret_users (
     secret_id TEXT NOT NULL REFERENCES secrets(id) ON DELETE CASCADE,
     container_id TEXT NOT NULL,
     PRIMARY KEY (secret_id, container_id)
 );
+CREATE INDEX idx_secret_users_container ON secret_users(container_id);
 ";
 
 pub const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS images (
+CREATE TABLE images (
     id TEXT PRIMARY KEY,
     manifest_digest TEXT NOT NULL UNIQUE,
     config_digest TEXT NOT NULL,
@@ -123,39 +106,40 @@ CREATE TABLE IF NOT EXISTS images (
 );
 
 
-CREATE TABLE IF NOT EXISTS image_tags (
+CREATE TABLE image_tags (
     repository TEXT NOT NULL,
     tag TEXT NOT NULL,
     image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
     PRIMARY KEY (repository, tag)
 );
 
-CREATE INDEX IF NOT EXISTS idx_image_tags_image_id ON image_tags(image_id);
+CREATE INDEX idx_image_tags_image_id ON image_tags(image_id);
+CREATE INDEX idx_images_config_digest ON images(config_digest);
 
 -- The names `repository@digest` of an image: the repository a pull by
 -- digest asked for.  Such an image is named (not dangling) and has the
 -- digest among its repo digests, as with podman.  A name is of one image:
 -- given to another one (a pull of the same list digest for another
 -- platform), it moves.
-CREATE TABLE IF NOT EXISTS image_digest_names (
+CREATE TABLE image_digest_names (
     repository TEXT NOT NULL,
     digest TEXT NOT NULL,
     image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
     PRIMARY KEY (repository, digest)
 );
 
-CREATE INDEX IF NOT EXISTS idx_image_digest_names_image_id ON image_digest_names(image_id);
+CREATE INDEX idx_image_digest_names_image_id ON image_digest_names(image_id);
 
 -- Every name an image had, the last one given last (podman's NamesHistory):
 -- a name that moved to another image stays in the history of this one.
-CREATE TABLE IF NOT EXISTS image_name_history (
+CREATE TABLE image_name_history (
     image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
     repository TEXT NOT NULL,
     tag TEXT NOT NULL,
     PRIMARY KEY (image_id, repository, tag)
 );
 
-CREATE TRIGGER IF NOT EXISTS image_tags_history AFTER INSERT ON image_tags
+CREATE TRIGGER image_tags_history AFTER INSERT ON image_tags
 BEGIN
     DELETE FROM image_name_history
         WHERE image_id = NEW.image_id AND repository = NEW.repository AND tag = NEW.tag;
@@ -165,7 +149,7 @@ END;
 
 -- (a name `repository@digest` is in the history with the tag `@digest`: a
 -- tag has no `@`)
-CREATE TRIGGER IF NOT EXISTS image_digest_names_history AFTER INSERT ON image_digest_names
+CREATE TRIGGER image_digest_names_history AFTER INSERT ON image_digest_names
 BEGIN
     DELETE FROM image_name_history
         WHERE image_id = NEW.image_id AND repository = NEW.repository
@@ -177,7 +161,7 @@ END;
 -- What the store was first used with (`runroot`: the state directory of
 -- its engine; another one is refused: it would not see these containers),
 -- and the indexes (`index:<digest>`) that images were pulled by.
-CREATE TABLE IF NOT EXISTS store_settings (
+CREATE TABLE store_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
@@ -196,7 +180,7 @@ CREATE TABLE IF NOT EXISTS store_settings (
 -- its digest (not by a layer of a TOC, nor by one made of the files the
 -- peers have for a diff id: a layer of the blob pulled whole replaces such
 -- a layer whose diff id is another).
-CREATE TABLE IF NOT EXISTS layers (
+CREATE TABLE layers (
     id TEXT PRIMARY KEY,
     blob TEXT NOT NULL,
     blob_checked INTEGER NOT NULL DEFAULT 0,
@@ -241,19 +225,20 @@ CREATE TABLE IF NOT EXISTS layers (
     tarsplit_digest TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_layers_diff_id ON layers(diff_id);
+CREATE INDEX idx_layers_diff_id ON layers(diff_id);
+CREATE INDEX idx_layers_blob ON layers(blob);
 
 -- Repositories a blob is known to be in (pulled from, or pushed to), to
 -- mount it instead of uploading it again; a layer is not always pulled by
 -- the name it was first fetched under.
-CREATE TABLE IF NOT EXISTS blob_sources (
+CREATE TABLE blob_sources (
     digest TEXT NOT NULL,
     registry TEXT NOT NULL,
     repository TEXT NOT NULL,
     PRIMARY KEY (digest, registry, repository)
 );
 
-CREATE TABLE IF NOT EXISTS image_layers (
+CREATE TABLE image_layers (
     image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
     layer_id TEXT NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
     layer_index INTEGER NOT NULL,
@@ -262,14 +247,14 @@ CREATE TABLE IF NOT EXISTS image_layers (
 
 -- The files of the store, by their fs-verity digest (the name of the
 -- object); checked: the kernel measured it on the object (it has fs-verity)
-CREATE TABLE IF NOT EXISTS files (
+CREATE TABLE files (
     digest TEXT PRIMARY KEY,
     size INTEGER NOT NULL,
     created_at TEXT NOT NULL,
     checked INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE IF NOT EXISTS file_refs (
+CREATE TABLE file_refs (
     layer_id TEXT NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
     file_digest TEXT NOT NULL REFERENCES files(digest) ON DELETE CASCADE,
     ref_count INTEGER NOT NULL DEFAULT 1,
@@ -279,7 +264,7 @@ CREATE TABLE IF NOT EXISTS file_refs (
 -- The files a layer holds in its EROFS image (`layers.inline`): each is one
 -- extent of the image, `size` bytes from `offset`.  Written with the erofs
 -- of the layer and gone with it.
-CREATE TABLE IF NOT EXISTS inlined_files (
+CREATE TABLE inlined_files (
     layer_id TEXT NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
     file_digest TEXT NOT NULL,
     offset INTEGER NOT NULL,
@@ -287,11 +272,13 @@ CREATE TABLE IF NOT EXISTS inlined_files (
     PRIMARY KEY (file_digest, layer_id)
 );
 
+CREATE INDEX idx_inlined_files_layer ON inlined_files(layer_id);
+
 -- Chunk location index: where a chunk can be found, in which file and at
 -- which offset.  A chunk is in every file that has it (two versions of a
 -- file share most of their chunks): a row for each, so that what a file
 -- gone or not to be given takes away is only its own.
-CREATE TABLE IF NOT EXISTS chunk_locations (
+CREATE TABLE chunk_locations (
     chunk_digest TEXT NOT NULL,
     file_digest TEXT NOT NULL,
     offset INTEGER NOT NULL,
@@ -299,9 +286,9 @@ CREATE TABLE IF NOT EXISTS chunk_locations (
     PRIMARY KEY (chunk_digest, file_digest)
 );
 
-CREATE INDEX IF NOT EXISTS idx_chunk_locations_file_digest ON chunk_locations(file_digest);
+CREATE INDEX idx_chunk_locations_file_digest ON chunk_locations(file_digest);
 
-CREATE TABLE IF NOT EXISTS containers (
+CREATE TABLE containers (
     id TEXT PRIMARY KEY,
     name TEXT UNIQUE,
     -- an image of the store, or one that is being pulled (`staging/lazy`):
@@ -326,25 +313,25 @@ CREATE TABLE IF NOT EXISTS containers (
     config TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_containers_state ON containers(state);
+CREATE INDEX idx_containers_state ON containers(state);
 -- (the levels in use are read from the index alone: a scan of the table
 -- reads a page per container)
-CREATE INDEX IF NOT EXISTS idx_containers_selinux_level ON containers(selinux_level)
+CREATE INDEX idx_containers_selinux_level ON containers(selinux_level)
     WHERE selinux_level IS NOT NULL;
 -- (empty but for a removal that was interrupted: the read at every start of
 -- an engine costs a page)
-CREATE INDEX IF NOT EXISTS idx_containers_removing ON containers(id) WHERE removing = 1;
+CREATE INDEX idx_containers_removing ON containers(id) WHERE removing = 1;
 
 -- the number of containers ever recorded: an allocation of ids that read
 -- the ranges of the containers knows from it whether one came since
-CREATE TABLE IF NOT EXISTS container_inserts (n INTEGER NOT NULL);
+CREATE TABLE container_inserts (n INTEGER NOT NULL);
 INSERT INTO container_inserts (n) VALUES (0);
-CREATE TRIGGER IF NOT EXISTS containers_inserted AFTER INSERT ON containers
+CREATE TRIGGER containers_inserted AFTER INSERT ON containers
     BEGIN UPDATE container_inserts SET n = n + 1; END;
 
 -- The SELinux levels of the sandboxes of pods with no infra container: taken
 -- like those of the containers, whether or not a member has them yet.
-CREATE TABLE IF NOT EXISTS sandbox_levels (
+CREATE TABLE sandbox_levels (
     pod_id TEXT PRIMARY KEY,
     level TEXT NOT NULL
 );
@@ -352,14 +339,14 @@ CREATE TABLE IF NOT EXISTS sandbox_levels (
 -- The containers a container refers to in its config (`--requires`, the
 -- namespaces it joins: `container:TARGET`), as written: the dependents of a
 -- container are found at its removal without reading every config.
-CREATE TABLE IF NOT EXISTS container_deps (
+CREATE TABLE container_deps (
     container_id TEXT NOT NULL,
     target TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_container_deps_id ON container_deps(container_id);
+CREATE INDEX idx_container_deps_id ON container_deps(container_id);
 
-CREATE TABLE IF NOT EXISTS networks (
+CREATE TABLE networks (
     id TEXT PRIMARY KEY,
     name TEXT UNIQUE NOT NULL,
     driver TEXT NOT NULL,
@@ -372,7 +359,7 @@ CREATE TABLE IF NOT EXISTS networks (
 );
 
 
-CREATE TABLE IF NOT EXISTS userns_allocations (
+CREATE TABLE userns_allocations (
     id TEXT PRIMARY KEY,
     label TEXT,
     uid_start INTEGER NOT NULL,
@@ -383,9 +370,9 @@ CREATE TABLE IF NOT EXISTS userns_allocations (
     created_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_userns_allocations_container_id ON userns_allocations(container_id);
+CREATE INDEX idx_userns_allocations_container_id ON userns_allocations(container_id);
 
-CREATE TABLE IF NOT EXISTS volumes (
+CREATE TABLE volumes (
     name TEXT PRIMARY KEY,
     driver TEXT NOT NULL DEFAULT 'local',
     mountpoint TEXT NOT NULL,
@@ -399,16 +386,16 @@ CREATE TABLE IF NOT EXISTS volumes (
 -- The pulls of images from registries: the manifest, the reference it was
 -- pulled by and the signatures found then, which the signature policy is
 -- checked against again when a container of the image is made.
-CREATE TABLE IF NOT EXISTS pulled_images (
+CREATE TABLE pulled_images (
     manifest_digest TEXT NOT NULL,
     reference TEXT NOT NULL,
     signatures BLOB NOT NULL,
     PRIMARY KEY (manifest_digest, reference)
 );
 
-CREATE INDEX IF NOT EXISTS idx_file_refs_file ON file_refs(file_digest);
-CREATE INDEX IF NOT EXISTS idx_image_layers_layer ON image_layers(layer_id);
-CREATE INDEX IF NOT EXISTS idx_containers_image ON containers(image_id);
+CREATE INDEX idx_file_refs_file ON file_refs(file_digest);
+CREATE INDEX idx_image_layers_layer ON image_layers(layer_id);
+CREATE INDEX idx_containers_image ON containers(image_id);
 "#;
 
 use serde::{Deserialize, Serialize};
@@ -1046,34 +1033,6 @@ mod tests {
         assert!(e.contains(&other), "{e}");
     }
 
-    /// A database made without the index of `inlined_files` by layer (the
-    /// version is the same) gets it when it is opened.
-    #[tokio::test]
-    async fn a_database_without_the_inlined_files_index_gets_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.sqlite");
-        Database::open(&path).await.unwrap().close().await.unwrap();
-        let has = |path: &std::path::Path| -> bool {
-            rusqlite::Connection::open(path)
-                .unwrap()
-                .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE name = 'idx_inlined_files_layer'",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap()
-                == 1
-        };
-        assert!(has(&path));
-        rusqlite::Connection::open(&path)
-            .unwrap()
-            .execute_batch("DROP INDEX idx_inlined_files_layer;")
-            .unwrap();
-        assert!(!has(&path));
-        Database::open(&path).await.unwrap().close().await.unwrap();
-        assert!(has(&path));
-    }
-
     /// A file with tables and `user_version` 0 is refused with its version,
     /// not taken for a new, empty file.
     #[tokio::test]
@@ -1088,19 +1047,5 @@ mod tests {
         let e = Database::open(&path).await.err().unwrap().to_string();
         assert!(e.contains("schema version 0"), "{e}");
         assert!(e.contains("remove the store"), "{e}");
-    }
-
-    /// A database made by an earlier build that wrote `PRAGMA application_id`
-    /// opens: nothing reads it.
-    #[tokio::test]
-    async fn an_application_id_in_the_database_is_ignored() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.sqlite");
-        Database::open(&path).await.unwrap().close().await.unwrap();
-        rusqlite::Connection::open(&path)
-            .unwrap()
-            .execute_batch("PRAGMA application_id = 12345;")
-            .unwrap();
-        Database::open(&path).await.unwrap().close().await.unwrap();
     }
 }

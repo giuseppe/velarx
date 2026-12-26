@@ -6,14 +6,14 @@ use super::{volatile, Database};
 use velarx_types::{DbResult, LayerKey};
 
 pub const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS container_layers (
+CREATE TABLE container_layers (
     container_id TEXT NOT NULL REFERENCES containers(id) ON DELETE CASCADE,
     layer_id TEXT NOT NULL,
     PRIMARY KEY (container_id, layer_id)
 );
-CREATE INDEX IF NOT EXISTS idx_container_layers_layer ON container_layers(layer_id);
+CREATE INDEX idx_container_layers_layer ON container_layers(layer_id);
 
-CREATE TABLE IF NOT EXISTS container_ext (
+CREATE TABLE container_ext (
     container_id TEXT PRIMARY KEY REFERENCES containers(id) ON DELETE CASCADE,
     oom_killed INTEGER NOT NULL DEFAULT 0,
     restart_count INTEGER NOT NULL DEFAULT 0,

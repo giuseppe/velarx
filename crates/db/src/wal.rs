@@ -101,13 +101,12 @@ impl Database {
     /// empty the log: the file stays what its rows need.  The free pages go
     /// in steps of `SHRINK_STEP`, each its own write, so that the other
     /// processes of the store are never held for long.
-    /// A store made before its file had `auto_vacuum` keeps its free pages
-    /// (they are used again by the next rows).
     pub async fn shrink(&self) -> DbResult<()> {
         let mut before = i64::MAX;
         loop {
             let left = self.shrink_step().await?;
-            // (none left, or none given back: a file without auto_vacuum)
+            // (none left, or none given back: a database in memory has no
+            // auto_vacuum)
             if left == 0 || left >= before {
                 break;
             }
@@ -179,14 +178,11 @@ pub(super) fn apply_pragmas(
     // (first: a write of the pragmas below commits without a sync)
     conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
     if file {
-        // (before the first table: the pages the rows free are given back
-        // by `Database::shrink`, in steps.  Asked first: setting it is a
-        // write of the header of the file, a commit at every open of every
-        // command, which the next process's open of a store another one is
-        // closing waited for)
-        let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
-        if mode != AUTO_VACUUM_INCREMENTAL {
-            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+        // (a new file, before its first table: the pages the rows free are
+        // given back by `Database::shrink`, in steps; a made file has it)
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        if pages == 0 {
+            conn.execute_batch(&format!("PRAGMA auto_vacuum = {AUTO_VACUUM_INCREMENTAL};"))?;
             volatile::mark_durable();
         }
         set_wal(conn)?;
@@ -288,24 +284,6 @@ mod tests {
             .unwrap();
         let left = db.shrink_step().await.unwrap();
         assert_eq!(before - left, i64::from(SHRINK_STEP));
-    }
-
-    /// A store whose file has no auto_vacuum keeps its free pages: the
-    /// shrink ends all the same.
-    #[tokio::test]
-    async fn shrink_of_a_file_without_auto_vacuum_ends() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.sqlite");
-        let db = Database::open(&path).await.unwrap();
-        db.conn()
-            .call(|conn| Ok(conn.execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;")?))
-            .await
-            .unwrap();
-        free_pages(&db, 100).await;
-        tokio::time::timeout(std::time::Duration::from_secs(30), db.shrink())
-            .await
-            .expect("the shrink does not end")
-            .unwrap();
     }
 
     /// A journal mode that is not WAL is refused, not taken for WAL.

@@ -531,13 +531,11 @@ pub fn delete_image_rows(
             "image {owned} is used by a container"
         )));
     }
-    // what was recorded of its pull goes with it (another
-    // record of the same manifest keeps it)
+    // what was recorded of its pull goes with it (`manifest_digest` is
+    // of one image)
     tx.execute(
         "DELETE FROM pulled_images WHERE manifest_digest IN
-                (SELECT manifest_digest FROM images WHERE id = ?1)
-             AND NOT EXISTS (SELECT 1 FROM images AS o WHERE o.id != ?1
-                AND o.manifest_digest = pulled_images.manifest_digest)",
+                (SELECT manifest_digest FROM images WHERE id = ?1)",
         [&owned],
     )?;
     let rows = tx.execute("DELETE FROM images WHERE id = ?1", [&owned])?;
@@ -773,28 +771,12 @@ mod tests {
         assert_eq!(ids(db.images_by_prefix(&cfg[..20]).await.unwrap()), [c.id]);
     }
 
-    /// The indexes of the queries are made at every open, also of a database
-    /// of the current version that lacks them, and the repeated ones go: the
-    /// real statements are searched, never scanned.
+    /// The statements that need an index are searched, never scanned, and
+    /// no index repeats the one of a UNIQUE column.
     #[tokio::test]
-    async fn the_indexes_are_made_for_a_database_of_the_current_version() {
+    async fn the_queries_have_their_indexes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db.sqlite");
-        let db = Database::open(&path).await.unwrap();
-        db.call(|c| {
-            c.execute_batch(
-                "DROP INDEX idx_images_config_digest;
-                 DROP INDEX idx_layers_blob;
-                 DROP INDEX idx_secret_users_container;
-                 CREATE INDEX idx_images_manifest_digest ON images(manifest_digest);
-                 CREATE INDEX idx_containers_name ON containers(name);
-                 CREATE INDEX idx_networks_name ON networks(name);",
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        db.close().await.unwrap();
         let db = Database::open(&path).await.unwrap();
         let plans = db
             .call(|c| {

@@ -7,20 +7,20 @@ use super::Database;
 use velarx_types::{DbError, DbResult};
 
 pub(super) const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS manifest_lists (
+CREATE TABLE manifest_lists (
     id TEXT PRIMARY KEY,
     manifest TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS manifest_list_names (
+CREATE TABLE manifest_list_names (
     repository TEXT NOT NULL,
     tag TEXT NOT NULL,
     list_id TEXT NOT NULL REFERENCES manifest_lists(id) ON DELETE CASCADE,
     PRIMARY KEY (repository, tag)
 );
 
-CREATE INDEX IF NOT EXISTS idx_manifest_list_names_list ON manifest_list_names(list_id);
+CREATE INDEX idx_manifest_list_names_list ON manifest_list_names(list_id);
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
