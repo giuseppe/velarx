@@ -818,6 +818,8 @@ impl ImageService {
                 started_at: pull.started_at.clone(),
             })
             .await?;
+        // (the image is durable before its staging goes)
+        self.db.sync_commits().await?;
         area.remove_pull(&pull.id)?;
         drop(names);
         drop(store);

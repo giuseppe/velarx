@@ -313,7 +313,9 @@ impl SecretStore {
                         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                         .open(&path)?;
                     f.write_all(data)?;
-                    f.sync_all()
+                    f.sync_all()?;
+                    // (its name too: the row that names it comes after)
+                    std::fs::File::open(&self.dir)?.sync_all()
                 })();
                 if written.is_err() {
                     let _ = std::fs::remove_file(&path);
@@ -495,6 +497,9 @@ impl SecretStore {
                 db_err(e)
             });
         }
+        // (the secret is durable before the data of the one it replaced
+        // goes)
+        self.db.sync_commits().await.map_err(db_err)?;
         if let Some(o) = old {
             let delete = async {
                 let d = Driver::new(&o.driver, &o.driver_opts)?;
@@ -629,6 +634,9 @@ impl SecretStore {
                 container,
             });
         }
+        // (taken durably before its data goes: a power loss never brings
+        // back a secret that is not taken without its data)
+        self.db.sync_commits().await.map_err(db_err)?;
         self.driver_delete(&driver, &info.id).await?;
         let id = info.id.clone();
         self.db

@@ -67,9 +67,23 @@ impl Database {
     /// The log is synced, no checkpoint is made; a database in memory has
     /// no log.
     pub async fn sync_log(&self, dirs: Vec<(PathBuf, OwnedFd)>) -> DbResult<()> {
+        self.sync_then_log(dirs, true).await
+    }
+
+    /// Make the files under `dirs` durable (a `syncfs` of each file system
+    /// they are on), and nothing of the database: what comes before the
+    /// rows that claim those files.
+    pub async fn sync_file_systems(&self, dirs: Vec<(PathBuf, OwnedFd)>) -> DbResult<()> {
+        self.sync_then_log(dirs, false).await
+    }
+
+    async fn sync_then_log(&self, dirs: Vec<(PathBuf, OwnedFd)>, with_log: bool) -> DbResult<()> {
         // (the name SQLite gives the log; nothing else needs the connection:
         // its thread is not held for the syncs)
-        let log = self.conn.call(|c| Ok(volatile::log_path(c))).await?;
+        let log = match with_log {
+            true => self.conn.call(|c| Ok(volatile::log_path(c))).await?,
+            false => None,
+        };
         #[cfg(any(test, feature = "test-support"))]
         crate::testing::LOG_SYNCS.with(|s| {
             let paths = dirs.iter().map(|(p, _)| p.clone()).collect();
@@ -84,6 +98,14 @@ impl Database {
         })
         .await
         .map_err(|e| velarx_types::SqlError::Other(Box::new(e)))?
+    }
+
+    /// Make every commit so far durable (the log and its directory synced):
+    /// the end of a user-visible change that wrote rows only, or of one
+    /// whose files were synced before its rows (the persistence contract,
+    /// docs/STORAGE.md).
+    pub async fn sync_commits(&self) -> DbResult<()> {
+        self.sync_log(Vec::new()).await
     }
 
     /// Checkpoint the WAL file to main database (call periodically or at clean shutdown)

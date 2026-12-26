@@ -818,6 +818,13 @@ impl ContainerService {
             }
             r => r?,
         }
+        // (a name is what the user gave: durable, unless the container is
+        // thrown away)
+        let kept = serde_json::from_str::<ContainerConfig>(&container.config)
+            .map_or(true, |c| !c.throw_away());
+        if kept {
+            self.db.sync_commits().await?;
+        }
 
         info!("Renamed container {} to {}", container.id, new_name);
         let old = container.name.clone().unwrap_or_default();
