@@ -87,6 +87,10 @@ pub enum DbError {
     /// container that was recorded since it was chosen.
     #[error("the SELinux level {0} is taken by another container")]
     LevelTaken(String),
+    /// The row is one another row refers to (a container that another
+    /// one needs, a layer an image has): the database keeps it.
+    #[error("in use: {0}")]
+    InUse(String),
 }
 
 impl DbError {

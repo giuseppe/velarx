@@ -195,13 +195,8 @@ impl Detach {
         // not given to a stranger.  The containers whose configuration
         // refers to this one are recorded.
         let owned = id.to_string();
-        let name = a
-            .call(move |c| velarx_db::get_container(c, &owned))?
-            .name
-            .unwrap_or_default();
-        let (owned, named) = (id.to_string(), name);
         if !a
-            .call(move |c| velarx_db::container_dependents(c, &owned, &named))?
+            .call(move |c| velarx_db::container_dependents(c, &owned))?
             .is_empty()
         {
             return Ok(false);

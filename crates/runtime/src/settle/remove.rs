@@ -120,9 +120,9 @@ pub fn prepare(a: &impl Access, plan: &SettlePlan, with_volumes: bool) -> Settle
     let Some(container) = row(a, &plan.id)? else {
         return Ok(Prepare::Gone);
     };
-    let (id, name) = (plan.id.clone(), container.name.clone().unwrap_or_default());
+    let id = plan.id.clone();
     if !a
-        .call(move |c| velarx_db::container_dependents(c, &id, &name))?
+        .call(move |c| velarx_db::container_dependents(c, &id))?
         .is_empty()
     {
         // (it stays: nobody finishes a removal that was not due)
@@ -719,7 +719,7 @@ mod tests {
             .call(|c| {
                 c.execute_batch(
                     "INSERT INTO containers (id, name, image_id, config, created_at) VALUES ('c2','c2','img','{}','now');
-                     INSERT INTO container_deps (container_id, target) VALUES ('c2','c1');",
+                     INSERT INTO container_deps (container_id, target_id) VALUES ('c2','c1');",
                 )?;
                 Ok(())
             })

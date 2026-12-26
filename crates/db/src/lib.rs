@@ -38,7 +38,7 @@ pub use containers::{
     clear_removal, container_dependents, containers_using_image, delete_container,
     delete_container_then, get_container, image_in_use, list_containers,
     record_container_exit_announcing, record_container_restarting, removal_pending,
-    removals_pending, update_container_state,
+    removals_pending, update_container_state, NewContainer,
 };
 pub use images::{
     delete_image, delete_image_digest_name, delete_image_rows, delete_image_tag, gc_pending,
@@ -200,6 +200,14 @@ fn refusal(e: velarx_types::SqlError, what: impl FnOnce() -> String) -> DbError 
             rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
         ) {
             return DbError::AlreadyExists(why.clone().unwrap_or_default());
+        }
+        // (a row another one refers to, which the key keeps: an `ON DELETE
+        // RESTRICT` key refuses as SQLite's trigger of the key does)
+        let key = why.as_deref().is_some_and(|w| w.contains("FOREIGN KEY"));
+        if f.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+            || (f.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER && key)
+        {
+            return DbError::InUse(what());
         }
     }
     DbError::Sqlite(e)

@@ -567,12 +567,12 @@ impl ContainerService {
     /// The containers that depend on `id`: they require it (`--requires`)
     /// or join a namespace of it (`--net container:ID` and the like).
     pub async fn dependents(&self, id: &str) -> ContainerResult<Vec<String>> {
-        let name = match self.db.get_container(id).await {
-            Ok(c) => c.name.unwrap_or_default(),
-            Err(velarx_types::DbError::NotFound(_)) => String::new(),
+        let id = match self.db.get_container(id).await {
+            Ok(c) => c.id,
+            Err(velarx_types::DbError::NotFound(_)) => id.to_string(),
             Err(e) => return Err(e.into()),
         };
-        Ok(self.db.container_dependents(id, &name).await?)
+        Ok(self.db.container_dependents(&id).await?)
     }
 
     /// An error, as podman's removal gives, when other containers depend on

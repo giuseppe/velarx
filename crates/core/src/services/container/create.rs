@@ -1711,7 +1711,20 @@ impl ContainerService {
         let ids = rows.iter().map(|(id, _)| id.clone()).collect();
         match self
             .db
-            .insert_new_container(&record, used, ids, req.secret_ids.clone(), distinct)
+            .insert_new_container(
+                &record,
+                velarx_db::NewContainer {
+                    layers: used,
+                    images: ids,
+                    secrets: req.secret_ids.clone(),
+                    needs: recorded
+                        .dependencies()
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                },
+                distinct,
+            )
             .await
         {
             Ok(()) => {

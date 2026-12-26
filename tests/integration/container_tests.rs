@@ -1555,18 +1555,24 @@ async fn a_held_sandbox_stays_while_a_container_depends_on_it() {
     let pods = PodService::new(with.containers.clone(), root.clone());
     let pod = "5a".repeat(32);
     held_pod(&root, &pod, &["member"]);
-    e.db.insert_container(&joining(&with, "member", RecordState::Initialized, &pod))
-        .await
-        .unwrap();
+    e.db.insert_container_needing(
+        &joining(&with, "member", RecordState::Initialized, &pod),
+        vec![pod.to_string()],
+    )
+    .await
+    .unwrap();
     let err = pods.close_sandbox(&pod).await.unwrap_err().to_string();
     assert!(err.contains("member"), "{err}");
     assert_eq!(pods.get(&pod).await.unwrap().state, PodState::Running);
 
     // (a container of its own that joins it, whose record is not read)
     e.db.delete_container("member").await.unwrap();
-    e.db.insert_container(&joining(&with, "joiner", RecordState::Exited, &pod))
-        .await
-        .unwrap();
+    e.db.insert_container_needing(
+        &joining(&with, "joiner", RecordState::Exited, &pod),
+        vec![pod.to_string()],
+    )
+    .await
+    .unwrap();
     spoil_record(&e.db, "joiner").await;
     let err = pods.close_sandbox(&pod).await.unwrap_err().to_string();
     assert!(err.contains("joiner"), "{err}");
@@ -1575,9 +1581,12 @@ async fn a_held_sandbox_stays_while_a_container_depends_on_it() {
     // a member that the removal could not remove
     let other = "5c".repeat(32);
     held_pod(&root, &other, &["stuck"]);
-    e.db.insert_container(&joining(&with, "stuck", RecordState::Exited, &other))
-        .await
-        .unwrap();
+    e.db.insert_container_needing(
+        &joining(&with, "stuck", RecordState::Exited, &other),
+        vec![other.to_string()],
+    )
+    .await
+    .unwrap();
     spoil_record(&e.db, "stuck").await;
     let err = pods.remove(&other, true).await.unwrap_err().to_string();
     assert!(err.contains("stuck"), "{err}");
@@ -1605,9 +1614,12 @@ async fn a_held_sandbox_whose_stop_did_not_end_is_neither_made_again_nor_joined(
     }
     .modify(&pod, |p| p.closing = true)
     .unwrap();
-    e.db.insert_container(&joining(&with, "halfway", RecordState::Created, &pod))
-        .await
-        .unwrap();
+    e.db.insert_container_needing(
+        &joining(&with, "halfway", RecordState::Created, &pod),
+        vec![pod.to_string()],
+    )
+    .await
+    .unwrap();
     let err = pods.open_sandbox(&pod).await.unwrap_err().to_string();
     assert!(err.contains("not stopped whole"), "{err}");
     let err = with
@@ -1791,9 +1803,12 @@ async fn a_member_does_not_join_the_namespaces_of_a_start_that_was_not_recorded(
         with.containers.sandbox(&pod).is_some(),
         "its namespaces open"
     );
-    e.db.insert_container(&joining(&with, "early", RecordState::Created, &pod))
-        .await
-        .unwrap();
+    e.db.insert_container_needing(
+        &joining(&with, "early", RecordState::Created, &pod),
+        vec![pod.to_string()],
+    )
+    .await
+    .unwrap();
     // (its bundle, as its create left it)
     let bundle = root.join("bundles").join("early");
     std::fs::create_dir_all(&bundle).unwrap();

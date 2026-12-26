@@ -811,8 +811,14 @@ mod tests {
             .await
             .unwrap();
         let c1 = velarx_db::testing::container("c1", "i");
-        (s.db
-            .insert_new_container(&c1, vec![], vec![], vec![id], None))
+        (s.db.insert_new_container(
+            &c1,
+            velarx_db::NewContainer {
+                secrets: vec![id],
+                ..Default::default()
+            },
+            None,
+        ))
         .await
         .unwrap();
         assert!(matches!(
@@ -838,8 +844,14 @@ mod tests {
             .await
             .unwrap();
         let c = |id: &str| velarx_db::testing::container(id, "i");
-        (s.db
-            .insert_new_container(&c("c1"), vec![], vec![], vec![used], None))
+        (s.db.insert_new_container(
+            &c("c1"),
+            velarx_db::NewContainer {
+                secrets: vec![used],
+                ..Default::default()
+            },
+            None,
+        ))
         .await
         .unwrap();
         let refused = s.remove("used").await;
@@ -849,9 +861,14 @@ mod tests {
         );
         assert_eq!(s.data("used").await.unwrap().1, b"x");
         s.remove("gone").await.unwrap();
-        let err = (s
-            .db
-            .insert_new_container(&c("c2"), vec![], vec![], vec![gone.clone()], None))
+        let err = (s.db.insert_new_container(
+            &c("c2"),
+            velarx_db::NewContainer {
+                secrets: vec![gone.clone()],
+                ..Default::default()
+            },
+            None,
+        ))
         .await
         .unwrap_err();
         assert!(
@@ -981,9 +998,14 @@ mod tests {
             .await
             .unwrap();
         let c1 = velarx_db::testing::container("c1", "i");
-        let err = (s
-            .db
-            .insert_new_container(&c1, vec![], vec![], vec![id.clone()], None))
+        let err = (s.db.insert_new_container(
+            &c1,
+            velarx_db::NewContainer {
+                secrets: vec![id.clone()],
+                ..Default::default()
+            },
+            None,
+        ))
         .await
         .unwrap_err();
         assert!(matches!(err, velarx_types::DbError::NotFound(_)), "{err}");

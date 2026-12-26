@@ -277,8 +277,7 @@ mod tests {
         crate::apply_pragmas(&conn, true, 2000).unwrap();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS t (a INTEGER);
-             CREATE TABLE IF NOT EXISTS containers (id TEXT, name TEXT, config TEXT);
-             CREATE TABLE IF NOT EXISTS container_deps (container_id TEXT, target TEXT);",
+             CREATE TABLE IF NOT EXISTS containers (id TEXT, name TEXT, config TEXT);",
         )
         .unwrap();
         conn

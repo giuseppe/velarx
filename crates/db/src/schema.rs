@@ -336,15 +336,27 @@ CREATE TABLE sandbox_levels (
     level TEXT NOT NULL
 );
 
--- The containers a container refers to in its config (`--requires`, the
--- namespaces it joins: `container:TARGET`), as written: the dependents of a
--- container are found at its removal without reading every config.
+-- The containers a container needs (`--requires`, the namespaces it joins:
+-- `container:TARGET`), by id, resolved when it was recorded: a rename does
+-- not change them, and a container another one needs cannot be deleted.
 CREATE TABLE container_deps (
-    container_id TEXT NOT NULL,
-    target TEXT NOT NULL
-);
+    container_id TEXT NOT NULL REFERENCES containers(id) ON DELETE CASCADE,
+    target_id TEXT NOT NULL REFERENCES containers(id) ON DELETE RESTRICT,
+    PRIMARY KEY (container_id, target_id)
+) WITHOUT ROWID;
 
-CREATE INDEX idx_container_deps_id ON container_deps(container_id);
+CREATE INDEX idx_container_deps_target ON container_deps(target_id);
+
+-- The containers that join the namespaces of the sandbox of a pod
+-- (`container:POD`), by the pod as the config names it (pods are files,
+-- not rows: no key).
+CREATE TABLE pod_joiners (
+    container_id TEXT NOT NULL REFERENCES containers(id) ON DELETE CASCADE,
+    pod_id TEXT NOT NULL,
+    PRIMARY KEY (container_id, pod_id)
+) WITHOUT ROWID;
+
+CREATE INDEX idx_pod_joiners_pod ON pod_joiners(pod_id);
 
 CREATE TABLE networks (
     id TEXT PRIMARY KEY,

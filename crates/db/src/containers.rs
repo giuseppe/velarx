@@ -9,26 +9,33 @@ impl Database {
         self.insert_container_in(container, None, None).await
     }
 
-    /// Insert a container that is being created, with the layers it keeps
-    /// (`container_layers`) in the same transaction: a row is never there
-    /// without them.  Each of `images` (the image of the container and those of
-    /// its image mounts) must still be a row of the store (one that is being
-    /// removed with `--force` is not seen by the create that has resolved
-    /// it): [`DbError::NotFound`] naming the first that is gone, nothing
-    /// recorded.  The container is recorded as a user of each of
-    /// `secrets` (their ids) in the same transaction: a `secret rm` sees the
-    /// use with the row or neither; one removed is [`DbError::NotFound`]
-    /// (`secret ID`), nothing recorded.  `distinct` is as in
+    /// [`Self::insert_container`] of a container that needs the containers
+    /// (or the sandboxes of pods) `needs`, as its config names them
+    /// (`--requires`, `container:TARGET` of the namespaces it joins): see
+    /// [`NewContainer::needs`].
+    pub async fn insert_container_needing(
+        &self,
+        container: &ContainerRecord,
+        needs: Vec<String>,
+    ) -> DbResult<()> {
+        let new = NewContainer {
+            needs,
+            ..Default::default()
+        };
+        self.insert_container_in(container, Some(new), None).await
+    }
+
+    /// Insert a container that is being created, with what it uses and
+    /// needs ([`NewContainer`]) in the same transaction: a row is never
+    /// there without them.  `distinct` is as in
     /// [`Database::insert_container_distinct`].
     pub async fn insert_new_container(
         &self,
         container: &ContainerRecord,
-        layers: Vec<LayerKey>,
-        images: Vec<String>,
-        secrets: Vec<String>,
+        new: NewContainer,
         distinct: Option<fn(&str, &str) -> bool>,
     ) -> DbResult<()> {
-        self.insert_container_in(container, Some((layers, images, secrets)), distinct)
+        self.insert_container_in(container, Some(new), distinct)
             .await
     }
 
@@ -51,14 +58,14 @@ impl Database {
     async fn insert_container_in(
         &self,
         container: &ContainerRecord,
-        new: Option<(Vec<LayerKey>, Vec<String>, Vec<String>)>,
+        new: Option<NewContainer>,
         distinct: Option<fn(&str, &str) -> bool>,
     ) -> DbResult<()> {
         // the image of a container is an image of this store
         self.import_image(&container.image_id).await?;
         let container = container.clone();
         let image_id = container.image_id.clone();
-        let (selinux_level, targets) = config_refs(&container.config);
+        let selinux_level = config_level(&container.config);
         let removed = config_removes(&container.config);
         self.conn
             .call(move |conn| {
@@ -72,7 +79,7 @@ impl Database {
                         ))));
                     }
                 }
-                if let Some((_, images, _)) = &new {
+                if let Some(NewContainer { images, .. }) = &new {
                     for image in images {
                         if !tx
                             .prepare_cached("SELECT 1 FROM images WHERE id = ?1")?
@@ -101,13 +108,10 @@ impl Database {
                         selinux_level,
                     ],
                 )?;
-                for target in targets {
-                    tx.execute(
-                        "INSERT INTO container_deps (container_id, target) VALUES (?1, ?2)",
-                        rusqlite::params![container.id, target],
-                    )?;
+                if let Some(NewContainer { needs, .. }) = &new {
+                    write_needs(&tx, &container.id, needs)?;
                 }
-                if let Some((layers, _, secrets)) = &new {
+                if let Some(NewContainer { layers, secrets, .. }) = &new {
                     container_ext::write_container_layers(&tx, &container.id, layers)?;
                     for secret in secrets {
                         // (a secret removed, or taken by a secret rm, since
@@ -408,13 +412,11 @@ impl Database {
         .await
     }
 
-    /// The ids of the other containers whose config refers to the container
-    /// `id` named `name` (`container_deps`): by its id, its name, or a
-    /// prefix of its id of 12 characters or more.
-    pub async fn container_dependents(&self, id: &str, name: &str) -> DbResult<Vec<String>> {
-        let (id, name) = (id.to_string(), name.to_string());
-        self.call(move |conn| container_dependents(conn, &id, &name))
-            .await
+    /// The ids of the containers that need the container or the sandbox of
+    /// the pod of the id `id` ([`NewContainer::needs`]).
+    pub async fn container_dependents(&self, id: &str) -> DbResult<Vec<String>> {
+        let id = id.to_string();
+        self.call(move |conn| container_dependents(conn, &id)).await
     }
 
     pub async fn rename_container(&self, id: &str, new_name: &str) -> DbResult<()> {
@@ -597,11 +599,8 @@ fn delete_container_rows(
     conn: &rusqlite::Connection,
     owned: &str,
 ) -> Result<(), velarx_types::SqlError> {
-    conn.execute(
-        "DELETE FROM container_deps WHERE container_id IN
-                 (SELECT id FROM containers WHERE id = ?1 OR name = ?1)",
-        [&owned],
-    )?;
+    // (what it needs goes with it; a container another one needs is
+    // refused by the key of `container_deps`)
     let rows = conn.execute(
         "DELETE FROM containers WHERE id = ?1 OR name = ?1",
         [&owned],
@@ -655,23 +654,92 @@ fn selinux_levels(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> 
     levels
 }
 
-/// The SQL of `Database::container_dependents`, for a connection of any kind.
+/// The SQL of `Database::container_dependents`, for a connection of any kind:
+/// those that need the container `id` (by its id, whatever its name is
+/// now), and those that join the sandbox of the pod `id` (by its id, or a
+/// prefix of 12 characters or more, as the config names it).
 pub fn container_dependents(
     conn: &mut rusqlite::Connection,
     id: &str,
-    name: &str,
 ) -> Result<Vec<String>, velarx_types::SqlError> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT container_id FROM container_deps
-             WHERE container_id != ?1
-               AND (target = ?1 OR (?2 != '' AND target = ?2)
-                    OR (length(target) >= 12 AND substr(?1, 1, length(target)) = target))
-             ORDER BY container_id",
+    let mut stmt = conn.prepare_cached(
+        "SELECT container_id FROM container_deps WHERE target_id = ?1
+         UNION
+         SELECT container_id FROM pod_joiners
+             WHERE pod_id = ?1
+                OR (length(pod_id) >= 12 AND substr(?1, 1, length(pod_id)) = pod_id)
+         ORDER BY container_id",
     )?;
     let ids = stmt
-        .query_map(rusqlite::params![id, name], |row| row.get(0))?
+        .query_map([id], |row| row.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(ids)
+}
+
+/// What a container being created uses and needs, written with its row.
+#[derive(Clone, Default)]
+pub struct NewContainer {
+    /// The layers it keeps (`container_layers`), whatever becomes of the
+    /// images.
+    pub layers: Vec<LayerKey>,
+    /// Its image and those of its image mounts: each must still be a row
+    /// of the store (one that is being removed with `--force` is not seen
+    /// by the create that has resolved it): [`DbError::NotFound`] naming
+    /// the first that is gone, nothing recorded.
+    pub images: Vec<String>,
+    /// The ids of the secrets it uses (`secret_users`): a `secret rm` sees
+    /// the use with the row or neither; one removed is
+    /// [`DbError::NotFound`] (`secret ID`), nothing recorded.
+    pub secrets: Vec<String>,
+    /// The containers it needs, as its config names them (`--requires`,
+    /// `container:TARGET` of the namespaces it joins): each is resolved in
+    /// the transaction to the id of a container (`container_deps`, which
+    /// keeps it while this one is there, whatever it is renamed to), else
+    /// it is the sandbox of a pod (`pod_joiners`, pods are not rows).
+    pub needs: Vec<String>,
+}
+
+/// Write what the container `id` needs (see [`NewContainer::needs`]).
+fn write_needs(
+    tx: &rusqlite::Connection,
+    id: &str,
+    needs: &[String],
+) -> Result<(), velarx_types::SqlError> {
+    for target in needs {
+        let found: Option<String> = tx
+            .prepare_cached("SELECT id FROM containers WHERE id = ?1 OR name = ?1")?
+            .query_row([target], |r| r.get(0))
+            .optional()?;
+        // (an id prefix names the one container whose id begins so)
+        let found = match found {
+            Some(found) => Some(found),
+            None => {
+                let ids: Vec<String> = tx
+                    .prepare_cached(
+                        "SELECT id FROM containers WHERE id >= ?1 AND id < ?1 || 'g' LIMIT 2",
+                    )?
+                    .query_map([target], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                (ids.len() == 1).then(|| ids[0].clone())
+            }
+        };
+        match found {
+            Some(target) if target == id => {}
+            Some(target) => {
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO container_deps (container_id, target_id) VALUES (?1, ?2)",
+                )?
+                .execute([id, &target])?;
+            }
+            None => {
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO pod_joiners (container_id, pod_id) VALUES (?1, ?2)",
+                )?
+                .execute([id, target])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The SQL of [`Database::removals_pending`].
@@ -782,42 +850,15 @@ fn config_removes(config: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// What the config of a container (its JSON) refers to: its SELinux level
-/// (`selinux.level`, else `selinux.file_level`), and the containers it
-/// names: those of `requires`, and every `container:TARGET` (the namespaces
-/// it joins), as written.
-fn config_refs(config: &str) -> (Option<String>, Vec<String>) {
-    fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
-        match v {
-            serde_json::Value::String(s) => {
-                if let Some(t) = s.strip_prefix("container:") {
-                    out.push(t.to_string());
-                }
-            }
-            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
-            serde_json::Value::Object(o) => o.values().for_each(|x| walk(x, out)),
-            _ => {}
-        }
-    }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(config) else {
-        return (None, Vec::new());
-    };
-    let level = ["level", "file_level"].iter().find_map(|k| {
+/// The SELinux level of the config of a container (its JSON):
+/// `selinux.level`, else `selinux.file_level`.
+fn config_level(config: &str) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(config).ok()?;
+    ["level", "file_level"].iter().find_map(|k| {
         v.pointer(&format!("/selinux/{k}"))
             .and_then(|l| l.as_str())
             .map(str::to_string)
-    });
-    let mut targets: Vec<String> = v
-        .get("requires")
-        .and_then(|r| r.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r.as_str().map(str::to_string))
-        .collect();
-    walk(&v, &mut targets);
-    targets.sort();
-    targets.dedup();
-    (level, targets)
+    })
 }
 
 #[cfg(test)]
@@ -977,14 +1018,12 @@ mod tests {
     }
 
     #[test]
-    fn the_level_and_the_containers_a_config_names() {
-        let (level, targets) = config_refs(
-            r#"{"requires": ["aaa"], "selinux": {"level": null, "file_level": "s0:c1,c2"},
-                "options": {"pid_ns": "container:bbb", "ipc_ns": ""},
-                "network_mode": "container:ccc", "env": ["X=container:ddd"]}"#,
+    fn the_level_a_config_names() {
+        let level = config_level(
+            r#"{"selinux": {"level": null, "file_level": "s0:c1,c2"},
+                "labels": {"peer": "container:ddd"}}"#,
         );
         assert_eq!(level.as_deref(), Some("s0:c1,c2"));
-        assert_eq!(targets, ["aaa", "bbb", "ccc"]);
-        assert_eq!(config_refs("{}"), (None, Vec::new()));
+        assert_eq!(config_level("{}"), None);
     }
 }

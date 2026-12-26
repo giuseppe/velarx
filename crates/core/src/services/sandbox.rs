@@ -951,7 +951,7 @@ impl ContainerService {
                 return Ok(Some(fd));
             }
             let dependents =
-                (self.db.container_dependents(&id, "").await).map_err(|e| unanswered(&e))?;
+                (self.db.container_dependents(&id).await).map_err(|e| unanswered(&e))?;
             next.extend(dependents.into_iter().map(|d| (d, id.clone())));
         }
         let dir = self.sandbox_run_dir(pod);
