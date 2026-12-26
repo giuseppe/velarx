@@ -122,6 +122,18 @@ impl ContainerService {
         }
         // (the files of the layers a crash left that no row names)
         self.image_service.sweep_layer_files().await;
+        // (what a crash left of the volumes: the data of a removal that did
+        // not finish, a directory whose row was lost, a row whose create
+        // did not finish: the directories are the truth, as for `system
+        // check --repair`)
+        match self.volume_service.check(true).await {
+            Ok(c) => {
+                for f in c.findings.iter().filter(|f| f.repaired) {
+                    info!("Repaired after the boot: {} {}", f.kind, f.name);
+                }
+            }
+            Err(e) => warn!("Cannot repair the volumes after the boot: {e}"),
+        }
         // (a container that cannot be set right is reported and left as it
         // is; it does not keep the others as they are, nor this boot
         // unreconciled)
