@@ -622,6 +622,30 @@ pub fn to_fetch(layers: &[FeedLayer]) -> impl Iterator<Item = &FeedLayer> {
         .filter(move |l| seen.insert((l.key, l.descriptor.digest)))
 }
 
+/// The object `d` as the engine's check reads it: where it is `staged`,
+/// else the file of the store.  `gone` is set when an object the pull did
+/// not stage is not in the store (any more).
+fn open_checked(
+    staged: &HashMap<String, PathBuf>,
+    held: &dyn Held,
+    gone: &std::sync::atomic::AtomicBool,
+    d: &str,
+) -> std::io::Result<std::fs::File> {
+    let stored = || held.open(d).filter(|c| c.offset == 0).map(|c| c.file);
+    match staged.get(d).map(std::fs::File::open) {
+        Some(Ok(file)) => Ok(file),
+        // (the commit of a lazy layer that has the file too may take it
+        // from the staging of a layer it waits in: the store's object
+        // then, which the commit of the session takes)
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => stored().ok_or(e),
+        Some(Err(e)) => Err(e),
+        None => stored().ok_or_else(|| {
+            gone.store(true, std::sync::atomic::Ordering::Relaxed);
+            std::io::ErrorKind::NotFound.into()
+        }),
+    }
+}
+
 /// Pull `layers` through `feed` into the store of `parts`: the bytes go to a
 /// staging session, every file is verified there, `check` (the engine's) sees
 /// the layers and makes their identities and images before anything is named,
@@ -724,19 +748,7 @@ async fn pull_session<R: Send + 'static>(
             l.settle(&objects, &*held)?;
         }
         let gone = std::sync::atomic::AtomicBool::new(false);
-        let stored = |d: &str| held.open(d).filter(|c| c.offset == 0).map(|c| c.file);
-        let at = |d: &str| match staged.get(d).map(std::fs::File::open) {
-            Some(Ok(file)) => Ok(file),
-            // (the commit of a lazy layer that has the file too may take it
-            // from the staging of a layer it waits in: the store's object
-            // then, which the commit of the session takes)
-            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => stored(d).ok_or(e),
-            Some(Err(e)) => Err(e),
-            None => stored(d).ok_or_else(|| {
-                gone.store(true, std::sync::atomic::Ordering::Relaxed);
-                std::io::ErrorKind::NotFound.into()
-            }),
-        };
+        let at = |d: &str| open_checked(&staged, &*held, &gone, d);
         let Settlement {
             identities,
             held: inside,
@@ -812,4 +824,43 @@ async fn pull_session<R: Send + 'static>(
     })
     .await
     .map_err(|e| ImageError::Storage(e.to_string()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// The engine's check of a pull reads an object whose staged name a
+    /// lazy commit took from the store, where the commit put it first; one
+    /// the store does not have fails, and is not an object gone from the
+    /// store, which only one that was not staged is.
+    #[test]
+    fn a_staged_file_that_is_gone_is_read_from_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = velarx_storage::FileStore::new(tmp.path().join("files")).unwrap();
+        let alg = velarx_types::digest::Algorithm::Sha256;
+        let body = b"taken by a lazy commit";
+        let taken = velarx_storage::fsverity_digest_of(alg, body);
+        let lost = velarx_storage::fsverity_digest_of(alg, b"lost");
+        let object = velarx_storage::Object::new(&taken, false).unwrap();
+        let at = store.object_path(&object);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, body).unwrap();
+        let staged: HashMap<String, PathBuf> = [&taken, &lost]
+            .map(|d| (d.clone(), tmp.path().join("gone").join(d)))
+            .into();
+        let gone = std::sync::atomic::AtomicBool::new(false);
+        let mut read = Vec::new();
+        open_checked(&staged, &store, &gone, &taken)
+            .unwrap()
+            .read_to_end(&mut read)
+            .unwrap();
+        assert_eq!(read, body);
+        let e = open_checked(&staged, &store, &gone, &lost).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert!(!gone.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(open_checked(&HashMap::new(), &store, &gone, &lost).is_err());
+        assert!(gone.load(std::sync::atomic::Ordering::Relaxed));
+    }
 }
