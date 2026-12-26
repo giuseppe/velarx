@@ -1578,6 +1578,7 @@ pub fn spawn_thread(
         return Ok(None);
     };
     let config = config.clone();
+    let bound = kept.bound();
     let (stop, stopped) = tokio::sync::watch::channel(Stop::Run);
     let (ended_tx, ended) = tokio::sync::oneshot::channel();
     let thread = std::thread::Builder::new()
@@ -1589,6 +1590,11 @@ pub fn spawn_thread(
             });
             if let Err(e) = result {
                 warn!("store service: {e}: it stays down until the daemon restarts");
+                // (the daemon and the service manager keep the listener:
+                // its clients would wait in its backlog for nobody)
+                if let Err(e) = activation::turn_away(&listener, &socket, bound) {
+                    warn!("store service: cannot turn its clients away: {e}");
+                }
             }
         })?;
     Ok(Some((
