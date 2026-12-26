@@ -100,20 +100,33 @@ pub struct Database {
 /// not listed.
 pub const ROOTFS_IMAGE_ID: &str = "-rootfs-";
 
-/// The rows of `sql` for each of `keys`: its `{marks}` is the list of
-/// their placeholders, one query for every 500 (far below the limit of the
-/// variables of a statement), each row through `map`.
-pub(crate) fn query_in<T>(
+/// The most keys one statement of [`query_in`] binds.
+const IN_BATCH: usize = 500;
+
+/// The rows of `sql` for each of `keys`: its `{marks}` stands for a list of
+/// [`IN_BATCH`] placeholders, so that a call site is one statement, prepared
+/// once and cached, whatever the number of keys.  The keys are bound by
+/// batches, the last filled up with its first key (a key twice in an `IN`
+/// list is one); each row through `map`.
+pub(crate) fn query_in<K: rusqlite::ToSql, T>(
     conn: &rusqlite::Connection,
     sql: &str,
-    keys: &[String],
+    keys: &[K],
     mut map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> rusqlite::Result<Vec<T>> {
+    static MARKS: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| vec!["?"; IN_BATCH].join(","));
     let mut out = Vec::new();
-    for chunk in keys.chunks(500) {
-        let marks = vec!["?"; chunk.len()].join(",");
-        let mut stmt = conn.prepare(&sql.replace("{marks}", &marks))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk), &mut map)?;
+    if keys.is_empty() {
+        return Ok(out);
+    }
+    let mut stmt = conn.prepare_cached(&sql.replace("{marks}", &MARKS))?;
+    for chunk in keys.chunks(IN_BATCH) {
+        let filler = std::iter::repeat_n(&chunk[0], IN_BATCH - chunk.len());
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(chunk.iter().chain(filler)),
+            &mut map,
+        )?;
         for row in rows {
             out.push(row?);
         }

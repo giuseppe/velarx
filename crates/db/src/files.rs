@@ -144,21 +144,17 @@ impl Database {
         &self,
         leaving: std::collections::HashSet<String>,
     ) -> DbResult<std::collections::HashSet<String>> {
+        let leaving = serde_json::to_string(&leaving).map_err(|e| other(e.to_string()))?;
         Ok(self
             .conn
             .call(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT l.id, r.file FROM file_refs r JOIN layers l ON l.n = r.layer",
+                let mut stmt = conn.prepare_cached(
+                    "SELECT DISTINCT file FROM file_refs WHERE layer NOT IN
+                         (SELECT n FROM layers WHERE id IN (SELECT value FROM json_each(?1)))",
                 )?;
-                let mut digests = std::collections::HashSet::new();
-                for row in stmt.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, file_digest_at(row, 1)?))
-                })? {
-                    let (layer, file) = row?;
-                    if !leaving.contains(&layer) {
-                        digests.insert(file);
-                    }
-                }
+                let digests = stmt
+                    .query_map([leaving], |row| file_digest_at(row, 0))?
+                    .collect::<rusqlite::Result<_>>()?;
                 Ok(digests)
             })
             .await?)
@@ -219,32 +215,24 @@ impl Database {
         }
         let chunk_digests = chunk_digests.to_vec();
         self.call(move |conn| {
-                let mut result = std::collections::HashMap::new();
-                // SQLite has a limit on query parameters, so batch in groups
-                const BATCH_SIZE: usize = 500;
-                for batch in chunk_digests.chunks(BATCH_SIZE) {
-                    let placeholders: String = batch.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-                    let query = format!(
-                        "SELECT chunk_digest, file_digest, offset, size FROM chunk_locations WHERE chunk_digest IN ({})",
-                        placeholders
-                    );
-                    let mut stmt = conn.prepare(&query)?;
-                    let rows = stmt.query_map(rusqlite::params_from_iter(batch.iter().map(Digest::raw)), |row| {
-                        Ok(ChunkLocation {
-                            chunk_digest: chunk_digest_at(row, 0)?,
-                            file_digest: file_digest_at(row, 1)?,
-                            offset: row.get::<_, i64>(2)? as u64,
-                            size: row.get::<_, i64>(3)? as u64,
-                        })
-                    })?;
-                    for row in rows {
-                        let loc = row?;
-                        result.insert(loc.chunk_digest, loc);
-                    }
-                }
-                Ok(result)
-            })
-            .await
+            let keys: Vec<&[u8]> = chunk_digests.iter().map(Digest::raw).collect();
+            let rows = query_in(
+                conn,
+                "SELECT chunk_digest, file_digest, offset, size FROM chunk_locations
+                 WHERE chunk_digest IN ({marks})",
+                &keys,
+                |row| {
+                    Ok(ChunkLocation {
+                        chunk_digest: chunk_digest_at(row, 0)?,
+                        file_digest: file_digest_at(row, 1)?,
+                        offset: row.get::<_, i64>(2)? as u64,
+                        size: row.get::<_, i64>(3)? as u64,
+                    })
+                },
+            )?;
+            Ok(rows.into_iter().map(|l| (l.chunk_digest, l)).collect())
+        })
+        .await
     }
 
     /// The objects of the files `digests` that are recorded, asked by
@@ -253,31 +241,25 @@ impl Database {
         &self,
         digests: Vec<String>,
     ) -> DbResult<std::collections::HashMap<String, Object>> {
-        const BATCH: usize = 500;
+        // (a name that is not a digest is not an object)
+        let wanted: Vec<Digest> = digests
+            .iter()
+            .filter_map(|d| Digest::parse_fsverity(d).ok())
+            .collect();
         Ok(self
             .conn
             .call(move |conn| {
-                let mut out = std::collections::HashMap::new();
-                // (a name that is not a digest is not an object)
-                let keys: Vec<(Vec<u8>, String)> = digests
+                let keys: Vec<&[u8]> = wanted.iter().map(Digest::raw).collect();
+                let rows = query_in(
+                    conn,
+                    "SELECT digest, checked FROM files WHERE digest IN ({marks})",
+                    &keys,
+                    |r| Ok((file_digest_at(r, 0)?, r.get::<_, bool>(1)?)),
+                )?;
+                Ok(rows
                     .into_iter()
-                    .filter_map(|d| Some((file_key(&d)?, d)))
-                    .collect();
-                for batch in keys.chunks(BATCH) {
-                    let marks = vec!["?"; batch.len()].join(",");
-                    let mut stmt = conn.prepare_cached(&format!(
-                        "SELECT digest, checked FROM files WHERE digest IN ({marks})"
-                    ))?;
-                    let rows = stmt.query_map(
-                        rusqlite::params_from_iter(batch.iter().map(|(k, _)| k)),
-                        |r| Ok((file_digest_at(r, 0)?, r.get::<_, bool>(1)?)),
-                    )?;
-                    for row in rows {
-                        let (verity, checked) = row?;
-                        out.insert(verity.clone(), Object { verity, checked });
-                    }
-                }
-                Ok(out)
+                    .map(|(verity, checked)| (verity.clone(), Object { verity, checked }))
+                    .collect())
             })
             .await?)
     }
@@ -367,35 +349,27 @@ impl Database {
         &self,
         files: Vec<(String, u64)>,
     ) -> DbResult<Option<(String, u64, u64)>> {
-        const BATCH: usize = 500;
+        // (a name that is not a digest is no file of the store)
+        let files: Vec<(Digest, String, u64)> = files
+            .into_iter()
+            .filter_map(|(d, size)| Some((Digest::parse_fsverity(&d).ok()?, d, size)))
+            .collect();
         Ok(self
             .conn
             .call(move |conn| {
-                // (a name that is not a digest is no file of the store)
-                let files: Vec<(Vec<u8>, String, u64)> = files
-                    .into_iter()
-                    .filter_map(|(d, size)| Some((file_key(&d)?, d, size)))
-                    .collect();
-                for batch in files.chunks(BATCH) {
-                    let marks = vec!["?"; batch.len()].join(",");
-                    let mut stmt = conn.prepare_cached(&format!(
-                        "SELECT digest, size FROM files WHERE digest IN ({marks})"
-                    ))?;
-                    let stored = stmt
-                        .query_map(
-                            rusqlite::params_from_iter(batch.iter().map(|f| &f.0)),
-                            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u64>(1)?)),
-                        )?
-                        .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
-                    let conflict = batch.iter().find_map(|(key, digest, size)| {
-                        let held = *stored.get(key)?;
-                        (held != *size).then(|| (digest.clone(), held, *size))
-                    });
-                    if conflict.is_some() {
-                        return Ok(conflict);
-                    }
-                }
-                Ok(None)
+                let keys: Vec<&[u8]> = files.iter().map(|f| f.0.raw()).collect();
+                let stored: std::collections::HashMap<Vec<u8>, u64> = query_in(
+                    conn,
+                    "SELECT digest, size FROM files WHERE digest IN ({marks})",
+                    &keys,
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?
+                .into_iter()
+                .collect();
+                Ok(files.into_iter().find_map(|(key, digest, size)| {
+                    let held = *stored.get(key.raw())?;
+                    (held != size).then_some((digest, held, size))
+                }))
             })
             .await?)
     }
