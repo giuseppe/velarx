@@ -228,6 +228,7 @@ done
 # share/doc/velarx of the Makefile's install; config.toml.example is a
 # template, not a file the program reads.
 %{_docdir}/%{name}/config.toml.example
+%{_docdir}/%{name}/cri.toml.example
 %{_bindir}/velarx
 %{_bindir}/velarx-monitor
 %{_bindir}/velarx-registry

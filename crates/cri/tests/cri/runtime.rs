@@ -2519,8 +2519,11 @@ async fn a_missing_sandbox_image_is_pulled_with_its_credentials() {
         ..Default::default()
     };
     let (mock, cri) = Mock::cri_with(|cri| {
-        cri.with_sandbox_image("registry.k8s.io/pause:3.10")
-            .with_sandbox_image_access(access)
+        cri.with_settings(velarx_cri::config::Settings {
+            sandbox_image: "registry.k8s.io/pause:3.10".into(),
+            ..crate::mock::settings()
+        })
+        .with_sandbox_image_access(access)
     });
     // (a sandbox with no infra container never pulls it, nor does a failure
     // that is not about the image)
@@ -2589,7 +2592,12 @@ async fn the_sandbox_image_is_the_infra_image_of_every_sandbox() {
     let config: serde_json::Value = serde_json::from_str(&s.info["config"]).unwrap();
     assert!(config.get("sandboxImage").is_none(), "{config}");
 
-    let (mock, cri) = Mock::cri_with(|cri| cri.with_sandbox_image("registry.k8s.io/pause:3.10"));
+    let (mock, cri) = Mock::cri_with(|cri| {
+        cri.with_settings(velarx_cri::config::Settings {
+            sandbox_image: "registry.k8s.io/pause:3.10".into(),
+            ..crate::mock::settings()
+        })
+    });
     run_pod(&cri).await;
     assert_eq!(
         mock.st.lock().unwrap().pod_creates[0].infra_image,
@@ -2740,11 +2748,10 @@ async fn a_pod_on_the_host_network_has_no_selinux_label_when_asked() {
         (true, vec!["label=disable"], 1),
     ] {
         let (mock, cri) = Mock::cri_with(|cri| {
-            if disable {
-                cri.with_hostnetwork_disable_selinux()
-            } else {
-                cri
-            }
+            cri.with_settings(velarx_cri::config::Settings {
+                hostnetwork_disable_selinux: disable,
+                ..crate::mock::settings()
+            })
         });
         let pod = cri
             .run_pod_sandbox(Request::new(RunPodSandboxRequest {
@@ -3683,6 +3690,58 @@ async fn high_performance_pod(
         .into_inner()
         .pod_sandbox_id;
     (pod, config)
+}
+
+/// The node's devices and mounts and its default capabilities go to every
+/// container.
+#[tokio::test]
+async fn the_node_defaults() {
+    let (mock, cri) = Mock::cri_with(|cri| {
+        cri.with_settings(velarx_cri::config::Settings {
+            default_capabilities: vec!["CHOWN".into()],
+            additional_devices: vec![velarx_cri::config::device("/dev/kvm:r").unwrap()],
+            default_mounts: vec![velarx_cri::config::DefaultMount {
+                source: "/usr/share/rhel/secrets".into(),
+                destination: "/run/secrets".into(),
+            }],
+            ..crate::mock::settings()
+        })
+    });
+    let pod = run_pod(&cri).await;
+    // (a security context that names no capability)
+    let mut ctr = container_config();
+    let sc = ctr
+        .linux
+        .as_mut()
+        .unwrap()
+        .security_context
+        .as_mut()
+        .unwrap();
+    sc.capabilities = None;
+    cri.create_container(Request::new(CreateContainerRequest {
+        pod_sandbox_id: pod,
+        config: Some(ctr),
+        sandbox_config: Some(sandbox_config()),
+    }))
+    .await
+    .unwrap();
+    let s = mock.st.lock().unwrap();
+    let c = s.container_creates.last().unwrap();
+    let devices: Vec<_> = c
+        .devices
+        .iter()
+        .map(|d| (d.path_on_host.as_str(), d.cgroup_permissions.as_str()))
+        .collect();
+    assert_eq!(devices, [("/dev/kvm", "r")]);
+    assert_eq!(c.cap_add, ["CHOWN"]);
+    let m = c
+        .bind_mounts
+        .iter()
+        .find(|m| m.target == "/run/secrets")
+        .unwrap();
+    assert_eq!(m.source, "/usr/share/rhel/secrets");
+    assert_eq!(m.options, ["ro"]);
+    assert!(!m.create_absent);
 }
 
 fn exclusive_container(name: &str, cpus: &str) -> ContainerConfig {

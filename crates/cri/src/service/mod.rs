@@ -39,12 +39,9 @@ pub struct Cri<E: Engine> {
     /// The network of the pods, as the engine names it (`cni:`, `cni:NAME`);
     /// empty: the engine's default
     pub(crate) pod_network: String,
-    /// The image of the infra container of every sandbox (containerd's
-    /// `sandbox_image`); empty: the engine's `infra_image`
-    pub(crate) sandbox_image: String,
-    /// The patterns of the images the kubelet's garbage collection leaves
-    /// (`--pinned-image`)
-    pub(crate) pinned_images: Vec<String>,
+    /// `[cri]` of the configuration, as last read: a call works with the
+    /// settings it took when it started (a reload swaps them)
+    pub(crate) settings: std::sync::RwLock<Arc<crate::config::Settings>>,
     /// How the images of the pods are pulled and run (`--lazy`)
     pub(crate) lazy: velarx_proto::lazy::LazyPolicy,
     /// The credentials the sandbox image is pulled with when it is missing
@@ -64,9 +61,6 @@ pub struct Cri<E: Engine> {
     /// The host paths of bind mounts that are refused when they are absent
     /// (`--absent-mount-source-to-reject`); any other absent one is made
     pub(crate) absent_mount_sources_to_reject: Vec<String>,
-    /// A pod on the host network and its containers have no SELinux label
-    /// (`--hostnetwork-disable-selinux`)
-    pub(crate) hostnetwork_disable_selinux: bool,
     /// The block IO classes of the node (`--blockio-config`)
     pub(crate) blockio_classes: crate::blockio::Classes,
     /// The groups of resctrl a pod may name as its RDT class (`--rdt-class`)
@@ -75,12 +69,14 @@ pub struct Cri<E: Engine> {
     /// (one for each address family) of the pods of this node
     pub(crate) pod_cidr: Mutex<Vec<String>>,
     /// What the engine has of each runtime handler (its settings in
-    /// `[runtimes]`) and the workloads of the node, once asked
-    pub(crate) handlers: tokio::sync::OnceCell<Handlers>,
+    /// `[runtimes]`) and the workloads of the node, once asked (again after
+    /// a reload)
+    pub(crate) handlers: Mutex<Option<Arc<Handlers>>>,
     /// The cgroup controllers of the containers of the engine, once asked
     pub(crate) controllers: tokio::sync::OnceCell<Vec<String>>,
-    /// The infra image of the engine (its configuration), once asked
-    pub(crate) engine_infra_image: tokio::sync::OnceCell<String>,
+    /// The infra image of the engine (its configuration), once asked (again
+    /// after a reload)
+    pub(crate) engine_infra_image: Mutex<Option<String>>,
     /// The containers being made, or made for a request that ended before it
     /// was answered
     pub(crate) creations: Arc<creation::Creations>,
@@ -98,8 +94,7 @@ impl<E: Engine> Cri<E> {
             stream_addr,
             stream_tls: false,
             pod_network: String::new(),
-            sandbox_image: String::new(),
-            pinned_images: Vec::new(),
+            settings: Default::default(),
             lazy: Default::default(),
             sandbox_image_access: None,
             included_pod_metrics: Vec::new(),
@@ -107,13 +102,12 @@ impl<E: Engine> Cri<E> {
             network_ready_at: Mutex::new(None),
             allowed_annotations: Vec::new(),
             absent_mount_sources_to_reject: Vec::new(),
-            hostnetwork_disable_selinux: false,
             blockio_classes: Default::default(),
             rdt_classes: Vec::new(),
             pod_cidr: Mutex::default(),
-            handlers: tokio::sync::OnceCell::new(),
+            handlers: Mutex::default(),
             controllers: tokio::sync::OnceCell::new(),
-            engine_infra_image: tokio::sync::OnceCell::new(),
+            engine_infra_image: Mutex::default(),
             creations: Default::default(),
             nri: None,
             metrics: None,
@@ -143,23 +137,47 @@ impl<E: Engine> Cri<E> {
     }
 
     /// What the engine has of the runtime handlers and the workloads.
-    pub(crate) async fn handlers(&self) -> Result<&Handlers, tonic::Status> {
-        self.handlers
-            .get_or_try_init(|| async {
-                let v = self.engine.version().await.map_err(status)?;
-                let mut by_name = std::collections::HashMap::new();
-                for h in v.handler_support {
-                    if h.name == v.oci_runtime {
-                        by_name.insert(String::new(), h.clone());
-                    }
-                    by_name.insert(h.name.clone(), h);
-                }
-                Ok::<_, tonic::Status>(Handlers {
-                    by_name,
-                    workloads: v.workloads,
-                })
-            })
-            .await
+    pub(crate) async fn handlers(&self) -> Result<Arc<Handlers>, tonic::Status> {
+        if let Some(h) = self.handlers.locked().clone() {
+            return Ok(h);
+        }
+        let v = self.engine.version().await.map_err(status)?;
+        let mut by_name = std::collections::HashMap::new();
+        for h in v.handler_support {
+            if h.name == v.oci_runtime {
+                by_name.insert(String::new(), h.clone());
+            }
+            by_name.insert(h.name.clone(), h);
+        }
+        let h = Arc::new(Handlers {
+            by_name,
+            workloads: v.workloads,
+        });
+        *self.handlers.locked() = Some(h.clone());
+        Ok(h)
+    }
+
+    /// The settings of `[cri]` as they are now.
+    pub(crate) fn settings(&self) -> Arc<crate::config::Settings> {
+        self.settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Take the settings `settings`, and ask the engine again for what is
+    /// kept of it (the runtime handlers, its infra image): the calls that
+    /// started before go on with what they had.
+    pub fn reload(&self, settings: crate::config::Settings) {
+        *self.settings.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(settings);
+        *self.handlers.locked() = None;
+        *self.engine_infra_image.locked() = None;
+    }
+
+    /// Start with the settings `settings` of `[cri]`.
+    pub fn with_settings(self, settings: crate::config::Settings) -> Self {
+        self.reload(settings);
+        self
     }
 
     /// The patterns of the pod annotations that go to the containers of a
@@ -188,13 +206,6 @@ impl<E: Engine> Cri<E> {
         self
     }
 
-    /// Every sandbox is made with the infra image IMAGE (the engine pulls it
-    /// when it is missing).
-    pub fn with_sandbox_image(mut self, image: &str) -> Self {
-        self.sandbox_image = image.to_string();
-        self
-    }
-
     /// The groups of resctrl a pod or a container may name as its RDT class.
     pub fn with_rdt_classes(mut self, classes: Vec<String>) -> Self {
         self.rdt_classes = classes;
@@ -204,13 +215,6 @@ impl<E: Engine> Cri<E> {
     /// The block IO classes a pod or a container can name.
     pub fn with_blockio_classes(mut self, classes: crate::blockio::Classes) -> Self {
         self.blockio_classes = classes;
-        self
-    }
-
-    /// A pod on the host network runs without an SELinux label, its
-    /// containers too (CRI-O's `hostnetwork_disable_selinux`).
-    pub fn with_hostnetwork_disable_selinux(mut self) -> Self {
-        self.hostnetwork_disable_selinux = true;
         self
     }
 
@@ -277,13 +281,6 @@ impl<E: Engine> Cri<E> {
     /// and their containers run on a pull in progress.
     pub fn with_lazy(mut self, policy: velarx_proto::lazy::LazyPolicy) -> Self {
         self.lazy = policy;
-        self
-    }
-
-    /// The images whose name or id matches one of PATTERNS are pinned: the
-    /// kubelet's garbage collection leaves them.
-    pub fn with_pinned_images(mut self, patterns: Vec<String>) -> Self {
-        self.pinned_images = patterns;
         self
     }
 

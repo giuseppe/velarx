@@ -271,6 +271,7 @@ pub fn cri_with_nri() -> (
         Arc::new(velarx_cri::stream::Sessions::default()),
         "127.0.0.1:1".into(),
     )
+    .with_settings(crate::mock::settings())
     .with_nri(adaptation.clone());
     (mock, Arc::new(cri), adaptation)
 }

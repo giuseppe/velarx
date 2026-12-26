@@ -522,7 +522,10 @@ async fn a_plugin_registers_while_the_infra_image_is_pulled() {
             "127.0.0.1:1".into(),
         )
         .with_nri(a.clone())
-        .with_sandbox_image("registry.k8s.io/pause:3.10")
+        .with_settings(velarx_cri::config::Settings {
+            sandbox_image: "registry.k8s.io/pause:3.10".into(),
+            ..crate::mock::settings()
+        })
         .with_sandbox_image_access(access),
     );
     let gate = Arc::new(tokio::sync::Notify::new());

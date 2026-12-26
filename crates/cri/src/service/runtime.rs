@@ -346,7 +346,16 @@ impl<E: Engine> Cri<E> {
             .and_then(|l| l.resources.as_ref())
             .is_some_and(|r| !r.hugepage_limits.is_empty());
         let hugetlb = huge && self.has_controller("hugetlb").await?;
-        let (mut spec, _) = container_create_of(&pod.id, cfg, &log_dir, &sm.name, &sm, hugetlb)?;
+        let settings = self.settings();
+        let (mut spec, _) = container_create_of(
+            &pod.id,
+            cfg,
+            &log_dir,
+            &sm.name,
+            &sm,
+            hugetlb,
+            &settings.default_capabilities,
+        )?;
         // (a restore is of an image that is all there, as before)
         if matches!(then, Then::Init) {
             spec.lazy = self.lazy;
@@ -417,9 +426,22 @@ impl<E: Engine> Cri<E> {
                 action.clone(),
             );
         }
-        if pod.host_network && self.hostnetwork_disable_selinux {
+        if pod.host_network && settings.hostnetwork_disable_selinux {
             spec.security_opts.retain(|o| !o.starts_with("label="));
             spec.security_opts.push("label=disable".into());
+        }
+        // (the node's devices and mounts, after what the request has at the
+        // same paths)
+        let (uid, gid) = device_owner_of(cfg)?;
+        for d in &settings.additional_devices {
+            push_device(
+                &mut spec.devices,
+                velarx_proto::request::DeviceMapping {
+                    uid,
+                    gid,
+                    ..d.clone()
+                },
+            );
         }
         for m in &mut spec.bind_mounts {
             let source = m.source.trim_end_matches('/');
@@ -427,6 +449,27 @@ impl<E: Engine> Cri<E> {
                 .absent_mount_sources_to_reject
                 .iter()
                 .any(|r| r == source);
+        }
+        // (recorded, so that the status gives the kubelet its own mounts only)
+        let mut node_mounts = Vec::new();
+        for m in &settings.default_mounts {
+            if !spec.bind_mounts.iter().any(|b| b.target == m.destination) {
+                spec.bind_mounts
+                    .push(velarx_proto::request::BindMountRequest {
+                        source: m.source.clone(),
+                        target: m.destination.clone(),
+                        options: vec!["ro".into()],
+                        create_absent: false,
+                    });
+                node_mounts.push(m.destination.clone());
+            }
+        }
+        if !node_mounts.is_empty() {
+            let (mut cm, user): (meta::ContainerMeta, _) =
+                meta::decode(&spec.labels).map_err(|e| Status::internal(e.to_string()))?;
+            cm.node_mounts = node_mounts;
+            spec.labels = meta::encode("container", &cm, &user)
+                .map_err(|e| Status::internal(e.to_string()))?;
         }
         for (k, v) in allowed_pod_annotations(&sm.annotations, &allowed) {
             spec.annotations.entry(k).or_insert(v);
@@ -1019,13 +1062,12 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("no sandbox config"))?;
         let (mut spec, sm) = pod_create_of(cfg, &r.runtime_handler)?;
-        spec.infra_image = self.sandbox_image.clone();
-        spec.infra_annotations = allowed_pod_annotations(
-            &sm.annotations,
-            &self
-                .allowed_annotations_of(&r.runtime_handler, &sm.annotations)
-                .await?,
-        );
+        let settings = self.settings();
+        spec.infra_image = settings.sandbox_image.clone();
+        let allowed = self
+            .allowed_annotations_of(&r.runtime_handler, &sm.annotations)
+            .await?;
+        spec.infra_annotations = allowed_pod_annotations(&sm.annotations, &allowed);
         // (a pod of a workload: its infra container and the monitors of its
         // containers on the CPUs of the workload's `POD`)
         let handlers = self.handlers().await?;
@@ -1047,7 +1089,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 monitor_cpuset: limits.cpuset_cpus,
             };
         }
-        if spec.net == crate::engine::NsMode::Host && self.hostnetwork_disable_selinux {
+        if spec.net == crate::engine::NsMode::Host && settings.hostnetwork_disable_selinux {
             spec.infra
                 .security_opts
                 .retain(|o| !o.starts_with("label="));
@@ -1084,7 +1126,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         // of the retry.  The plugins of NRI are told while it is not shown.
         let engine = self.engine.clone();
         let nri = self.nri.clone();
-        let image = self.sandbox_image.clone();
+        let image = settings.sandbox_image.clone();
         let access = self
             .sandbox_image_access
             .clone()
@@ -1765,8 +1807,9 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 });
                 // (none without --sandbox-image: the engine's infra image is
                 // not known here, and an empty name is not one)
-                if !self.sandbox_image.is_empty() {
-                    config["sandboxImage"] = self.sandbox_image.clone().into();
+                let sandbox_image = &self.settings().sandbox_image;
+                if !sandbox_image.is_empty() {
+                    config["sandboxImage"] = sandbox_image.clone().into();
                 }
                 // the plugins of NRI that are connected, in the order they are
                 // called

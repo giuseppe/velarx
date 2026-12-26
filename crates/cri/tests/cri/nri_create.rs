@@ -261,6 +261,7 @@ async fn a_required_plugin_that_is_not_connected_fails_the_creation() {
         Arc::new(velarx_cri::stream::Sessions::default()),
         "127.0.0.1:1".into(),
     )
+    .with_settings(crate::mock::settings())
     .with_nri(a.clone());
     let pod = run_pod(&cri).await;
     let e = create(&cri, &pod).await.unwrap_err();

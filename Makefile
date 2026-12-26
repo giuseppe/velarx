@@ -341,6 +341,7 @@ install-files: ## install what is already built into DESTDIR/PREFIX (make man fi
 	done
 	$(INSTALL) -m 0644 systemd/tmpfiles.d/velarx.conf $(DESTDIR)$(TMPFILESDIR)/velarx.conf
 	$(INSTALL) -m 0644 config.toml.example $(DESTDIR)$(DOCDIR)/config.toml.example
+	$(INSTALL) -m 0644 cri.toml.example $(DESTDIR)$(DOCDIR)/cri.toml.example
 	$(if $(LICENSEDIR),$(INSTALL) -d $(DESTDIR)$(LICENSEDIR) && \
 		$(INSTALL) -m 0644 LICENSE NOTICE $(DESTDIR)$(LICENSEDIR)/ && \
 		for b in $(BINARIES); do \
@@ -371,6 +372,7 @@ list: ## print what install lays out (without DESTDIR)
 	@for u in $(USER_UNITS); do echo $(SYSTEMDDIR)/user/$$u; done
 	@echo $(TMPFILESDIR)/velarx.conf
 	@echo $(DOCDIR)/config.toml.example
+	@echo $(DOCDIR)/cri.toml.example
 	@$(if $(LICENSEDIR),for f in LICENSE NOTICE; do echo $(LICENSEDIR)/$$f; done; \
 		for b in $(BINARIES); do echo $(LICENSEDIR)/THIRD-PARTY-LICENSES.$$b; done)
 	@for k in $(GENERATORS); do echo $(SYSTEMDDIR)/$$k-generators/velarx-$$k-generator; done

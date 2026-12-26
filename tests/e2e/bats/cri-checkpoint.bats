@@ -79,7 +79,7 @@ setup_file () {
     # the frontend on its socket and on the checkpoint directory of the test
     e2e_start_daemon
     export CKDIR=$WORKDIR/checkpoints
-    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
+    "$BIN/velarx-cri" --config "$XDG_CONFIG_HOME/velarx/cri.toml" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
         --checkpoint-dir "$CKDIR" > "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"
@@ -313,7 +313,7 @@ gone_with_frontend () {
 # held_start: the engine of the file and a frontend on it again
 held_start () {
     e2e_start_daemon
-    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
+    "$BIN/velarx-cri" --config "$XDG_CONFIG_HOME/velarx/cri.toml" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
         --checkpoint-dir "$CKDIR" >> "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"

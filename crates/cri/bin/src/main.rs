@@ -5,6 +5,7 @@ use clap::Parser;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use velarx_cri::config::Settings;
 use velarx_cri::engine::checkpoint::{self, Checkpoints};
 use velarx_cri::engine::varlink::{default_cri_socket, default_engine_socket, Varlink};
 use velarx_cri::service::Cri;
@@ -14,6 +15,10 @@ use velarx_proto::confine::{self, Reach};
 #[derive(Parser)]
 #[command(name = "velarx-cri", version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("VELARX_GIT_COMMIT"), ")"), about = "The Kubernetes CRI frontend of velarx")]
 struct Args {
+    /// The configuration file of this process (`cri.toml` next to the
+    /// engine's `config.toml`: /etc/velarx/cri.toml), read at the start
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
     /// The unix socket the CRI is served on
     #[arg(long)]
     socket: Option<PathBuf>,
@@ -39,7 +44,8 @@ struct Args {
     /// The image of the infra container of every sandbox (containerd's
     /// `sandbox_image`, what `crictl info` shows as `sandboxImage` and a
     /// kubeadm compares with its pause image); the engine pulls it when it
-    /// is missing. Empty: the engine's `infra_image`.
+    /// is missing. Empty: `[cri] sandbox_image`, else the engine's
+    /// `infra_image`.
     #[arg(long, default_value = "")]
     sandbox_image: String,
     /// The registry credentials (a `containers-auth.json` or Docker
@@ -52,7 +58,8 @@ struct Args {
     sandbox_image_auth_file: Option<PathBuf>,
     /// A pattern (`*`, `?`, `[a-z]`) of the names and ids of the images the
     /// kubelet's garbage collection leaves, as CRI-O's `pinned_images`
-    /// (repeat for more); the sandbox image is always pinned
+    /// (repeat for more; given, `[cri] pinned_images` is not read); the
+    /// sandbox image is always pinned
     #[arg(long = "pinned-image", value_name = "PATTERN")]
     pinned_images: Vec<String>,
     /// How the images of the pods are pulled, as `--lazy` of `velarx image
@@ -117,11 +124,6 @@ struct Args {
     /// "/dev/sda", "read_bps": 1048576}]}}}`); read at the start
     #[arg(long, value_name = "FILE")]
     blockio_config: Option<PathBuf>,
-    /// A pod on the host network runs without an SELinux label (`label=disable`),
-    /// its containers too (CRI-O's `hostnetwork_disable_selinux`, which is on
-    /// there by default)
-    #[arg(long)]
-    hostnetwork_disable_selinux: bool,
     /// Seconds after the network of the pods was last ready that `Status` still
     /// says `NetworkReady` when it is not (CRI-O's `cni_status_grace_period`:
     /// a plugin that is not ready for a moment does not make the node
@@ -269,6 +271,25 @@ fn activated(
     Ok(Some(listener))
 }
 
+/// The settings of the file `config`, with what the command line says
+/// instead.
+fn settings_of(config: &std::path::Path, args: &Overrides) -> anyhow::Result<Settings> {
+    let mut s = Settings::load(config).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if !args.sandbox_image.is_empty() {
+        s.sandbox_image = args.sandbox_image.clone();
+    }
+    if !args.pinned_images.is_empty() {
+        s.pinned_images = args.pinned_images.clone();
+    }
+    Ok(s)
+}
+
+/// The options of the command line that take the place of keys of `[cri]`.
+struct Overrides {
+    sandbox_image: String,
+    pinned_images: Vec<String>,
+}
+
 fn main() -> anyhow::Result<()> {
     let startup = velarx_sys::fd::Startup::take().expect("main is the first to take it");
     // (first: nothing of this process owns a descriptor yet)
@@ -278,6 +299,17 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let mut args = Args::parse();
+    let config = match args.config.clone() {
+        Some(file) => file,
+        None => velarx_base::dirs::DefaultDirs::current()?
+            .config_file
+            .with_file_name("cri.toml"),
+    };
+    let overrides = Overrides {
+        sandbox_image: args.sandbox_image.clone(),
+        pinned_images: args.pinned_images.clone(),
+    };
+    let settings = settings_of(&config, &overrides)?;
     if args.pod_network == "cni" {
         args.pod_network = "cni:".into();
     }
@@ -405,12 +437,9 @@ fn main() -> anyhow::Result<()> {
         tolerate_missing_annotation: args.nri_tolerate_missing_annotation.clone(),
     });
     let pod_network = args.pod_network;
-    let sandbox_image = args.sandbox_image;
-    let pinned_images = args.pinned_images;
     let lazy = args.lazy;
     let cni_grace = std::time::Duration::from_secs(args.cni_status_grace_period);
     let allowed_annotations = args.allowed_annotations;
-    let hostnetwork_disable_selinux = args.hostnetwork_disable_selinux;
     let absent_mount_sources_to_reject: Vec<String> = args
         .absent_mount_sources_to_reject
         .iter()
@@ -468,8 +497,7 @@ fn main() -> anyhow::Result<()> {
             };
             let mut cri = Cri::new(engine.clone(), sessions, stream_addr)
                 .with_pod_network(&pod_network)
-                .with_sandbox_image(&sandbox_image)
-                .with_pinned_images(pinned_images)
+                .with_settings(settings)
                 .with_lazy(lazy)
                 .with_included_pod_metrics(included_pod_metrics)
                 .with_allowed_annotations(allowed_annotations)
@@ -478,9 +506,6 @@ fn main() -> anyhow::Result<()> {
             cri = cri.with_blockio_classes(blockio_classes).with_rdt_classes(rdt_classes);
             if let Some(m) = metrics {
                 cri = cri.with_metrics(m);
-            }
-            if hostnetwork_disable_selinux {
-                cri = cri.with_hostnetwork_disable_selinux();
             }
             if let Some(access) = sandbox_access {
                 cri = cri.with_sandbox_image_access(access);

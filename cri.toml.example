@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# cri.toml: the configuration of velarx-cri, the Kubernetes CRI frontend of
+# the engine (/etc/velarx/cri.toml; rootless, cri.toml next to the
+# engine's config.toml; --config FILE names another).  The engine never
+# reads it.  A file that is not there is the defaults below; a key that is
+# not known, or a value that cannot be taken, stops the start.
+# velarx-cri reads it at its start.
+
+[cri]
+# The infra image of the sandboxes (CRI-O's pause_image, what `crictl info`
+# shows as sandboxImage); empty: [containers] infra_image.  --sandbox-image
+# takes its place
+# sandbox_image = ""
+# Patterns (`*`, `?`, `[a-z]`) of the names and ids of the images the
+# kubelet's garbage collection leaves (CRI-O's pinned_images); the sandbox
+# image is always pinned.  --pinned-image takes their place
+# pinned_images = []
+# The capabilities a container has when its security context adds and drops
+# none (CRI-O's default_capabilities); it adds to them and drops from them
+# default_capabilities = ["CHOWN", "DAC_OVERRIDE", "FSETID", "FOWNER", "SETGID", "SETUID", "SETPCAP", "NET_BIND_SERVICE", "KILL"]
+# The devices of every container, HOST[:CONTAINER[:PERMISSIONS]] (CRI-O's
+# additional_devices); the permissions are some of rwm (default all)
+# additional_devices = []
+# The file of the mounts of every container, SOURCE:DESTINATION a line, read
+# only bind mounts of the host's files (CRI-O's default_mounts_file); a
+# source that is not there is left out.  Default: the first of
+# /etc/velarx/mounts.conf and /usr/share/velarx/mounts.conf
+# default_mounts_file = "/etc/velarx/mounts.conf"
+# A pod on the host network runs without an SELinux label (label=disable),
+# and its containers (CRI-O's hostnetwork_disable_selinux)
+# hostnetwork_disable_selinux = true

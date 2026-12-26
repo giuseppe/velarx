@@ -555,6 +555,29 @@ fn id_of(v: i64, what: &str) -> Result<u32> {
         .ok_or_else(|| Status::invalid_argument(format!("invalid {what}")))
 }
 
+/// The owner the device nodes of a container get (when the engine gives
+/// them one: `[containers] device_ownership_from_security_context`): the
+/// user and the group of its security context.
+pub fn device_owner_of(cfg: &cri::ContainerConfig) -> Result<(Option<u32>, Option<u32>)> {
+    match cfg.linux.as_ref().and_then(|l| l.security_context.as_ref()) {
+        Some(sc) => Ok((
+            opt_id(&sc.run_as_user, "run_as_user")?,
+            opt_id(&sc.run_as_group, "run_as_group")?,
+        )),
+        None => Ok((None, None)),
+    }
+}
+
+/// Add `device`, unless the container has a device at its path already.
+pub(crate) fn push_device(devices: &mut Vec<DeviceMapping>, device: DeviceMapping) {
+    if !devices
+        .iter()
+        .any(|d| d.path_in_container == device.path_in_container)
+    {
+        devices.push(device);
+    }
+}
+
 /// [`id_of`] of an id the request may leave out.
 fn opt_id(v: &Option<cri::Int64Value>, what: &str) -> Result<Option<u32>> {
     v.as_ref().map(|v| id_of(v.value, what)).transpose()
@@ -617,6 +640,7 @@ pub fn container_create_of(
     pod_name: &str,
     sandbox: &meta::SandboxMeta,
     hugetlb: bool,
+    default_caps: &[String],
 ) -> Result<(CreateContainerRequest, meta::ContainerMeta)> {
     if cfg.windows.is_some() {
         return Err(unsupported("the windows config of a container"));
@@ -676,6 +700,7 @@ pub fn container_create_of(
         env_digest: env_digest(cfg),
         user: user_of(cfg)?,
         stdin_once: cfg.stdin && cfg.stdin_once,
+        node_mounts: Vec::new(),
     };
     let user_labels: BTreeMap<_, _> = cfg.labels.clone().into_iter().collect();
     // (the engine's creation record, as the command line fills it: the
@@ -735,8 +760,10 @@ pub fn container_create_of(
             .collect(),
         ..Default::default()
     };
-    (c.cap_add, c.cap_drop) =
-        capabilities_of(cfg.linux.as_ref().and_then(|l| l.security_context.as_ref()));
+    (c.cap_add, c.cap_drop) = capabilities_of(
+        cfg.linux.as_ref().and_then(|l| l.security_context.as_ref()),
+        default_caps,
+    );
     if !log_path.is_empty() {
         c.log_config = Some(LogConfig {
             driver: "k8s-file".into(),
@@ -912,25 +939,15 @@ pub fn container_create_of(
     Ok((c, cm))
 }
 
-/// The capabilities of a container that asks for none: CRI-O's
-/// `default_capabilities`.
-const DEFAULT_CAPABILITIES: [&str; 9] = [
-    "CHOWN",
-    "DAC_OVERRIDE",
-    "FSETID",
-    "FOWNER",
-    "SETGID",
-    "SETUID",
-    "SETPCAP",
-    "NET_BIND_SERVICE",
-    "KILL",
-];
-
 /// What the engine is asked to add and to drop for a security context.  What
-/// it names is added to [`DEFAULT_CAPABILITIES`] and dropped from them, not
-/// the engine's own defaults, which are all dropped.  A privileged container
-/// has every capability, and `ALL` leaves the defaults out, as in CRI-O.
-fn capabilities_of(sc: Option<&cri::LinuxContainerSecurityContext>) -> (Vec<String>, Vec<String>) {
+/// it names is added to `defaults` (`[cri] default_capabilities`) and dropped
+/// from them, not the engine's own defaults, which are all dropped.  A
+/// privileged container has every capability, and `ALL` leaves the defaults
+/// out, as in CRI-O.
+fn capabilities_of(
+    sc: Option<&cri::LinuxContainerSecurityContext>,
+    defaults: &[String],
+) -> (Vec<String>, Vec<String>) {
     let cap = sc.and_then(|s| s.capabilities.clone()).unwrap_or_default();
     let (mut add, mut drop) = (cap.add_capabilities, cap.drop_capabilities);
     let all = |n: &String| n.eq_ignore_ascii_case("all");
@@ -939,7 +956,7 @@ fn capabilities_of(sc: Option<&cri::LinuxContainerSecurityContext>) -> (Vec<Stri
         // both); what is added by name stays
         add.retain(|n| !all(n));
     } else if !sc.is_some_and(|s| s.privileged) && !add.iter().any(all) {
-        add.extend(DEFAULT_CAPABILITIES.map(String::from));
+        add.extend(defaults.iter().cloned());
         drop.push("ALL".into());
     }
     (add, drop)
@@ -1131,6 +1148,7 @@ pub fn container_status_of(c: &ContainerRecord) -> Result<cri::ContainerStatus> 
         mounts: c
             .mounts
             .iter()
+            .filter(|m| !cm.node_mounts.contains(&m.destination))
             .map(|m| {
                 if m.kind != MountKind::Image {
                     cri::Mount {
@@ -1791,6 +1809,12 @@ pub fn artifact_images_of(artifacts: &[ArtifactRecord]) -> Vec<cri::Image> {
 mod tests {
     use super::*;
 
+    fn default_caps() -> Vec<String> {
+        crate::config::DEFAULT_CAPABILITIES
+            .map(String::from)
+            .to_vec()
+    }
+
     fn named_or_id<'a>(pulls: &'a [ImageRecord], want: &str) -> Option<&'a ImageRecord> {
         pull_named(pulls, want).or_else(|| pull_with_id(pulls, want).ok().flatten())
     }
@@ -2046,7 +2070,7 @@ mod tests {
         };
         f(&mut cfg);
         let sm = meta::SandboxMeta::default();
-        container_create_of("pod", &cfg, "/log", "p", &sm, hugetlb).map(|(c, _)| c)
+        container_create_of("pod", &cfg, "/log", "p", &sm, hugetlb, &default_caps()).map(|(c, _)| c)
     }
 
     /// An id that is not a uid or a gid is refused, not given to the engine
@@ -2745,6 +2769,7 @@ mod tests {
                 "p",
                 &meta::SandboxMeta::default(),
                 true,
+                &default_caps(),
             )
             .unwrap()
             .1
@@ -3014,9 +3039,16 @@ mod tests {
             ..Default::default()
         };
         let relabelled = |cfg: &cri::ContainerConfig, sandbox: Option<&cri::PodSandboxConfig>| {
-            let (mut c, _) =
-                container_create_of("pod", cfg, "", "p", &meta::SandboxMeta::default(), false)
-                    .unwrap();
+            let (mut c, _) = container_create_of(
+                "pod",
+                cfg,
+                "",
+                "p",
+                &meta::SandboxMeta::default(),
+                false,
+                &default_caps(),
+            )
+            .unwrap();
             keep_labels_of_spc(&mut c, cfg, sandbox);
             c.bind_mounts[0].options.iter().any(|o| o == "z")
         };

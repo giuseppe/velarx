@@ -176,6 +176,15 @@ pub struct Mock {
     pub events_held: tokio::sync::Notify,
 }
 
+/// The settings of `[cri]` of the tests: the defaults, but a pod on the
+/// host network keeps its SELinux label.
+pub fn settings() -> velarx_cri::config::Settings {
+    velarx_cri::config::Settings {
+        hostnetwork_disable_selinux: false,
+        ..Default::default()
+    }
+}
+
 impl Mock {
     pub fn cri() -> (Arc<Mock>, Arc<Cri<Mock>>) {
         Self::cri_with(|cri| cri)
@@ -188,7 +197,8 @@ impl Mock {
             m.clone(),
             Arc::new(Sessions::default()),
             "127.0.0.1:1".into(),
-        );
+        )
+        .with_settings(settings());
         (m, Arc::new(set(cri)))
     }
 

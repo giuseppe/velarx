@@ -73,14 +73,54 @@ systemctl enable --now velarx-cri.socket
 kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
 ```
 
-* `--sandbox-image IMAGE` is containerd's `sandbox_image`: the infra image
-  of every sandbox, pulled when missing, kept by the kubelet's image
-  garbage collection (give the name fully qualified).  Without it the infra
-  container is the engine's `infra_image`.
-* `--pinned-image PATTERN` (repeat for more) is CRI-O's `pinned_images`: an
-  image whose name, digest or id matches the pattern (`*`, `?`, `[a-z]`; a
-  name is matched whole, so `registry.k8s.io/*` or `*pause*`) is reported as
-  pinned and the kubelet's image garbage collection leaves it.
+The node's settings of the frontend are the `[cri]` table of its own file,
+`/etc/velarx/cri.toml` (rootless: `cri.toml` next to the engine's
+`config.toml`; `--config FILE` names another).  The engine never reads it.
+The keys, their defaults and what they are of CRI-O's are in
+`cri.toml.example`.  A file that is not there is the defaults; a key
+`velarx-cri` does not know, or a value it cannot take, stops its start.
+
+* `sandbox_image` (or `--sandbox-image IMAGE`, which takes its place) is
+  containerd's `sandbox_image`, CRI-O's `pause_image`: the infra image of
+  every sandbox, pulled when missing, kept by the kubelet's image garbage
+  collection (give the name fully qualified).  Empty, the infra container
+  is the engine's `infra_image`.
+* `pinned_images` (or `--pinned-image PATTERN`, repeated, which takes their
+  place) is CRI-O's `pinned_images`: an image whose name, digest or id
+  matches a pattern (`*`, `?`, `[a-z]`; a name is matched whole, so
+  `registry.k8s.io/*` or `*pause*`) is reported as pinned and the kubelet's
+  image garbage collection leaves it.
+* `default_capabilities` is CRI-O's (pkg/config/config.go:478, the same
+  nine by default): the capabilities of a container whose security context
+  adds and drops none; it adds to them and drops from them, `ALL` leaves
+  them out.  CRI-O's `add_inheritable_capabilities`
+  (pkg/config/config.go:482) is not taken: the engine keeps a container's
+  inheritable set equal to its ambient one, empty unless asked
+  (CVE-2022-27651), and a key that gives every container inheritable
+  capabilities again is the hole that fix closed.
+* `additional_devices` is CRI-O's (pkg/config/config.go:510): the devices
+  of every container, `HOST[:CONTAINER[:PERMISSIONS]]` below `/dev`
+  (permissions some of `rwm`, all by default).  A device the request has at
+  the same path stays the request's; their owner is that of the security
+  context, as for the devices of the request ("Devices and their owner").
+* `default_mounts_file` is CRI-O's (pkg/config/config.go:574): the lines
+  `SOURCE[:DESTINATION]` of the file are bind mounts of every container,
+  read only, when the source is there; without it the first of
+  `/etc/velarx/mounts.conf` and `/usr/share/velarx/mounts.conf` that is
+  there (CRI-O reads the mounts.conf of containers-common; velarx reads
+  no file of podman's).  A destination the container mounts itself stays its own.
+  CRI-O copies the sources into the run directory of the container,
+  relabels the copy and changes its owner to the container's user
+  (containers-common, pkg/subscriptions/subscriptions.go:185-330); here
+  they are bind mounts of the host's files, with their own labels and
+  owners, so a file the container's user may not read stays unread (with
+  SELinux the source needs a type containers read, `usr_t` or
+  `container_file_t`), and
+  the FIPS mode of that code (`/run/secrets/system-fips`) is not made.
+* `hostnetwork_disable_selinux` (`true`) is CRI-O's
+  (pkg/config/config.go:704, true by default at 1266): the infra container
+  of a pod on the host network and the containers of the pod get
+  `label=disable`, whatever SELinux options the kubelet sent.
 * `--lazy[=POLICY]` pulls the images of the pods as `velarx image pull
   --lazy[=POLICY]` does (docs/STORAGE.md; `progressive` when no policy is
   given, `on-demand`, or `full`, the default: the whole image, as without
@@ -118,10 +158,6 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   line and the API still refuse an absent source, as podman does); a path of
   the list is refused instead, naming it.  The paths are compared as
   written.
-* `--hostnetwork-disable-selinux` is CRI-O's `hostnetwork_disable_selinux`: the
-  infra container of a pod on the host network and the containers of the pod
-  get `label=disable`, whatever SELinux options the kubelet sent.  CRI-O has
-  it on by default; here it is off.
 * The classes of the node's resources.  The annotation
   `io.kubernetes.cri.rdt-class` (of a container or of its pod; the
   container's wins) puts the container in the group of the resctrl file system
