@@ -562,15 +562,19 @@ pub(super) fn commit_layer(
         )?;
         // (a place is in an object, which an fs-verity digest names: a file
         // a table knows only by the hash of its content is none)
-        let mut chunks: Vec<_> = layer
+        let chunks: Vec<_> = layer
             .chunks
             .iter()
             .filter_map(|c| Some((files::file_key(&c.file_digest)?, c)))
             .collect();
-        chunks.sort_unstable_by(|a, b| a.1.chunk_digest.raw().cmp(b.1.chunk_digest.raw()));
-        for (file, c) in chunks {
+        let mut chunks: Vec<_> = chunks
+            .into_iter()
+            .map(|(file, c)| (files::digest_key(&c.chunk_digest), file, c))
+            .collect();
+        chunks.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (chunk, file, c) in chunks {
             stmt.execute(rusqlite::params![
-                c.chunk_digest.raw(),
+                chunk,
                 file,
                 c.offset as i64,
                 c.size as i64

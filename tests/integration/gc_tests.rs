@@ -586,8 +586,8 @@ async fn unreferenced_files_are_removed_in_batches() {
             let tx = velarx_db::write_tx(c)?;
             for i in 0..FILES {
                 tx.execute(
-                    "INSERT INTO files (digest, size) VALUES (unhex(?1), 10)",
-                    [format!("{i:064x}")],
+                    "INSERT INTO files (digest, size) VALUES (?1, 10)",
+                    [velarx_db::file_key(&format!("fsverity-sha256-12:{i:064x}")).unwrap()],
                 )?;
             }
             tx.commit()?;
@@ -597,7 +597,11 @@ async fn unreferenced_files_are_removed_in_batches() {
         .unwrap();
     // the last file cannot be removed: its transaction is rolled back with
     // the files it removes (2000 a transaction)
-    let last = format!("{:064x}", FILES - 1);
+    let last: String = velarx_db::file_key(&format!("fsverity-sha256-12:{:064x}", FILES - 1))
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     e.db.conn()
         .call(move |c| {
             c.execute_batch(&format!(
