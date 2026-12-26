@@ -1138,6 +1138,61 @@ async fn the_events_of_a_kubelet_that_went_away_are_not_relayed() {
         .expect("the relay ended");
 }
 
+/// With the kubelet's RuntimeClassInImageCriApi the image of a pod with a
+/// RuntimeClass is pulled and looked up with its handler: one the engine
+/// has is served from its one store, an unknown one is refused naming it.
+#[tokio::test]
+async fn images_of_a_runtime_handler() {
+    let (mock, cri) = Mock::cri();
+    let spec = |handler: &str| ImageSpec {
+        image: "alpine".into(),
+        runtime_handler: handler.into(),
+        ..Default::default()
+    };
+    for handler in ["kata", "crun"] {
+        let r = cri
+            .pull_image(Request::new(PullImageRequest {
+                image: Some(spec(handler)),
+                auth: None,
+                sandbox_config: None,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.image_ref, "sha256img");
+        let st = cri
+            .image_status(Request::new(ImageStatusRequest {
+                image: Some(spec(handler)),
+                verbose: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(st.image.unwrap().id, "sha256img");
+    }
+    assert_eq!(mock.st.lock().unwrap().pulls.len(), 2);
+    let e = cri
+        .pull_image(Request::new(PullImageRequest {
+            image: Some(spec("gvisor")),
+            auth: None,
+            sandbox_config: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    assert!(e.message().contains("\"gvisor\""), "{}", e.message());
+    assert!(e.message().contains("kata"), "{}", e.message());
+    let e = cri
+        .image_status(Request::new(ImageStatusRequest {
+            image: Some(spec("gvisor")),
+            verbose: false,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    assert_eq!(mock.st.lock().unwrap().pulls.len(), 2);
+}
+
 #[tokio::test]
 async fn images() {
     let (mock, cri) = Mock::cri();
@@ -1461,21 +1516,6 @@ async fn what_is_asked_and_cannot_be_given_is_refused() {
     }))
     .await
     .unwrap();
-
-    // an image of a runtime handler is not a separate one
-    let e = cri
-        .pull_image(Request::new(PullImageRequest {
-            image: Some(ImageSpec {
-                image: "busybox".into(),
-                runtime_handler: "kata".into(),
-                ..Default::default()
-            }),
-            auth: None,
-            sandbox_config: None,
-        }))
-        .await
-        .unwrap_err();
-    assert_eq!(e.code(), Code::Unimplemented);
 }
 
 #[tokio::test]

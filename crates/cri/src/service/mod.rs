@@ -162,6 +162,30 @@ impl<E: Engine> Cri<E> {
             .await
     }
 
+    /// Whether `handler` names the engine's default runtime (true) or another
+    /// runtime of its `[runtimes]` (false); the empty name is the default
+    /// handler.  A name the engine does not have is `InvalidArgument`.
+    pub(crate) async fn known_handler(&self, handler: &str) -> Result<bool, tonic::Status> {
+        if handler.is_empty() {
+            return Ok(false);
+        }
+        let v = self.engine.version().await.map_err(status)?;
+        if handler == v.oci_runtime {
+            return Ok(true);
+        }
+        if v.oci_runtimes.iter().any(|n| n == handler) {
+            return Ok(false);
+        }
+        Err(tonic::Status::invalid_argument(format!(
+            "unknown runtime handler {handler:?}: the engine has {}",
+            std::iter::once(&v.oci_runtime)
+                .chain(&v.oci_runtimes)
+                .map(|n| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )))
+    }
+
     /// The patterns of the pod annotations that go to the containers of a
     /// pod of the runtime handler `handler`: the node's and the handler's,
     /// and those of the workload of the pod with the annotations `pod`.

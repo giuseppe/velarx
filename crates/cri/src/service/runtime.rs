@@ -1060,23 +1060,8 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 spec.cni_ip_ranges = self.pod_cidr();
             }
         }
-        if !r.runtime_handler.is_empty() {
-            // the handlers are the runtimes of the engine: its default one by
-            // name or the others it is configured with
-            let v = self.engine.version().await.map_err(status)?;
-            if r.runtime_handler == v.oci_runtime {
-                spec.runtime.clear();
-            } else if !v.oci_runtimes.contains(&r.runtime_handler) {
-                return Err(Status::invalid_argument(format!(
-                    "unknown runtime handler {:?}: the engine has {}",
-                    r.runtime_handler,
-                    std::iter::once(&v.oci_runtime)
-                        .chain(&v.oci_runtimes)
-                        .map(|n| n.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )));
-            }
+        if self.known_handler(&r.runtime_handler).await? {
+            spec.runtime.clear();
         }
         // The sandbox is made and started, or removed, in a task of its own:
         // a kubelet that gives up (its deadline, a reset stream) drops this

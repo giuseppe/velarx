@@ -246,6 +246,7 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
         req: Request<ImageStatusRequest>,
     ) -> Result<Response<ImageStatusResponse>, Status> {
         let spec = req.get_ref().image.clone().unwrap_or_default();
+        self.known_handler(&spec.runtime_handler).await?;
         let want = if spec.image.is_empty() {
             &spec.image_ref
         } else {
@@ -289,11 +290,9 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
     ) -> Result<Response<PullImageResponse>, Status> {
         let r = req.get_ref();
         let spec = r.image.clone().unwrap_or_default();
-        if !spec.runtime_handler.is_empty() {
-            return Err(Status::unimplemented(
-                "velarx: PullImage: the images of the runtime handlers are not separate: the image store is the engine's",
-            ));
-        }
+        // (the handlers have no image store of their own, none has CRI-O's
+        // `runtime_pull_image`: the engine's is every handler's)
+        self.known_handler(&spec.runtime_handler).await?;
         let reference = if spec.user_specified_image.is_empty() {
             spec.image
         } else {
