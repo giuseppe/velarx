@@ -12,6 +12,9 @@ UNSHARE=$(command -v unshare)
 setup_file () {
     export FAKE; FAKE=$(mktemp -d "${E2E_TMPDIR:-/var/tmp}/velarx-e2e-kubeadm-script.XXXXXX")
     mkdir "$FAKE/full" "$FAKE/bare" "$FAKE/cni"
+    # the script, as a copy: the root of a user namespace has no right of its
+    # own on a checkout below another user's directory
+    cp "$SCRIPT" "$FAKE/velarx-kubeadm"
     local t
     # the tools the script itself uses
     for t in bash env id stat mktemp cat cmp chmod mv sed awk grep head cut sort tr dirname ps ss swapon sysctl modprobe curl rm mkdir ls rmdir ip getenforce; do
@@ -58,7 +61,7 @@ setup () { "$UNSHARE" -rm true 2> /dev/null || skip "no user namespaces"; }
 teardown_file () { rm -rf "$FAKE"; }
 
 # as root of a user namespace: the root check passes, nothing is changed
-kv () { PATH=$FAKE/full "$UNSHARE" -rm "$SCRIPT" "$@"; }
+kv () { PATH=$FAKE/full "$UNSHARE" -rm "$FAKE/velarx-kubeadm" "$@"; }
 
 @test "shellcheck is clean" {
     command -v shellcheck > /dev/null || skip "no shellcheck"
@@ -128,7 +131,7 @@ kv () { PATH=$FAKE/full "$UNSHARE" -rm "$SCRIPT" "$@"; }
 }
 
 @test "every missing prerequisite is reported at once" {
-    run env PATH=$FAKE/bare "$UNSHARE" -rm "$SCRIPT" check
+    run env PATH=$FAKE/bare "$UNSHARE" -rm "$FAKE/velarx-kubeadm" check
     echo "$output"
     [ "$status" -ne 0 ]
     local t
@@ -141,7 +144,7 @@ kv () { PATH=$FAKE/full "$UNSHARE" -rm "$SCRIPT" "$@"; }
 # user namespace of its own, the owner there of the files of the test)
 @test "a user who is not root is refused" {
     "$UNSHARE" -U --map-user=1000 --map-group=1000 true 2> /dev/null || skip "unshare cannot map a user who is not root"
-    run env PATH=$FAKE/full "$UNSHARE" -U --map-user=1000 --map-group=1000 "$SCRIPT" check
+    run env PATH=$FAKE/full "$UNSHARE" -U --map-user=1000 --map-group=1000 "$FAKE/velarx-kubeadm" check
     echo "$output"
     [ "$status" -ne 0 ]
     [[ $output == *"run as root"* ]]
