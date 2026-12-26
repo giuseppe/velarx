@@ -1334,6 +1334,9 @@ impl ImageService {
             return Ok(None);
         }
         velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::DeleteImage));
+        // (the removal is durable before what the row named goes: a power
+        // loss never brings the row back without its files)
+        self.db.sync_commits().await?;
         // (what the driver keeps of the image is forgotten; one it cannot
         // remove now goes with the next collection, which keeps only what the
         // images have: the removal of the image, recorded above, stands)
@@ -1460,6 +1463,7 @@ impl ImageService {
         };
 
         self.db.insert_image_tag(&tag).await?;
+        self.db.sync_commits().await?;
         info!("Tag inserted successfully");
         Ok(())
     }
@@ -1528,6 +1532,9 @@ impl ImageService {
                 .delete_image_digest_name(&repository, &digest)
                 .await?;
             removed.push(format!("{repository}@{digest}"));
+        }
+        if !removed.is_empty() {
+            self.db.sync_commits().await?;
         }
         Ok(removed)
     }

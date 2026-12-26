@@ -120,7 +120,7 @@ async fn leases_that_cannot_be_read_are_read_again_at_the_next_change() {
     rename("hidden", "container_ext").await.unwrap();
     state
         .db
-        .update_container_state("c1", RecordState::Created, None, None, None, None)
+        .set_container_state("c1", RecordState::Created, None, None, None, None)
         .await
         .unwrap();
     waiting.await.unwrap();

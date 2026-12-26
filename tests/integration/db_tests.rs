@@ -61,7 +61,7 @@ async fn test_container_crud() {
     let by_name = db.get_container("test-container").await.unwrap();
     assert_eq!(by_name.id, "test123");
 
-    db.update_container_state(
+    db.set_container_state(
         "test123",
         RecordState::Running,
         Some(12345),
@@ -86,7 +86,11 @@ async fn test_container_crud() {
 }
 
 /// The dependents of a container and the SELinux levels in use come from
-/// what the insert recorded of the configs, not from reading every config.
+/// what the insert recorded, not from reading every config: what a
+/// container needs is resolved to an id (by id, name or id prefix) when it
+/// is recorded, so a rename keeps it and a new container of the old name
+/// does not take it; a target that is no container is the sandbox of a
+/// pod; a label or an argument that says `container:` is nothing.
 #[tokio::test]
 async fn the_dependents_and_the_levels_are_recorded_with_the_containers() {
     let db = Database::open_in_memory().await.unwrap();
@@ -100,63 +104,70 @@ async fn the_dependents_and_the_levels_are_recorded_with_the_containers() {
         created_at: "2024-01-01T00:00:00Z".to_string(),
         ..Default::default()
     };
-    let inserts = [
-        record(
-            id,
-            "c1",
-            serde_json::json!({"selinux": {"level": "s0:c1,c2"}}),
-        ),
-        record(
-            "a",
-            "by-id",
-            serde_json::json!({"network_mode": format!("container:{id}")}),
-        ),
-        record(
-            "b",
-            "by-name",
-            serde_json::json!({"options": {"pid_ns": "container:c1"}}),
-        ),
-        record(
-            "c",
-            "by-prefix",
-            serde_json::json!({"options": {"ipc_ns": "container:8003092664cc"}}),
-        ),
-        record("d", "requires", serde_json::json!({"requires": [id]})),
-        record(
-            "e",
-            "other",
-            serde_json::json!({"network_mode": "container:other",
-            "selinux": {"files": true, "file_level": "s0:c3,c4"}}),
-        ),
-        record(
-            "f",
-            "short",
-            serde_json::json!({"network_mode": "container:8003"}),
-        ),
+    db.insert_container(&record(
+        id,
+        "c1",
+        serde_json::json!({"selinux": {"level": "s0:c1,c2"}}),
+    ))
+    .await
+    .unwrap();
+    let needing = [
+        ("a", "by-id", id),
+        ("b", "by-name", "c1"),
+        ("c", "by-prefix", "8003092664cc"),
+        ("d", "requires", id),
+        ("p", "of-a-pod", "feedfeedfeedfeed"),
     ];
-    for r in &inserts {
-        db.insert_container(r).await.unwrap();
+    for (cid, name, target) in needing {
+        db.insert_container_needing(
+            &record(cid, name, serde_json::json!({})),
+            vec![target.to_string()],
+        )
+        .await
+        .unwrap();
     }
+    db.insert_container(&record(
+        "e",
+        "labelled",
+        serde_json::json!({"labels": {"peer": "container:c1"}, "command": ["container:c1"],
+            "selinux": {"files": true, "file_level": "s0:c3,c4"}}),
+    ))
+    .await
+    .unwrap();
     assert_eq!(
-        db.container_dependents(id, "c1").await.unwrap(),
+        db.container_dependents(id).await.unwrap(),
         ["a", "b", "c", "d"]
     );
-    assert!(db
-        .container_dependents("a", "by-id")
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(db.container_dependents("a").await.unwrap().is_empty());
+    assert_eq!(
+        db.container_dependents("feedfeedfeedfeed").await.unwrap(),
+        ["p"]
+    );
     // (`/NAME` is the name too, found by the index of the names)
     assert_eq!(db.get_container("/c1").await.unwrap().id, id);
     let mut levels = db.selinux_levels().await.unwrap();
     levels.sort();
     assert_eq!(levels, ["s0:c1,c2", "s0:c3,c4"]);
-    // a removed container is nobody's dependent any more
-    db.delete_container("by-id").await.unwrap();
+    // a rename keeps the dependents; a new container of the old name has none
+    db.rename_container(id, "renamed").await.unwrap();
+    db.insert_container(&record("f", "c1", serde_json::json!({})))
+        .await
+        .unwrap();
+    assert!(db.container_dependents("f").await.unwrap().is_empty());
     assert_eq!(
-        db.container_dependents(id, "c1").await.unwrap(),
-        ["b", "c", "d"]
+        db.container_dependents(id).await.unwrap(),
+        ["a", "b", "c", "d"]
     );
+    // a container others need is kept by the database itself
+    let err = db.delete_container(id).await.unwrap_err();
+    assert!(matches!(err, velarx_types::DbError::InUse(_)), "{err}");
+    // a removed container is nobody's dependent any more
+    for d in ["by-id", "by-name", "by-prefix"] {
+        db.delete_container(d).await.unwrap();
+    }
+    assert_eq!(db.container_dependents(id).await.unwrap(), ["d"]);
+    db.delete_container("requires").await.unwrap();
+    db.delete_container(id).await.unwrap();
 }
 
 /// What a `run` reads of the store does not grow with the images and the
@@ -663,7 +674,7 @@ async fn test_a_change_of_a_container_wakes_the_watcher_of_another_connection() 
     );
 
     writer
-        .update_container_state("c1", RecordState::Running, Some(7), None, None, None)
+        .set_container_state("c1", RecordState::Running, Some(7), None, None, None)
         .await
         .unwrap();
     watch.changed().await.unwrap();
@@ -701,7 +712,7 @@ async fn test_a_watch_made_before_a_change_sees_it_whenever_it_is_read() {
         ..Default::default()
     };
     db.insert_container(&record).await.unwrap();
-    db.update_container_state("c2", RecordState::Running, None, None, None, None)
+    db.set_container_state("c2", RecordState::Running, None, None, None, None)
         .await
         .unwrap();
     // two changes before the first look: one wake-up or two (the watch of
@@ -1054,9 +1065,11 @@ async fn a_new_container_has_its_layers_and_needs_its_image() {
     let layers = vec![LayerKey::Whole(digest_of(1)), LayerKey::Toc(digest_of(2))];
     db.insert_new_container(
         &named_record("a", "a", &image),
-        layers.clone(),
-        vec![image.clone()],
-        vec![],
+        velarx_db::NewContainer {
+            layers: layers.clone(),
+            images: vec![image.clone()],
+            ..Default::default()
+        },
         None,
     )
     .await
@@ -1069,9 +1082,11 @@ async fn a_new_container_has_its_layers_and_needs_its_image() {
     let err = db
         .insert_new_container(
             &named_record("b", "b", &image),
-            layers.clone(),
-            vec![image.clone()],
-            vec![],
+            velarx_db::NewContainer {
+                layers: layers.clone(),
+                images: vec![image.clone()],
+                ..Default::default()
+            },
             None,
         )
         .await
@@ -1082,9 +1097,11 @@ async fn a_new_container_has_its_layers_and_needs_its_image() {
     // (an image that is being pulled is not a row)
     db.insert_new_container(
         &named_record("c", "c", &image),
-        layers,
-        vec![],
-        vec![],
+        velarx_db::NewContainer {
+            layers,
+            images: vec![],
+            ..Default::default()
+        },
         None,
     )
     .await
@@ -1103,9 +1120,11 @@ async fn a_new_container_needs_the_images_of_its_mounts() {
     let err = db
         .insert_new_container(
             &named_record("a", "a", &image),
-            layers.clone(),
-            vec![image.clone(), gone.clone()],
-            vec![],
+            velarx_db::NewContainer {
+                layers: layers.clone(),
+                images: vec![image.clone(), gone.clone()],
+                ..Default::default()
+            },
             None,
         )
         .await
@@ -1118,9 +1137,11 @@ async fn a_new_container_needs_the_images_of_its_mounts() {
     assert!(db.container_layers("a").await.unwrap().is_empty());
     db.insert_new_container(
         &named_record("a", "a", &image),
-        layers,
-        vec![image.clone()],
-        vec![],
+        velarx_db::NewContainer {
+            layers,
+            images: vec![image.clone()],
+            ..Default::default()
+        },
         None,
     )
     .await

@@ -1982,6 +1982,9 @@ impl ImageService {
                 })
                 .await?;
             drop(hold);
+            // (the image and its names: what the user pulled, durable when
+            // the pull returns; its files were synced before its rows)
+            self.db.sync_commits().await?;
 
             debug!("Database updated after {:?}", start.elapsed());
         }

@@ -610,6 +610,67 @@ away.  A layer whose image lives in an additional store that is gone cannot
 be run: the error names the layer and the store, and nothing is pulled; the
 remedy is to remove the store from the configuration and pull the image.
 
+## What survives a crash of the machine
+
+The database is a WAL with `synchronous = NORMAL`: a commit appends to the
+log and syncs nothing, and a crash of the machine (a power loss, a kernel
+panic) loses the commits no sync covered, a suffix of them.  What is left
+is always a prefix of the commits, never a torn one.  On top of that the
+store keeps one contract, and every table is in one of its three classes
+(`crates/db/src/persistence.rs`, whose test fails on a table without one):
+
+- **Durable**: what the user made and nothing can make again.  The rows are
+  synced before the operation returns, once per operation: the file systems
+  the operation wrote (a `syncfs` of each, resolved as the writes resolved
+  them), then the log and its directory (`Database::sync_log`,
+  `Database::sync_commits`).  A row of a container thrown away (`--rm`, a
+  build step) is not durable: such a container does not survive a crash.
+- **Claims**: a row that says data is on disk is committed only after that
+  data was synced: the data first, then the row that points at it.  A crash
+  loses the row at worst (the sweep at the next boot removes what no row
+  names); a row whose data is not there cannot be left.  Where it is cheap
+  the data is checked when it is used (a container thrown away whose bundle
+  is gone is removed by the pass of the next boot).
+- **Recoverable**: a cache, a hint, a counter, a pool.  Never synced on its
+  own (it rides on the syncs of the durable writes around it); a lost row
+  is made again or not needed, by the path named in `persistence.rs`, each
+  with a test.
+
+| Table | Class | Why | After a crash |
+| --- | --- | --- | --- |
+| `images`, `image_tags`, `image_digest_names`, `image_name_history`, `manifest_lists`, `manifest_list_names`, `pulled_images` | durable | a pull, a tag, a commit, a build of the user | synced by the operation |
+| `store_settings` | durable | the settings the store was made with | written with the tables, in the first commit of the store |
+| `layers`, `image_layers`, `files`, `file_refs`, `chunk_locations`, `inlined_files` | claim | they say the files of a layer are in the pool | written after the syncs of the staging area and of the store |
+| `containers`, `container_ext`, `container_layers`, `container_deps`, `pod_joiners`, `secret_users` | durable (claim on the bundle) | a container the user made | its files synced before its row, the log after |
+| `secrets` | durable (claim on the data of the file driver) | a secret the user made | its file and directory synced before its row |
+| `networks`, `network_ipam`, `network_owners`, `network_attachments`, `host_ports`, `sandbox_levels`, `userns_allocations` | durable | networks and the reservations of containers | synced by the operation |
+| `volumes` | durable (a copy of `volume.json`) | a volume the user made | its directory synced before its row; `system check --repair` makes a lost row again from the directory |
+| `build_cache` | recoverable | a cache of the build steps | a miss: the step runs again |
+| `image_checks` | recoverable | when `system check` looked at an image | checked again |
+| `blob_sources` | recoverable | where a blob may be mounted from on a push | pushed whole |
+| `netns_pool` | recoverable | the namespaces made ahead of time | a slot whose namespace is gone is forgotten |
+| `container_inserts` | recoverable | a counter compared in one process | none outlives a crash |
+| the run state of a container (`state`, `pid`, the times, the exit code) | recoverable | what the monitor and the runtime say | the pass of a new boot stops what ran, `refresh_state` asks the runtime |
+
+A delete of a row whose data lives outside it is in two phases: the row is
+marked first, in one transaction with the check that allows the delete (a
+secret `deleting`, a container `removing`), and synced when the row is
+durable; then the data goes (already absent data is no error); then the row.
+An interrupted removal is finished by the next process that opens the store,
+and a crash never brings back a row whose data was deleted.  A volume is the
+exception that keeps its directory as the truth: its directory is moved to a
+`.dead-` name and its row deleted, both synced, before its data goes.
+
+A change of the state of a container is written only over the state that was
+read (`update_container_state` compares it), so that a listing that read a
+container running does not write it back over the exit a monitor recorded in
+the meantime.
+
+The SQLite library must not have the bug of the reset of the WAL (3.7.0 to
+3.51.2, fixed in 3.51.3, 3.50.7 and 3.44.6): with two connections that write
+and checkpoint at the same instant, it may lose commits or corrupt the
+store.  velarx refuses to open a store with a library that has it.
+
 ## Between versions
 
 Nothing is compatible between versions (README); the version of

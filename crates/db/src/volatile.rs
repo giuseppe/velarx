@@ -41,12 +41,15 @@
 //! then: a process that commits later makes it at its own close, after its
 //! commits.
 //!
-//! The create of a container that stays (not `--rm`, not a build step) syncs
-//! the log at its end ([`crate::Database::sync_log`]): its row, with its
-//! dependencies, anonymous volumes, network addresses and the users of its
-//! secrets, survives a crash of the machine, so the sweep of what no row
-//! names keeps its files (whose file systems it syncs first: bundle,
-//! secrets, volumes).  A container thrown away does not pay for it.
+//! What the user made is synced before the operation returns, and a row
+//! that claims data only after the data (the contract and the class of each
+//! table: [`crate::persistence`], `docs/STORAGE.md`).  The create of a
+//! container that stays (not `--rm`, not a build step) syncs the file
+//! systems it wrote (bundle, secrets, volumes) before its row and the log
+//! after it: its row, with its dependencies, anonymous volumes, network
+//! addresses and the users of its secrets, survives a crash of the machine,
+//! so the sweep of what no row names keeps its files.  A container thrown
+//! away does not pay for it.
 //!
 //! A scope is one call on a connection (one function of the crate): [`run`].
 //! What a function of the crate does outside of a [`run`] is durable.
@@ -277,8 +280,7 @@ mod tests {
         crate::apply_pragmas(&conn, true, 2000).unwrap();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS t (a INTEGER);
-             CREATE TABLE IF NOT EXISTS containers (id TEXT, name TEXT, config TEXT);
-             CREATE TABLE IF NOT EXISTS container_deps (container_id TEXT, target TEXT);",
+             CREATE TABLE IF NOT EXISTS containers (id TEXT, name TEXT, config TEXT);",
         )
         .unwrap();
         conn

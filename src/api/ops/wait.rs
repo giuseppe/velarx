@@ -464,7 +464,7 @@ mod tests {
         .await;
         let s = state.clone();
         let m = wait_then(&state, "c1", &[W::NextExit], async move {
-            s.db.update_container_state(
+            s.db.set_container_state(
                 "c1",
                 RecordState::Exited,
                 None,
@@ -483,7 +483,7 @@ mod tests {
         record(&state, "c2", RecordState::Created, None).await;
         let s = state.clone();
         let m = wait_then(&state, "c2", &[W::NextExit, W::Exited], async move {
-            s.db.update_container_state(
+            s.db.set_container_state(
                 "c2",
                 RecordState::Exited,
                 None,
@@ -525,7 +525,7 @@ mod tests {
                 }
             }
             // (a later run)
-            s.db.update_container_state(
+            s.db.set_container_state(
                 "c1",
                 RecordState::Exited,
                 None,

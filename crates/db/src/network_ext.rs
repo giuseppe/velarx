@@ -17,15 +17,15 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use velarx_types::{DbError, DbResult};
 
 pub const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS network_owners (
+CREATE TABLE network_owners (
     id TEXT PRIMARY KEY,
     spec TEXT NOT NULL
 );
-CREATE TRIGGER IF NOT EXISTS containers_network_owner AFTER DELETE ON containers
+CREATE TRIGGER containers_network_owner AFTER DELETE ON containers
 BEGIN
     DELETE FROM network_owners WHERE id = OLD.id;
 END;
-CREATE TABLE IF NOT EXISTS network_attachments (
+CREATE TABLE network_attachments (
     owner TEXT NOT NULL REFERENCES network_owners(id) ON DELETE CASCADE,
     network_id TEXT NOT NULL,
     idx INTEGER NOT NULL,
@@ -35,9 +35,9 @@ CREATE TABLE IF NOT EXISTS network_attachments (
     remote TEXT,
     PRIMARY KEY (owner, network_id)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_network_attachments_ip ON network_attachments(network_id, ip);
-CREATE INDEX IF NOT EXISTS idx_network_attachments_network ON network_attachments(network_id);
-CREATE TABLE IF NOT EXISTS netns_pool (
+CREATE UNIQUE INDEX idx_network_attachments_ip ON network_attachments(network_id, ip);
+CREATE INDEX idx_network_attachments_network ON network_attachments(network_id);
+CREATE TABLE netns_pool (
     slot TEXT NOT NULL,
     network_id TEXT NOT NULL,
     idx INTEGER NOT NULL,
@@ -45,28 +45,28 @@ CREATE TABLE IF NOT EXISTS netns_pool (
     ip6 TEXT,
     PRIMARY KEY (slot, network_id)
 );
-CREATE INDEX IF NOT EXISTS idx_netns_pool_ip ON netns_pool(network_id, ip);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_network_attachments_ip6 ON network_attachments(network_id, ip6);
+CREATE INDEX idx_netns_pool_ip ON netns_pool(network_id, ip);
+CREATE UNIQUE INDEX idx_network_attachments_ip6 ON network_attachments(network_id, ip6);
 -- The host ports picked for the published ports given without one (`-p 80`):
 -- one owner each, from the create to the removal.
-CREATE TABLE IF NOT EXISTS host_ports (
+CREATE TABLE host_ports (
     owner TEXT NOT NULL REFERENCES network_owners(id) ON DELETE CASCADE,
     host_ip TEXT NOT NULL,
     proto TEXT NOT NULL,
     port INTEGER NOT NULL,
     PRIMARY KEY (host_ip, proto, port)
 );
-CREATE INDEX IF NOT EXISTS idx_host_ports_owner ON host_ports(owner);
+CREATE INDEX idx_host_ports_owner ON host_ports(owner);
 -- (a port is looked for on every address: the primary key, address first,
 -- cannot find it)
-CREATE INDEX IF NOT EXISTS idx_host_ports_port ON host_ports(proto, port);
+CREATE INDEX idx_host_ports_port ON host_ports(proto, port);
 -- The last address given on a network: the next is the one after it, as in
 -- podman's IPAM (`getFreeIPFromBucket` of netavark's, its `lastIP`), so
 -- that the address of a container that just went is not given again while
 -- the host side of its network may still be there (the kernel takes a
 -- namespace down on its own time) or the neighbours still have its old
 -- link address.
-CREATE TABLE IF NOT EXISTS network_ipam (
+CREATE TABLE network_ipam (
     network_id TEXT PRIMARY KEY,
     last_ip TEXT,
     last_ip6 TEXT

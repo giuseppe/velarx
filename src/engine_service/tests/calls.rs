@@ -677,7 +677,7 @@ async fn a_wait_is_armed_then_met_and_ends_with_its_caller() {
             // (another process records the run that follows)
             state
                 .db
-                .update_container_state(
+                .set_container_state(
                     "c1",
                     RecordState::Exited,
                     None,

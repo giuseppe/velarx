@@ -631,10 +631,11 @@ async fn test_a_create_holds_its_volumes_and_a_rename_is_refused() {
     assert!(matches!(err, VolumeError::InUse(_)), "{err:?}");
 }
 
-/// A create syncs the file system of the bundle and then the log of the
-/// store when its container stays, so that the row and the files it names
-/// survive a crash of the machine, and not when the container is thrown
-/// away (`--rm`, a build step).
+/// A create syncs the file system of the bundle before its row and then the
+/// log of the store when its container stays, so that the row and the files
+/// it names survive a crash of the machine and the row never reaches the
+/// disk before them, and not when the container is thrown away (`--rm`, a
+/// build step).
 #[tokio::test]
 async fn test_a_create_syncs_its_bundle_and_the_log_only_for_a_container_that_stays() {
     let e = super::common::env().await;
@@ -668,11 +669,15 @@ async fn test_a_create_syncs_its_bundle_and_the_log_only_for_a_container_that_st
         .await
         .unwrap();
     let bundle = with.containers.bundle_dir(&plain);
-    assert_eq!(syncs(), [(vec![bundle, volumes.clone()], None)]);
+    assert_eq!(
+        syncs(),
+        [(vec![bundle, volumes.clone()], None), (vec![], None)]
+    );
     // (a writable layer over the directory, a sub path of a volume)
     let mut req = create_with_id(&rootfs, &id(9));
     req.image.push_str(":O");
     let mut mount = volume_mount(&with).await;
+    syncs();
     let data = with.volumes.get("v").await.unwrap().mountpoint;
     std::fs::create_dir(data.join("sub")).unwrap();
     mount.subpath = Some("sub".into());
@@ -691,7 +696,7 @@ async fn test_a_create_syncs_its_bundle_and_the_log_only_for_a_container_that_st
     files.extend([data.clone(), data.join("sub")]);
     // (those not there are not opened: a container with no secrets)
     files.retain(|f| f.exists());
-    assert_eq!(syncs(), [(files, None)]);
+    assert_eq!(syncs(), [(files, None), (vec![], None)]);
 }
 
 /// A create records the users of its secrets with its row, in one step: a
@@ -1218,7 +1223,7 @@ async fn test_the_service_does_not_take_a_container_a_starter_is_starting() {
     );
 
     // The starter is done.
-    e.db.update_container_state(&id, RecordState::Running, Some(1), None, None, None)
+    e.db.set_container_state(&id, RecordState::Running, Some(1), None, None, None)
         .await
         .unwrap();
     drop(starter);
@@ -1275,7 +1280,7 @@ async fn adoption_record(
     match meanwhile {
         Meanwhile::Nothing => {}
         Meanwhile::Started => {
-            e.db.update_container_state(&id, RecordState::Running, Some(1), None, None, None)
+            e.db.set_container_state(&id, RecordState::Running, Some(1), None, None, None)
                 .await
                 .unwrap()
         }
@@ -1555,18 +1560,24 @@ async fn a_held_sandbox_stays_while_a_container_depends_on_it() {
     let pods = PodService::new(with.containers.clone(), root.clone());
     let pod = "5a".repeat(32);
     held_pod(&root, &pod, &["member"]);
-    e.db.insert_container(&joining(&with, "member", RecordState::Initialized, &pod))
-        .await
-        .unwrap();
+    e.db.insert_container_needing(
+        &joining(&with, "member", RecordState::Initialized, &pod),
+        vec![pod.to_string()],
+    )
+    .await
+    .unwrap();
     let err = pods.close_sandbox(&pod).await.unwrap_err().to_string();
     assert!(err.contains("member"), "{err}");
     assert_eq!(pods.get(&pod).await.unwrap().state, PodState::Running);
 
     // (a container of its own that joins it, whose record is not read)
     e.db.delete_container("member").await.unwrap();
-    e.db.insert_container(&joining(&with, "joiner", RecordState::Exited, &pod))
-        .await
-        .unwrap();
+    e.db.insert_container_needing(
+        &joining(&with, "joiner", RecordState::Exited, &pod),
+        vec![pod.to_string()],
+    )
+    .await
+    .unwrap();
     spoil_record(&e.db, "joiner").await;
     let err = pods.close_sandbox(&pod).await.unwrap_err().to_string();
     assert!(err.contains("joiner"), "{err}");
@@ -1575,9 +1586,12 @@ async fn a_held_sandbox_stays_while_a_container_depends_on_it() {
     // a member that the removal could not remove
     let other = "5c".repeat(32);
     held_pod(&root, &other, &["stuck"]);
-    e.db.insert_container(&joining(&with, "stuck", RecordState::Exited, &other))
-        .await
-        .unwrap();
+    e.db.insert_container_needing(
+        &joining(&with, "stuck", RecordState::Exited, &other),
+        vec![other.to_string()],
+    )
+    .await
+    .unwrap();
     spoil_record(&e.db, "stuck").await;
     let err = pods.remove(&other, true).await.unwrap_err().to_string();
     assert!(err.contains("stuck"), "{err}");
@@ -1605,9 +1619,12 @@ async fn a_held_sandbox_whose_stop_did_not_end_is_neither_made_again_nor_joined(
     }
     .modify(&pod, |p| p.closing = true)
     .unwrap();
-    e.db.insert_container(&joining(&with, "halfway", RecordState::Created, &pod))
-        .await
-        .unwrap();
+    e.db.insert_container_needing(
+        &joining(&with, "halfway", RecordState::Created, &pod),
+        vec![pod.to_string()],
+    )
+    .await
+    .unwrap();
     let err = pods.open_sandbox(&pod).await.unwrap_err().to_string();
     assert!(err.contains("not stopped whole"), "{err}");
     let err = with
@@ -1791,9 +1808,12 @@ async fn a_member_does_not_join_the_namespaces_of_a_start_that_was_not_recorded(
         with.containers.sandbox(&pod).is_some(),
         "its namespaces open"
     );
-    e.db.insert_container(&joining(&with, "early", RecordState::Created, &pod))
-        .await
-        .unwrap();
+    e.db.insert_container_needing(
+        &joining(&with, "early", RecordState::Created, &pod),
+        vec![pod.to_string()],
+    )
+    .await
+    .unwrap();
     // (its bundle, as its create left it)
     let bundle = root.join("bundles").join("early");
     std::fs::create_dir_all(&bundle).unwrap();
@@ -2089,7 +2109,7 @@ async fn the_staging_of_a_checkpoint_holds_the_start_lock_of_the_container() {
         async move { svc.stage_restore("started", file, false).await }
     });
     until_lock_waited(told).await;
-    e.db.update_container_state("started", RecordState::Running, Some(1), None, None, None)
+    e.db.set_container_state("started", RecordState::Running, Some(1), None, None, None)
         .await
         .unwrap();
     drop(start);

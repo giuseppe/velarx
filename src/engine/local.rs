@@ -298,7 +298,7 @@ mod tests {
                     c.execute_batch(
                         "INSERT INTO containers (id, name, image_id, config, created_at, state)
                            VALUES ('dependent','dependent','i','{}','now','created');
-                         INSERT INTO container_deps (container_id, target) VALUES ('dependent','kept');",
+                         INSERT INTO container_deps (container_id, target_id) VALUES ('dependent','kept');",
                     )?;
                     Ok(())
                 })

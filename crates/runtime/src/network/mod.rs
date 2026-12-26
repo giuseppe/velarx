@@ -518,6 +518,8 @@ impl NetworkService {
                 .await
             {
                 Ok(()) => {
+                    // (a network is a row only: durable when the create returns)
+                    self.db.sync_commits().await?;
                     info!("Created network {} ({})", record.name, id);
                     return Ok(id);
                 }
@@ -854,6 +856,8 @@ impl NetworkService {
             }
             Err(e) => return Err(e.into()),
         }
+        // (the removal is durable before what the network had goes)
+        self.db.sync_commits().await?;
         match def {
             Ok(Some(def)) => self.engine.network_removed(&def).await?,
             // (a network of a driver on a socket: those on it let it go)

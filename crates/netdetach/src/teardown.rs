@@ -228,8 +228,7 @@ impl Detach {
         let owned = id.to_string();
         a.call(move |c| {
             let this = velarx_db::get_container(c, &owned)?;
-            let name = this.name.unwrap_or_default();
-            for dependent in velarx_db::container_dependents(c, &this.id, &name)? {
+            for dependent in velarx_db::container_dependents(c, &this.id)? {
                 let dependent = velarx_db::get_container(c, &dependent)?;
                 let joins = serde_json::from_str::<JoinedNetwork>(&dependent.config)
                     .is_ok_and(|j| matches!(j.network_mode, NetworkMode::Container(_)));
@@ -383,7 +382,7 @@ pub(crate) mod tests {
                        ('b', 'bn', 'i', '{\"network_mode\":\"container:an\"}', 'running', 'now'),
                        ('c', 'cn', 'i', '{\"options\":{\"pid_ns\":\"container:a\"}}', 'running', 'now'),
                        ('e', 'en', 'i', '{\"network_mode\":\"container:a\"}', 'exited', 'now');
-                     INSERT INTO container_deps (container_id, target) VALUES ('b','an'), ('c','a'), ('e','a');",
+                     INSERT INTO container_deps (container_id, target_id) VALUES ('b','a'), ('c','a'), ('e','a');",
                 )?;
                 Ok(())
             })

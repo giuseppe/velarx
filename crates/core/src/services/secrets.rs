@@ -313,7 +313,9 @@ impl SecretStore {
                         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                         .open(&path)?;
                     f.write_all(data)?;
-                    f.sync_all()
+                    f.sync_all()?;
+                    // (its name too: the row that names it comes after)
+                    std::fs::File::open(&self.dir)?.sync_all()
                 })();
                 if written.is_err() {
                     let _ = std::fs::remove_file(&path);
@@ -495,6 +497,9 @@ impl SecretStore {
                 db_err(e)
             });
         }
+        // (the secret is durable before the data of the one it replaced
+        // goes)
+        self.db.sync_commits().await.map_err(db_err)?;
         if let Some(o) = old {
             let delete = async {
                 let d = Driver::new(&o.driver, &o.driver_opts)?;
@@ -629,6 +634,9 @@ impl SecretStore {
                 container,
             });
         }
+        // (taken durably before its data goes: a power loss never brings
+        // back a secret that is not taken without its data)
+        self.db.sync_commits().await.map_err(db_err)?;
         self.driver_delete(&driver, &info.id).await?;
         let id = info.id.clone();
         self.db
@@ -811,8 +819,14 @@ mod tests {
             .await
             .unwrap();
         let c1 = velarx_db::testing::container("c1", "i");
-        (s.db
-            .insert_new_container(&c1, vec![], vec![], vec![id], None))
+        (s.db.insert_new_container(
+            &c1,
+            velarx_db::NewContainer {
+                secrets: vec![id],
+                ..Default::default()
+            },
+            None,
+        ))
         .await
         .unwrap();
         assert!(matches!(
@@ -838,8 +852,14 @@ mod tests {
             .await
             .unwrap();
         let c = |id: &str| velarx_db::testing::container(id, "i");
-        (s.db
-            .insert_new_container(&c("c1"), vec![], vec![], vec![used], None))
+        (s.db.insert_new_container(
+            &c("c1"),
+            velarx_db::NewContainer {
+                secrets: vec![used],
+                ..Default::default()
+            },
+            None,
+        ))
         .await
         .unwrap();
         let refused = s.remove("used").await;
@@ -849,9 +869,14 @@ mod tests {
         );
         assert_eq!(s.data("used").await.unwrap().1, b"x");
         s.remove("gone").await.unwrap();
-        let err = (s
-            .db
-            .insert_new_container(&c("c2"), vec![], vec![], vec![gone.clone()], None))
+        let err = (s.db.insert_new_container(
+            &c("c2"),
+            velarx_db::NewContainer {
+                secrets: vec![gone.clone()],
+                ..Default::default()
+            },
+            None,
+        ))
         .await
         .unwrap_err();
         assert!(
@@ -981,9 +1006,14 @@ mod tests {
             .await
             .unwrap();
         let c1 = velarx_db::testing::container("c1", "i");
-        let err = (s
-            .db
-            .insert_new_container(&c1, vec![], vec![], vec![id.clone()], None))
+        let err = (s.db.insert_new_container(
+            &c1,
+            velarx_db::NewContainer {
+                secrets: vec![id.clone()],
+                ..Default::default()
+            },
+            None,
+        ))
         .await
         .unwrap_err();
         assert!(matches!(err, velarx_types::DbError::NotFound(_)), "{err}");

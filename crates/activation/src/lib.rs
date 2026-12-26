@@ -352,6 +352,12 @@ impl KeptListener {
         Some((format!("{}.{dev}.{ino}", self.prefix), self.copy))
     }
 
+    /// The socket file it was bound at, by its numbers ([`SocketFile::id`]),
+    /// for [`turn_away`]; none when it was not known at the bind.
+    pub fn bound(&self) -> Option<(u64, u64)> {
+        self.bound.as_ref().map(SocketFile::id)
+    }
+
     /// Take its socket away, unless another process bound the path since:
     /// what a process that keeps nothing for the next does as it ends.
     pub fn remove_socket(&self) {
@@ -359,6 +365,38 @@ impl KeptListener {
             bound.remove_at(&self.socket);
         }
     }
+}
+
+/// Turn away the clients of `listener`, bound at `socket`, whose service
+/// gave up: in every process that holds it (the store of the service
+/// manager, the engine a reload hands it to) a connect is refused from now
+/// on, and those that wait in its backlog are closed, so that none waits
+/// for an answer that never comes.  A client that is refused binds the
+/// socket again and serves itself ([`connect_or_bind_held`]); the socket
+/// file `bound` ([`KeptListener::bound`]) is taken away if it is still at
+/// `socket`, so that the next engine binds it again rather than take this
+/// listener.
+pub fn turn_away(
+    listener: &std::os::unix::net::UnixListener,
+    socket: &Path,
+    bound: Option<(u64, u64)>,
+) -> io::Result<()> {
+    let _lock = take_lock(socket)?;
+    // (of the socket, not of this descriptor: every copy refuses)
+    rustix::net::shutdown(listener, rustix::net::Shutdown::Read)?;
+    listener.set_nonblocking(true)?;
+    loop {
+        match listener.accept() {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e),
+        }
+    }
+    // (under the lock held: not `SocketFile::remove_at`, which takes it)
+    if bound.and_then(|id| SocketFile::adopt(socket, id)).is_some() {
+        std::fs::remove_file(socket)?;
+    }
+    Ok(())
 }
 
 /// Under the lock: a connection to the instance that serves `socket`, or
@@ -1310,6 +1348,56 @@ pub fn connect_through(socket: PathBuf, connector: velarx_sys::connector::Connec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `s.sock` in a directory of `dir` that only its owner reaches, as the
+    /// lock of a socket wants.
+    fn private_socket(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let private = dir.join("private");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&private)
+            .unwrap();
+        private.join("s.sock")
+    }
+
+    /// A listener turned away refuses a connect in every copy (the one
+    /// the service manager keeps), and closes the connection that waited in
+    /// its backlog: its client reads the end, not nothing ever.  Its socket
+    /// file, not known here, stays.
+    #[test]
+    fn a_listener_turned_away_refuses_in_every_copy() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = private_socket(dir.path());
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let _kept = listener.try_clone().unwrap();
+        let mut waiting = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        turn_away(&listener, &socket, None).unwrap();
+        assert_eq!(waiting.read(&mut [0u8; 1]).unwrap(), 0);
+        let refused = std::os::unix::net::UnixStream::connect(&socket).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(socket.exists());
+    }
+
+    /// A listener turned away takes its own socket file away, for the next
+    /// to bind the path again, and not one bound at the path since.
+    #[test]
+    fn a_listener_turned_away_takes_only_its_own_socket_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = private_socket(dir.path());
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let bound = socket_file_id(&socket).map(|f| f.id());
+        turn_away(&listener, &socket, bound).unwrap();
+        assert!(!socket.exists());
+
+        let old = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let old_file = socket_file_id(&socket).map(|f| f.id());
+        std::fs::remove_file(&socket).unwrap();
+        let _new = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        turn_away(&old, &socket, old_file).unwrap();
+        assert!(socket.exists());
+    }
 
     /// A process that ends takes its own socket away, not the one another
     /// process bound in its place.

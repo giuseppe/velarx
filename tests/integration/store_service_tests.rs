@@ -884,6 +884,28 @@ async fn test_a_daemon_serves_it_once() {
     assert!(socket.exists());
 }
 
+/// The service of a daemon that cannot open the store gives up, and turns
+/// its clients away though the daemon keeps its listener: a client that
+/// waited in the backlog gets an error rather than no answer ever, and the
+/// socket is gone for the next one to bind.
+#[tokio::test]
+async fn test_a_service_thread_that_gave_up_turns_its_clients_away() {
+    let base = tempfile::tempdir().unwrap();
+    let config_path = write_config(base.path());
+    // (a file where the store goes: it cannot be opened)
+    std::fs::write(base.path().join("storage"), b"").unwrap();
+    let config = velarx_config::Config::load_or_default(&config_path).unwrap();
+    let (thread, _kept) = store_service::spawn_thread(&config, Vec::new(), None)
+        .unwrap()
+        .unwrap();
+    let socket = store_service::socket_path(&config);
+    // (in the backlog before it gave up, or refused after)
+    assert!(store_service::connect(&socket).await.is_err());
+    thread.drain(std::time::Duration::ZERO).await;
+    assert!(!socket.exists());
+    assert!(store_service::connect(&socket).await.is_err());
+}
+
 /// The thread of a daemon that is dropped is gone with the service: nothing
 /// answers on the socket.
 #[tokio::test]

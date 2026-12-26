@@ -247,8 +247,8 @@ impl Database {
             .await?)
     }
 
-    /// Forget files whose objects are gone: their rows, the layers' references
-    /// to them and the chunks they hold.
+    /// Forget files whose objects are gone: the layers' references to them,
+    /// their rows and the chunks they hold.
     pub async fn delete_files(&self, digests: Vec<String>) -> DbResult<()> {
         if digests.is_empty() {
             return Ok(());
@@ -256,10 +256,12 @@ impl Database {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             {
+                let mut refs = tx.prepare_cached("DELETE FROM file_refs WHERE file_digest = ?1")?;
                 let mut chunks =
                     tx.prepare_cached("DELETE FROM chunk_locations WHERE file_digest = ?1")?;
                 let mut files = tx.prepare_cached("DELETE FROM files WHERE digest = ?1")?;
                 for d in &digests {
+                    refs.execute([d])?;
                     chunks.execute([d])?;
                     files.execute([d])?;
                 }

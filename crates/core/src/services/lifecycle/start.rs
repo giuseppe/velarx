@@ -2143,11 +2143,11 @@ impl ContainerService {
             .db
             .update_container_state(
                 &container.id,
-                RecordState::Initialized,
-                Some(pid),
-                None,
-                None,
-                None,
+                container.seen(),
+                velarx_db::StateChange {
+                    pid: Some(pid),
+                    ..velarx_db::StateChange::to(RecordState::Initialized)
+                },
             )
             .await
         {
@@ -3289,6 +3289,10 @@ impl ContainerService {
             }
             return Err(e);
         }
+        // (the state the start changes: what was done to the row since the
+        // caller read it, a monitor stopped on the way, is in it; an exit the
+        // monitor records from here on stays)
+        let seen = self.db.get_container_by_id(&container.id).await?.seen();
         let call_dir = dir.clone();
         let started = tokio::task::spawn_blocking(move || client::start(&call_dir, wait_ms))
             .await
@@ -3324,16 +3328,19 @@ impl ContainerService {
             .map(rfc3339)
             .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
 
-        self.db
-            .update_container_state(
-                &container.id,
-                RecordState::Running,
-                Some(pid),
-                Some(started_at),
-                None,
-                None,
-            )
-            .await?;
+        // (an exit the monitor recorded since stays)
+        let change = velarx_db::StateChange {
+            pid: Some(pid),
+            started_at: Some(started_at),
+            ..velarx_db::StateChange::to(RecordState::Running)
+        };
+        if !self
+            .db
+            .update_container_state(&container.id, seen, change)
+            .await?
+        {
+            tracing::debug!("Container {} changed state while it started", container.id);
+        }
         velarx_lock_core::traced!(did_start(velarx_lock_core::start::Op::Start));
         if let Some(events) = events {
             self.observe_started(&container.id, events);

@@ -331,7 +331,7 @@ impl ContainerService {
         let ips = self.network.commit(pod, &net).await?;
         if !ips.is_empty() && !req.no_hosts {
             let hosts = self.hosts_content(&config, &req, &net.etc, &ips)?;
-            self.rewrite_hosts(&dir, &hosts)?;
+            self.rewrite_hosts(&dir, &hosts, false)?;
         } else if !req.no_hosts && net.spec.mode == Some(velarx_proto::workload::NetworkDriver::Cni)
         {
             // (a network that gives the address as it attaches, CNI's: the
@@ -413,7 +413,7 @@ impl ContainerService {
         let Some(mut members) = self.sandbox_pod(pod).await.map(|p| p.container_ids) else {
             return Vec::new();
         };
-        match self.db.container_dependents(pod, "").await {
+        match self.db.container_dependents(pod).await {
             Ok(joined) => members.extend(joined),
             Err(e) => warn!("The containers that join the pod {pod} are not listed: {e}"),
         }
@@ -551,7 +551,7 @@ impl ContainerService {
     /// `pod`: themselves, or as those of a container that joins them.
     pub async fn sandbox_dependents(&self, pod: &str) -> ContainerResult<Vec<String>> {
         let mut found: Vec<String> = Vec::new();
-        let mut next = self.db.container_dependents(pod, "").await?;
+        let mut next = self.db.container_dependents(pod).await?;
         while let Some(id) = next.pop() {
             if found.contains(&id) {
                 continue;
@@ -573,11 +573,7 @@ impl ContainerService {
             if reached.as_deref() != Some(pod) {
                 continue;
             }
-            next.extend(
-                self.db
-                    .container_dependents(&rec.id, rec.name.as_deref().unwrap_or(""))
-                    .await?,
-            );
+            next.extend(self.db.container_dependents(&rec.id).await?);
             found.push(id);
         }
         Ok(found)

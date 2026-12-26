@@ -272,8 +272,10 @@ impl ContainerService {
         };
         // (a start that came first: its container runs, and the exit that
         // ends it says again whether it goes)
+        // (a created container that never ran is one whose `rm` was
+        // interrupted: it is finished)
         if container.state.is_alive()
-            || container.state == RecordState::Created
+            || (container.state == RecordState::Created && container.started_at.is_some())
             || !self.db.removal_pending(id).await?
             || monitor_alive(&self.mon_dir(id)).is_some()
         {
@@ -886,7 +888,7 @@ mod tests {
             let db = db.clone();
             async move { restart_stands(&db, "c1", &None, Duration::from_secs(3600)).await }
         });
-        db.update_container_state(
+        db.set_container_state(
             "c1",
             RecordState::Running,
             Some(7),
@@ -896,7 +898,7 @@ mod tests {
         )
         .await
         .unwrap();
-        db.update_container_state(
+        db.set_container_state(
             "c1",
             RecordState::Stopped,
             None,

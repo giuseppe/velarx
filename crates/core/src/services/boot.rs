@@ -122,6 +122,18 @@ impl ContainerService {
         }
         // (the files of the layers a crash left that no row names)
         self.image_service.sweep_layer_files().await;
+        // (what a crash left of the volumes: the data of a removal that did
+        // not finish, a directory whose row was lost, a row whose create
+        // did not finish: the directories are the truth, as for `system
+        // check --repair`)
+        match self.volume_service.check(true).await {
+            Ok(c) => {
+                for f in c.findings.iter().filter(|f| f.repaired) {
+                    info!("Repaired after the boot: {} {}", f.kind, f.name);
+                }
+            }
+            Err(e) => warn!("Cannot repair the volumes after the boot: {e}"),
+        }
         // (a container that cannot be set right is reported and left as it
         // is; it does not keep the others as they are, nor this boot
         // unreconciled)
@@ -154,17 +166,32 @@ impl ContainerService {
         let ran = c.state.is_alive();
         if ran {
             let now = chrono::Utc::now().to_rfc3339();
+            let ended = velarx_db::StateChange {
+                finished_at: Some(now),
+                ..velarx_db::StateChange::to(RecordState::Stopped)
+            };
             self.db
-                .update_container_state(&c.id, RecordState::Stopped, None, None, Some(now), None)
+                .update_container_state(&c.id, c.seen(), ended)
                 .await?;
         } else if c.state == RecordState::Initialized {
             // (`container init`: the runtime's container went with the boot,
             // it is created again, as podman's Created becomes Configured)
+            let created = velarx_db::StateChange::to(RecordState::Created);
             self.db
-                .update_container_state(&c.id, RecordState::Created, None, None, None, None)
+                .update_container_state(&c.id, c.seen(), created)
                 .await?;
         }
         let config = stored_config(c)?;
+        // (the row of a container thrown away is not synced, nor are its
+        // files: after a crash of the machine the row may be there with
+        // files that are not, a claim the pass checks and drops)
+        if config.throw_away() && !ran {
+            let spec = self.bundle_dir(&c.id).join("config.json");
+            if !crate::off_thread(move || Ok(spec.exists())).await? {
+                info!("Container {} lost its files with the boot: removed", c.id);
+                return self.delete_with_volumes(&c.id, true, true).await;
+            }
+        }
         self.clean_runtime_state(c).await?;
         // (an `--rm` container goes when it had exited, not when it was only
         // created)

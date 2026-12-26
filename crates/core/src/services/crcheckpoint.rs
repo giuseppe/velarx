@@ -509,11 +509,12 @@ impl ContainerService {
             .db
             .update_container_state(
                 &container.id,
-                RecordState::Running,
-                Some(pid),
-                Some(now.clone()),
-                None,
-                None,
+                container.seen(),
+                velarx_db::StateChange {
+                    pid: Some(pid),
+                    started_at: Some(now.clone()),
+                    ..velarx_db::StateChange::to(RecordState::Running)
+                },
             )
             .await
         {

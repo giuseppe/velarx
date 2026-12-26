@@ -10,13 +10,13 @@ use super::Database;
 use velarx_types::DbResult;
 
 pub(super) const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS build_cache (
+CREATE TABLE build_cache (
     image_id TEXT PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
     parent TEXT NOT NULL,
     key TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_build_cache_step ON build_cache(parent, key);
+CREATE INDEX idx_build_cache_step ON build_cache(parent, key);
 "#;
 
 /// The parent of an image built from scratch.

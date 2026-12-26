@@ -615,10 +615,29 @@ impl ContainerService {
             return Ok(true);
         };
         if let Some(runtime_state) = paused_or_resumed(container.state, &status.state) {
-            container.state = runtime_state;
-            self.db
-                .update_container_state(&container.id, runtime_state, status.pid, None, None, None)
-                .await?;
+            let change = velarx_db::StateChange {
+                pid: status.pid,
+                ..velarx_db::StateChange::to(runtime_state)
+            };
+            // (an exit the monitor recorded since the read stays: the row
+            // is read again)
+            if self
+                .db
+                .update_container_state(&container.id, container.seen(), change)
+                .await?
+            {
+                container.state = runtime_state;
+                container.pid = status.pid;
+            } else {
+                return match self.db.get_container(&container.id).await {
+                    Ok(now) => {
+                        *container = now;
+                        Ok(true)
+                    }
+                    Err(velarx_types::DbError::NotFound(_)) => Ok(false),
+                    Err(e) => Err(e.into()),
+                };
+            }
         }
         *runtime = Some(status);
         Ok(true)
@@ -798,6 +817,13 @@ impl ContainerService {
                 )))
             }
             r => r?,
+        }
+        // (a name is what the user gave: durable, unless the container is
+        // thrown away)
+        let kept = serde_json::from_str::<ContainerConfig>(&container.config)
+            .map_or(true, |c| !c.throw_away());
+        if kept {
+            self.db.sync_commits().await?;
         }
 
         info!("Renamed container {} to {}", container.id, new_name);

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use velarx_types::DbResult;
 
 pub(super) const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS image_checks (
+CREATE TABLE image_checks (
     image_id TEXT PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
     checked_at INTEGER NOT NULL
 );

@@ -219,7 +219,7 @@ mod tests {
         rm.config = r#"{"auto_remove": true}"#.into();
         db.insert_container(&rm).await.unwrap();
         db.insert_container(&record("kept")).await.unwrap();
-        db.update_container_state("rm", crate::RecordState::Stopped, None, None, None, Some(3))
+        db.set_container_state("rm", crate::RecordState::Stopped, None, None, None, Some(3))
             .await
             .unwrap();
         db.delete_container("rm").await.unwrap();
@@ -272,11 +272,12 @@ mod tests {
                     crate::update_container_state(
                         c,
                         "c1",
-                        RecordState::Stopped,
-                        None,
-                        None,
-                        Some("2026-01-01T00:00:01Z".into()),
-                        Some(3),
+                        &record("c1").seen(),
+                        crate::StateChange {
+                            finished_at: Some("2026-01-01T00:00:01Z".into()),
+                            exit_code: Some(3),
+                            ..crate::StateChange::to(RecordState::Stopped)
+                        },
                     )
                 })
                 .unwrap();
@@ -300,11 +301,11 @@ mod tests {
                     crate::update_container_state(
                         c,
                         "c1",
-                        RecordState::Stopped,
-                        None,
-                        None,
-                        None,
-                        Some(1),
+                        &record("c1").seen(),
+                        crate::StateChange {
+                            exit_code: Some(1),
+                            ..crate::StateChange::to(RecordState::Stopped)
+                        },
                     )
                 })
                 .unwrap();
