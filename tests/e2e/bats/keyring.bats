@@ -224,7 +224,7 @@ spare_prefix () {
         XDG_DATA_HOME="$w/home/data" VELARX_REGISTRIES_CONF="$HOME/.config/velarx/registries.conf")
 }
 spare () { spare_prefix; "${SPARE[@]}" "$@" 3>&-; }
-spare_velarx () { spare "$BIN/velarx" --config "$SPARE_DIR/config.toml" --socket "$SPARE_DIR/run/e.sock" "$@"; }
+spare_velarx () { spare "$SPARE_DIR/bin/velarx" --config "$SPARE_DIR/config.toml" --socket "$SPARE_DIR/run/e.sock" "$@"; }
 spare_daemon () { # keyring
     local w=$SPARE_DIR
     spare_daemon_stop
@@ -242,7 +242,7 @@ EOT
     chown "$SPARE_UID" "$w/config.toml"
     spare_prefix
     rm -f "$w/run/e.sock"
-    setsid "${SPARE[@]}" "$BIN/velarx" --config "$w/config.toml" varlink >> "$w/daemon.log" 2>&1 3>&- &
+    setsid "${SPARE[@]}" "$w/bin/velarx" --config "$w/config.toml" varlink >> "$w/daemon.log" 2>&1 3>&- &
     echo $! > "$w/daemon.pid"
     # (the socket of the engine, which was removed above, unless the daemon ends first)
     e2e_wait_path_of "$w/run/e.sock" "$(cat "$w/daemon.pid")" 30 && spare_velarx image list > /dev/null 2>&1 && return 0
@@ -297,6 +297,11 @@ spare_keys () { awk -v u="$SPARE_UID:" '$1 == u { split($4, a, "/"); n = a[1] } 
     mkdir -p "$w/home" "$w/run" "$w/store"
     chown -R "$SPARE_UID" "$w"
     chmod 700 "$w/run"
+    # the binaries, where the user can reach them: a checkout may be below a
+    # directory that is not his to enter.  Read only: nothing is removed
+    # through the mount (spare_cleanup detaches it).
+    mkdir "$w/bin"
+    mount --bind -o ro "$BIN" "$w/bin" || e2e_die "the bind mount of the binaries"
     # an image of root's files: the user maps one id
     e2e_make_image keyring-spare > /dev/null
     spare_daemon true
