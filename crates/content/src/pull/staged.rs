@@ -1135,7 +1135,6 @@ impl Staging {
     /// it is held exclusive while an engine completes it, so a shared lock
     /// is got when none does.  Blocks while one does.
     pub fn wait_for_completer(&self, id: &str) -> io::Result<()> {
-        use rustix::fs::FlockOperation;
         let path = self.image_dir(id).join("lease");
         let file = match std::fs::OpenOptions::new().read(true).open(&path) {
             Ok(f) => f,
@@ -1143,7 +1142,7 @@ impl Staging {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        velarx_sys::flock::flock_retrying(&file, FlockOperation::LockShared)
+        wait_unheld(file)
     }
 
     /// The record (`pull.json`) of every pull in the area, in no order:
@@ -1333,9 +1332,35 @@ fn by_image_id(pulls: &[PullEntry], bare: &str) -> Option<PullEntry> {
         .then(|| newest.clone())
 }
 
+/// Wait until nothing holds `file` exclusive, and hold nothing of it after:
+/// the shared lock got is let go for every copy of the descriptor
+/// ([`velarx_sys::flock::Held`]).  A process another thread forked while
+/// this waited holds a copy until it executes, and by a close alone the
+/// lease would look held for that long.
+fn wait_unheld(file: File) -> io::Result<()> {
+    velarx_sys::flock::flock_retrying(&file, rustix::fs::FlockOperation::LockShared)?;
+    drop(velarx_sys::flock::Held::new(file));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lease waited for is free when the wait returns, though a copy of
+    /// the descriptor that waited lives (that of a child being spawned).
+    #[test]
+    fn a_wait_for_a_lease_leaves_no_lock_with_a_copy_of_its_descriptor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("lease");
+        let file = File::create(&path).unwrap();
+        let copy = file.try_clone().unwrap();
+        wait_unheld(file).unwrap();
+        let again = File::open(&path).unwrap();
+        rustix::fs::flock(&again, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .expect("the lease is free");
+        drop(copy);
+    }
 
     fn digest(n: u8) -> Digest {
         Digest::of(velarx_types::digest::Algorithm::Sha256, &[n])
