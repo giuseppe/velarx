@@ -18,7 +18,7 @@ stop_daemon () {
     fi
 }
 
-config () { # name, extra lines of [storage]
+config () { # name, extra lines of [storage], extra lines of [userns]
     cat > "$WORKDIR/$1.toml" <<EOT
 $(e2e_bridge_toml)
 [engine]
@@ -30,6 +30,10 @@ root_dir = "$WORKDIR/root"
 [storage]
 root = "$MNT/store"
 $2
+[userns]
+uid_ranges = ["655360-786431"]
+gid_ranges = ["655360-786431"]
+$3
 EOT
 }
 start_daemon () { # name
@@ -387,9 +391,7 @@ PY
     # owners squashed in a user namespace: the monitor serves the images of the
     # layers, and the container writes the files of its image (the overlay
     # opens their stubs through FUSE at the copy-up, for their inode flags)
-    config squash 'fsverity = true
-    [userns]
-    squash_unmapped_owners = true'
+    config squash 'fsverity = true' 'squash_unmapped_owners = true'
     start_daemon squash || { echo "the daemon does not start"; cat "$WORKDIR/squash.log"; exit 1; }
     sh_ container run -d --name c4 --userns auto --network none "$IMAGE" sleep 300 > /dev/null
     check_match "squashed owners: the monitor serves the images of the layers" \
