@@ -2001,8 +2001,7 @@ async fn forget_layer_rows(s: &Subject, keys: &[&LayerKey]) {
     s.db.conn()
         .call(move |conn| {
             for k in &keys {
-                conn.execute("DELETE FROM file_refs WHERE layer_id = ?1", [k])?;
-                conn.execute("DELETE FROM layers WHERE id = ?1", [k])?;
+                velarx_db::forget_layer(conn, k)?;
             }
             Ok(())
         })

@@ -266,7 +266,7 @@ async fn removing_an_image_releases_the_layers_no_other_image_uses() {
             .call(move |c| {
                 Ok(c.query_row(
                     "SELECT count(*) FROM chunk_locations WHERE file_digest = ?1",
-                    [&own_file],
+                    [velarx_db::file_key(&own_file).unwrap()],
                     |r| r.get(0),
                 )?)
             })
@@ -461,7 +461,7 @@ async fn a_leased_layer_is_kept_and_chunk_locations_go_with_their_file() {
             .call(move |c| {
                 Ok(c.query_row(
                     "SELECT count(*) FROM chunk_locations WHERE file_digest = ?1",
-                    [&file],
+                    [velarx_db::file_key(&file).unwrap()],
                     |r| r.get(0),
                 )?)
             })
@@ -586,8 +586,8 @@ async fn unreferenced_files_are_removed_in_batches() {
             let tx = velarx_db::write_tx(c)?;
             for i in 0..FILES {
                 tx.execute(
-                    "INSERT INTO files (digest, size) VALUES (?1, 10)",
-                    [format!("sha256:{i:064x}")],
+                    "INSERT INTO files (digest, size) VALUES (unhex(?1), 10)",
+                    [format!("{i:064x}")],
                 )?;
             }
             tx.commit()?;
@@ -597,11 +597,11 @@ async fn unreferenced_files_are_removed_in_batches() {
         .unwrap();
     // the last file cannot be removed: its transaction is rolled back with
     // the files it removes (2000 a transaction)
-    let last = format!("sha256:{:064x}", FILES - 1);
+    let last = format!("{:064x}", FILES - 1);
     e.db.conn()
         .call(move |c| {
             c.execute_batch(&format!(
-                "CREATE TRIGGER stuck BEFORE DELETE ON files WHEN OLD.digest = '{last}'
+                "CREATE TRIGGER stuck BEFORE DELETE ON files WHEN OLD.digest = X'{last}'
                  BEGIN SELECT RAISE(ABORT, 'stuck'); END;"
             ))?;
             Ok(())
@@ -618,46 +618,6 @@ async fn unreferenced_files_are_removed_in_batches() {
     let report = gc(&e).collect(GcOptions::default()).await.unwrap();
     assert_eq!(report.files_removed, FILES - 4000);
     assert!(e.db.list_files().await.unwrap().is_empty());
-}
-
-/// Rows that name files by no object (the `sha256:HEX` names of a store of
-/// another velarx): the collection removes no file it cannot tell from an
-/// orphan, and says why; `system check` refuses such a store by name.
-#[tokio::test]
-async fn rows_that_name_no_object_keep_their_files() {
-    let e = env().await;
-    let l = layer("etc/kept", &[8u8; 20_000]);
-    e.publish(&[&l], &[ZSTD]);
-    e.pull().await.unwrap();
-    let kept = vid(&[8u8; 20_000]);
-    assert!(e.store.contains(&kept));
-    e.db.conn()
-        .call(|c| {
-            c.execute_batch(
-                "PRAGMA foreign_keys = OFF;
-                 UPDATE files SET digest = replace(digest, 'fsverity-sha256-12:', 'sha256:');
-                 UPDATE file_refs SET file_digest = replace(file_digest, 'fsverity-sha256-12:', 'sha256:');
-                 PRAGMA foreign_keys = ON;",
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let report = gc(&e).collect(GcOptions::default()).await.unwrap();
-    assert!(
-        e.store.contains(&kept),
-        "a file of a row of the old form went"
-    );
-    assert!(
-        report
-            .errors
-            .iter()
-            .any(|m| m.contains("which is no fs-verity digest of an object")),
-        "{:?}",
-        report.errors
-    );
-    let e2 = e.db.all_file_objects().await.unwrap_err().to_string();
-    assert!(e2.contains("a store of another velarx"), "{e2}");
 }
 
 /// A build in progress keeps an image it uses from a prune and from the

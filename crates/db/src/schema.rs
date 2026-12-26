@@ -181,7 +181,9 @@ CREATE TABLE store_settings (
 -- peers have for a diff id: a layer of the blob pulled whole replaces such
 -- a layer whose diff id is another).
 CREATE TABLE layers (
-    id TEXT PRIMARY KEY,
+    -- the key of the layer in the tables of its files
+    n INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
     blob TEXT NOT NULL,
     blob_checked INTEGER NOT NULL DEFAULT 0,
     diff_id TEXT,
@@ -247,45 +249,53 @@ CREATE TABLE image_layers (
     PRIMARY KEY (image_id, layer_index)
 );
 
+-- The tables of the files of the layers have a row for each file (tens of
+-- thousands for an image): they key a file by the bytes of its fs-verity
+-- digest (32 for SHA-256, 64 for SHA-512: the length says the algorithm), a
+-- chunk by those of its content digest and a layer by `layers.n`, and they
+-- are clustered on their keys (WITHOUT ROWID: no rowid and a copy of the key
+-- in an index of its own).
+
 -- The files of the store, by their fs-verity digest (the name of the
 -- object); checked: the kernel measured it on the object (it has fs-verity)
 CREATE TABLE files (
-    digest TEXT PRIMARY KEY,
+    digest BLOB PRIMARY KEY,
     size INTEGER NOT NULL,
     checked INTEGER NOT NULL DEFAULT 0
-);
+) WITHOUT ROWID;
 
 CREATE TABLE file_refs (
-    layer_id TEXT NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+    layer INTEGER NOT NULL REFERENCES layers(n) ON DELETE CASCADE,
     -- (a file a layer has is not deleted)
-    file_digest TEXT NOT NULL REFERENCES files(digest) ON DELETE RESTRICT,
-    PRIMARY KEY (layer_id, file_digest)
-);
+    file BLOB NOT NULL REFERENCES files(digest) ON DELETE RESTRICT,
+    PRIMARY KEY (layer, file)
+) WITHOUT ROWID;
 
 -- The files a layer holds in its EROFS image (`layers.inline`): each is one
 -- extent of the image, `size` bytes from `offset`.  Written with the erofs
 -- of the layer and gone with it.
 CREATE TABLE inlined_files (
-    layer_id TEXT NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-    file_digest TEXT NOT NULL,
+    layer INTEGER NOT NULL REFERENCES layers(n) ON DELETE CASCADE,
+    file_digest BLOB NOT NULL,
     offset INTEGER NOT NULL,
     size INTEGER NOT NULL,
-    PRIMARY KEY (file_digest, layer_id)
-);
+    PRIMARY KEY (file_digest, layer)
+) WITHOUT ROWID;
 
-CREATE INDEX idx_inlined_files_layer ON inlined_files(layer_id);
+CREATE INDEX idx_inlined_files_layer ON inlined_files(layer);
 
--- Chunk location index: where a chunk can be found, in which file and at
+-- Chunk location index: where a chunk can be found, in which object and at
 -- which offset.  A chunk is in every file that has it (two versions of a
 -- file share most of their chunks): a row for each, so that what a file
--- gone or not to be given takes away is only its own.
+-- gone or not to be given takes away is only its own.  A file its table
+-- gives no chunks (one chunk: the file) has none: its own digest finds it.
 CREATE TABLE chunk_locations (
-    chunk_digest TEXT NOT NULL,
-    file_digest TEXT NOT NULL,
+    chunk_digest BLOB NOT NULL,
+    file_digest BLOB NOT NULL,
     offset INTEGER NOT NULL,
     size INTEGER NOT NULL,
     PRIMARY KEY (chunk_digest, file_digest)
-);
+) WITHOUT ROWID;
 
 CREATE INDEX idx_chunk_locations_file_digest ON chunk_locations(file_digest);
 
@@ -406,7 +416,7 @@ CREATE TABLE pulled_images (
     PRIMARY KEY (manifest_digest, reference)
 );
 
-CREATE INDEX idx_file_refs_file ON file_refs(file_digest);
+CREATE INDEX idx_file_refs_file ON file_refs(file);
 CREATE INDEX idx_image_layers_layer ON image_layers(layer_id);
 CREATE INDEX idx_containers_image ON containers(image_id);
 "#;

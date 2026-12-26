@@ -445,7 +445,10 @@ pub(super) fn commit_layer(
             if same_tar {
                 other = Some(*new);
             } else if replaces {
-                tx.execute("DELETE FROM file_refs WHERE layer_id = ?1", [&key])?;
+                tx.execute(
+                    "DELETE FROM file_refs WHERE layer = (SELECT n FROM layers WHERE id = ?1)",
+                    [&key],
+                )?;
                 tx.execute(
                     "UPDATE layers SET diff_id = NULL, diff_id_other = NULL WHERE id = ?1",
                     [&key],
@@ -463,7 +466,7 @@ pub(super) fn commit_layer(
             }
         }
     }
-    tx.execute(
+    let n: i64 = tx.query_row(
         "INSERT INTO layers (id, diff_id, size, toc_digest, created_at, registry_ref,
                              tarsplit_digest, erofs, owners, blob, blob_checked, stream_size, sealed,
                              inline)
@@ -485,7 +488,8 @@ pub(super) fn commit_layer(
              -- one it replaces had it or not; a record without one says
              -- nothing of it)
              sealed = CASE WHEN excluded.erofs IS NULL THEN layers.sealed ELSE excluded.sealed END,
-             inline = CASE WHEN excluded.erofs IS NULL THEN layers.inline ELSE excluded.inline END",
+             inline = CASE WHEN excluded.erofs IS NULL THEN layers.inline ELSE excluded.inline END
+         RETURNING n",
         rusqlite::params![
             key,
             layer.record.diff_id,
@@ -503,19 +507,20 @@ pub(super) fn commit_layer(
             layer.sealed,
             layer.record.inline,
         ],
+        |r| r.get(0),
     )?;
     if layer.record.erofs.is_some() {
         // (the files of the image that was made now: the ones of an image it
         // replaces are not in it)
-        tx.execute("DELETE FROM inlined_files WHERE layer_id = ?1", [&key])?;
+        tx.execute("DELETE FROM inlined_files WHERE layer = ?1", [n])?;
         let mut stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO inlined_files (layer_id, file_digest, offset, size)
+            "INSERT OR IGNORE INTO inlined_files (layer, file_digest, offset, size)
              VALUES (?1, ?2, ?3, ?4)",
         )?;
         for f in &layer.inlined {
             stmt.execute(rusqlite::params![
-                key,
-                f.digest,
+                n,
+                files::file_key_of(&f.digest)?,
                 f.offset as i64,
                 f.size as i64
             ])?;
@@ -528,23 +533,26 @@ pub(super) fn commit_layer(
         )?;
     }
     // In the order of the keys: fewer pages of the B-trees touched.
-    let mut files: Vec<_> = layer.files.iter().collect();
-    files.sort_unstable_by(|a, b| a.digest.cmp(&b.digest));
+    let mut files = layer
+        .files
+        .iter()
+        .map(|f| Ok((files::file_key_of(&f.digest)?, f)))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO files (digest, size, checked) VALUES (?1, ?2, ?3)
              ON CONFLICT(digest) DO UPDATE SET checked = files.checked OR excluded.checked",
         )?;
-        for f in &files {
-            stmt.execute(rusqlite::params![f.digest, f.size, f.checked])?;
+        for (k, f) in &files {
+            stmt.execute(rusqlite::params![k, f.size, f.checked])?;
         }
     }
     {
-        let mut stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO file_refs (layer_id, file_digest) VALUES (?1, ?2)",
-        )?;
-        for f in &files {
-            stmt.execute(rusqlite::params![key, f.digest])?;
+        let mut stmt =
+            tx.prepare_cached("INSERT OR IGNORE INTO file_refs (layer, file) VALUES (?1, ?2)")?;
+        for (k, _) in &files {
+            stmt.execute(rusqlite::params![n, k])?;
         }
     }
     {
@@ -552,12 +560,18 @@ pub(super) fn commit_layer(
             "INSERT OR REPLACE INTO chunk_locations (chunk_digest, file_digest, offset, size)
              VALUES (?1, ?2, ?3, ?4)",
         )?;
-        let mut chunks: Vec<_> = layer.chunks.iter().collect();
-        chunks.sort_unstable_by_key(|c| c.chunk_digest);
-        for c in chunks {
+        // (a place is in an object, which an fs-verity digest names: a file
+        // a table knows only by the hash of its content is none)
+        let mut chunks: Vec<_> = layer
+            .chunks
+            .iter()
+            .filter_map(|c| Some((files::file_key(&c.file_digest)?, c)))
+            .collect();
+        chunks.sort_unstable_by(|a, b| a.1.chunk_digest.raw().cmp(b.1.chunk_digest.raw()));
+        for (file, c) in chunks {
             stmt.execute(rusqlite::params![
-                c.chunk_digest,
-                c.file_digest,
+                c.chunk_digest.raw(),
+                file,
                 c.offset as i64,
                 c.size as i64
             ])?;

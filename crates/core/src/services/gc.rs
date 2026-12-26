@@ -1673,7 +1673,10 @@ mod freed_tests {
         // the row of the second says more than the object has
         s.db.conn()
             .call(|c| {
-                c.execute("UPDATE files SET size = 4000 WHERE digest = ?1", [name(2)])?;
+                c.execute(
+                    "UPDATE files SET size = 4000 WHERE digest = ?1",
+                    [velarx_db::file_key(&name(2)).unwrap()],
+                )?;
                 Ok(())
             })
             .await
