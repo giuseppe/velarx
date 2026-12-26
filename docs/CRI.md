@@ -43,7 +43,11 @@ cgroupfs driver they are `velarx-<id>`, with their monitors in `runtime` next to
 them; with the systemd driver, the scopes `velarx-<id>.scope`.  A parent that is
 not there, the root of the hierarchy or a cgroup of the engine gets a cgroup of
 the pod below it, with those limits.  The runtime handlers are the default one and the runtimes of the engine's
-`[runtimes]`, which is what a Kubernetes RuntimeClass names.
+`[runtimes]`, which is what a Kubernetes RuntimeClass names.  They share the
+engine's one image store: `PullImage` and `ImageStatus` with a
+`runtime_handler` (the kubelet's `RuntimeClassInImageCriApi`) pull into it
+and look in it, as CRI-O does for a handler without `runtime_pull_image`; a
+handler the engine does not have is refused, naming the ones it has.
 
 On a host with SELinux enforcing, label `velarx`
 `container_runtime_exec_t` and `velarx-monitor` `conmon_exec_t`
@@ -516,6 +520,18 @@ sandbox annotations, the bandwidth annotations
 `UpdateRuntimeConfig` (`ipRanges`).  A bandwidth that no plugin can apply,
 or that is not a positive quantity, refuses the sandbox; a pod CIDR is
 refused when the pods are on the engine's own networks.
+
+The `hostPort`s of a pod are published by the plugin of the configuration
+that has the `portMappings` capability (the reference `portmap` plugin): a
+pod with a host port on a configuration that has none is refused, naming the
+port and the file, before any plugin runs.  CRI-O publishes them itself when
+no plugin does (its `internal/hostport`, unless `disable_hostport_mapping`);
+velarx does not: the engine's port publishing belongs to its own bridge
+networks (their forward, masquerade and hairpin rules are keyed by the
+bridge and its subnet, which a CNI plugin owns here), and a second set of
+DNAT rules beside the plugins' would be rules for the same ports in two
+places.  Add `{"type": "portmap", "capabilities": {"portMappings": true}}`
+to the list of plugins (`contrib/velarx-kubeadm` writes it).
 
 ## Images and OCI artifacts
 
@@ -1229,9 +1245,12 @@ Nothing that cannot be given is ignored (but the OOM score of an update, see
   `PROPAGATION_PRIVATE` (the runtime must know `rro`: crun does, with
   `mount_setattr`);
 * `PortForward` to a port that is not a TCP port;
+* a host port of a pod on a CNI configuration with no plugin that has the
+  `portMappings` capability (see "CNI");
 * an SCTP port published on the host (`host_port` set; an SCTP container
   port that is only declared is accepted, as the kubelet sends every one);
-* `PullImage` for a `runtime_handler` (there is one image store);
+* `PullImage` and `ImageStatus` for a `runtime_handler` the engine does not
+  have;
 * a hugepage limit that is not 0 where the engine's cgroups have no
   `hugetlb`, and in a sandbox, one that an update of a running container
   changes, and a `hugetlb.*` file of the `unified` map of an update;
