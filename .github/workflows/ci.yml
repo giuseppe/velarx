@@ -127,8 +127,9 @@ jobs:
       - run: cargo fetch --locked
       - run: make check-fuzzing
 
-  # in a Fedora 44 VM, the system the tests run on (README.md): the
-  # tests need the pasta and the SELinux of Fedora, which the runner lacks
+  # in a Fedora 45 VM, the system the tests run on (README.md): the
+  # tests need the pasta and the SELinux of Fedora, which the runner lacks,
+  # and an SQLite without the WAL-reset bug (tools/check-sqlite)
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -140,7 +141,7 @@ jobs:
       # --plain: no file sharing nor port forwarding, a faster start
       - run: >-
           limactl start --plain --name=default --cpus=4 --memory=12
-          template:fedora-44
+          template:fedora-45
       - name: The packages of the build (contrib/velarx.spec)
         run: |
           lima sudo dnf -y -q install gcc make python3 pkgconf-pkg-config \
@@ -157,6 +158,7 @@ jobs:
       # not to the home directory, which the tests of other users cannot
       # reach
       - run: limactl cp -r . default:/var/tmp/velarx
+      - run: lima python3 -I /var/tmp/velarx/tools/check-sqlite
       - name: The toolchain of rust-toolchain.toml
         run: |
           lima rustup-init -y -q --default-toolchain none

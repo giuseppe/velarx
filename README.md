@@ -127,8 +127,10 @@ systemd passes is tagged by systemd, if at all.
 * **Linux 6.12+** (6.16+ for rootless containers; 7.1+ for path-based
   Landlock UNIX socket confinement) with cgroup v2, EROFS, overlayfs, and
   Landlock.
-* **Userspace:** `crun` 1.30+, `catatonit`, glibc 2.36+. For rootless:
-  `pasta` 2026_10_02+ (`passt`), `newuidmap`/`newgidmap`, and `/dev/fuse`.
+* **Userspace:** `crun` 1.30+, `catatonit`, glibc 2.36+, SQLite 3.51.3+
+  (or 3.50.7+, 3.44.6+ of those series: earlier ones have the WAL-reset
+  bug). For rootless: `pasta` 2026_10_02+ (`passt`),
+  `newuidmap`/`newgidmap`, and `/dev/fuse`.
 * **Optional:** systemd (for scopes, resource limits, and socket activation),
   CRIU 4.3+ (checkpoint/restore), and an fs-verity filesystem (`ext4`,
   `btrfs`, or `f2fs`).
