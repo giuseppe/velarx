@@ -4,6 +4,7 @@
 //! checked against the requirements of policy.json before anything else
 //! of the image is fetched, as podman checks them.
 
+use super::seal::MODIFIED;
 use super::*;
 use velarx_content::fetcher::fetch::SignedRecord;
 use velarx_content::pull::net::Net;
@@ -385,7 +386,7 @@ impl ImageService {
         let have = manifest.digest();
         if have != image.manifest_digest {
             return Err(ImageError::Invalid(format!(
-                "the stored manifest of image {} is not the one its id names ({have}): the store was modified; pull the image again",
+                "the stored manifest of image {} is not the one its id names ({have}): {MODIFIED}",
                 &image.id[..image.id.len().min(12)]
             )));
         }
