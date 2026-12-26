@@ -236,7 +236,6 @@ mod tests {
                     owners: Some("[]".into()),
                 },
                 files: vec![],
-                refs: vec![],
                 chunks: vec![ChunkLocation {
                     chunk_digest: chunk,
                     file_digest: file.clone(),

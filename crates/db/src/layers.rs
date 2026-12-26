@@ -389,25 +389,11 @@ impl Database {
         .await
     }
 
-    /// Get all file refs for a layer
-    pub async fn get_layer_file_refs(&self, layer: &LayerKey) -> DbResult<Vec<FileRef>> {
-        let layer_digest = layer.to_string();
-        self.call(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT layer_id, file_digest, ref_count FROM file_refs WHERE layer_id = ?1",
-            )?;
-            let refs = stmt
-                .query_map([&layer_digest], |row| {
-                    Ok(FileRef {
-                        layer: row.get(0)?,
-                        file_digest: row.get(1)?,
-                        ref_count: row.get(2)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(refs)
-        })
-        .await
+    /// The digests of the files the layer references (`file_refs`).
+    pub async fn files_of_layer(&self, layer: &LayerKey) -> DbResult<Vec<String>> {
+        let key = layer.to_string();
+        self.call(move |conn| Ok(crate::layer_file_digests(conn, &key)?))
+            .await
     }
 }
 
@@ -541,29 +527,24 @@ pub(super) fn commit_layer(
             rusqlite::params![key, other],
         )?;
     }
+    // In the order of the keys: fewer pages of the B-trees touched.
+    let mut files: Vec<_> = layer.files.iter().collect();
+    files.sort_unstable_by(|a, b| a.digest.cmp(&b.digest));
     {
         let mut stmt = tx.prepare_cached(
-            "INSERT INTO files (digest, size, created_at, checked)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO files (digest, size, checked) VALUES (?1, ?2, ?3)
              ON CONFLICT(digest) DO UPDATE SET checked = files.checked OR excluded.checked",
         )?;
-        // In the order of the keys: fewer pages of the B-trees touched.
-        let mut files: Vec<_> = layer.files.iter().collect();
-        files.sort_unstable_by(|a, b| a.digest.cmp(&b.digest));
-        for f in files {
-            stmt.execute(rusqlite::params![f.digest, f.size, f.created_at, f.checked])?;
+        for f in &files {
+            stmt.execute(rusqlite::params![f.digest, f.size, f.checked])?;
         }
     }
     {
         let mut stmt = tx.prepare_cached(
-            "INSERT INTO file_refs (layer_id, file_digest, ref_count)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(layer_id, file_digest) DO UPDATE SET ref_count = excluded.ref_count",
+            "INSERT OR IGNORE INTO file_refs (layer_id, file_digest) VALUES (?1, ?2)",
         )?;
-        let mut refs: Vec<_> = layer.refs.iter().collect();
-        refs.sort_unstable();
-        for (digest, count) in refs {
-            stmt.execute(rusqlite::params![key, digest, count])?;
+        for f in &files {
+            stmt.execute(rusqlite::params![key, f.digest])?;
         }
     }
     {

@@ -104,12 +104,7 @@ async fn test_lazy_pull_stages_metadata_and_fetches_files_on_demand() {
     assert_eq!(lazy_requests(&e), before);
     assert_eq!(e.staged_leftovers(), 0);
     assert!(e.db.get_layer(&layer_digest).await.is_err());
-    assert!(e
-        .db
-        .get_layer_file_refs(&layer_digest)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(e.db.files_of_layer(&layer_digest).await.unwrap().is_empty());
 }
 
 #[tokio::test]

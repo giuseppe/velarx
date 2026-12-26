@@ -562,11 +562,10 @@ async fn test_a_layer_of_the_peers_gives_way_to_its_blob_hashed() {
     let rec = e.db.get_layer(&layer.whole()).await.unwrap();
     assert_eq!(rec.diff_id.as_ref(), Some(&layer.diff_id));
     let files: std::collections::BTreeSet<String> =
-        e.db.get_layer_file_refs(&layer.whole())
+        e.db.files_of_layer(&layer.whole())
             .await
             .unwrap()
             .into_iter()
-            .map(|r| r.file_digest)
             .collect();
     assert!(files.contains(&vid(&sample_big())), "the files of the blob");
 }

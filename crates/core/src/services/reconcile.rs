@@ -175,7 +175,6 @@ mod tests {
                 owners: None,
             },
             files: vec![],
-            refs: vec![],
             chunks: vec![],
             toc_digest: Digest::of(Algorithm::Sha256, b"toc"),
             tarsplit: Some(Digest::of(Algorithm::Sha256, b"ts")),

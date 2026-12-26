@@ -113,14 +113,13 @@ impl Database {
     /// List all files
     pub async fn list_files(&self) -> DbResult<Vec<FileRecord>> {
         self.call(move |conn| {
-            let mut stmt = conn.prepare("SELECT digest, size, created_at, checked FROM files")?;
+            let mut stmt = conn.prepare("SELECT digest, size, checked FROM files")?;
             let files = stmt
                 .query_map([], |row| {
                     Ok(FileRecord {
                         digest: row.get(0)?,
                         size: row.get(1)?,
-                        created_at: row.get(2)?,
-                        checked: row.get(3)?,
+                        checked: row.get(2)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -386,9 +385,9 @@ impl Database {
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 for file in &files {
                     tx.execute(
-                        "INSERT INTO files (digest, size, created_at, checked) VALUES (?1, ?2, ?3, ?4)
+                        "INSERT INTO files (digest, size, checked) VALUES (?1, ?2, ?3)
                          ON CONFLICT(digest) DO UPDATE SET checked = files.checked OR excluded.checked",
-                        rusqlite::params![file.digest, file.size, file.created_at, file.checked],
+                        rusqlite::params![file.digest, file.size, file.checked],
                     )?;
                 }
                 tx.commit()?;
@@ -414,7 +413,6 @@ mod tests {
         let record = |i: u64, size: i64| FileRecord {
             digest: digest(i),
             size,
-            created_at: "2026-01-01T00:00:00Z".into(),
             checked: false,
         };
         db.record_files(vec![record(3, 3), record(700, 70), record(1100, 11)])
@@ -455,10 +453,8 @@ mod tests {
             files: vec![FileRecord {
                 digest: file.into(),
                 size: 10,
-                created_at: "2026-01-01T00:00:00Z".into(),
                 checked: false,
             }],
-            refs: vec![(file.into(), 1)],
             chunks: chunks
                 .iter()
                 .enumerate()

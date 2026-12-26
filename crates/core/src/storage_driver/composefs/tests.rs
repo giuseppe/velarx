@@ -112,7 +112,6 @@ async fn a_file_an_image_holds_is_read_as_an_object_and_not_fetched() {
                 owners: Some("[]".into()),
             },
             files: vec![],
-            refs: vec![],
             chunks: vec![],
             toc_digest: sha(b"toc"),
             tarsplit: None,

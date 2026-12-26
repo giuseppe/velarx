@@ -35,7 +35,6 @@ pub(crate) fn layer_commit(key: LayerKey, toc: Digest, tarsplit: Option<Digest>)
             owners: None,
         },
         files: vec![],
-        refs: vec![],
         chunks: vec![],
         toc_digest: toc,
         tarsplit,

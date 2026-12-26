@@ -252,7 +252,6 @@ CREATE TABLE image_layers (
 CREATE TABLE files (
     digest TEXT PRIMARY KEY,
     size INTEGER NOT NULL,
-    created_at TEXT NOT NULL,
     checked INTEGER NOT NULL DEFAULT 0
 );
 
@@ -260,7 +259,6 @@ CREATE TABLE file_refs (
     layer_id TEXT NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
     -- (a file a layer has is not deleted)
     file_digest TEXT NOT NULL REFERENCES files(digest) ON DELETE RESTRICT,
-    ref_count INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (layer_id, file_digest)
 );
 
@@ -684,7 +682,6 @@ pub struct FileRecord {
     /// The fs-verity digest.
     pub digest: String,
     pub size: i64,
-    pub created_at: String,
     /// Measured by the kernel on the object.
     pub checked: bool,
 }
@@ -693,9 +690,8 @@ pub struct FileRecord {
 #[derive(Debug, Clone)]
 pub struct LayerCommit {
     pub record: LayerRecord,
+    /// The files of the layer (`file_refs` names each).
     pub files: Vec<FileRecord>,
-    /// Files the layer holds and how many times.
-    pub refs: Vec<(String, i64)>,
     pub chunks: Vec<ChunkLocation>,
     /// The digest of `toc.zst`, the table of contents the layer keeps (a
     /// file of its directory, which the pull wrote).
@@ -782,13 +778,6 @@ pub struct BlobSource {
     pub digest: Digest,
     pub registry: String,
     pub repository: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct FileRef {
-    pub layer: LayerKey,
-    pub file_digest: String,
-    pub ref_count: i64,
 }
 
 /// Where a container is in its life: libpod's states, in its words (the text

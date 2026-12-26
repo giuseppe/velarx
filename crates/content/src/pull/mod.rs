@@ -627,30 +627,28 @@ pub fn layer_commit(done: &LayerDone, registry_ref: Option<&str>) -> ImageResult
         .map_err(|e| size_error(&e))
         .and_then(|n| i64::try_from(n).map_err(|e| size_error(&e)))?;
     let now = chrono::Utc::now().to_rfc3339();
-    let mut counts: HashMap<String, (i64, u64)> = HashMap::new();
+    let mut sizes: HashMap<String, u64> = HashMap::new();
     if done.files.is_empty() {
         for e in &done.toc.entries {
             if !e.has_content() {
                 continue;
             }
             if let Some(d) = e.verity() {
-                counts.entry(d).or_insert((0, e.size)).0 += 1;
+                sizes.entry(d).or_insert(e.size);
             }
         }
     }
     for f in &done.files {
-        counts.entry(f.digest.clone()).or_insert((0, f.size)).0 += 1;
+        sizes.entry(f.digest.clone()).or_insert(f.size);
     }
-    let (mut refs, mut files) = (Vec::new(), Vec::new());
-    for (digest, (count, size)) in counts {
-        files.push(FileRecord {
-            digest: digest.clone(),
-            size: size as i64,
-            created_at: now.clone(),
+    let files = sizes
+        .into_iter()
+        .map(|(digest, size)| FileRecord {
             checked: done.checked.contains(&digest),
-        });
-        refs.push((digest, count));
-    }
+            digest,
+            size: size as i64,
+        })
+        .collect();
     // (a layer of a table of contents is verified by its table, whichever
     // way it was pulled: no diff id before a recreation of its stream
     // checks one)
@@ -671,7 +669,6 @@ pub fn layer_commit(done: &LayerDone, registry_ref: Option<&str>) -> ImageResult
             inline: 0,
         },
         files,
-        refs,
         chunks: done.chunks.clone(),
         toc_digest: done.toc_digest(),
         tarsplit: done.tarsplit_digest(),

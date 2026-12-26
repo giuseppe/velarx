@@ -586,7 +586,7 @@ async fn unreferenced_files_are_removed_in_batches() {
             let tx = velarx_db::write_tx(c)?;
             for i in 0..FILES {
                 tx.execute(
-                    "INSERT INTO files (digest, size, created_at) VALUES (?1, 10, '2026-01-01T00:00:00Z')",
+                    "INSERT INTO files (digest, size) VALUES (?1, 10)",
                     [format!("sha256:{i:064x}")],
                 )?;
             }

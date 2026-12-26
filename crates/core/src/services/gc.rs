@@ -1438,45 +1438,47 @@ mod freed_tests {
                     .parse()
                     .unwrap(),
             );
-            self.db
-                .insert_layer(&velarx_db::LayerRecord {
-                    stream_size: Some(stream),
-                    inline: 0,
-                    key,
-                    blob: Some(format!("sha256:{}", "ef".repeat(32)).parse().unwrap()),
-                    diff_id: None,
-                    other_diff_id: None,
-                    size: 1,
-                    status: velarx_db::LayerStatus::Ready,
-                    created_at: String::new(),
-                    registry_ref: None,
-                    erofs: None,
-                    owners: None,
-                })
-                .await
-                .unwrap();
+            let mut rows = Vec::new();
             for (f, bytes) in files {
                 let digest = name(*f);
                 let path = self.files.local_path(&digest).unwrap();
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                 std::fs::write(&path, vec![7u8; *bytes]).unwrap();
-                let (key, digest, bytes) = (key, digest, *bytes as i64);
-                self.db
-                    .conn()
-                    .call(move |c| {
-                        c.execute(
-                            "INSERT OR IGNORE INTO files (digest, size, created_at) VALUES (?1, ?2, '')",
-                            rusqlite::params![digest, bytes],
-                        )?;
-                        c.execute(
-                            "INSERT INTO file_refs (layer_id, file_digest) VALUES (?1, ?2)",
-                            rusqlite::params![key, digest],
-                        )?;
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
+                rows.push(velarx_db::FileRecord {
+                    digest,
+                    size: *bytes as i64,
+                    checked: false,
+                });
             }
+            self.db
+                .commit_layers(
+                    vec![velarx_db::LayerCommit {
+                        record: velarx_db::LayerRecord {
+                            stream_size: Some(stream),
+                            inline: 0,
+                            key,
+                            blob: Some(format!("sha256:{}", "ef".repeat(32)).parse().unwrap()),
+                            diff_id: None,
+                            other_diff_id: None,
+                            size: 1,
+                            status: velarx_db::LayerStatus::Ready,
+                            created_at: String::new(),
+                            registry_ref: None,
+                            erofs: None,
+                            owners: None,
+                        },
+                        files: rows,
+                        chunks: vec![],
+                        toc_digest: *key.digest(),
+                        tarsplit: None,
+                        blob_checked: false,
+                        sealed: false,
+                        inlined: vec![],
+                    }],
+                    vec![],
+                )
+                .await
+                .unwrap();
             if image > 0 {
                 let path = cfs::layer_image_path(self.files.root(), &key.file_stem());
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();

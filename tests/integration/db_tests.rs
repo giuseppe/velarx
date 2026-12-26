@@ -596,7 +596,6 @@ async fn the_objects_of_files_are_recorded() {
     let row = |c: char, checked: bool| velarx_db::FileRecord {
         digest: object(c, checked).verity,
         size: 1,
-        created_at: "2026-01-01T00:00:00Z".into(),
         checked,
     };
     db.record_files(vec![row('1', true), row('2', false)])
@@ -761,7 +760,6 @@ async fn test_a_layer_is_found_by_its_key_only() {
         layers: vec![velarx_db::LayerCommit {
             record: r,
             files: Vec::new(),
-            refs: Vec::new(),
             chunks: Vec::new(),
             toc_digest: digest_of(8),
             tarsplit: None,
