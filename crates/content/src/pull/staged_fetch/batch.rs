@@ -35,6 +35,10 @@ type Progress<'a> = &'a (dyn Fn(u64) + Send + Sync);
 /// Told the key of each file as soon as it is staged.
 type Staged<'a> = &'a (dyn Fn(&str) + Send + Sync);
 
+/// The name and the size of each file of a session that is known by its
+/// fs-verity digest, by that digest.
+type Names = std::collections::HashMap<String, (String, u64)>;
+
 /// Whether the store holds the file of a key.  A lazy pull's file is staged
 /// where the commit of another layer that has it too may take it (that
 /// commit links it into the store, then its staged name goes): a file a
@@ -217,15 +221,15 @@ impl StagedFetch {
         let breaker = Breaker::new(self.fetchers.len());
         self.tell(layer, (dir, Some(toc_z)), &breaker, with_origin)
             .await?;
-        // (the names the files of a session are staged by: a lazy pull's
-        // files stay where they are staged, and a table of 120,000 entries
-        // is not walked for each group of files it asks for)
-        let names: std::collections::HashMap<String, String> = match sink {
+        // (the names and sizes the files of a session are staged by: a lazy
+        // pull's files stay where they are staged, and a table of 120,000
+        // entries is not walked for each group of files it asks for)
+        let names: Names = match sink {
             Some(_) => toc
                 .entries
                 .iter()
                 .filter(|e| e.has_content() && e.verity().is_some())
-                .filter_map(|e| Some((e.content_key()?, e.name.clone())))
+                .filter_map(|e| Some((e.content_key()?, (e.name.clone(), e.size))))
                 .collect(),
             None => Default::default(),
         };
@@ -290,11 +294,7 @@ impl StagedFetch {
         &self,
         layer: &str,
         (batch, reuse): (&[String], &Reuses),
-        (dir, names, committed): (
-            &File,
-            &std::collections::HashMap<String, String>,
-            Option<&Committed>,
-        ),
+        (dir, names, committed): (&File, &Names, Option<&Committed>),
         sink: Option<Eager<'_>>,
         urgency: Urgency,
         counts: Counts<'_>,
@@ -424,7 +424,7 @@ impl StagedFetch {
                                     fw::Offer::Take(i) => i,
                                 };
                                 let key = batch[i].clone();
-                                let name = names.get(&key).cloned();
+                                let name = names.get(&key).map(|(name, _)| name.clone());
                                 let sink = sink.clone();
                                 let permit = taking.clone().acquire_owned().await.map_err(|e| {
                                     CallError::Protocol(format!("the files taken in: {e}"))
@@ -507,7 +507,7 @@ impl StagedFetch {
                                     Some((sink, layer, taking)) => {
                                         let key = batch[i].clone();
                                         let (layer, sink) = (layer.clone(), sink.clone());
-                                        let name = names.get(&key).cloned();
+                                        let named = names.get(&key).cloned();
                                         let owner = (self.verity, self.euid);
                                         let permit =
                                             taking.clone().acquire_owned().await.map_err(|e| {
@@ -516,8 +516,9 @@ impl StagedFetch {
                                                 ))
                                             })?;
                                         taken.spawn_blocking(move || {
-                                            let gave =
-                                                give(&layer, &key, name.as_deref(), &sink, owner);
+                                            let named =
+                                                named.as_ref().map(|(n, s)| (n.as_str(), *s));
+                                            let gave = give(&layer, &key, named, &sink, owner);
                                             drop(permit);
                                             (i, gave)
                                         });

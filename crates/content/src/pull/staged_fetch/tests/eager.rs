@@ -429,3 +429,179 @@ async fn a_file_taken_in_wrong_before_the_call_failed_fails_the_pull() {
     );
     assert!(!session.has_staged(&name));
 }
+
+/// What the commit of a lazy layer does to a file a fetcher staged in the
+/// staging it shares with an eager pull, before the fetcher says so.
+#[derive(Clone, Copy)]
+enum Commit {
+    /// It linked the file into the store and its staged name went
+    Took,
+    /// It linked the file into the store: the staged name is still there
+    Linking,
+    /// The staged name went and the store does not have the file
+    Lost,
+    /// Nothing
+    Nothing,
+}
+
+/// A fetcher that stages the file `body` as its fs-verity digest, and before
+/// it says so the commit does what `Commit` says (`store`: the objects).
+struct CommittedMeanwhile {
+    body: Vec<u8>,
+    store: std::path::PathBuf,
+    commit: Commit,
+}
+
+#[async_trait]
+impl StagingFetcher for CommittedMeanwhile {
+    fn described(&self) -> Described {
+        described_for_tests()
+    }
+
+    async fn fetch(
+        &self,
+        _scope: &Scope,
+        layer: &crate::serve_fetch::LayerScope,
+        call: crate::serve_fetch::FetchCall,
+        out: &Out<Event>,
+    ) -> Result<(), FetcherError> {
+        let failed = |e: std::io::Error| FetcherError::failed(e.to_string());
+        for name in &call.objects {
+            let rel = staged_rel(name).unwrap();
+            let staged = velarx_sys::fd::proc_path(&layer.staging).join(&rel);
+            std::fs::create_dir_all(staged.parent().unwrap()).map_err(failed)?;
+            std::fs::write(&staged, &self.body).map_err(failed)?;
+            let object = velarx_storage::Object::new(name, false).unwrap();
+            let stored = self.store.join(object.rel());
+            if matches!(self.commit, Commit::Took | Commit::Linking) {
+                std::fs::create_dir_all(stored.parent().unwrap()).map_err(failed)?;
+                std::fs::hard_link(&staged, &stored).map_err(failed)?;
+            }
+            if matches!(self.commit, Commit::Took | Commit::Lost) {
+                std::fs::remove_file(&staged).map_err(failed)?;
+            }
+        }
+        say_staged(&call, out).await
+    }
+}
+
+/// An eager pull fetches a layer that a lazy pull staged, into the staging
+/// it shares with it, and the commit of a lazy layer that has a file too
+/// takes the file meanwhile (links it into the store, then its staged name
+/// goes): the session counts on the store's object, and the fetcher did not
+/// lie.  A file that is gone and that the store does not have is still the
+/// fetcher's lie.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_a_lazy_commit_took_meanwhile_is_the_store_s() {
+    let body = b"shared with a lazy layer".to_vec();
+    let key = velarx_storage::fsverity_digest_of(velarx_types::digest::Algorithm::Sha256, &body);
+    let (desc, mut toc) = layer_and_toc();
+    let mut entry = velarx_storage::TocEntry::new("shared", velarx_storage::TocEntryType::Reg);
+    entry.size = body.len() as u64;
+    entry.fsverity = velarx_storage::to_toc(&key);
+    toc.entries.push(entry);
+    for commit in [Commit::Took, Commit::Linking, Commit::Lost] {
+        let root = tempfile::tempdir().unwrap();
+        let fetcher = Arc::new(CommittedMeanwhile {
+            body: body.clone(),
+            store: root.path().join("objects"),
+            commit,
+        });
+        let (staged, _keep) =
+            walk_of(vec![("first", fetcher)], Arc::new(Stages), root.path()).await;
+        let (session, sink) = eager(root.path());
+        let layer = staged.open_layer(&desc).await.unwrap();
+        let walked = staged
+            .fetch_files(
+                &layer,
+                &desc,
+                (&toc, &toc_z(&toc)),
+                (vec![key.clone()], &Reuses::default()),
+                (&sink, &Arc::new(tokio::sync::Semaphore::new(2))),
+                &|_| {},
+            )
+            .await;
+        match commit {
+            Commit::Took | Commit::Linking => {
+                walked.unwrap();
+                // (nothing of the staging is the session's: the store has it)
+                assert!(!session.has_staged(&key));
+                assert!(session.holds(&key, body.len() as u64).unwrap());
+                assert!(session.commit(None).unwrap().is_empty());
+            }
+            Commit::Nothing => unreachable!("not of this test"),
+            Commit::Lost => {
+                let e = walked.unwrap_err().to_string();
+                assert!(e.contains("first") && e.contains(&key), "{e}");
+                assert!(!session.has_staged(&key));
+            }
+        }
+    }
+}
+
+/// A store whose files a pull counts on none of: the one that is pulled
+/// again because a file it counted on was gone.
+struct CountsNone(velarx_storage::FileStore);
+
+impl crate::pull::session::Held for CountsNone {
+    fn holds(&self, _key: &str, _size: u64) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    fn counts(&self) -> bool {
+        false
+    }
+
+    fn open(&self, key: &str) -> Option<velarx_storage::ChunkFile> {
+        crate::pull::session::Held::open(&self.0, key)
+    }
+
+    fn others(&self) -> bool {
+        true
+    }
+
+    fn sync(&self) -> velarx_base::sync::SyncMode {
+        crate::pull::session::Held::sync(&self.0)
+    }
+}
+
+/// The copy such a pull makes of a staged file is checked as it is made:
+/// other bytes than the name says fail the pull naming the fetcher and the
+/// file, and nothing is staged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_copied_from_a_staging_with_wrong_bytes_fails_the_pull_naming_the_fetcher() {
+    let key = velarx_storage::fsverity_digest_of(
+        velarx_types::digest::Algorithm::Sha256,
+        b"what the table says",
+    );
+    let (desc, mut toc) = layer_and_toc();
+    let mut entry = velarx_storage::TocEntry::new("shared", velarx_storage::TocEntryType::Reg);
+    entry.size = b"what the table says".len() as u64;
+    entry.fsverity = velarx_storage::to_toc(&key);
+    toc.entries.push(entry);
+    let root = tempfile::tempdir().unwrap();
+    let fetcher = Arc::new(CommittedMeanwhile {
+        body: b"what the fetcher wrote".to_vec(),
+        store: root.path().join("objects"),
+        commit: Commit::Nothing,
+    });
+    let (staged, _keep) = walk_of(vec![("first", fetcher)], Arc::new(Stages), root.path()).await;
+    let store = velarx_storage::FileStore::new(root.path().join("objects")).unwrap();
+    let session =
+        crate::pull::session::Session::create(root.path(), Arc::new(CountsNone(store))).unwrap();
+    let sink: Arc<Session> = session.clone();
+    let layer = staged.open_layer(&desc).await.unwrap();
+    let walked = staged
+        .fetch_files(
+            &layer,
+            &desc,
+            (&toc, &toc_z(&toc)),
+            (vec![key.clone()], &Reuses::default()),
+            (&sink, &Arc::new(tokio::sync::Semaphore::new(2))),
+            &|_| {},
+        )
+        .await;
+    let e = walked.unwrap_err().to_string();
+    assert!(e.contains("first") && e.contains(&key), "{e}");
+    assert!(!session.has_staged(&key));
+}

@@ -62,7 +62,12 @@
 //! fails.  A refused file drops its staged name; an error (fs-verity is
 //! required and the kernel does not measure the file or the store's object,
 //! an I/O error) keeps it, and so does a staged file replaced before its
-//! link (it is another file's).
+//! link (it is another file's).  The staging of a layer a lazy pull staged
+//! is shared (its own commits, its walks, and an eager pull that fetches
+//! the layer meanwhile), and a commit may take a file from it while another
+//! looks at it: a file of a fs-verity digest whose name is gone, or has the
+//! store's name too, is the store's object when the store has it
+//! ([`stored_as`]).
 //!
 //! What a file is, and what is done with it, is decided by
 //! `velarx_commit_core`, whose rules say it; this module opens, measures,
@@ -982,6 +987,52 @@ fn failure(
     )
 }
 
+/// The object of the store that the file of `want` is when the store has
+/// it, `size` bytes long, and its key is the fs-verity digest of the object
+/// (the decision keeps the store's object, as for a file the store had
+/// before it was staged; it fails the commit where `required` fs-verity is
+/// not measured on that object).  None: the store does not have it, or the
+/// key of the file is no fs-verity digest.  A file whose staged name a
+/// commit took is that object: the commit links a file into the store, as
+/// the object its name says it is, before its staged name goes.
+pub fn stored_as(
+    want: &Want,
+    size: u64,
+    (store, held): (&FileStore, &dyn StoreHas),
+    required: bool,
+) -> io::Result<Option<Object>> {
+    let Check::Verity(v) = &want.check else {
+        return Ok(None);
+    };
+    let claim = claim_of(want).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: not a digest", want.key),
+        )
+    })?;
+    let facts = Facts {
+        claim,
+        own: want.own,
+        same_fs: true,
+        required,
+    };
+    let seen = Seen {
+        kernel: None,
+        merkle: None,
+        content: None,
+        copy_kernel: None,
+        held: present(held, v, size)?,
+    };
+    if seen.held == Held::Lacks {
+        return Ok(None);
+    }
+    match verdict(&facts, &seen) {
+        Verdict::Keep(named) => object_of(&named).map(Some),
+        Verdict::Fail(why) => Err(failure(store, why, &want.key, Some(v), None)),
+        _ => Ok(None),
+    }
+}
+
 /// Check one file and make it ready (the first step of [`commit_layer`]):
 /// nothing is named here.  The file's name in the staging, and its metadata
 /// (to remove the name when it is still this inode), come with it.  What the
@@ -1042,9 +1093,29 @@ fn prepare_one(
             }
         }
     }
+    // (the staging of a layer a lazy pull staged is shared: the commit of
+    // another layer that has the file may take it meanwhile, linking it into
+    // the store before its staged name goes.  A name that is gone, or that
+    // has the store's name too, is the store's object then, as it is when
+    // the store had it first)
+    let taken = |size: Option<u64>| -> io::Result<Option<Prepared>> {
+        let Some(size) = size else {
+            return Ok(None);
+        };
+        let Some(object) = stored_as(want, size, (store, held), required)? else {
+            return Ok(None);
+        };
+        let _ = unlinkat(dir, rel, AtFlags::empty());
+        Ok(Some(Prepared::Done(Step::Linked(object))))
+    };
     let mut file = match open_staged_file(dir, rel) {
         Ok(file) => file,
-        Err(Errno::NOENT) => return done(Step::Refused(Refusal::Missing)),
+        Err(Errno::NOENT) => {
+            if let Some(taken) = taken(want.size)? {
+                return Ok(taken);
+            }
+            return done(Step::Refused(Refusal::Missing));
+        }
         Err(Errno::LOOP | Errno::XDEV | Errno::NOTDIR | Errno::ISDIR | Errno::MLINK) => {
             warn!("The staged file {key} is not a regular file: not committed, removed");
             let _ = unlinkat(dir, rel, AtFlags::empty());
@@ -1081,6 +1152,9 @@ fn prepare_one(
     // beneath its staging.  The one name is checked anyway: a file with
     // another is not what it was asked to stage)
     if !want.own && meta.nlink() != 1 {
+        if let Some(taken) = taken(Some(want.size.unwrap_or(meta.len())))? {
+            return Ok(taken);
+        }
         return wrong("it has another name");
     }
     // what a producer wrote is not believed: the kernel measures its
