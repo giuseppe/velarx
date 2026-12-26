@@ -804,6 +804,7 @@ impl Session {
             by_home,
             by_verity,
             verified,
+            required: verity.is_some_and(|m| m.config().required),
         })))
     }
 
@@ -817,42 +818,49 @@ impl Session {
             by_home,
             by_verity,
             verified,
+            required,
         }) = verification.0
         else {
             return Ok(Vec::new());
         };
-        let keys: Vec<Vec<(String, String)>> = by_home
-            .iter()
-            .map(|wants| {
-                wants
-                    .iter()
-                    .map(|w| (w.key.clone(), w.rel.clone()))
-                    .collect()
-            })
-            .collect();
         let staging: Vec<Staging<'_>> = homes
             .iter()
-            .zip(by_home)
+            .zip(&by_home)
             .map(|((dir, _), wants)| Staging {
                 dir,
-                wants,
+                wants: wants.clone(),
                 image: None,
             })
             .collect();
         let (done, _) = link_verified(&staging, verified, &self.put)?;
         let mut committed: Vec<Committed> = Vec::new();
-        for (at, (linked, keys)) in done.iter().zip(&keys).enumerate() {
-            if let Some((i, why)) = linked.refused.first() {
-                let (key, rel) = &keys[*i];
-                return Err(not_committed(
-                    homes[at].1.as_ref(),
-                    &by_verity,
-                    (key, rel),
-                    why,
-                ));
+        for (at, (linked, wants)) in done.iter().zip(&by_home).enumerate() {
+            for (i, why) in &linked.refused {
+                let want = &wants[*i];
+                // (a file the commit of a lazy layer took from the staging of
+                // a layer since it was verified: the store's object, which
+                // the session counts on as when the store had it first)
+                let taken = match (why, &homes[at].1, want.size) {
+                    (super::commit::Refusal::Missing, Some(_), Some(size)) => {
+                        super::commit::stored_as(want, size, (&self.put, &*self.held), required)?
+                    }
+                    _ => None,
+                };
+                let Some(object) = taken else {
+                    return Err(not_committed(
+                        homes[at].1.as_ref(),
+                        &by_verity,
+                        (&want.key, &want.rel),
+                        why,
+                    ));
+                };
+                committed.push(Committed {
+                    digest: want.key.clone(),
+                    object,
+                });
             }
             committed.extend(linked.objects.iter().map(|(i, object)| Committed {
-                digest: keys[*i].0.clone(),
+                digest: wants[*i].key.clone(),
                 object: object.clone(),
             }));
         }
@@ -972,6 +980,8 @@ struct Verified {
     by_home: Vec<Vec<super::commit::Want>>,
     by_verity: HashMap<String, String>,
     verified: super::commit::Verified,
+    /// The store requires fs-verity
+    required: bool,
 }
 
 /// A file a commit linked into `put/`: the key it was staged by, and its
@@ -1990,5 +2000,133 @@ mod tests {
         assert!(scratch.dir().is_dir());
         drop(scratch);
         assert_eq!(parent.temp_files().len(), 0);
+    }
+
+    /// What the commit of a lazy layer does to a file of the staging of a
+    /// layer it shares with the session: it links the file into `store` as
+    /// the object `key`, and its staged name goes unless it is still
+    /// `linking`.
+    fn lazy_commit_takes(staged: &Path, store: &FileStore, key: &str, linking: bool) {
+        let at = store.object_path(&Object::new(key, false).unwrap());
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::hard_link(staged, &at).unwrap();
+        if !linking {
+            fs::remove_file(staged).unwrap();
+        }
+    }
+
+    /// A store whose first look for a file, once one is `armed`, is met by
+    /// the commit of a lazy layer that takes the file ([`lazy_commit_takes`]):
+    /// that look found nothing.
+    struct TakenAtLook {
+        store: FileStore,
+        armed: Mutex<Option<(PathBuf, bool)>>,
+    }
+
+    impl Held for TakenAtLook {
+        fn holds(&self, key: &str, size: u64) -> io::Result<bool> {
+            let had = Held::holds(&self.store, key, size)?;
+            if let Some((staged, linking)) = self.armed.locked().take() {
+                lazy_commit_takes(&staged, &self.store, key, linking);
+            }
+            Ok(had)
+        }
+
+        fn open(&self, key: &str) -> Option<velarx_storage::ChunkFile> {
+            Held::open(&self.store, key)
+        }
+
+        fn others(&self) -> bool {
+            false
+        }
+
+        fn sync(&self) -> velarx_base::sync::SyncMode {
+            Held::sync(&self.store)
+        }
+    }
+
+    /// A session with a file known by its fs-verity digest that waits in the
+    /// staging of a layer a lazy pull staged: the session, the store, the
+    /// file's key and where it is staged.
+    fn staged_by_verity(
+        tmp: &Path,
+    ) -> (
+        Arc<Session>,
+        Arc<TakenAtLook>,
+        String,
+        PathBuf,
+        Arc<LayerStaging>,
+    ) {
+        let store = Arc::new(TakenAtLook {
+            store: FileStore::new(tmp.join("files")).unwrap(),
+            armed: Mutex::default(),
+        });
+        let root = tmp.join("staging");
+        let s = Session::create(&root, store.clone()).unwrap();
+        let data = b"shared with a lazy layer";
+        let key = velarx_storage::fsverity_digest_of(velarx_types::digest::Algorithm::Sha256, data);
+        let layer = LayerStaging::made_for_test(&root, "one");
+        let path = layer.path().join(crate::stager::staged_rel(&key).unwrap());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, data).unwrap();
+        let file = File::open(&path).unwrap();
+        assert!(s.adopt_staged(&layer, &file, &key, Some("a/file")).unwrap());
+        (s, store, key, path, layer)
+    }
+
+    /// The commit of a lazy layer takes a file of the session from the
+    /// staging of a layer they share as the commit of the session looks at
+    /// it (after it asked the store, before it opens the file): the name is
+    /// gone, or has the store's name too.  The file is the store's object,
+    /// as when the store had it first, and nothing of it is named in the
+    /// session.
+    #[test]
+    fn a_file_a_lazy_commit_takes_as_the_commit_looks_is_the_store_s() {
+        for linking in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (s, store, key, path, _layer) = staged_by_verity(tmp.path());
+            *store.armed.locked() = Some((path, linking));
+            let committed = s.commit(None).unwrap();
+            assert_eq!(
+                committed,
+                [Committed {
+                    digest: key.clone(),
+                    object: Object::new(&key, false).unwrap(),
+                }],
+                "linking: {linking}"
+            );
+            assert!(!s.puts().contains_local(&key));
+        }
+    }
+
+    /// The same, when the commit of the lazy layer takes the file after the
+    /// session verified it, before its link.
+    #[test]
+    fn a_file_a_lazy_commit_took_after_the_verification_is_the_store_s() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (s, store, key, path, _layer) = staged_by_verity(tmp.path());
+        let verified = s.verify(None).unwrap();
+        lazy_commit_takes(&path, &store.store, &key, false);
+        let committed = s.commit_verified(verified).unwrap();
+        assert_eq!(
+            committed,
+            [Committed {
+                digest: key.clone(),
+                object: Object::new(&key, false).unwrap(),
+            }]
+        );
+        assert!(!s.puts().contains_local(&key));
+    }
+
+    /// A file of the staging of a layer that is gone, and that the store
+    /// does not have, still fails the commit.
+    #[test]
+    fn a_file_gone_that_the_store_does_not_have_fails_the_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (s, _store, key, path, _layer) = staged_by_verity(tmp.path());
+        let verified = s.verify(None).unwrap();
+        fs::remove_file(&path).unwrap();
+        let e = s.commit_verified(verified).unwrap_err().to_string();
+        assert!(e.contains(&key) && e.contains("it is gone"), "{e}");
     }
 }

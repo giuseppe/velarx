@@ -724,16 +724,18 @@ async fn pull_session<R: Send + 'static>(
             l.settle(&objects, &*held)?;
         }
         let gone = std::sync::atomic::AtomicBool::new(false);
-        let at = |d: &str| match staged.get(d) {
-            Some(path) => std::fs::File::open(path),
-            None => held
-                .open(d)
-                .filter(|c| c.offset == 0)
-                .map(|c| c.file)
-                .ok_or_else(|| {
-                    gone.store(true, std::sync::atomic::Ordering::Relaxed);
-                    std::io::ErrorKind::NotFound.into()
-                }),
+        let stored = |d: &str| held.open(d).filter(|c| c.offset == 0).map(|c| c.file);
+        let at = |d: &str| match staged.get(d).map(std::fs::File::open) {
+            Some(Ok(file)) => Ok(file),
+            // (the commit of a lazy layer that has the file too may take it
+            // from the staging of a layer it waits in: the store's object
+            // then, which the commit of the session takes)
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => stored(d).ok_or(e),
+            Some(Err(e)) => Err(e),
+            None => stored(d).ok_or_else(|| {
+                gone.store(true, std::sync::atomic::Ordering::Relaxed);
+                std::io::ErrorKind::NotFound.into()
+            }),
         };
         let Settlement {
             identities,

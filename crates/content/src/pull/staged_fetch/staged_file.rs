@@ -14,18 +14,29 @@ use velarx_types::{ImageError, ImageResult};
 
 /// Give the staged file of `key` to `sink`: the sink commits it where it is
 /// staged (a session) or takes the bytes and the name goes (the staging of a
-/// lazy pull, whose containers find the file there, keeps it).
+/// lazy pull, whose containers find the file there, keeps it).  `named`: the
+/// name and size of a file known by its fs-verity digest `key`.
 pub(super) fn give(
     layer: &Arc<LayerStaging>,
     key: &str,
-    name: Option<&str>,
+    named: Option<(&str, u64)>,
     sink: &Arc<Session>,
     owner: (bool, u32),
 ) -> ImageResult<()> {
     // (measured, not believed: what the kernel does not measure is read by
     // the replay or the commit, once)
-    let file = check_staged(&layer.dir, key, owner)?;
-    sink.adopt_staged(layer, &file, key, name)?;
+    let file = match check_staged(&layer.dir, key, owner) {
+        Ok(file) => file,
+        // (the staging of a layer a lazy pull staged is shared: the commit
+        // of a lazy layer that has the file too may take it, linking it
+        // into the store before its staged name goes.  The session counts
+        // on the store's object then, or stages a copy of it, checked)
+        Err(e) => match named {
+            Some((_, size)) if sink.holds(key, size)? => return Ok(()),
+            _ => return Err(e),
+        },
+    };
+    sink.adopt_staged(layer, &file, key, named.map(|(name, _)| name))?;
     Ok(())
 }
 
