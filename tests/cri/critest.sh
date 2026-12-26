@@ -199,7 +199,7 @@ in_namespace () {
     # (an interrupted run stops what it started, so it can be run again)
     trap 'finish "$w" "${ENGINE_PID:-0}"; exit 130' INT TERM
     engine "$w" || { finish "$w" "${ENGINE_PID:-0}"; return 1; }
-    setsid "$BIN/velarx-cri" --socket "$w/cri.sock" --engine-socket "$w/engine.sock" --checkpoint-dir "$w/checkpoints" \
+    setsid "$BIN/velarx-cri" --config "$w/etc/cri.toml" --socket "$w/cri.sock" --engine-socket "$w/engine.sock" --checkpoint-dir "$w/checkpoints" \
         --pod-network= --nri --nri-socket "$w/nri.sock" > "$w/cri.log" 2>&1 &
     local pid=$!
     trap 'finish "$w" "$pid"; exit 130' INT TERM

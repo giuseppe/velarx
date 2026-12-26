@@ -244,6 +244,7 @@ async fn a_restart_does_not_tell_the_plugins_again_that_a_pod_stopped() {
         Arc::new(velarx_cri::stream::Sessions::default()),
         "127.0.0.1:1".into(),
     )
+    .with_settings(crate::mock::settings())
     .with_nri(a.clone());
     again.seed_nri().await.unwrap();
     let m = Arc::new(MockPlugin::new(&POD_EVENTS));

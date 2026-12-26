@@ -147,6 +147,8 @@ pub struct PodCreate {
     pub resources: Resources,
     /// The CPUs of the infra container and of the monitors (a workload's)
     pub infra_cpu: InfraCpu,
+    /// The size of the `/dev/shm` of the pod; unset: the engine's
+    pub shm_size: Option<u64>,
 }
 
 /// The CPUs of the infra container of a pod of a workload, and of the
@@ -340,6 +342,17 @@ pub trait Engine: Send + Sync + 'static {
         id: &str,
         path: &str,
         archive: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// [`checkpoint_archive_config`](Engine::checkpoint_archive_config) of
+    /// the checkpoint image `image`: an image whose layer holds the files
+    /// of a checkpoint archive (the Kubernetes way to restore one).
+    fn checkpoint_image_config(&self, image: &str) -> impl Future<Output = Result<Vec<u8>>> + Send;
+    /// [`container_restore_staged`](Engine::container_restore_staged) of the
+    /// checkpoint image `image`.
+    fn container_restore_staged_image(
+        &self,
+        id: &str,
+        image: &str,
     ) -> impl Future<Output = Result<()>> + Send;
     fn container_reopen_log(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
 

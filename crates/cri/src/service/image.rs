@@ -6,6 +6,7 @@ use super::{once, status, Cri, Stream};
 use crate::api::*;
 use crate::engine::{found, Engine, EngineError};
 use tonic::{Request, Response, Status};
+use velarx_base::sync::Locked;
 
 /// How a pull in progress is found for a name.
 enum Pull {
@@ -163,26 +164,23 @@ impl<E: Engine> Cri<E> {
     /// system record, and the kubelet asks for the status of an image at
     /// each container it makes).
     async fn infra_image(&self) -> Result<String, Status> {
-        if !self.sandbox_image.is_empty() {
-            return Ok(self.sandbox_image.clone());
+        let sandbox_image = &self.settings().sandbox_image;
+        if !sandbox_image.is_empty() {
+            return Ok(sandbox_image.clone());
         }
-        self.engine_infra_image
-            .get_or_try_init(|| async {
-                self.engine
-                    .version()
-                    .await
-                    .map(|v| v.infra_image)
-                    .map_err(status)
-            })
-            .await
-            .cloned()
+        if let Some(image) = self.engine_infra_image.locked().clone() {
+            return Ok(image);
+        }
+        let image = self.engine.version().await.map_err(status)?.infra_image;
+        *self.engine_infra_image.locked() = Some(image.clone());
+        Ok(image)
     }
 
     /// The images the garbage collection of the kubelet leaves.
     async fn pinned(&self) -> Result<Pinned, Status> {
         Ok(Pinned {
             infra: self.infra_image().await?,
-            patterns: self.pinned_images.clone(),
+            patterns: self.settings().pinned_images.clone(),
         })
     }
 

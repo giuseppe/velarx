@@ -5,6 +5,7 @@ use clap::Parser;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use velarx_cri::config::Settings;
 use velarx_cri::engine::checkpoint::{self, Checkpoints};
 use velarx_cri::engine::varlink::{default_cri_socket, default_engine_socket, Varlink};
 use velarx_cri::service::Cri;
@@ -14,6 +15,11 @@ use velarx_proto::confine::{self, Reach};
 #[derive(Parser)]
 #[command(name = "velarx-cri", version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("VELARX_GIT_COMMIT"), ")"), about = "The Kubernetes CRI frontend of velarx")]
 struct Args {
+    /// The configuration file of this process (`cri.toml` next to the
+    /// engine's `config.toml`: /etc/velarx/cri.toml), read at the start
+    /// and at `SIGHUP`
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
     /// The unix socket the CRI is served on
     #[arg(long)]
     socket: Option<PathBuf>,
@@ -39,7 +45,8 @@ struct Args {
     /// The image of the infra container of every sandbox (containerd's
     /// `sandbox_image`, what `crictl info` shows as `sandboxImage` and a
     /// kubeadm compares with its pause image); the engine pulls it when it
-    /// is missing. Empty: the engine's `infra_image`.
+    /// is missing. Empty: `[cri] sandbox_image`, else the engine's
+    /// `infra_image`.
     #[arg(long, default_value = "")]
     sandbox_image: String,
     /// The registry credentials (a `containers-auth.json` or Docker
@@ -52,7 +59,8 @@ struct Args {
     sandbox_image_auth_file: Option<PathBuf>,
     /// A pattern (`*`, `?`, `[a-z]`) of the names and ids of the images the
     /// kubelet's garbage collection leaves, as CRI-O's `pinned_images`
-    /// (repeat for more); the sandbox image is always pinned
+    /// (repeat for more; given, `[cri] pinned_images` is not read); the
+    /// sandbox image is always pinned
     #[arg(long = "pinned-image", value_name = "PATTERN")]
     pinned_images: Vec<String>,
     /// How the images of the pods are pulled, as `--lazy` of `velarx image
@@ -117,11 +125,6 @@ struct Args {
     /// "/dev/sda", "read_bps": 1048576}]}}}`); read at the start
     #[arg(long, value_name = "FILE")]
     blockio_config: Option<PathBuf>,
-    /// A pod on the host network runs without an SELinux label (`label=disable`),
-    /// its containers too (CRI-O's `hostnetwork_disable_selinux`, which is on
-    /// there by default)
-    #[arg(long)]
-    hostnetwork_disable_selinux: bool,
     /// Seconds after the network of the pods was last ready that `Status` still
     /// says `NetworkReady` when it is not (CRI-O's `cni_status_grace_period`:
     /// a plugin that is not ready for a moment does not make the node
@@ -269,15 +272,94 @@ fn activated(
     Ok(Some(listener))
 }
 
+/// The settings of the file `config`, with what the command line says
+/// instead.
+fn settings_of(config: &std::path::Path, args: &Overrides) -> anyhow::Result<Settings> {
+    let mut s = Settings::load(config).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if !args.sandbox_image.is_empty() {
+        s.sandbox_image = args.sandbox_image.clone();
+    }
+    if !args.pinned_images.is_empty() {
+        s.pinned_images = args.pinned_images.clone();
+    }
+    Ok(s)
+}
+
+/// The options of the command line that take the place of keys of `[cri]`.
+struct Overrides {
+    sandbox_image: String,
+    pinned_images: Vec<String>,
+}
+
+/// Read `[cri]` again, and the certificates of the streaming server, at
+/// each `SIGHUP`: what cannot be read is logged and the settings stay what
+/// they were.  The calls that are served go on with what they started with.
+async fn reload_on_hangup(
+    cri: Arc<Cri<Varlink>>,
+    config: PathBuf,
+    overrides: Overrides,
+    level: LogLevel,
+    tls: Option<velarx_cri::tls::Tls>,
+) {
+    let mut hangup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!("cannot handle SIGHUP: {e}");
+            return;
+        }
+    };
+    while hangup.recv().await.is_some() {
+        if let Some(tls) = &tls {
+            if let Err(e) = tls.reload() {
+                tracing::error!("the TLS of the streaming server is not reloaded: {e}");
+            }
+        }
+        match settings_of(&config, &overrides) {
+            Ok(s) => {
+                if let Err(e) = level.modify(|f| *f = s.log_level.into()) {
+                    tracing::warn!("the log level: {e}");
+                }
+                cri.reload(s);
+                tracing::info!("reloaded {}", config.display());
+            }
+            Err(e) => tracing::error!("the configuration is not reloaded: {e:#}"),
+        }
+    }
+}
+
+/// The level of the log, which a reload changes.
+type LogLevel = tracing_subscriber::reload::Handle<
+    tracing_subscriber::filter::LevelFilter,
+    tracing_subscriber::Registry,
+>;
+
 fn main() -> anyhow::Result<()> {
     let startup = velarx_sys::fd::Startup::take().expect("main is the first to take it");
     // (first: nothing of this process owns a descriptor yet)
     let activated = activated(&startup)?;
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(std::io::stderr)
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    let (level, log_level) =
+        tracing_subscriber::reload::Layer::new(tracing_subscriber::filter::LevelFilter::WARN);
+    tracing_subscriber::registry()
+        .with(level)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
     let mut args = Args::parse();
+    let config = match args.config.clone() {
+        Some(file) => file,
+        None => velarx_base::dirs::DefaultDirs::current()?
+            .config_file
+            .with_file_name("cri.toml"),
+    };
+    let overrides = Overrides {
+        sandbox_image: args.sandbox_image.clone(),
+        pinned_images: args.pinned_images.clone(),
+    };
+    let settings = settings_of(&config, &overrides)?;
+    log_level
+        .modify(|f| *f = settings.log_level.into())
+        .map_err(|e| anyhow::anyhow!("the log level: {e}"))?;
     if args.pod_network == "cni" {
         args.pod_network = "cni:".into();
     }
@@ -356,7 +438,7 @@ fn main() -> anyhow::Result<()> {
     };
     let stream_tls = match (&args.stream_tls_cert, &args.stream_tls_key) {
         (Some(cert), Some(key)) => Some(
-            velarx_cri::tls::acceptor(cert, key, args.stream_tls_ca.as_deref())
+            velarx_cri::tls::Tls::load(cert, key, args.stream_tls_ca.as_deref())
                 .map_err(|e| anyhow::anyhow!("the TLS of the streaming server: {e}"))?,
         ),
         _ => None,
@@ -378,6 +460,15 @@ fn main() -> anyhow::Result<()> {
     if let Some(address) = args.tracing_endpoint {
         reach.connect_tcp.push(address.port());
     }
+    // (what a reload reads again: the configuration file, the mounts file,
+    // the certificates of the streaming server)
+    let mut again = Settings::read_dirs(&config, settings.mounts_file.as_deref());
+    if let Some(tls) = &stream_tls {
+        again.extend(tls.dirs());
+    }
+    again.sort();
+    again.dedup();
+    reach.read.extend(again.into_iter().filter(|d| d.is_dir()));
     // (the configuration of the plugins, when there is a directory of it)
     if !args.no_nri && args.nri_plugin_config_dir.is_dir() {
         reach.read.push(args.nri_plugin_config_dir.clone());
@@ -405,12 +496,9 @@ fn main() -> anyhow::Result<()> {
         tolerate_missing_annotation: args.nri_tolerate_missing_annotation.clone(),
     });
     let pod_network = args.pod_network;
-    let sandbox_image = args.sandbox_image;
-    let pinned_images = args.pinned_images;
     let lazy = args.lazy;
     let cni_grace = std::time::Duration::from_secs(args.cni_status_grace_period);
     let allowed_annotations = args.allowed_annotations;
-    let hostnetwork_disable_selinux = args.hostnetwork_disable_selinux;
     let absent_mount_sources_to_reject: Vec<String> = args
         .absent_mount_sources_to_reject
         .iter()
@@ -468,8 +556,7 @@ fn main() -> anyhow::Result<()> {
             };
             let mut cri = Cri::new(engine.clone(), sessions, stream_addr)
                 .with_pod_network(&pod_network)
-                .with_sandbox_image(&sandbox_image)
-                .with_pinned_images(pinned_images)
+                .with_settings(settings)
                 .with_lazy(lazy)
                 .with_included_pod_metrics(included_pod_metrics)
                 .with_allowed_annotations(allowed_annotations)
@@ -478,9 +565,6 @@ fn main() -> anyhow::Result<()> {
             cri = cri.with_blockio_classes(blockio_classes).with_rdt_classes(rdt_classes);
             if let Some(m) = metrics {
                 cri = cri.with_metrics(m);
-            }
-            if hostnetwork_disable_selinux {
-                cri = cri.with_hostnetwork_disable_selinux();
             }
             if let Some(access) = sandbox_access {
                 cri = cri.with_sandbox_image_access(access);
@@ -511,6 +595,13 @@ fn main() -> anyhow::Result<()> {
             }
             let cri = Arc::new(cri);
             cri.watch_events();
+            tokio::spawn(reload_on_hangup(
+                cri.clone(),
+                config,
+                overrides,
+                log_level,
+                stream_tls,
+            ));
             // (the socket stays when this process ends: it may remove no file,
             // and the next start replaces a socket that nobody serves)
             let incoming =

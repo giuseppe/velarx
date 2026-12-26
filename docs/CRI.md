@@ -73,14 +73,71 @@ systemctl enable --now velarx-cri.socket
 kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
 ```
 
-* `--sandbox-image IMAGE` is containerd's `sandbox_image`: the infra image
-  of every sandbox, pulled when missing, kept by the kubelet's image
-  garbage collection (give the name fully qualified).  Without it the infra
-  container is the engine's `infra_image`.
-* `--pinned-image PATTERN` (repeat for more) is CRI-O's `pinned_images`: an
-  image whose name, digest or id matches the pattern (`*`, `?`, `[a-z]`; a
-  name is matched whole, so `registry.k8s.io/*` or `*pause*`) is reported as
-  pinned and the kubelet's image garbage collection leaves it.
+The node's settings of the frontend are the `[cri]` table of its own file,
+`/etc/velarx/cri.toml` (rootless: `cri.toml` next to the engine's
+`config.toml`; `--config FILE` names another).  The engine never reads it.
+The keys, their defaults and what they are of CRI-O's are in
+`cri.toml.example`.  A file that is not there is the defaults; a key
+`velarx-cri` does not know, or a value it cannot take, stops its start.
+
+* Reload: `systemctl reload velarx-cri` (`SIGHUP`) reads `[cri]` again,
+  and the certificates of the streaming server (`--stream-tls-*`), as
+  CRI-O reloads at `SIGHUP` (pkg/config/reload.go:23-98,
+  server/server.go:692-737).  The calls in progress end with the settings
+  they started with; a file that cannot be read or checked is logged and
+  everything stays as it was.  A reload asks the engine again for its
+  runtime handlers and its infra image.  The engine's own settings (the
+  signature policy, the registries, the seccomp and AppArmor profiles, the
+  CDI directories, the runtime handlers) are reloaded by `systemctl reload
+  velarx-engine`, which executes the engine again on the same socket (the
+  connections that come meanwhile wait in its backlog); reload both, the
+  engine first.  The command line options are
+  read at the start only, and so are the directories a reload may read
+  (the process confines itself then: those of the configuration file, of
+  the mounts file and of the certificates).
+* `log_level` (`error`, `warn`, `info`, `debug`, `trace`; `warn`) is the
+  level of the log, CRI-O's `log_level`.
+* `sandbox_image` (or `--sandbox-image IMAGE`, which takes its place) is
+  containerd's `sandbox_image`, CRI-O's `pause_image`: the infra image of
+  every sandbox, pulled when missing, kept by the kubelet's image garbage
+  collection (give the name fully qualified).  Empty, the infra container
+  is the engine's `infra_image`.
+* `pinned_images` (or `--pinned-image PATTERN`, repeated, which takes their
+  place) is CRI-O's `pinned_images`: an image whose name, digest or id
+  matches a pattern (`*`, `?`, `[a-z]`; a name is matched whole, so
+  `registry.k8s.io/*` or `*pause*`) is reported as pinned and the kubelet's
+  image garbage collection leaves it.
+* `default_capabilities` is CRI-O's (pkg/config/config.go:478, the same
+  nine by default): the capabilities of a container whose security context
+  adds and drops none; it adds to them and drops from them, `ALL` leaves
+  them out.  CRI-O's `add_inheritable_capabilities`
+  (pkg/config/config.go:482) is not taken: the engine keeps a container's
+  inheritable set equal to its ambient one, empty unless asked
+  (CVE-2022-27651), and a key that gives every container inheritable
+  capabilities again is the hole that fix closed.
+* `additional_devices` is CRI-O's (pkg/config/config.go:510): the devices
+  of every container, `HOST[:CONTAINER[:PERMISSIONS]]` below `/dev`
+  (permissions some of `rwm`, all by default).  A device the request has at
+  the same path stays the request's; their owner is that of the security
+  context, as for the devices of the request ("Devices and their owner").
+* `default_mounts_file` is CRI-O's (pkg/config/config.go:574): the lines
+  `SOURCE[:DESTINATION]` of the file are bind mounts of every container,
+  read only, when the source is there; without it the first of
+  `/etc/velarx/mounts.conf` and `/usr/share/velarx/mounts.conf` that is
+  there (CRI-O reads the mounts.conf of containers-common; velarx reads
+  no file of podman's).  A destination the container mounts itself stays its own.
+  CRI-O copies the sources into the run directory of the container,
+  relabels the copy and changes its owner to the container's user
+  (containers-common, pkg/subscriptions/subscriptions.go:185-330); here
+  they are bind mounts of the host's files, with their own labels and
+  owners, so a file the container's user may not read stays unread (with
+  SELinux the source needs a type containers read, `usr_t` or
+  `container_file_t`), and
+  the FIPS mode of that code (`/run/secrets/system-fips`) is not made.
+* `hostnetwork_disable_selinux` (`true`) is CRI-O's
+  (pkg/config/config.go:704, true by default at 1266): the infra container
+  of a pod on the host network and the containers of the pod get
+  `label=disable`, whatever SELinux options the kubelet sent.
 * `--lazy[=POLICY]` pulls the images of the pods as `velarx image pull
   --lazy[=POLICY]` does (docs/STORAGE.md; `progressive` when no policy is
   given, `on-demand`, or `full`, the default: the whole image, as without
@@ -118,10 +175,6 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   line and the API still refuse an absent source, as podman does); a path of
   the list is refused instead, naming it.  The paths are compared as
   written.
-* `--hostnetwork-disable-selinux` is CRI-O's `hostnetwork_disable_selinux`: the
-  infra container of a pod on the host network and the containers of the pod
-  get `label=disable`, whatever SELinux options the kubelet sent.  CRI-O has
-  it on by default; here it is off.
 * The classes of the node's resources.  The annotation
   `io.kubernetes.cri.rdt-class` (of a container or of its pod; the
   container's wins) puts the container in the group of the resctrl file system
@@ -171,12 +224,33 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   log path, labels and annotations) is the request's.  The container is
   staged: its start restores it, as with `RestorePod`.  An archive that is
   compressed, or from a container that did not come from the CRI, is refused.
+  The image may be a checkpoint image too, the Kubernetes way to restore
+  ("forensic container checkpointing"): an OCI image whose layer is the
+  files of such an archive, with the annotation
+  `org.criu.checkpoint.container.name` or
+  `io.kubernetes.cri-o.annotations.checkpoint.name` (CRI-O's
+  checkIfCheckpointOCIImage, server/container_restore.go:24-56).  It is
+  pulled as any image; the frontend has the engine make a container of it
+  that never runs, exports its files as an archive into a file without a
+  name of the checkpoint directory, removes that container, and restores
+  from the archive as above.
+* `[cri] checkpoint_restore` is CRI-O's `container_level_enabled`
+  (pkg/config/config.go:406-440, CheckpointContainerEnabled and
+  RestoreContainerEnabled at 2015-2029): `none` refuses
+  `CheckpointContainer` and `CheckpointPod`, `checkpoint_only`, the default
+  as in CRI-O (1196), allows them and refuses every restore (an archive as
+  the image, `RestorePod`), and `checkpoint_restore` allows both.  A refusal
+  is `FailedPrecondition` naming the key.  A checkpoint image is looked for
+  only when restores are on, as CRI-O (server/container_create.go:450-470):
+  otherwise it is made as any image.
 * `--stream-tls-cert FILE`, `--stream-tls-key FILE` and `--stream-tls-ca FILE`
   are CRI-O's `stream_tls_cert`, `stream_tls_key` and `stream_tls_ca`: with a
   certificate and its key (PEM, read at the start) the streaming server speaks
   TLS 1.3 only and its URLs are `https`; with a CA only clients whose
-  certificate it signed are served.  The files are not read again: a new
-  certificate needs a restart of `velarx-cri`.
+  certificate it signed are served.  A reload reads the files again (a
+  connection is accepted with the certificate of the instant it comes, as
+  CRI-O's `GetConfigForClient`, server/server.go:595-616); files that cannot
+  be read leave the old certificate in use.
 * `--nri-tolerate-missing-annotation KEY` is CRI-O's
   `tolerate_missing_plugins_annotation`: a pod that has the annotation KEY
   lists, separated by commas, the required NRI plugins that may be missing when
@@ -637,7 +711,7 @@ tracker's gap analysis.
   `privileged_without_host_devices` and `default_seccomp_profile`, as CRI-O's
   runtime tables have them; the table of `[server] runtime` is the default
   handler's.  `velarx-cri` reads the `allowed_annotations` of the handlers
-  once, at its first need: a change of `[runtimes]` needs a restart of it.  They are the engine's, so they hold for every container made
+  at its first need and again after a reload (`SIGHUP`).  They are the engine's, so they hold for every container made
   with that runtime, not only those of the CRI.  `runtime_type` is not there:
   a handler is an OCI runtime, and a virtual machine one (Kata) is one whose
   binary is the runtime.
@@ -683,6 +757,32 @@ tracker's gap analysis.
   denied calls get `ENOSYS` and its `exec`s fail.  A call is named for x86-64 and
   aarch64 (`syscall N` elsewhere); CRI-O's kill after a delay of a container that went on calling is not done:
   `stop` stops at the first call.
+* CRI-O's annotations of a pod (pkg/annotations/v2/annotations.go; the
+  names `*.crio.io`, and the older `io.kubernetes.cri-o.*` names, the
+  newer winning as CRI-O's GetAnnotationValue, 216-258) are taken where the
+  `allowed_annotations` of the node, of the runtime handler or of the
+  workload list them; one that is not allowed is ignored, as CRI-O drops
+  it (FilterDisallowedAnnotations, server/utils.go:247), and `velarx-cri`
+  logs it at the debug level:
+  - `shm-size.crio.io` (`io.kubernetes.cri-o.ShmSize`): the size of the
+    pod's `/dev/shm`, a quantity (`64Mi`, `1G`, bytes) as CRI-O
+    (server/sandbox_run_linux.go:1316).
+  - `umask.crio.io` (`io.kubernetes.cri-o.umask`): the umask of the
+    processes of the containers, octal (server/container_create.go:1938).
+  - `devices.crio.io` (`io.kubernetes.cri-o.Devices`): devices of the
+    containers, `HOST[:CONTAINER[:PERMISSIONS]]` separated by commas, each
+    one a device of `[cri] allowed_devices`, else the container is refused
+    (internal/config/device/device_linux.go:56-96).  CRI-O's default handler
+    allows this annotation (pkg/config/config.go:1743); here no annotation
+    is allowed unless listed.
+  - `unified-cgroup.crio.io/CONTAINER` (`io.kubernetes.cri-o.UnifiedCgroup/CONTAINER`):
+    files of the container's cgroup v2, `FILE=VALUE` separated by `;`, the
+    value base64 or plain (internal/factory/container/container.go:584).
+  - `try-skip-volume-selinux-label.crio.io` (`true` or `false`): taken and
+    checked, nothing more: CRI-O skips the relabel of a volume whose top
+    already has the label (server/container_create.go:1567), and the
+    engine relabels the volumes of a container when it creates it, which
+    leaves the same labels, a cost and no difference.
 * The CPUs of low latency pods, as CRI-O's high-performance hooks: a pod of
   a runtime handler whose `allowed_annotations` name them (as patterns:
   `"*.crio.io"`) asks with `cpu-load-balancing.crio.io`, `cpu-quota.crio.io`,
@@ -1139,7 +1239,11 @@ Nothing that cannot be given is ignored (but the OOM score of an update, see
   `memory.low` (and `memory.oom.group`, not written), and any of its overhead
   but `memory.oom.group`;
 * an ID-mapped mount with uid mappings and no gid mappings (or the reverse),
-  or a mapping of length 0.
+  or a mapping of length 0;
+* a value of an annotation of CRI-O the node allows that is not one, and
+  a device of `devices.crio.io` that is not in `[cri] allowed_devices`;
+* a checkpoint, or a restore, that `[cri] checkpoint_restore` does not
+  allow.
 
 ## Confinement
 
@@ -1149,7 +1253,9 @@ capability; Landlock lets it reach only the directory of the engine's socket
 (no `execve`, no new process, no `mount`, sockets of UNIX, IPv4 and IPv6
 only; the NRI socket is bound before, and only read for the configuration
 of the plugins from `--nri-plugin-config-dir`, when that directory is there
-at start).  A kernel without Landlock does not run it.
+at start).  It reads, for a reload, the directories of its configuration
+file, of the mounts file and of the certificates of the streaming server
+that are there at start.  A kernel without Landlock does not run it.
 
 The pre-installed NRI plugins (the executable files `NN-name` of
 `--nri-plugin-dir`, `/opt/nri/plugins`) are started by a helper that is

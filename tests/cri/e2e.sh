@@ -333,7 +333,7 @@ TOML
         setsid "$BINDIR/velarx" --config "$RUN/velarx.toml" varlink 8>&- 9>&- || { echo "the engine did not start" >&2; return 1; }
     # (what the unit of the engine does, OOMScoreAdjust=-999: a spec checks it)
     echo -999 > "/proc/$ENGINE_PID/oom_score_adj" || return 1
-    setsid "$BINDIR/velarx-cri" --socket "$RUN/cri.sock" --engine-socket "$RUN/engine.sock" \
+    setsid "$BINDIR/velarx-cri" --config "$RUN/cri.toml" --socket "$RUN/cri.sock" --engine-socket "$RUN/engine.sock" \
         --pod-network cni:velarx-node --sandbox-image registry.k8s.io/pause:3.10.2 \
         --checkpoint-dir /var/lib/kubelet/checkpoints > "$LOGDIR/$NODE_STEP/cri.log" 2>&1 8>&- 9>&- &
     CRI_PID=$!

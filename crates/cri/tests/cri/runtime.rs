@@ -2519,8 +2519,11 @@ async fn a_missing_sandbox_image_is_pulled_with_its_credentials() {
         ..Default::default()
     };
     let (mock, cri) = Mock::cri_with(|cri| {
-        cri.with_sandbox_image("registry.k8s.io/pause:3.10")
-            .with_sandbox_image_access(access)
+        cri.with_settings(velarx_cri::config::Settings {
+            sandbox_image: "registry.k8s.io/pause:3.10".into(),
+            ..crate::mock::settings()
+        })
+        .with_sandbox_image_access(access)
     });
     // (a sandbox with no infra container never pulls it, nor does a failure
     // that is not about the image)
@@ -2589,7 +2592,12 @@ async fn the_sandbox_image_is_the_infra_image_of_every_sandbox() {
     let config: serde_json::Value = serde_json::from_str(&s.info["config"]).unwrap();
     assert!(config.get("sandboxImage").is_none(), "{config}");
 
-    let (mock, cri) = Mock::cri_with(|cri| cri.with_sandbox_image("registry.k8s.io/pause:3.10"));
+    let (mock, cri) = Mock::cri_with(|cri| {
+        cri.with_settings(velarx_cri::config::Settings {
+            sandbox_image: "registry.k8s.io/pause:3.10".into(),
+            ..crate::mock::settings()
+        })
+    });
     run_pod(&cri).await;
     assert_eq!(
         mock.st.lock().unwrap().pod_creates[0].infra_image,
@@ -2740,11 +2748,10 @@ async fn a_pod_on_the_host_network_has_no_selinux_label_when_asked() {
         (true, vec!["label=disable"], 1),
     ] {
         let (mock, cri) = Mock::cri_with(|cri| {
-            if disable {
-                cri.with_hostnetwork_disable_selinux()
-            } else {
-                cri
-            }
+            cri.with_settings(velarx_cri::config::Settings {
+                hostnetwork_disable_selinux: disable,
+                ..crate::mock::settings()
+            })
         });
         let pod = cri
             .run_pod_sandbox(Request::new(RunPodSandboxRequest {
@@ -2954,6 +2961,102 @@ async fn a_container_is_restored_from_the_archive_that_is_its_image() {
         "the container that could not be staged is removed"
     );
 }
+
+/// A checkpoint image (an image with the annotation of CRI-O's checkpoint
+/// images) is restored as the archive its layer holds; with restores off it
+/// is an image as any other, and archives and `RestorePod` are refused.
+#[tokio::test]
+async fn a_container_is_restored_from_a_checkpoint_image() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let create = |config: ContainerConfig| {
+        cri.create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod.clone(),
+            config: Some(config),
+            sandbox_config: Some(sandbox_config()),
+        }))
+    };
+    create(container_config()).await.unwrap();
+    let labels = mock.st.lock().unwrap().container_creates[0].labels.clone();
+    let dump = serde_json::json!({"version": 1, "request": {"labels": labels}});
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.archives
+            .insert("image:ckptid".into(), dump.to_string().into_bytes());
+        s.images.push(velarx_proto::workload::ImageRecord {
+            id: "ckptid".into(),
+            names: vec!["localhost/ckpt:latest".into()],
+            annotations: [(
+                "io.kubernetes.cri-o.annotations.checkpoint.name".to_string(),
+                "main".to_string(),
+            )]
+            .into(),
+            ..Default::default()
+        });
+    }
+    let mut config = container_config();
+    config.image = Some(ImageSpec {
+        image: "localhost/ckpt:latest".into(),
+        ..Default::default()
+    });
+    let id = create(config.clone())
+        .await
+        .unwrap()
+        .into_inner()
+        .container_id;
+    {
+        let s = mock.st.lock().unwrap();
+        assert_eq!(s.container_creates[1].image, "busybox");
+        assert_eq!(s.staged, [(id, "image:".to_string(), "ckptid".to_string())]);
+    }
+    // checkpoint_only, the default: the image is made as any image, an
+    // archive and a restore of a pod are refused
+    cri.reload(velarx_cri::config::Settings::default());
+    create(config).await.unwrap();
+    assert_eq!(
+        mock.st
+            .lock()
+            .unwrap()
+            .container_creates
+            .last()
+            .unwrap()
+            .image,
+        "localhost/ckpt:latest"
+    );
+    let mut config = container_config();
+    config.image = Some(ImageSpec {
+        image: "/ckpt/main.tar".into(),
+        ..Default::default()
+    });
+    let e = create(config).await.unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition);
+    assert!(
+        e.message().contains("checkpoint_restore"),
+        "{}",
+        e.message()
+    );
+    let e = cri
+        .restore_pod(Request::new(RestorePodRequest::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition);
+    // none: no checkpoint either
+    cri.reload(velarx_cri::config::Settings {
+        checkpoint_restore: velarx_cri::config::CheckpointRestore::None,
+        ..Default::default()
+    });
+    let e = cri
+        .checkpoint_container(Request::new(CheckpointContainerRequest {
+            container_id: "ctr1".into(),
+            location: "/ckpt/x.tar".into(),
+            timeout: 0,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition);
+    assert!(e.message().contains("\"none\""), "{}", e.message());
+}
+
 /// A create from an archive that the kubelet gives up while the restore is
 /// staged leaves no container when it does not ask again.
 #[tokio::test(start_paused = true)]
@@ -3683,6 +3786,110 @@ async fn high_performance_pod(
         .into_inner()
         .pod_sandbox_id;
     (pod, config)
+}
+
+/// CRI-O's annotations of a pod, where its handler allows them: the size
+/// of `/dev/shm`, the umask, devices of `allowed_devices`, files of the
+/// cgroup; where it does not, they are ignored.  The node's devices and
+/// mounts and its default capabilities go to every container.
+#[tokio::test]
+async fn the_crio_annotations_and_the_node_defaults() {
+    let (mock, cri) = Mock::cri_with(|cri| {
+        cri.with_settings(velarx_cri::config::Settings {
+            default_capabilities: vec!["CHOWN".into()],
+            additional_devices: vec![velarx_cri::config::device("/dev/kvm:r").unwrap()],
+            default_mounts: vec![velarx_cri::config::DefaultMount {
+                source: "/usr/share/rhel/secrets".into(),
+                destination: "/run/secrets".into(),
+            }],
+            ..crate::mock::settings()
+        })
+    });
+    let (pod, config) = high_performance_pod(
+        &cri,
+        &[
+            ("shm-size.crio.io", "128Mi"),
+            ("io.kubernetes.cri-o.umask", "0027"),
+            ("devices.crio.io", "/dev/fuse"),
+            (
+                "unified-cgroup.crio.io/main",
+                "memory.high=1048576;pids.max=bWF4",
+            ),
+            ("try-skip-volume-selinux-label.crio.io", "true"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        mock.st.lock().unwrap().pod_creates[0].shm_size,
+        Some(128 << 20)
+    );
+    // (a security context that names no capability)
+    let mut ctr = container_config();
+    let sc = ctr
+        .linux
+        .as_mut()
+        .unwrap()
+        .security_context
+        .as_mut()
+        .unwrap();
+    sc.capabilities = None;
+    cri.create_container(Request::new(CreateContainerRequest {
+        pod_sandbox_id: pod,
+        config: Some(ctr),
+        sandbox_config: Some(config),
+    }))
+    .await
+    .unwrap();
+    {
+        let s = mock.st.lock().unwrap();
+        let c = s.container_creates.last().unwrap();
+        assert_eq!(c.umask.as_deref(), Some("0027"));
+        let devices: Vec<_> = c
+            .devices
+            .iter()
+            .map(|d| (d.path_on_host.as_str(), d.cgroup_permissions.as_str()))
+            .collect();
+        assert_eq!(devices, [("/dev/fuse", "rwm"), ("/dev/kvm", "r")]);
+        let unified = c.resources.as_ref().unwrap().cgroup_conf.as_ref().unwrap();
+        assert_eq!(unified["memory.high"], "1048576");
+        assert_eq!(unified["pids.max"], "max");
+        assert_eq!(c.cap_add, ["CHOWN"]);
+        let m = c
+            .bind_mounts
+            .iter()
+            .find(|m| m.target == "/run/secrets")
+            .unwrap();
+        assert_eq!(m.source, "/usr/share/rhel/secrets");
+        assert_eq!(m.options, ["ro"]);
+        assert!(!m.create_absent);
+    }
+    // a device that allowed_devices does not list
+    let (pod, config) = high_performance_pod(&cri, &[("devices.crio.io", "/dev/sda")]).await;
+    let e = cri
+        .create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod,
+            config: Some(container_config()),
+            sandbox_config: Some(config),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied);
+    assert!(e.message().contains("/dev/sda"), "{}", e.message());
+    // a handler that does not allow them: they are ignored, as by CRI-O
+    let mut config = sandbox_config();
+    config
+        .annotations
+        .insert("shm-size.crio.io".into(), "1Gi".into());
+    cri.run_pod_sandbox(Request::new(RunPodSandboxRequest {
+        config: Some(config),
+        runtime_handler: String::new(),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        mock.st.lock().unwrap().pod_creates.last().unwrap().shm_size,
+        None
+    );
 }
 
 fn exclusive_container(name: &str, cpus: &str) -> ContainerConfig {

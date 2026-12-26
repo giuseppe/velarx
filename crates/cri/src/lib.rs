@@ -20,6 +20,7 @@ pub mod api {
 }
 
 pub mod blockio;
+pub mod config;
 pub mod engine;
 pub mod fuzzing;
 pub mod meta;

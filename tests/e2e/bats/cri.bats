@@ -60,7 +60,7 @@ gone_with_frontend () {
 
 # the frontend, with the options the tests of the file need (its log is appended to)
 start_frontend () {
-    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
+    "$BIN/velarx-cri" --config "$XDG_CONFIG_HOME/velarx/cri.toml" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
         --pinned-image "*/${IMAGE##*/}" --rdt-class gold --allowed-annotation io.kubernetes.cri-o.seccompNotifierAction --allowed-annotation seccomp-notifier-action.crio.io --absent-mount-source-to-reject "$WORKDIR/rejected" --blockio-config "$WORKDIR/blockio.json" --metrics-address "127.0.0.1:$METRICS_PORT" --metrics-socket "$WORKDIR/metrics.sock" >> "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"
@@ -83,8 +83,9 @@ setup_file () {
     # (the last table of the file is [containers])
     printf 'device_ownership_from_security_context = true\n' >> "$XDG_CONFIG_HOME/velarx/config.toml"
     cat >> "$XDG_CONFIG_HOME/velarx/config.toml" <<TOML
-[runtimes]
-logged = "$WORKDIR/logged-runtime"
+[runtimes.logged]
+path = "$WORKDIR/logged-runtime"
+allowed_annotations = ["*.crio.io"]
 [runtimes.gated]
 path = "$WORKDIR/gated-runtime"
 infra_container = false
@@ -95,6 +96,15 @@ conf_dir = "$WORKDIR/cni/conf"
 bin_dirs = ["$WORKDIR/cni/bin"$([ -n "${VELARX_CNI_PLUGINS:-}" ] && printf ', "%s"' "$VELARX_CNI_PLUGINS")]
 cache_dir = "$WORKDIR/cni/cache"
 TOML
+    cat > "$XDG_CONFIG_HOME/velarx/cri.toml" <<TOML
+[cri]
+additional_devices = ["/dev/null:/dev/node-null:rw"]
+default_mounts_file = "$WORKDIR/mounts.conf"
+TOML
+    # the mounts of every container: one whose source is there, one not
+    mkdir -p "$WORKDIR/node-secrets"
+    echo s3cret > "$WORKDIR/node-secrets/token"
+    printf '%s\n' "$WORKDIR/node-secrets:/run/node-secrets" "$WORKDIR/absent:/run/absent" > "$WORKDIR/mounts.conf"
     # a policy for the namespace `locked`: it rejects every image
     mkdir -p "$WORKDIR/policies"
     echo '{"default": [{"type": "reject"}]}' > "$WORKDIR/policies/locked.json"
@@ -719,7 +729,7 @@ JSON
 @test "started by a socket unit: the frontend serves the socket systemd passed" {
     command -v systemd-socket-activate > /dev/null || skip "no systemd-socket-activate"
     local act=$WORKDIR/act.sock ap child i
-    systemd-socket-activate -l "$act" "$BIN/velarx-cri" --engine-socket "$ESOCK" --pod-network= \
+    systemd-socket-activate -l "$act" "$BIN/velarx-cri" --config "$XDG_CONFIG_HOME/velarx/cri.toml" --engine-socket "$ESOCK" --pod-network= \
         > "$WORKDIR/act.log" 2>&1 3>&- &
     ap=$!
     e2e_wait_path "$act"
@@ -1579,7 +1589,7 @@ PLUGIN
     chmod +x "$WORKDIR/cni/bin/testplugin"
     export CNISOCK=$WORKDIR/cni-cri.sock
     # (with no --pod-network: CNI is the default)
-    "$BIN/velarx-cri" --socket "$CNISOCK" --engine-socket "$ESOCK" \
+    "$BIN/velarx-cri" --config "$XDG_CONFIG_HOME/velarx/cri.toml" --socket "$CNISOCK" --engine-socket "$ESOCK" \
         > "$WORKDIR/cni-cri.log" 2>&1 3>&- &
     CNI_CRI_PID=$!
     export CNI_CRI_PID
@@ -1687,7 +1697,7 @@ JSON
     local bridge='{"type":"bridge","bridge":"vxcni0","isGateway":true,"ipMasq":false,"capabilities":{"ipRanges":true},"ipam":{"type":"host-local","dataDir":"'$WORKDIR'/cni/ipam"}}'
     echo '{"cniVersion":"1.1.0","name":"refnet","plugins":['"$bridge"',{"type":"bandwidth","capabilities":{"bandwidth":true}}]}' > "$WORKDIR/cni/conf/20-ref.conflist"
     export REFSOCK=$WORKDIR/ref-cri.sock
-    "$BIN/velarx-cri" --socket "$REFSOCK" --engine-socket "$ESOCK" \
+    "$BIN/velarx-cri" --config "$XDG_CONFIG_HOME/velarx/cri.toml" --socket "$REFSOCK" --engine-socket "$ESOCK" \
         --pod-network cni:refnet > "$WORKDIR/ref-cri.log" 2>&1 3>&- &
     REF_CRI_PID=$!
     export REF_CRI_PID
@@ -1736,6 +1746,89 @@ JSON
     cc rmp "$pod2" > /dev/null
     check "and it is removed" "" "$(cc pods -q)"
     check "no pods left" "" "$(cc pods -q)"
+}
+
+@test "the node's devices and mounts, and CRI-O's annotations a runtime handler allows" {
+    cc pull "$IMAGE" > /dev/null
+    # (a node mount keeps the label of its source, which the node gives it)
+    e2e_label_for_containers "$WORKDIR/node-secrets"
+    cat > "$WORKDIR/crio-pod.json" <<JSON
+{"metadata": {"name": "crio", "namespace": "default", "uid": "ucrio", "attempt": 0},
+ "annotations": {"shm-size.crio.io": "70Mi", "umask.crio.io": "0027", "unified-cgroup.crio.io/c": "pids.max=99", "devices.crio.io": "/dev/fuse"}}
+JSON
+    cat > "$WORKDIR/crio-ctr.json" <<JSON
+{"metadata": {"name": "c"}, "image": {"image": "$IMAGE"}, "command": ["sleep", "300"]}
+JSON
+    pod=$(cc runp --runtime logged "$WORKDIR/crio-pod.json")
+    check "runp" 0 $?
+    ctr=$(cc create "$pod" "$WORKDIR/crio-ctr.json" "$WORKDIR/crio-pod.json")
+    st=$?
+    [ "$st" = 0 ] || cat "$WORKDIR/crictl.err" >&2
+    check "create" 0 $st
+    cc start "$ctr" > /dev/null
+    check "start" 0 $?
+    check "/dev/shm is the annotation's size" "71680" "$(cc exec -s "$ctr" df -k /dev/shm | awk 'NR == 2 { print $2 }')"
+    check "the umask of the processes" "0027" "$(cc exec -s "$ctr" sh -c umask)"
+    check "a file of the cgroup" "99" "$(cc exec -s "$ctr" cat /sys/fs/cgroup/pids.max)"
+    check "the device of the annotation" yes "$(cc exec -s "$ctr" sh -c 'test -c /dev/fuse && echo yes')"
+    check "the device of the node" yes "$(cc exec -s "$ctr" sh -c 'test -c /dev/node-null && echo yes')"
+    check "the mount of the node, read only" "s3cret" "$(cc exec -s "$ctr" cat /run/node-secrets/token)"
+    cc exec -s "$ctr" touch /run/node-secrets/x > /dev/null 2>&1
+    check "read only" 1 $(( $? != 0 ? 1 : 0 ))
+    check "the status has the kubelet's mounts only" "" \
+        "$(cc inspect "$ctr" | python3 -I -c 'import json, sys; print(" ".join(m["containerPath"] for m in json.load(sys.stdin)["status"]["mounts"]))')"
+    check "a source that is not there is no mount" no "$(cc exec -s "$ctr" sh -c 'test -e /run/absent && echo yes || echo no')"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    # the default handler allows none of them: they are ignored
+    pod=$(cc runp "$WORKDIR/crio-pod.json")
+    check "a handler that does not allow the annotations runs the pod" 0 $?
+    ctr=$(cc create "$pod" "$WORKDIR/crio-ctr.json" "$WORKDIR/crio-pod.json")
+    cc start "$ctr" > /dev/null
+    check "start" 0 $?
+    check "the umask is not the annotation's" no "$(cc exec -s "$ctr" sh -c 'test "$(umask)" = 0027 && echo yes || echo no')"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    # a device the node does not allow
+    sed 's#"/dev/fuse"#"/dev/sda"#' "$WORKDIR/crio-pod.json" > "$WORKDIR/crio-pod2.json"
+    pod=$(cc runp --runtime logged "$WORKDIR/crio-pod2.json")
+    cc create "$pod" "$WORKDIR/crio-ctr.json" "$WORKDIR/crio-pod2.json" > /dev/null
+    check "a device that is not one of allowed_devices is refused" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "naming it" "/dev/sda is not one of \[cri\] allowed_devices" "$(cat "$WORKDIR/crictl.err")"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+}
+
+@test "SIGHUP: the frontend reads [cri] again, an error leaves it as it was, the calls go on" {
+    local cfg=$XDG_CONFIG_HOME/velarx/cri.toml
+    cp "$cfg" "$WORKDIR/config.saved"
+    CRI_PID=$(cat "$WORKDIR/cri.pid")
+    sandbox () { cc info | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["config"].get("sandboxImage", ""))'; }
+    check "no sandbox image of its own" "" "$(sandbox)"
+    # (a pod made while the reload comes)
+    pod=$(cc runp "$WORKDIR/pod.json")
+    printf 'log_level = "info"\nsandbox_image = "registry.k8s.io/pause:3.10.2"\n' >> "$cfg"
+    n=$(grep -c "reloaded " "$WORKDIR/cri.log")
+    kill -HUP "$CRI_PID"
+    e2e_wait_line "$WORKDIR/cri.log" "reloaded " 30 $((n + 1))
+    check "reloaded" 0 $?
+    check "the sandbox image of the file" "registry.k8s.io/pause:3.10.2" "$(sandbox)"
+    check "the pod is there" "$pod" "$(cc pods -q)"
+    printf 'no_such_key = 1\n' >> "$cfg"
+    kill -HUP "$CRI_PID"
+    e2e_wait_line "$WORKDIR/cri.log" "the configuration is not reloaded" 30
+    check "a key it does not know is logged" 0 $?
+    check "and the settings stay" "registry.k8s.io/pause:3.10.2" "$(sandbox)"
+    # (info still: the line of the reload is logged)
+    cp "$WORKDIR/config.saved" "$cfg"
+    printf 'log_level = "info"\n' >> "$cfg"
+    kill -HUP "$CRI_PID"
+    e2e_wait_line "$WORKDIR/cri.log" "reloaded " 30 $((n + 2))
+    check "back" "" "$(sandbox)"
+    cp "$WORKDIR/config.saved" "$cfg"
+    kill -HUP "$CRI_PID"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
 }
 
 @test "the retry of a create the kubelet gave up gets its container" {
@@ -2296,7 +2389,7 @@ time.sleep(600)' "$hp" "$WORKDIR/taken.bound" 3>&- &
     # a second frontend of the same engine, with the option; `on-demand`, so
     # that nothing completes the pull while the test looks at it
     local sock=$WORKDIR/lazy-cri.sock
-    "$BIN/velarx-cri" --socket "$sock" --engine-socket "$ESOCK" --pod-network= --no-nri --lazy=on-demand >> "$WORKDIR/lazy-cri.log" 2>&1 3>&- &
+    "$BIN/velarx-cri" --config "$XDG_CONFIG_HOME/velarx/cri.toml" --socket "$sock" --engine-socket "$ESOCK" --pod-network= --no-nri --lazy=on-demand >> "$WORKDIR/lazy-cri.log" 2>&1 3>&- &
     local frontend=$!
     e2e_wait_path_of "$sock" "$frontend" 60
     lc () { crictl --timeout 120s -r "unix://$sock" -i "unix://$sock" "$@" 2> "$WORKDIR/crictl.err"; }
@@ -2516,7 +2609,7 @@ JSON
     # (an earlier test opened the directory for another user)
     chmod 700 "$WORKDIR"
     e2e_start_daemon
-    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
+    "$BIN/velarx-cri" --config "$XDG_CONFIG_HOME/velarx/cri.toml" --socket "$CRISOCK" --engine-socket "$ESOCK" --pod-network= \
         >> "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"

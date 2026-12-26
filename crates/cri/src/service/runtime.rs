@@ -244,6 +244,25 @@ pub(super) enum Then {
     /// Stage the restore of the archive of the directory, file (it is
     /// made at its start)
     Stage(String, String),
+    /// Stage the restore of the archive the checkpoint image of this id
+    /// holds
+    StageImage(String),
+}
+
+/// The annotations of an image that say it is a checkpoint image, the
+/// container's name: CRI-O's (checkpointctl's) and the one of the
+/// Kubernetes documents (`buildah config --annotation`).
+const CHECKPOINT_IMAGE_ANNOTATIONS: [&str; 2] = [
+    "org.criu.checkpoint.container.name",
+    "io.kubernetes.cri-o.annotations.checkpoint.name",
+];
+
+/// Where the checkpoint of a restore is.
+enum Restore {
+    /// The absolute path of an archive
+    Archive(String),
+    /// The id of a checkpoint image
+    Image(String),
 }
 
 /// A container as the plugins of NRI see it, in its sandbox.
@@ -321,9 +340,18 @@ impl<E: Engine> Cri<E> {
             .config
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("no container config"))?;
-        // (an image that is the path of an archive: a checkpoint to restore)
+        // (an image that is the path of an archive, or a checkpoint image: a
+        // checkpoint to restore)
         if let Some(archive) = cfg.image.as_ref().and_then(archive_of) {
-            return Box::pin(self.create_from_archive(r, cfg, &archive)).await;
+            self.may_checkpoint(true)?;
+            return Box::pin(self.create_from_archive(r, cfg, Restore::Archive(archive))).await;
+        }
+        // (looked for only when restores are on, as CRI-O: otherwise it is an
+        // image as any other)
+        if matches!(then, Then::Init) && self.may_checkpoint(true).is_ok() {
+            if let Some(image) = self.checkpoint_image_of(cfg).await? {
+                return Box::pin(self.create_from_archive(r, cfg, Restore::Image(image))).await;
+            }
         }
         let (pod, sm) = self.sandbox_meta(&r.pod_sandbox_id).await?;
         // (a sandbox that was stopped is never used again)
@@ -346,7 +374,16 @@ impl<E: Engine> Cri<E> {
             .and_then(|l| l.resources.as_ref())
             .is_some_and(|r| !r.hugepage_limits.is_empty());
         let hugetlb = huge && self.has_controller("hugetlb").await?;
-        let (mut spec, _) = container_create_of(&pod.id, cfg, &log_dir, &sm.name, &sm, hugetlb)?;
+        let settings = self.settings();
+        let (mut spec, _) = container_create_of(
+            &pod.id,
+            cfg,
+            &log_dir,
+            &sm.name,
+            &sm,
+            hugetlb,
+            &settings.default_capabilities,
+        )?;
         // (a restore is of an image that is all there, as before)
         if matches!(then, Then::Init) {
             spec.lazy = self.lazy;
@@ -417,9 +454,31 @@ impl<E: Engine> Cri<E> {
                 action.clone(),
             );
         }
-        if pod.host_network && self.hostnetwork_disable_selinux {
+        if pod.host_network && settings.hostnetwork_disable_selinux {
             spec.security_opts.retain(|o| !o.starts_with("label="));
             spec.security_opts.push("label=disable".into());
+        }
+        super::crio::apply(
+            &super::crio::PodAnnotations {
+                annotations: &sm.annotations,
+                allowed: &allowed,
+            },
+            ctr_name,
+            &settings.allowed_devices,
+            &mut spec,
+        )?;
+        // (the node's devices and mounts, after what the request has at the
+        // same paths)
+        let (uid, gid) = device_owner_of(cfg)?;
+        for d in &settings.additional_devices {
+            push_device(
+                &mut spec.devices,
+                velarx_proto::request::DeviceMapping {
+                    uid,
+                    gid,
+                    ..d.clone()
+                },
+            );
         }
         for m in &mut spec.bind_mounts {
             let source = m.source.trim_end_matches('/');
@@ -427,6 +486,27 @@ impl<E: Engine> Cri<E> {
                 .absent_mount_sources_to_reject
                 .iter()
                 .any(|r| r == source);
+        }
+        // (recorded, so that the status gives the kubelet its own mounts only)
+        let mut node_mounts = Vec::new();
+        for m in &settings.default_mounts {
+            if !spec.bind_mounts.iter().any(|b| b.target == m.destination) {
+                spec.bind_mounts
+                    .push(velarx_proto::request::BindMountRequest {
+                        source: m.source.clone(),
+                        target: m.destination.clone(),
+                        options: vec!["ro".into()],
+                        create_absent: false,
+                    });
+                node_mounts.push(m.destination.clone());
+            }
+        }
+        if !node_mounts.is_empty() {
+            let (mut cm, user): (meta::ContainerMeta, _) =
+                meta::decode(&spec.labels).map_err(|e| Status::internal(e.to_string()))?;
+            cm.node_mounts = node_mounts;
+            spec.labels = meta::encode("container", &cm, &user)
+                .map_err(|e| Status::internal(e.to_string()))?;
         }
         for (k, v) in allowed_pod_annotations(&sm.annotations, &allowed) {
             spec.annotations.entry(k).or_insert(v);
@@ -497,11 +577,18 @@ impl<E: Engine> Cri<E> {
                     };
                     nri.container_created(engine.as_ref(), &id).await;
                 }
-                if let Then::Stage(dir, archive) = &creation.then {
-                    if let Err(e) = engine.container_restore_staged(&id, dir, archive).await {
-                        discard(engine.as_ref(), &nri, &id, seen.take()).await;
-                        return Err(status(e));
+                let staged = match &creation.then {
+                    Then::Init => Ok(()),
+                    Then::Stage(dir, archive) => {
+                        engine.container_restore_staged(&id, dir, archive).await
                     }
+                    Then::StageImage(image) => {
+                        engine.container_restore_staged_image(&id, image).await
+                    }
+                };
+                if let Err(e) = staged {
+                    discard(engine.as_ref(), &nri, &id, seen.take()).await;
+                    return Err(status(e));
                 }
                 Ok(id)
             }
@@ -528,27 +615,51 @@ impl<E: Engine> Cri<E> {
         &self,
         r: &CreateContainerRequest,
         cfg: &ContainerConfig,
-        archive: &str,
+        restore: Restore,
     ) -> Result<Response<CreateContainerResponse>, Status> {
-        // (as a path of the checkpoint directory: no `.`, no `..`, no `/` at
-        // the end, one `/` between the parts)
-        let path = std::path::Path::new(archive);
-        if archive
-            .split('/')
-            .skip(1)
-            .any(|p| matches!(p, "" | "." | ".."))
-        {
-            return Err(Status::invalid_argument(format!(
-                "{archive} is not the path of a file: no ., no .., no // and no / at the end"
-            )));
-        }
-        let clean: std::path::PathBuf = path.components().collect();
-        let archive = clean.to_str().unwrap_or(archive);
-        let dump = self
-            .engine
-            .checkpoint_archive_config(archive)
-            .await
-            .map_err(status)?;
+        let (archive, dump, stage) = match restore {
+            Restore::Archive(archive) => {
+                // (as a path of the checkpoint directory: no `.`, no `..`, no
+                // `/` at the end, one `/` between the parts)
+                if archive
+                    .split('/')
+                    .skip(1)
+                    .any(|p| matches!(p, "" | "." | ".."))
+                {
+                    return Err(Status::invalid_argument(format!(
+                        "{archive} is not the path of a file: no ., no .., no // and no / at the end"
+                    )));
+                }
+                let clean: std::path::PathBuf =
+                    std::path::Path::new(&archive).components().collect();
+                let archive = clean.to_str().unwrap_or(&archive).to_string();
+                let dump = self
+                    .engine
+                    .checkpoint_archive_config(&archive)
+                    .await
+                    .map_err(status)?;
+                let (dir, file) = (
+                    clean.parent().and_then(|d| d.to_str()).unwrap_or("/"),
+                    clean.file_name().and_then(|f| f.to_str()).unwrap_or(""),
+                );
+                let dir = if dir.is_empty() { "/" } else { dir };
+                let stage = Then::Stage(dir.to_string(), file.to_string());
+                (archive, dump, stage)
+            }
+            Restore::Image(image) => {
+                let dump = self
+                    .engine
+                    .checkpoint_image_config(&image)
+                    .await
+                    .map_err(status)?;
+                (
+                    format!("the checkpoint image {image}"),
+                    dump,
+                    Then::StageImage(image),
+                )
+            }
+        };
+        let archive = archive.as_str();
         let dump: serde_json::Value = serde_json::from_slice(&dump).map_err(|e| {
             Status::invalid_argument(format!("{archive} is not a checkpoint of velarx: {e}"))
         })?;
@@ -584,18 +695,55 @@ impl<E: Engine> Cri<E> {
                 was.image
             )));
         }
-        let (dir, file) = (
-            clean.parent().and_then(|d| d.to_str()).unwrap_or("/"),
-            clean.file_name().and_then(|f| f.to_str()).unwrap_or(""),
-        );
         // (a restored container is made at its start)
         let restoring = CreateContainerRequest {
             config: Some(restoring),
             ..r.clone()
         };
-        let dir = if dir.is_empty() { "/" } else { dir };
-        let stage = Then::Stage(dir.to_string(), file.to_string());
         Box::pin(self.create_in_sandbox(&restoring, stage)).await
+    }
+
+    /// The id of the image of `cfg` when it is a checkpoint image (it has
+    /// one of [`CHECKPOINT_IMAGE_ANNOTATIONS`]).
+    async fn checkpoint_image_of(&self, cfg: &ContainerConfig) -> Result<Option<String>, Status> {
+        let Some(spec) = cfg.image.as_ref() else {
+            return Ok(None);
+        };
+        let name = if spec.image.is_empty() {
+            &spec.image_ref
+        } else {
+            &spec.image
+        };
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let image = found(self.engine.image_inspect(name).await).map_err(status)?;
+        Ok(image
+            .filter(|i| {
+                CHECKPOINT_IMAGE_ANNOTATIONS
+                    .iter()
+                    .any(|a| i.annotations.contains_key(*a))
+            })
+            .map(|i| i.id))
+    }
+
+    /// `[cri] checkpoint_restore` allows a checkpoint, and a restore too
+    /// with `restore`.
+    fn may_checkpoint(&self, restore: bool) -> Result<(), Status> {
+        use crate::config::CheckpointRestore as Level;
+        let level = self.settings().checkpoint_restore;
+        let (allowed, setting) = match level {
+            Level::None => (false, "none"),
+            Level::CheckpointOnly => (!restore, "checkpoint_only"),
+            Level::CheckpointRestore => (true, "checkpoint_restore"),
+        };
+        if allowed {
+            return Ok(());
+        }
+        Err(Status::failed_precondition(format!(
+            "velarx: {} is off on this node: [cri] checkpoint_restore is {setting:?} (checkpoint_restore allows both)",
+            if restore { "the restore of a container" } else { "the checkpoint of a container" }
+        )))
     }
 
     /// The network was ready less than `--cni-status-grace-period` ago: a
@@ -1019,13 +1167,16 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("no sandbox config"))?;
         let (mut spec, sm) = pod_create_of(cfg, &r.runtime_handler)?;
-        spec.infra_image = self.sandbox_image.clone();
-        spec.infra_annotations = allowed_pod_annotations(
-            &sm.annotations,
-            &self
-                .allowed_annotations_of(&r.runtime_handler, &sm.annotations)
-                .await?,
-        );
+        let settings = self.settings();
+        spec.infra_image = settings.sandbox_image.clone();
+        let allowed = self
+            .allowed_annotations_of(&r.runtime_handler, &sm.annotations)
+            .await?;
+        spec.infra_annotations = allowed_pod_annotations(&sm.annotations, &allowed);
+        spec.shm_size = super::crio::shm_size_of(&super::crio::PodAnnotations {
+            annotations: &sm.annotations,
+            allowed: &allowed,
+        })?;
         // (a pod of a workload: its infra container and the monitors of its
         // containers on the CPUs of the workload's `POD`)
         let handlers = self.handlers().await?;
@@ -1047,7 +1198,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 monitor_cpuset: limits.cpuset_cpus,
             };
         }
-        if spec.net == crate::engine::NsMode::Host && self.hostnetwork_disable_selinux {
+        if spec.net == crate::engine::NsMode::Host && settings.hostnetwork_disable_selinux {
             spec.infra
                 .security_opts
                 .retain(|o| !o.starts_with("label="));
@@ -1084,7 +1235,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         // of the retry.  The plugins of NRI are told while it is not shown.
         let engine = self.engine.clone();
         let nri = self.nri.clone();
-        let image = self.sandbox_image.clone();
+        let image = settings.sandbox_image.clone();
         let access = self
             .sandbox_image_access
             .clone()
@@ -1765,8 +1916,9 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 });
                 // (none without --sandbox-image: the engine's infra image is
                 // not known here, and an empty name is not one)
-                if !self.sandbox_image.is_empty() {
-                    config["sandboxImage"] = self.sandbox_image.clone().into();
+                let sandbox_image = &self.settings().sandbox_image;
+                if !sandbox_image.is_empty() {
+                    config["sandboxImage"] = sandbox_image.clone().into();
                 }
                 // the plugins of NRI that are connected, in the order they are
                 // called
@@ -1842,6 +1994,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         &self,
         req: Request<CheckpointContainerRequest>,
     ) -> Result<Response<CheckpointContainerResponse>, Status> {
+        self.may_checkpoint(false)?;
         let r = req.get_ref();
         if r.location.is_empty() {
             return Err(Status::invalid_argument("no location"));
@@ -1857,6 +2010,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         &self,
         req: Request<CheckpointPodRequest>,
     ) -> Result<Response<CheckpointPodResponse>, Status> {
+        self.may_checkpoint(false)?;
         let r = req.get_ref();
         if let Some(key) = r.options.keys().min() {
             return Err(Status::invalid_argument(format!(
@@ -1947,6 +2101,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         &self,
         req: Request<RestorePodRequest>,
     ) -> Result<Response<RestorePodResponse>, Status> {
+        self.may_checkpoint(true)?;
         let r = req.into_inner();
         if let Some(key) = r.options.keys().min() {
             return Err(Status::invalid_argument(format!(

@@ -51,6 +51,10 @@ pub struct ContainerMeta {
     /// sends it ends
     #[serde(default)]
     pub stdin_once: bool,
+    /// The destinations of the node's mounts (`[cri] default_mounts_file`),
+    /// which are not the kubelet's
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_mounts: Vec<String>,
 }
 
 /// The file `pod.json` of a pod checkpoint: what the pod was, and the

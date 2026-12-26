@@ -347,7 +347,7 @@ impl<E: Engine> StreamServer<E> {
     pub async fn serve(
         self: Arc<Self>,
         listener: tokio::net::TcpListener,
-        tls: Option<tokio_rustls::TlsAcceptor>,
+        tls: Option<crate::tls::Tls>,
     ) {
         let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         self.serve_limited(listener, slots, tls).await
@@ -358,7 +358,7 @@ impl<E: Engine> StreamServer<E> {
         self: Arc<Self>,
         listener: tokio::net::TcpListener,
         slots: Arc<tokio::sync::Semaphore>,
-        tls: Option<tokio_rustls::TlsAcceptor>,
+        tls: Option<crate::tls::Tls>,
     ) {
         loop {
             // (a connection is accepted when there is a place for it)
@@ -397,8 +397,9 @@ impl<E: Engine> StreamServer<E> {
                     None => this.serve_connection(conn).await,
                     // (a client that stalls in the handshake holds only its
                     // own task and place, for a while)
-                    Some(acceptor) => {
-                        match tokio::time::timeout(TLS_HANDSHAKE, acceptor.accept(conn)).await {
+                    Some(tls) => {
+                        let accept = tls.acceptor().accept(conn);
+                        match tokio::time::timeout(TLS_HANDSHAKE, accept).await {
                             Ok(Ok(conn)) => this.serve_connection(conn).await,
                             Ok(Err(e)) => tracing::debug!("TLS handshake failed: {e}"),
                             Err(_) => tracing::debug!("TLS handshake timed out"),
