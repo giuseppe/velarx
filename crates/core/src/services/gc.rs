@@ -97,16 +97,39 @@ const LAYERS: &str = "SELECT l.id, l.stream_size,
             EXISTS (SELECT 1 FROM container_layers cl WHERE cl.layer_id = l.id)
      FROM layers l";
 
-/// Forget a layer (`?1`, its key): its files, and the repositories of its
-/// blob when no other layer is of that blob (a layer of its TOC and one
-/// pulled whole may be).  Its directory goes with the sweep of
+/// Forget the layer `key` if nothing uses it now, in the write transaction
+/// `tx` (the verdict was made from an earlier read; the store lock is what
+/// keeps a pull or a create from naming it since, and it is checked again
+/// here: no image has it, no container keeps it): its files' references,
+/// the repositories of its blob when no other layer is of that blob (a layer
+/// of its TOC and one pulled whole may be), and its row, which the key of
+/// `image_layers` refuses to delete while an image has it.  Whether it was
+/// forgotten.  Its directory goes with the sweep of
 /// [`GcService::collect_storage`], which every removal of layers ends in.
-const FORGET_LAYER: [&str; 3] = [
-    "DELETE FROM file_refs WHERE layer_id = ?1",
-    "DELETE FROM blob_sources WHERE digest = (SELECT blob FROM layers WHERE id = ?1)
-         AND NOT EXISTS (SELECT 1 FROM layers WHERE blob = blob_sources.digest AND id != ?1)",
-    "DELETE FROM layers WHERE id = ?1",
-];
+fn forget_layer(tx: &rusqlite::Connection, key: &str) -> rusqlite::Result<bool> {
+    let unused: bool = tx
+        .prepare_cached(
+            "SELECT NOT EXISTS (SELECT 1 FROM image_layers WHERE layer_id = ?1)
+                AND NOT EXISTS (SELECT 1 FROM container_layers WHERE layer_id = ?1)",
+        )?
+        .query_row([key], |r| r.get(0))?;
+    if !unused {
+        return Ok(false);
+    }
+    // (by hand: the cascade of the row deletes them a row at a time, as
+    // triggers, and took twice the time on a store of 2000 layers)
+    for sql in [
+        "DELETE FROM file_refs WHERE layer_id = ?1",
+        "DELETE FROM blob_sources WHERE digest = (SELECT blob FROM layers WHERE id = ?1)
+             AND NOT EXISTS (SELECT 1 FROM layers WHERE blob = blob_sources.digest AND id != ?1)",
+    ] {
+        tx.prepare_cached(sql)?.execute([key])?;
+    }
+    Ok(tx
+        .prepare_cached("DELETE FROM layers WHERE id = ?1")?
+        .execute([key])?
+        > 0)
+}
 
 /// The most files or layers one transaction of the collector removes: the
 /// store is locked meanwhile, and a transaction per file costs a round trip
@@ -279,7 +302,7 @@ impl GcService {
             return Ok(());
         }
         let digests: Vec<String> = layers.iter().map(|(d, _)| d.clone()).collect();
-        let files: Vec<String> = self
+        let (files, forgotten): (Vec<String>, HashSet<String>) = self
             .db
             .conn()
             .call(move |conn| {
@@ -289,23 +312,26 @@ impl GcService {
                     let tx =
                         conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     let mut files = HashSet::new();
+                    let mut forgotten = HashSet::new();
                     for d in &digests {
-                        let mut stmt =
-                            tx.prepare("SELECT file_digest FROM file_refs WHERE layer_id = ?1")?;
-                        for f in stmt.query_map([d], |row| row.get::<_, String>(0))? {
-                            files.insert(f?);
-                        }
+                        let mut stmt = tx.prepare_cached(
+                            "SELECT file_digest FROM file_refs WHERE layer_id = ?1",
+                        )?;
+                        let of_layer = stmt
+                            .query_map([d], |row| row.get::<_, String>(0))?
+                            .collect::<Result<Vec<_>, _>>()?;
                         drop(stmt);
-                        for sql in FORGET_LAYER {
-                            tx.execute(sql, [d])?;
+                        if forget_layer(&tx, d)? {
+                            files.extend(of_layer);
+                            forgotten.insert(d.clone());
                         }
                     }
                     tx.commit()?;
-                    Ok(files.into_iter().collect())
+                    Ok((files.into_iter().collect(), forgotten))
                 })
             })
             .await?;
-        for (digest, size) in &layers {
+        for (digest, size) in layers.iter().filter(|(d, _)| forgotten.contains(d)) {
             velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::RemoveLayer));
             debug!("Released the layer {}", digest);
             report.layers_removed += 1;
@@ -342,14 +368,18 @@ impl GcService {
                             )?;
                             let mut chunks =
                                 tx.prepare("DELETE FROM chunk_locations WHERE file_digest = ?1")?;
-                            let mut files = tx.prepare("DELETE FROM files WHERE digest = ?1")?;
+                            let mut files = tx.prepare(
+                                "DELETE FROM files WHERE digest = ?1
+                                     AND NOT EXISTS (SELECT 1 FROM file_refs WHERE file_digest = ?1)",
+                            )?;
                             for d in &digests {
                                 if used.query_row([d], |row| row.get::<_, i64>(0))? != 0 {
                                     continue;
                                 }
                                 chunks.execute([d])?;
-                                files.execute([d])?;
-                                removed.push(d.clone());
+                                if files.execute([d])? > 0 {
+                                    removed.push(d.clone());
+                                }
                             }
                         }
                         tx.commit()?;
@@ -618,24 +648,28 @@ impl GcService {
                     durably(conn, |conn| {
                         let tx = conn
                             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                        let mut forgotten = HashSet::new();
                         for (d, _) in &layers {
-                            for sql in FORGET_LAYER {
-                                tx.execute(sql, [d])?;
+                            if forget_layer(&tx, d)? {
+                                forgotten.insert(d.clone());
                             }
                         }
                         tx.commit()?;
-                        Ok(())
+                        Ok(forgotten)
                     })
                 })
                 .await;
-            if let Err(e) = removed {
-                warn!("Failed to remove {} layers: {}", batch.len(), e);
-                report
-                    .errors
-                    .push(format!("Failed to remove {} layers: {}", batch.len(), e));
-                continue;
-            }
-            for (digest, size) in &batch {
+            let forgotten = match removed {
+                Ok(forgotten) => forgotten,
+                Err(e) => {
+                    warn!("Failed to remove {} layers: {}", batch.len(), e);
+                    report
+                        .errors
+                        .push(format!("Failed to remove {} layers: {}", batch.len(), e));
+                    continue;
+                }
+            };
+            for (digest, size) in batch.iter().filter(|(d, _)| forgotten.contains(d)) {
                 velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::RemoveLayer));
                 debug!("Removed unreferenced layer: {}", digest);
                 report.layers_removed += 1;
@@ -887,6 +921,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(free, 0, "free pages stay in the file");
+    }
+
+    /// A layer the collector chose is forgotten only if nothing names it
+    /// when it is deleted: one an image or a container took since is kept,
+    /// and a delete that skips the check is refused by the key of the
+    /// image's layers (no image is left with a hole in its layers).
+    #[tokio::test]
+    async fn a_layer_named_since_the_verdict_is_kept() {
+        let db = Database::open_in_memory().await.unwrap();
+        let key = format!("sha256:{}", "ab".repeat(32));
+        let k = key.clone();
+        db.conn()
+            .call(move |conn| {
+                conn.execute(
+                    "INSERT INTO layers (id, blob, size, created_at, stream_size)
+                         VALUES (?1, ?1, 1, '', 0)",
+                    [&k],
+                )?;
+                conn.execute(
+                    "INSERT INTO images (id, manifest_digest, config_digest, manifest, config, created_at)
+                         VALUES ('img', 'm', 'c', '{}', '{}', '')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO image_layers (image_id, layer_id, layer_index) VALUES ('img', ?1, 0)",
+                    [&k],
+                )?;
+                conn.execute(
+                    "INSERT INTO containers (id, image_id, config, created_at)
+                         VALUES ('c', 'img', '{}', '')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO container_layers (container_id, layer_id) VALUES ('c', ?1)",
+                    [&k],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let k = key.clone();
+        let (by_image, unchecked, by_container, unused) = db
+            .conn()
+            .call(move |conn| {
+                let by_image = forget_layer(conn, &k)?;
+                let unchecked = conn
+                    .execute("DELETE FROM layers WHERE id = ?1", [&k])
+                    .map_err(|e| e.sqlite_error_code());
+                conn.execute("DELETE FROM images WHERE id = 'img'", [])?;
+                let by_container = forget_layer(conn, &k)?;
+                conn.execute("DELETE FROM containers WHERE id = 'c'", [])?;
+                let unused = forget_layer(conn, &k)?;
+                Ok((by_image, unchecked, by_container, unused))
+            })
+            .await
+            .unwrap();
+        assert!(!by_image && !by_container && unused);
+        assert_eq!(
+            unchecked,
+            Err(Some(rusqlite::ErrorCode::ConstraintViolation))
+        );
     }
 
     /// The rows of the layers a collection forgets are synced to the log

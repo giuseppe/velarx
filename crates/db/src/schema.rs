@@ -240,7 +240,9 @@ CREATE TABLE blob_sources (
 
 CREATE TABLE image_layers (
     image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
-    layer_id TEXT NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+    -- (a layer an image has is not deleted: the collector's delete checks
+    -- it, and a mistake is an error, never an image with a hole)
+    layer_id TEXT NOT NULL REFERENCES layers(id) ON DELETE RESTRICT,
     layer_index INTEGER NOT NULL,
     PRIMARY KEY (image_id, layer_index)
 );
@@ -256,7 +258,8 @@ CREATE TABLE files (
 
 CREATE TABLE file_refs (
     layer_id TEXT NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-    file_digest TEXT NOT NULL REFERENCES files(digest) ON DELETE CASCADE,
+    -- (a file a layer has is not deleted)
+    file_digest TEXT NOT NULL REFERENCES files(digest) ON DELETE RESTRICT,
     ref_count INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (layer_id, file_digest)
 );
