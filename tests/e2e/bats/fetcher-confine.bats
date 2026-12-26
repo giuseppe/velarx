@@ -246,8 +246,11 @@ descends () { # pid
 
 @test "a pull of a registry named by a source the worker cannot use" {
     as_root && skip "root: unshare -r would map the host's root"
-    [ -S /run/systemd/resolve/io.systemd.Resolve ] || skip "no systemd-resolved"
     local name=registry.nss-less.localhost port=${E2E_REGISTRY##*:} rc
+    # (the socket alone does not say it: one is left when resolved stopped)
+    timeout 30 varlinkctl call /run/systemd/resolve/io.systemd.Resolve \
+        io.systemd.Resolve.ResolveHostname "{\"name\":\"$name\"}" > /dev/null 2>&1 ||
+        skip "systemd-resolved does not answer"
     printf 'hosts: resolve\n' > "$WORKDIR/nss-switch"
     printf '[[registry]]\nlocation = "%s:%s"\ninsecure = true\nallow-private-addresses = true\n' \
         "$name" "$port" > "$WORKDIR/nss-registries.conf"
