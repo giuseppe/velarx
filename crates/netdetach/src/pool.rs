@@ -333,6 +333,44 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
+    /// The pool is recoverable: a slot whose namespace is gone (a boot
+    /// cleared the run root, a crash of the machine kept its row) is
+    /// forgotten by the collection (a take checks the namespace too).
+    #[test]
+    fn a_slot_whose_namespace_is_gone_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = crate::teardown::tests::detach(dir.path());
+        let db = dir.path().join("db.sqlite");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                velarx_db::Database::open(&db)
+                    .await
+                    .unwrap()
+                    .close()
+                    .await
+                    .unwrap();
+            });
+        let store = velarx_db::sync::Store::open(&db).unwrap();
+        let slot = "fedcba9876543210";
+        store
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO netns_pool (slot, network_id, idx, ip) VALUES (?1, 'n', 0, '10.0.0.2')",
+                    [slot],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        d.pool_gc(&store);
+        let left = store
+            .call(|c| velarx_db::network_ext::netns_pool_slots(c, None))
+            .unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
     /// A network of a driver on a socket is attached by it: the stored
     /// networks of the container the engine attaches leave it out, and
     /// the container is not given to the pool.

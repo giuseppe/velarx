@@ -13,6 +13,7 @@ pub mod layer_files;
 mod layers;
 mod manifests;
 mod networks;
+pub mod persistence;
 mod pulls;
 mod schema;
 mod staged;

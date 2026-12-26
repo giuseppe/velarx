@@ -140,7 +140,7 @@ mod tests {
         let digest: velarx_types::digest::Digest =
             format!("sha256:{}", "a".repeat(64)).parse().unwrap();
         db.add_blob_sources(vec![crate::schema::BlobSource {
-            digest: digest.clone(),
+            digest,
             registry: "r".into(),
             repository: "a/b".into(),
         }])
