@@ -1706,6 +1706,43 @@ impl ContainerService {
         // is not seen by anything else); a level chosen here is judged by
         // it too: a create that chose it at the same time may have been
         // recorded first.  (an image that is being pulled is not a row)
+        // What finds the files of a container after a crash of the machine
+        // is its row: a container that stays is made durable, its files
+        // first (a `syncfs` of each file system it wrote, resolved as the
+        // writes resolved them), then its row; one thrown away is not.  The
+        // row is a claim on its files: it never reaches the disk before them.
+        let durable = !(config.throw_away() || req.build_hold.is_some());
+        if durable {
+            // (a directory, and the sub path of a volume in it)
+            let mut dirs: Vec<(PathBuf, Option<String>)> = vec![
+                (bundle_path.clone(), None),
+                (self.secrets_dir_of(&container_id), None),
+                // (the engine's own directory, which a link may name: no
+                // link is followed only inside a volume)
+                (
+                    std::fs::canonicalize(self.volume_service.volumes_dir())?,
+                    None,
+                ),
+            ];
+            // (the driver says where the writable layer is, also the one
+            // over a directory, and a volume's data or a sub path of it may
+            // be a file system of its own)
+            if rootfs_dir.as_ref().is_none_or(|d| d.overlay) {
+                let w = self.writable_paths(&container_id)?;
+                dirs.extend(std::iter::once(w.upper).chain(w.work).map(|p| (p, None)));
+            }
+            for m in config.mounts.iter() {
+                if let Some(name) = &m.volume {
+                    let data = self.volume_service.get(name).await?.mountpoint;
+                    dirs.push((data.clone(), None));
+                    dirs.extend(m.subpath.clone().map(|sub| (data, Some(sub))));
+                }
+            }
+            let opened = tokio::task::spawn_blocking(move || open_to_sync(dirs))
+                .await
+                .map_err(|e| ContainerError::Io(std::io::Error::other(e)))??;
+            self.db.sync_file_systems(opened).await?;
+        }
         let distinct: Option<fn(&str, &str) -> bool> =
             fresh_level.then_some(crate::container::selinux::level_taken);
         let ids = rows.iter().map(|(id, _)| id.clone()).collect();
@@ -1795,7 +1832,7 @@ impl ContainerService {
                 // The address is known once the record exists.
                 match self.hosts_content(&config, &req, &net_plan.etc, &ips) {
                     Ok(content) => {
-                        if let Err(e) = self.rewrite_hosts(&bundle_path, &content) {
+                        if let Err(e) = self.rewrite_hosts(&bundle_path, &content, durable) {
                             let _ = self.delete(&container_id, true).await;
                             return Err(e);
                         }
@@ -1813,44 +1850,12 @@ impl ContainerService {
             }
         }
 
-        // (what finds its files after a crash of the machine is the row: a
-        // container that stays is made durable, its files first, one thrown
-        // away is not)
-        if !(config.throw_away() || req.build_hold.is_some()) {
-            let synced = async {
-                // (a directory, and the sub path of a volume in it)
-                let mut dirs: Vec<(PathBuf, Option<String>)> = vec![
-                    (bundle_path.clone(), None),
-                    (self.secrets_dir_of(&container_id), None),
-                    // (the engine's own directory, which a link may name:
-                    // no link is followed only inside a volume)
-                    (
-                        std::fs::canonicalize(self.volume_service.volumes_dir())?,
-                        None,
-                    ),
-                ];
-                // (the driver says where the writable layer is, also the
-                // one over a directory, and a volume's data or a sub path
-                // of it may be a file system of its own)
-                if rootfs_dir.as_ref().is_none_or(|d| d.overlay) {
-                    let w = self.writable_paths(&container_id)?;
-                    dirs.extend(std::iter::once(w.upper).chain(w.work).map(|p| (p, None)));
-                }
-                for m in config.mounts.iter() {
-                    if let Some(name) = &m.volume {
-                        let data = self.volume_service.get(name).await?.mountpoint;
-                        dirs.push((data.clone(), None));
-                        dirs.extend(m.subpath.clone().map(|sub| (data, Some(sub))));
-                    }
-                }
-                let opened = tokio::task::spawn_blocking(move || open_to_sync(dirs))
-                    .await
-                    .map_err(|e| ContainerError::Io(std::io::Error::other(e)))??;
-                Ok::<_, ContainerError>(self.db.sync_log(opened).await?)
-            };
-            if let Err(e) = synced.await {
+        // (the row and what goes with it are durable when the create
+        // returns: its files were synced before it)
+        if durable {
+            if let Err(e) = self.db.sync_commits().await {
                 let _ = self.delete(&container_id, true).await;
-                return Err(e);
+                return Err(e.into());
             }
         }
         info!("Created container {}", container_id);

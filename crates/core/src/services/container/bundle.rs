@@ -1304,7 +1304,14 @@ impl ContainerService {
     /// Replace the content of the /etc/hosts of a container in place: a
     /// running container sees it through its bind mount (its owner and
     /// mode stay).
-    pub(super) fn rewrite_hosts(&self, bundle_path: &Path, content: &str) -> ContainerResult<()> {
+    /// (`sync`: the file is on disk when this returns, for a create that is
+    /// made durable)
+    pub(super) fn rewrite_hosts(
+        &self,
+        bundle_path: &Path,
+        content: &str,
+        sync: bool,
+    ) -> ContainerResult<()> {
         use std::io::Write;
         let Some((base, rel)) = hosts_file(bundle_path) else {
             return Ok(());
@@ -1315,7 +1322,11 @@ impl ContainerService {
             rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::TRUNC,
         )
         .map_err(|e| std::io::Error::other(format!("Failed to update hosts: {e}")))?;
-        std::fs::File::from(fd).write_all(content.as_bytes())?;
+        let mut f = std::fs::File::from(fd);
+        f.write_all(content.as_bytes())?;
+        if sync {
+            f.sync_data()?;
+        }
         Ok(())
     }
 }

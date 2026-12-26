@@ -631,10 +631,11 @@ async fn test_a_create_holds_its_volumes_and_a_rename_is_refused() {
     assert!(matches!(err, VolumeError::InUse(_)), "{err:?}");
 }
 
-/// A create syncs the file system of the bundle and then the log of the
-/// store when its container stays, so that the row and the files it names
-/// survive a crash of the machine, and not when the container is thrown
-/// away (`--rm`, a build step).
+/// A create syncs the file system of the bundle before its row and then the
+/// log of the store when its container stays, so that the row and the files
+/// it names survive a crash of the machine and the row never reaches the
+/// disk before them, and not when the container is thrown away (`--rm`, a
+/// build step).
 #[tokio::test]
 async fn test_a_create_syncs_its_bundle_and_the_log_only_for_a_container_that_stays() {
     let e = super::common::env().await;
@@ -668,11 +669,15 @@ async fn test_a_create_syncs_its_bundle_and_the_log_only_for_a_container_that_st
         .await
         .unwrap();
     let bundle = with.containers.bundle_dir(&plain);
-    assert_eq!(syncs(), [(vec![bundle, volumes.clone()], None)]);
+    assert_eq!(
+        syncs(),
+        [(vec![bundle, volumes.clone()], None), (vec![], None)]
+    );
     // (a writable layer over the directory, a sub path of a volume)
     let mut req = create_with_id(&rootfs, &id(9));
     req.image.push_str(":O");
     let mut mount = volume_mount(&with).await;
+    syncs();
     let data = with.volumes.get("v").await.unwrap().mountpoint;
     std::fs::create_dir(data.join("sub")).unwrap();
     mount.subpath = Some("sub".into());
@@ -691,7 +696,7 @@ async fn test_a_create_syncs_its_bundle_and_the_log_only_for_a_container_that_st
     files.extend([data.clone(), data.join("sub")]);
     // (those not there are not opened: a container with no secrets)
     files.retain(|f| f.exists());
-    assert_eq!(syncs(), [(files, None)]);
+    assert_eq!(syncs(), [(files, None), (vec![], None)]);
 }
 
 /// A create records the users of its secrets with its row, in one step: a

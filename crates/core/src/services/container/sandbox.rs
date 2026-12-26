@@ -331,7 +331,7 @@ impl ContainerService {
         let ips = self.network.commit(pod, &net).await?;
         if !ips.is_empty() && !req.no_hosts {
             let hosts = self.hosts_content(&config, &req, &net.etc, &ips)?;
-            self.rewrite_hosts(&dir, &hosts)?;
+            self.rewrite_hosts(&dir, &hosts, false)?;
         } else if !req.no_hosts && net.spec.mode == Some(velarx_proto::workload::NetworkDriver::Cni)
         {
             // (a network that gives the address as it attaches, CNI's: the
