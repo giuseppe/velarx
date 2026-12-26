@@ -376,11 +376,35 @@ impl VolumeService {
             return Err(e);
         }
         velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::MakeDir));
+        // A volume the user made is durable when the create returns: its
+        // directory first (a `syncfs` of the file system of the volumes),
+        // then its row and the log.  (one a container makes is made durable
+        // with the container, which syncs the same file system, or not at
+        // all when it is thrown away)
+        let durable = volume.state.container.is_none();
+        if durable {
+            let volumes = self.volumes_dir.clone();
+            let synced = crate::off_thread(move || {
+                let dir = std::fs::File::open(&volumes)?;
+                rustix::fs::syncfs(&dir).map_err(std::io::Error::from)
+            })
+            .await;
+            if let Err(e) = synced {
+                discard(&dir);
+                return Err(e.into());
+            }
+        }
         if let Err(e) = self.store_volume(&volume).await {
             discard(&dir);
             return Err(e);
         }
         velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::StoreRow));
+        if durable {
+            self.db
+                .sync_commits()
+                .await
+                .map_err(|e| VolumeError::Database(e.to_string()))?;
+        }
 
         info!("Created volume: {}", name);
         Ok(volume)
@@ -498,7 +522,7 @@ impl VolumeService {
             .db
             .conn()
             .call(move |conn| {
-                velarx_db::volumes::take_away(conn, &name_clone, dir.as_deref(), &parent)
+                velarx_db::volumes::take_away(conn, &name_clone, dir.as_deref(), &parent, true)
             })
             .await
             .map_err(|e| VolumeError::Database(e.to_string()))?;
@@ -604,6 +628,9 @@ impl VolumeService {
             return Err(e);
         }
         velarx_lock_core::traced!(did_rename(velarx_lock_core::rename::Op::MoveDir));
+        // (the move is durable before the row names the new directory)
+        let parent = self.volumes_dir.clone();
+        crate::off_thread(move || std::fs::File::open(&parent)?.sync_all()).await?;
         volume.name = new_name.to_string();
         volume.mountpoint = new_dir.join(VOLUME_DATA);
         let (from, row) = (
@@ -623,6 +650,10 @@ impl VolumeService {
             return Err(VolumeError::Database(e.to_string()));
         }
         velarx_lock_core::traced!(did_rename(velarx_lock_core::rename::Op::MoveRow));
+        self.db
+            .sync_commits()
+            .await
+            .map_err(|e| VolumeError::Database(e.to_string()))?;
         info!("Renamed volume {} to {}", name, volume.name);
         Ok(volume)
     }

@@ -331,6 +331,12 @@ impl Database {
         self.call(move |conn| removal_pending(conn, &id)).await
     }
 
+    /// [`mark_removing`] of the container `id`.
+    pub async fn mark_removing(&self, id: &str) -> DbResult<bool> {
+        let id = id.to_string();
+        self.call(move |conn| mark_removing(conn, &id)).await
+    }
+
     /// [`clear_removal`] of the container `id`.
     pub async fn clear_removal(&self, id: &str) -> DbResult<()> {
         let id = id.to_string();
@@ -818,6 +824,40 @@ pub fn removal_pending(
         .unwrap_or(false))
 }
 
+/// The removal of the container `id` begins, unless another container
+/// needs it (false: nothing is changed), in one step with that check: the
+/// row says `removing` before any of its files goes, and a removal that is
+/// interrupted is finished by the next process that opens the store
+/// ([`removals_pending`]).  Of a container that stays (not thrown away) the
+/// caller makes it durable ([`sync_commits_of`]) before its files go: a
+/// power loss never brings back a row that does not say so whose files are
+/// gone.
+pub fn mark_removing(
+    conn: &mut rusqlite::Connection,
+    id: &str,
+) -> Result<bool, velarx_types::SqlError> {
+    let volatile = volatile::container(conn, id);
+    volatile::run(conn, volatile, |conn| {
+        Ok(conn
+            .prepare_cached(
+                "UPDATE containers SET removing = 1 WHERE id = ?1
+                     AND NOT EXISTS (SELECT 1 FROM container_deps WHERE target_id = ?1)",
+            )?
+            .execute([id])?
+            > 0)
+    })
+}
+
+/// Make every commit of the store of `conn` durable: its log and the
+/// directory of the log synced (none in memory).
+pub fn sync_commits_of(conn: &rusqlite::Connection) -> Result<(), velarx_types::SqlError> {
+    match volatile::log_path(conn) {
+        Some(log) => volatile::sync_log(&log)
+            .map_err(|e| velarx_types::SqlError::Other(e.to_string().into())),
+        None => Ok(()),
+    }
+}
+
 /// The container `id` no longer goes with its exit: its removal is done, or
 /// it stays (others depend on it, a file could not be removed).
 pub fn clear_removal(
@@ -999,6 +1039,26 @@ mod tests {
             db.get_container("c").await.unwrap().state,
             RecordState::Running
         );
+    }
+
+    /// The removal of a container that another needs does not begin; the
+    /// one of a container no other needs says so in its row, which the next
+    /// process finds, until the removal is given up.
+    #[tokio::test]
+    async fn a_removal_begins_in_the_row_only_when_no_container_needs_it() {
+        let db = Database::open_in_memory().await.unwrap();
+        crate::testing::insert_container(&db, &crate::testing::container("a", "base")).await;
+        db.insert_container_needing(&crate::testing::container("b", "base"), vec!["a".into()])
+            .await
+            .unwrap();
+        assert!(!db.mark_removing("a").await.unwrap());
+        assert!(db.removals_pending().await.unwrap().is_empty());
+        assert!(db.mark_removing("b").await.unwrap());
+        assert_eq!(db.removals_pending().await.unwrap(), ["b"]);
+        db.clear_removal("b").await.unwrap();
+        assert!(db.removals_pending().await.unwrap().is_empty());
+        db.delete_container("b").await.unwrap();
+        assert!(db.mark_removing("a").await.unwrap());
     }
 
     /// A lookup by an exact ID finds no container of that name: the name of

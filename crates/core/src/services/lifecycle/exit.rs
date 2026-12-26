@@ -272,8 +272,10 @@ impl ContainerService {
         };
         // (a start that came first: its container runs, and the exit that
         // ends it says again whether it goes)
+        // (a created container that never ran is one whose `rm` was
+        // interrupted: it is finished)
         if container.state.is_alive()
-            || container.state == RecordState::Created
+            || (container.state == RecordState::Created && container.started_at.is_some())
             || !self.db.removal_pending(id).await?
             || monitor_alive(&self.mon_dir(id)).is_some()
         {

@@ -711,9 +711,25 @@ impl ContainerService {
         } else if let Err(e) = self.network.teardown(&container.id).await {
             warn!("Cannot release the network of {}: {e}", container.id);
         }
+        // (the row says `removing`, durably for a container that stays,
+        // before a file goes: an interrupted removal is finished by the next
+        // process that opens the store, and a power loss never brings back
+        // a row whose files are gone)
+        if !self.db.mark_removing(&container.id).await? {
+            self.ensure_no_dependents(&container.id).await?;
+        }
+        if config.as_ref().is_none_or(|c| !c.throw_away()) {
+            self.db.sync_commits().await?;
+        }
         let runtime = config.as_ref().map(|c| self.runtime_for(c));
-        self.remove_files_locked(&container.id, runtime, &lock, true)
-            .await?;
+        if let Err(e) = self
+            .remove_files_locked(&container.id, runtime, &lock, true)
+            .await
+        {
+            // (it stays listed for the `rm` that finishes it)
+            let _ = self.db.clear_removal(&container.id).await;
+            return Err(e);
+        }
         if let Some(config) = &config {
             remove_named_files(config)?;
         }

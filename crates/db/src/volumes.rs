@@ -81,13 +81,17 @@ pub const DEAD: &str = ".dead-";
 /// directory is moved back when the row cannot be deleted.  The caller holds
 /// the lock of the volumes exclusive, and deletes the data of the returned
 /// directory after releasing it.  A crash leaves a `.dead-` directory, never
-/// a row of a volume whose data is half deleted.  `None` when there was no
-/// directory to move.
+/// a row of a volume whose data is half deleted.  `durable` (a volume that
+/// is not of a container thrown away): the move and the delete are synced
+/// before this returns, so the data deleted after it never comes back under
+/// a row after a power loss either.  `None` when there was no directory to
+/// move.
 pub fn take_away(
     conn: &mut rusqlite::Connection,
     name: &str,
     dir: Option<&std::path::Path>,
     parent: &std::path::Path,
+    durable: bool,
 ) -> Result<Option<std::path::PathBuf>, velarx_types::SqlError> {
     let dead = match dir {
         Some(dir) => {
@@ -110,6 +114,17 @@ pub fn take_away(
             let _ = std::fs::rename(dead, dir);
         }
         return Err(e);
+    }
+    if durable {
+        let failed = |e: String| velarx_types::SqlError::Other(e.into());
+        if dead.is_some() {
+            std::fs::File::open(parent)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| failed(format!("{}: {e}", parent.display())))?;
+        }
+        if let Some(log) = crate::volatile::log_path(conn) {
+            crate::volatile::sync_log(&log).map_err(|e| failed(e.to_string()))?;
+        }
     }
     Ok(dead)
 }

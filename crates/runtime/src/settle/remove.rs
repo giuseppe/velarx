@@ -121,10 +121,17 @@ pub fn prepare(a: &impl Access, plan: &SettlePlan, with_volumes: bool) -> Settle
         return Ok(Prepare::Gone);
     };
     let id = plan.id.clone();
-    if !a
-        .call(move |c| velarx_db::container_dependents(c, &id))?
-        .is_empty()
-    {
+    // (the row says `removing` before a file goes, durably for a container
+    // that stays; one that others need is kept)
+    let stays = serde_json::from_str::<ContainerConfig>(&container.config)
+        .map_or(true, |c| !c.throw_away());
+    if !a.call(move |c| {
+        let marked = velarx_db::mark_removing(c, &id)?;
+        if marked && stays {
+            velarx_db::sync_commits_of(c)?;
+        }
+        Ok(marked)
+    })? {
         // (it stays: nobody finishes a removal that was not due)
         let id = plan.id.clone();
         a.call(move |c| velarx_db::clear_removal(c, &id))?;
@@ -202,8 +209,12 @@ fn take_away(
         mounts::detach_mounts_below(Path::new(&mountpoint));
         let parent = plan.removal.volumes_dir.clone();
         let dir = own.clone();
-        let dead =
-            a.call(move |c| velarx_db::volumes::take_away(c, &name, dir.as_deref(), &parent))?;
+        // (the anonymous volume of a container that stays is as durable as
+        // it; one thrown away is not)
+        let durable = !config.throw_away();
+        let dead = a.call(move |c| {
+            velarx_db::volumes::take_away(c, &name, dir.as_deref(), &parent, durable)
+        })?;
         // (the two writes of `take_away` of the database are in this order)
         if dead.is_some() {
             velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::MoveAway));
