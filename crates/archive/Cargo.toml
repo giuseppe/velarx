@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-archive"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Directories as the tar streams of layers, the guard of an archive, and xz and bzip2 through the confined system programs"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Archives without the store: the walk of a directory (or of the upper
+# directory of an overlay over an image it is given) into a tar stream, the
+# check of a stream that should be an archive, and the decompressors that
+# run as confined system programs.  The engine and velarx-build use it.
+
+[lib]
+name = "velarx_archive"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+velarx-base = { path = "../base" }
+velarx-files = { path = "../files" }
+velarx-sys = { path = "../sys", features = ["seccompiler", "landlock"] }
+velarx-tar-core = { path = "../tar-core" }
+velarx-tarsplit-header = { path = "../tarsplit-header" }
+velarx-wire = { path = "../wire" }
+rustix = { workspace = true, features = ["fs", "process", "event", "pipe", "thread"] }
+libc.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zstd.workspace = true
+flate2.workspace = true
+
+[dev-dependencies]
+velarx-bpf-core = { path = "../bpf-core", features = ["check"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

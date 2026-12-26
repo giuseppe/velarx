@@ -694,6 +694,8 @@ async fn do_pull(call: Call, reference: String, compat: bool) -> ApiResult {
         lazy: Default::default(),
         sources: None,
         policy_namespace: None,
+        // (a pull of the REST API is no build's)
+        hold: None,
     };
     let format = if compat {
         PullFormat::Docker

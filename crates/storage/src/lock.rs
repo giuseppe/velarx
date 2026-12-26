@@ -11,10 +11,9 @@
 //! when a process dies, and two opens of it in one process exclude each
 //! other like two processes do.
 
-use rustix::fs::{flock, FlockOperation};
-use std::fs::{File, OpenOptions};
+use rustix::fs::FlockOperation;
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use velarx_base::sync::Locked;
 use velarx_lock_core::store::{store_mode, Role};
@@ -171,92 +170,7 @@ impl Drop for StoreHeld {
     }
 }
 
-/// The exclusive locks on single things (`<root>/locks/<name>`: the file
-/// being fetched, the commit of an image).  A lock file is removed once
-/// nothing holds it ([`locks::remove_unused`]), so a holder checks after it got the
-/// lock that the path still names the file it holds, and takes it again if
-/// not.
-pub mod locks {
-    use super::*;
-    use std::os::unix::fs::MetadataExt;
-
-    pub(super) fn open(path: &Path, create: bool) -> io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(create)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-    }
-
-    /// Whether `path` is the file `file` is open on.
-    pub(super) fn names(path: &Path, file: impl std::os::fd::AsFd) -> bool {
-        match (std::fs::symlink_metadata(path), rustix::fs::fstat(file)) {
-            (Ok(a), Ok(b)) => a.dev() == b.st_dev && a.ino() == b.st_ino,
-            _ => false,
-        }
-    }
-
-    /// The lock file `path`, created if need be and not locked: a holder
-    /// that waits for it on a thread of its own takes it with this file,
-    /// so that the file and its directory are not made again by a wait that
-    /// outlives them.
-    pub fn open_unlocked(path: &Path) -> io::Result<File> {
-        if let Some(dir) = path.parent() {
-            velarx_base::ipc::create_private_dirs(dir)?;
-        }
-        open(path, true)
-    }
-
-    /// The lock on `path`, created if need be; with `wait` false, None when
-    /// another holds it.  Blocks with `wait`.  Dropped, it is let go for
-    /// every copy of its descriptor.
-    pub fn lock(path: &Path, wait: bool) -> io::Result<Option<Held>> {
-        if let Some(dir) = path.parent() {
-            velarx_base::ipc::create_private_dirs(dir)?;
-        }
-        loop {
-            let file = open(path, true)?;
-            let op = if wait {
-                FlockOperation::LockExclusive
-            } else {
-                FlockOperation::NonBlockingLockExclusive
-            };
-            match flock_retrying(&file, op) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                Err(e) => return Err(e),
-            }
-            if names(path, &file) {
-                return Ok(Some(Held::new(file)));
-            }
-        }
-    }
-
-    /// Remove the lock files of `dir` that nothing holds; how many.
-    pub fn remove_unused(dir: &Path) -> usize {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return 0;
-        };
-        let mut removed = 0;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(file) = open(&path, false) else {
-                continue;
-            };
-            // (removed while held: a holder that opened it before checks
-            // the path after it has the lock)
-            if flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok()
-                && std::fs::remove_file(&path).is_ok()
-            {
-                removed += 1;
-            }
-        }
-        removed
-    }
-}
+pub use velarx_files::locks;
 
 /// The use of a store (`<store>/users.lock`) by the processes that keep a
 /// handle on it for as long as they live: an engine and the store service
@@ -456,36 +370,5 @@ mod tests {
         std::os::unix::fs::symlink(d.path().join("elsewhere"), &p).unwrap();
         assert!(StorageLock::shared_blocking(&p).is_err());
         assert!(!d.path().join("elsewhere").exists());
-    }
-
-    #[test]
-    fn lock_files_nothing_holds_are_removed() {
-        velarx_base::testing::in_child(|| {
-            let d = tempfile::tempdir().unwrap();
-            let (a, b) = (d.path().join("a"), d.path().join("b"));
-            let held = locks::lock(&a, false).unwrap().unwrap();
-            // (another holder is refused)
-            assert!(locks::lock(&a, false).unwrap().is_none());
-            drop(locks::lock(&b, false).unwrap().unwrap());
-            assert_eq!(locks::remove_unused(d.path()), 1);
-            assert!(a.exists() && !b.exists());
-            drop(held);
-            assert_eq!(locks::remove_unused(d.path()), 1);
-            assert!(!a.exists());
-            // a lock is made again, whole
-            assert!(locks::lock(&a, false).unwrap().is_some());
-        });
-    }
-
-    #[test]
-    fn a_lock_taken_on_a_removed_file_is_taken_again() {
-        let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("l");
-        let stale = locks::open(&path, true).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        // the old file is not the one the path names
-        assert!(!locks::names(&path, &stale));
-        let fresh = locks::lock(&path, false).unwrap().unwrap();
-        assert!(locks::names(&path, &fresh));
     }
 }

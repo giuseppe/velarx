@@ -1003,8 +1003,9 @@ async fn run_daemon(
     )
     .await;
     let restarting = cause.restarts();
-    // (the engine that left because it was idle says nothing)
-    let quiet = cause == Cause::Idle;
+    // (the engine that left because it was idle, or because the frontend
+    // that started it went, says nothing: nobody asked it to stop)
+    let quiet = matches!(cause, Cause::Idle | Cause::Lifeline);
     match cause {
         Cause::Lifeline => info!("The frontend that started the engine is gone: exiting"),
         Cause::Idle => info!("Idle for {idle_time}s: exiting"),
@@ -1061,15 +1062,6 @@ async fn run_daemon(
         Some((thread, listener)) => Some((Some(thread), listener)),
         None => None,
     };
-    // The builds end as builds asked to stop do: their RUN containers are
-    // the builds' own, nothing would end them after this process.
-    let left = state.build.builds.stop_all(limit).await;
-    if left > 0 {
-        warn!(
-            "{left} builds did not stop in {}s: `system prune --build` removes their containers",
-            limit.as_secs()
-        );
-    }
     // What changes something finishes (up to the shutdown timeout) before
     // the connections end; on a restart the sockets stay open, so whoever
     // connects meanwhile waits for the engine that comes next.
@@ -1595,29 +1587,6 @@ fn build_rest(core: Core) -> anyhow::Result<Arc<AppState>> {
 
     let server_service = Arc::new(ServerService::new(config.clone(), db.clone()));
 
-    // (the build worker is a mode of this binary, even if it was replaced
-    // since it started)
-    let build_worker = Some(std::path::PathBuf::from("/proc/self/exe"));
-    let build_service = Arc::new(services::BuildService::new(
-        image_service.clone(),
-        container_service.clone(),
-        // Contexts and layers can be large: on the disk of the store, not
-        // in the state directory (a tmpfs).
-        config.paths().build(),
-        build_worker,
-        services::build::BuildSettings {
-            limits: services::build::copy::Limits {
-                max_bytes: config.build.max_extract_gib.saturating_mul(1 << 30),
-                max_entries: config.build.max_extract_entries,
-            },
-            worker_timeout: std::time::Duration::from_secs(config.build.worker_timeout_secs),
-            max_concurrent: config.build.max_concurrent,
-            max_pending: config.build.max_pending,
-            max_scratch: config.build.max_scratch_gib.saturating_mul(1 << 30),
-            entitlements: config.build.insecure_entitlements.clone(),
-        },
-    )?);
-
     let pod_service = Arc::new(services::PodService::new(
         container_service.clone(),
         config.server.root_dir.clone(),
@@ -1632,10 +1601,6 @@ fn build_rest(core: Core) -> anyhow::Result<Arc<AppState>> {
         userns_manager,
         server_service,
         volume_service,
-        build: Arc::new(services::build::front::Front::new(
-            build_service,
-            config.clone(),
-        )),
         pod_service,
         podman: Default::default(),
     });

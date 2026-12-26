@@ -112,14 +112,16 @@ seen!(
 
 seen!(
     /// What the store protocol looked at: the image, the layer, the container
-    /// rows, the pins, and whether a try got its lock.
+    /// rows, the pins, whether a try got its lock, and whether a build pins
+    /// the image.
     StoreSeen,
     store::Obs {
         image: bool,
         layer: bool,
         rows: bool,
         pinned: bool,
-        free: bool
+        free: bool,
+        image_pinned: bool
     }
 );
 
@@ -318,12 +320,13 @@ protocol!(Lease, lease, Lease, LeaseSeen, 32, |n| lease::Obs {
     pinned: n & 16 != 0
 });
 
-protocol!(Store, store, Store, StoreSeen, 32, |n| store::Obs {
+protocol!(Store, store, Store, StoreSeen, 64, |n| store::Obs {
     image: n & 1 != 0,
     layer: n & 2 != 0,
     rows: n & 4 != 0,
     pinned: n & 8 != 0,
-    free: n & 16 != 0
+    free: n & 16 != 0,
+    image_pinned: n & 32 != 0
 });
 
 /// Why a record is not a run of the program.
@@ -591,6 +594,7 @@ mod tests {
         Entry::Store(Line::Saw(StoreSeen {
             image: Some(image),
             rows: Some(rows),
+            image_pinned: Some(false),
             ..Default::default()
         }))
     }
@@ -608,7 +612,7 @@ mod tests {
 
     #[test]
     fn the_removal_of_an_image_in_the_order_of_the_program_is_replayed() {
-        let r = replay::<Store>(store::Pc::RmStart, &image_removal()).unwrap();
+        let r = replay::<Store>(store::Pc::RmStart(false), &image_removal()).unwrap();
         assert_eq!(r.pc, store::Pc::ReleaseStart);
     }
 
@@ -619,22 +623,37 @@ mod tests {
         for (image, rows) in [(true, true), (false, false)] {
             let mut t = image_removal();
             t[1] = store_saw(image, rows);
-            assert!(replay::<Store>(store::Pc::RmStart, &t).is_err());
+            assert!(replay::<Store>(store::Pc::RmStart(false), &t).is_err());
         }
+    }
+
+    /// An image a build pins is deleted only by a forced removal.
+    #[test]
+    fn an_unforced_removal_of_a_pinned_image_is_found() {
+        let mut t = image_removal();
+        t[1] = Entry::Store(Line::Saw(StoreSeen {
+            image: Some(true),
+            rows: Some(false),
+            image_pinned: Some(true),
+            ..Default::default()
+        }));
+        assert!(replay::<Store>(store::Pc::RmStart(false), &t).is_err());
+        let r = replay::<Store>(store::Pc::RmStart(true), &t).unwrap();
+        assert_eq!(r.pc, store::Pc::ReleaseStart);
     }
 
     #[test]
     fn a_removal_that_deletes_before_it_holds_the_store_is_found() {
         let mut t = image_removal();
         t.swap(0, 2);
-        assert!(replay::<Store>(store::Pc::RmStart, &t).is_err());
+        assert!(replay::<Store>(store::Pc::RmStart(false), &t).is_err());
     }
 
     #[test]
     fn a_removal_that_lets_go_before_the_delete_is_found() {
         let mut t = image_removal();
         t.swap(2, 3);
-        assert!(replay::<Store>(store::Pc::RmStart, &t).is_err());
+        assert!(replay::<Store>(store::Pc::RmStart(false), &t).is_err());
     }
 
     #[test]

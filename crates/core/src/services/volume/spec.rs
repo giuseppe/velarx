@@ -971,4 +971,61 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn an_anonymous_volume_of_a_value_is_a_path_not_a_mount() {
+        for path in [
+            "/:/host", "/a:ro", "/a:/b:ro", "/data", "/a,b", "/a\"b", "/a b/é",
+        ] {
+            let spec = MountSpec::volume("", path, &[]).unwrap();
+            assert_eq!(
+                (spec.mount_type, spec.source, spec.target.as_str()),
+                (MountType::Volume, None, path)
+            );
+            assert!(!spec.options.read_only);
+        }
+    }
+
+    /// Whatever the path of an anonymous volume given as a value holds (a
+    /// `VOLUME` of a build stage), the container gets an anonymous volume at
+    /// the cleaned path, the same mount as any other but its target, or it
+    /// is refused: no host path, type or option comes from the text.
+    #[test]
+    fn no_anonymous_volume_of_a_value_makes_a_host_mount_or_an_option() {
+        let mount = |path: &str| MountSpec::volume("", path, &[]);
+        let plain = format!("{:?}", mount("/plain").unwrap());
+        let long = format!("/{}", "a/".repeat(3000));
+        for path in [
+            "/:/host",
+            "/a,suid,dev,exec,size=1g",
+            "/a,O,upperdir=/u,workdir=/w",
+            "/a:/b:Z,U,idmap",
+            "/type=bind,src=/,dst=/h",
+            "/a/../b",
+            "/../../etc",
+            "/\"",
+            "/proc",
+            "/sys",
+            "/etc/passwd",
+            &long,
+        ] {
+            let mut spec = mount(path).unwrap();
+            assert_eq!(spec.target, clean_target(path).unwrap(), "{path}");
+            spec.target = "/plain".into();
+            assert_eq!(format!("{spec:?}"), plain, "{path}");
+        }
+        for path in [
+            "",
+            "relative",
+            "a:/b",
+            "type=bind,src=/,dst=/h",
+            "//",
+            "/..",
+            "\"",
+            "\0",
+            "/a\0b",
+        ] {
+            assert!(mount(path).is_err(), "{path:?}");
+        }
+    }
 }

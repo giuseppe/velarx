@@ -53,15 +53,21 @@ async fn a_stream_ends_when_its_reader_goes_away() {
     let engine = engine_in(dir.path()).await;
     let activity = Activity::new(activation::Limits::default());
     engine.holds.served_by(&activity);
-    let (reply, mut fds) = with_fds(engine.open_stream(false, move |w| async move {
-        let mut out = JsonLines::new(w);
+    let (reply, mut fds) = with_fds(engine.open_stream(false, move |mut w| async move {
+        use crate::api::podman::stream::Sink;
+        use tokio::io::AsyncWriteExt;
         let mut n = 0;
-        while out.send(&serde_json::json!({"n": n})).await {
+        while w
+            .write_all(format!("{{\"n\":{n}}}\n").as_bytes())
+            .await
+            .is_ok()
+        {
             n += 1;
             // (idle: only the end of the reader stops it)
             let idle = tokio::time::sleep(std::time::Duration::from_secs(3600));
-            if out.while_there(idle).await.is_none() {
-                return;
+            tokio::select! {
+                () = idle => {}
+                () = w.gone() => return,
             }
         }
     }));
@@ -451,68 +457,6 @@ async fn the_service_answers_a_frontend_over_a_socket() {
             let read = connect::filled_pipe(spec).unwrap();
             let reply = conn.container_create(0, vec![read]).await.unwrap();
             assert!(matches!(reply, Err(EngineError::NoSuchImage { .. })), "{reply:?}");
-            // an answer no build asked for; one that is not credentials
-            // (what it held is not repeated)
-            let answer = b"{\"r.io\": {\"username\": \"u\", \"password\": \"p\"}}".to_vec();
-            let file = velarx_base::sealed::sealed_memory(&answer).unwrap();
-            let reply = conn.image_build_answer("1", 0, vec![file]).await.unwrap();
-            assert!(matches!(reply, Err(EngineError::NoSuchObject { .. })), "{reply:?}");
-            let answer = b"{\"r.io\": \"hunter2\"}".to_vec();
-            let file = velarx_base::sealed::sealed_memory(&answer).unwrap();
-            let reply = conn.image_build_answer("1", 0, vec![file]).await.unwrap();
-            assert!(matches!(reply, Err(EngineError::InvalidArgument { .. })), "{reply:?}");
-            assert!(!format!("{reply:?}").contains("hunter2"), "{reply:?}");
-
-            // a build context that is a directory: it carries no sections,
-            // no spec that names another place for it; one that is a
-            // regular file is neither a directory nor a pipe
-            let dir = rustix::fs::open(
-                ".",
-                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
-                rustix::fs::Mode::empty(),
-            )
-            .unwrap();
-            let body = serde_json::to_vec(&velarx_proto::buildspec::BuildSpec::default()).unwrap();
-            let (reply, _) = conn
-                .image_build(
-                    0,
-                    Some(1),
-                    true,
-                    None,
-                    vec![connect::filled_pipe(body.clone()).unwrap(), dir.try_clone().unwrap()],
-                )
-                .await
-                .unwrap();
-            assert!(matches!(reply, Err(EngineError::InvalidArgument { .. })), "{reply:?}");
-            let named = serde_json::to_vec(&velarx_proto::buildspec::BuildSpec {
-                local_dir: Some("/".into()),
-                ..Default::default()
-            })
-            .unwrap();
-            let (reply, _) = conn
-                .image_build(
-                    0,
-                    Some(1),
-                    false,
-                    None,
-                    vec![connect::filled_pipe(named).unwrap(), dir],
-                )
-                .await
-                .unwrap();
-            assert!(matches!(reply, Err(EngineError::InvalidArgument { .. })), "{reply:?}");
-            let file = std::fs::File::open("/dev/null").unwrap();
-            let (reply, _) = conn
-                .image_build(
-                    0,
-                    Some(1),
-                    false,
-                    None,
-                    vec![connect::filled_pipe(body).unwrap(), file.into()],
-                )
-                .await
-                .unwrap();
-            assert!(reply.is_err(), "{reply:?}");
-
             // a wait of what is not there; events that end; a pull that
             // fails, with more and without
             for (interval, refused) in [(-1, "InvalidArgument"), (0, "NoSuchContainer")] {

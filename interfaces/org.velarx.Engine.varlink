@@ -532,7 +532,11 @@ type PullSpec (
 	sources: ?[]string,
 	# The Kubernetes namespace the image is pulled for: the signature policy
 	# of the namespace (`[pull] policy_dir`) judges the pull when it has one
-	policy_namespace: ?string
+	policy_namespace: ?string,
+	# The hold of a build (`ImageHold`, live) that pins the image before
+	# it is recorded (or as it is found, when the store has it): no
+	# removal but a forced one takes it before the build is done
+	hold: ?string
 )
 
 # A layer of an image that cannot be pulled lazily, and why: `no_toc`,
@@ -1139,9 +1143,9 @@ type ContainerRecord (
 	should_start_on_boot: bool,
 	error: string,
 	is_infra: bool,
-	# The pid of the build process that made it (a RUN step, the export of
-	# `--output`), 0 for a container that is not of a build
-	build_owner: int,
+	# The hold of the build that made it (a RUN step, the export of
+	# `--output`), empty for a container that is not of a build
+	build_hold: string,
 	# Of its monitor, while it runs
 	monitor_pid: int,
 	health: ?HealthState,
@@ -2753,7 +2757,13 @@ type BuildRun (
 	# `--userns-uid-map-user`
 	subuidname: ?string,
 	# `--userns-gid-map-group`
-	subgidname: ?string
+	subgidname: ?string,
+	# `--runtime-flag`: global flags of the OCI runtime (`debug` for
+	# `--debug`), after the engine's
+	runtime_flags: []string,
+	# `--hooks-dir`: the directories of the OCI hooks, in place of the
+	# engine's
+	hooks_dirs: []string
 )
 
 # What a container is made with: the one creation record of the command
@@ -2774,11 +2784,12 @@ type CreateContainerRequest (
 	env: []string,
 	labels: [string]string,
 	annotations: [string]string,
-	# The pid of the build process that makes this container (a RUN step,
-	# the export of `--output`).  Only the engine's build code and the
-	# clients of a build set it: a label or an image cannot, so `system
-	# prune --build` takes no other container for one of a build.
-	build_owner: ?int,
+	# The hold of the build that makes this container (a RUN step, the
+	# export of `--output`; `ImageHold`): the container is in use while
+	# the hold lives, and goes when it ends.  Only a build sets it (the
+	# REST API clears it): a label or an image cannot, so no other
+	# container is taken for one of a build.
+	build_hold: ?string,
 	hostname: string,
 	user: string,
 	group_add: []string,
@@ -2993,6 +3004,14 @@ type CreateContainerRequest (
 	# or the default one (none, its name or its path); never another path
 	# or a name in PATH.  A member of a pod takes the pod's
 	runtime: ?string,
+	# Global flags of the OCI runtime for this container, after the
+	# engine's (`debug` for `--debug`, as `--runtime-flag` gives them): a
+	# build's `--runtime-flag`
+	runtime_flags: []string,
+	# The directories of the OCI hooks of this container, in place of the
+	# engine's `[containers] hooks_dir` (as `--hooks-dir` gives them): a
+	# build's `--hooks-dir`
+	hooks_dirs: []string,
 	# Replace existing container with same name
 	replace: bool,
 	# Do not create /etc/hosts
@@ -3009,8 +3028,9 @@ type CreateContainerRequest (
 	# Set by the engine, never by a client: the ids of those secrets, of
 	# which the container is recorded a user with its row
 	secret_ids: []string,
-	# Set by the engine, never by a client: the variables the API added for
-	# the secrets (the request kept in the bundle has none)
+	# The variables of `env` that are the values of secrets (those the
+	# API added for the secrets, those of a build's RUN step): never
+	# recorded (the request kept in the bundle has none, nor this list)
 	secret_env: []string,
 	# The SELinux level wanted (a restored container's: its processes
 	# keep their labels), taken only when no container's level overlaps
@@ -3731,40 +3751,12 @@ method SessionDetach(session: string) -> ()
 # characters.
 method ContainerResize(name: string, height: int, width: int) -> ()
 
-# Build an image from the spec the descriptor `spec` names (the read end
-# of a pipe) holds, read to its end.  `context`: the build context, the descriptor the
-# client opened: a pipe, a tar in frames (with `sections`, the
-# sections of a multipart body: the main context and the named
-# ones), or a directory, which the build
-# reads in place, through the descriptor (nothing is copied: COPY and
-# ADD, the digests their steps are cached under, the Containerfile and
-# the ignore files are looked up below it, no link followed out of it;
-# a file that changes meanwhile is read as it is when a step reads it).
-# A source of `RUN --mount` from it, and the context an SBOM scanner
-# mounts, is a copy that the confined worker makes for the step (the
-# kernel does not clone a mount of the client's mount namespace for the
-# runtime); a directory carries no `sections`, agent or input;
-# absent, the spec says where it is: `remote`, or `local_dir`, a
-# directory of the host of the engine (podman's local route), which
-# the engine opens as its own user.  After the pipes the call names come the socket of the
-# broker of the ssh agents when the spec names agents, and the
-# standard input of the client when the spec has `stdin`; the
-# credentials are the sealed memory file `access` names.
-# The reply carries the read end of a pipe: the progress, a
-# `BuildEvent` each line.
-method ImageBuild(spec: int, context: ?int, sections: bool, access: ?int) -> (
-	# With `ContainerLogs`: the container has a terminal (the pipe has
-	# multiplexed frames all the same).  False for the other methods
-	tty: bool
-)
-
-# Answer the question of a build for credentials (its event
-# `credentials` with this `ask`).  `answer` names one descriptor, the sealed memory
-# file with the answer (JSON: the credentials by `REGISTRY` or
-# `REGISTRY/REPOSITORY`).
-# `NoSuchObject` when no build waits for that answer (it was
-# answered, or the build ended).
-method ImageBuildAnswer(ask: string, answer: int) -> ()
+# Record the event `action` of the image `id` (`build`, `remove`), as
+# the engine records its own: `velarx events` and the event routes of
+# the API show it.  A client that changes the store through the engine
+# (velarx-build) tells what it did in its own words; only events of
+# images are taken.
+method EventEmit(kind: EventKind, action: string, id: string) -> ()
 
 # The build cache nothing uses is removed: the ids of the images
 # and the bytes freed.
@@ -4325,6 +4317,84 @@ method ImagePush(spec: PushSpec, access: ?int) -> (destination: ?string, progres
 
 # The containers whose root is mounted.
 method ContainerMountList() -> (mounts: [string]string)
+
+# The user and mount namespaces of the rootless user of the store
+# (those the engine runs in, kept by their pause process), as
+# descriptors (`user`, `mnt`: the index of each in the reply), which
+# a client that writes files for the store (velarx-build) joins, the
+# user one first, before it starts any thread.  None for the store of
+# root.
+method GetNamespaces() -> (namespaces: [string]int)
+
+# A new hold of a build: the images pinned in it (`ImagePin`, a pull
+# or a commit that names it, `BuildCacheGet`) stay in the store while
+# it lives, and so do the containers made for it (`build_hold`).  The
+# reply carries its directory as the descriptor `hold`, locked: the
+# hold lives while the build keeps that descriptor open (an engine
+# that restarts meanwhile keeps nothing of it), and ends when the
+# build closes it, however it ends, or with `ImageHoldRelease`.  The
+# build gives the descriptor to no other process.
+method ImageHold() -> (name: string, hold: int)
+
+# End the hold `name`, whose descriptor `hold` names (the one of
+# `ImageHold`): the containers made for it are removed, then it is let
+# go.  A hold that ended already is no error.
+method ImageHoldRelease(name: string, hold: int) -> ()
+
+# The image `reference` (a name or an id) pinned in the hold `hold`,
+# looked up and pinned at once: its id, none when there is no such
+# image.  `InvalidState` (`hold-ended`) when the hold is not live.
+method ImagePin(hold: string, reference: string) -> (id: ?string)
+
+# The image the build cache has for the step `key` on `parent` (an
+# image id, or `scratch` for a step on no image), pinned in the hold
+# `hold` first: none when the cache has none.
+method BuildCacheGet(hold: string, parent: string, key: string) -> (id: ?string)
+
+# Record the image `id` (pinned in the live hold `hold`) as the one of
+# the step `key` on `parent`.
+method BuildCachePut(hold: string, parent: string, key: string, id: string) -> ()
+
+# Commit the files of a directory as a new image: `spec` names the
+# pipe of what goes in it besides the files (a `LayerCommit` as JSON,
+# read to its end), `dir` the directory, a descriptor the client
+# opened (none: the configuration only).  The replies are the
+# progress of the layer, then the id of the image.
+method ImageCommitDir(spec: int, dir: ?int) -> (progress: ?TransferProgress, id: ?string)
+
+# Commit the writable layer of the container `name` (of a build: it
+# does not run) as a new image, as `ImageCommitDir` does a directory:
+# `spec` is the descriptor of the pipe of its `LayerCommit`.
+method ContainerCommitWritable(name: string, spec: int) -> (progress: ?TransferProgress, id: ?string)
+
+# The changes of the writable layer of the container `name` (of a
+# build: it does not run) as a directory in the overlay's form
+# (whiteouts, opaque directories), and the id mappings of its user
+# namespace: the reply carries the directory as the descriptor `dir`,
+# none when the container has no writable layer.
+method ContainerChanges(name: string) -> (dir: ?int, uid_mappings: []IdMapping, gid_mappings: []IdMapping)
+
+# The algorithm of the digests of a new image: `requested` (`sha256`,
+# `sha512`), else the engine's `[build] digest`; an error when the
+# store cannot take images of it.
+method CheckDigestAlgorithm(requested: ?string) -> (algorithm: string)
+
+# The one fully qualified name a short name stands for: the image
+# built here (`localhost/NAME`) or the first candidate the store has
+# an image of, else the first a pull tries.  A name with a registry or
+# a digest, or an image id, is itself.
+method ImageQualify(name: string) -> (name: string)
+
+# The image `name` as the store has it: its ids, digests, manifest and
+# configuration (an `ImageDocuments` in the document of the reply, or
+# in the pipe of its descriptor).
+method ImageDocuments(name: string) -> (image: (inline: ?object, fd: ?int))
+
+# Download `url` (http or https, through the proxies and with the
+# certificates of the registries) into `file`, the descriptor of a
+# regular file the client opened for writing: at most `limit` bytes (more is the error
+# `InvalidArgument` with the cause `too large`).
+method UrlFetch(url: string, limit: int, file: int) -> (size: int, last_modified: ?string)
 
 # The container is not there
 error NoSuchContainer (cause: string, message: string)

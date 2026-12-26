@@ -5,7 +5,7 @@
 #   tools/licenses-binary DIR [BINARY...]
 #
 # DIR/THIRD-PARTY-LICENSES.BINARY gets, for each BINARY (default: velarx
-# velarx-client velarx-monitor velarx-api velarx-p2p velarx-cri), the table
+# velarx-client velarx-monitor velarx-build velarx-api velarx-p2p velarx-cri), the table
 # of the crates of `cargo tree -e normal` of its package (name, version,
 # license) and then the notice and license files that each crate ships
 # (LICENSE*, COPYING*, NOTICE*, ...), the identical texts once.  The crates
@@ -45,6 +45,7 @@ PACKAGES = {
     "velarx-registry": ["-p", "velarx-registry-bin"],
     "velarx-dir": ["-p", "velarx-dir"],
     "velarx-kube": ["-p", "velarx-kube-bin"],
+    "velarx-build": ["-p", "velarx-build-bin", "--features", "buildkit"],
     "velarx-quadlet": ["-p", "velarx-quadlet-bin"],
     "velarx-client": ["-p", "velarx-bin", "--no-default-features"],
     "velarx-api": ["-p", "velarx-api-bin"],

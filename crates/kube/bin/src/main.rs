@@ -57,13 +57,29 @@ fn main() -> std::process::ExitCode {
         // no service of the peers to answer)
         _ => engine_socket(&cli).map(|s| (vec![s], None, std::time::Duration::ZERO)),
     };
-    let (sockets, connect, answer) = match reach {
+    let (mut sockets, connect, answer) = match reach {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Error: {e:#}");
             return std::process::ExitCode::from(125);
         }
     };
+    // The builder of the images of a play, started now (before the
+    // process is confined) when nothing serves its socket: it ends with
+    // this process.
+    let builder = match &command {
+        Command::Play { build, .. } if *build != Some(false) => match start_builder(&cli) {
+            Ok(started) => Some(started),
+            Err(e) => {
+                eprintln!("Error: {e:#}");
+                return std::process::ExitCode::from(125);
+            }
+        },
+        _ => None,
+    };
+    if let Some((socket, _)) = &builder {
+        sockets.push(socket.clone());
+    }
     let mut dials = Vec::new();
     for socket in sockets {
         let started = match connect {
@@ -94,6 +110,7 @@ fn main() -> std::process::ExitCode {
         }
     };
     let result = runtime.block_on(run(&cli, command, &startup, dials, answer));
+    drop(builder);
     match result {
         Ok(code) => std::process::ExitCode::from(code),
         Err(e) => {
@@ -107,6 +124,36 @@ fn main() -> std::process::ExitCode {
 fn engine_socket(cli: &Cli) -> anyhow::Result<PathBuf> {
     velarx_kube::engine::socket(cli.engine_socket.as_deref(), &cli.config())
         .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// The builder's socket, served for as long as the command lives:
+/// `velarx-build service` next to this binary is started when nothing
+/// serves it (and ends when this process does), else the one that serves
+/// it is held.  It builds for the engine this command was told of.
+fn start_builder(cli: &Cli) -> anyhow::Result<(PathBuf, velarx_proto::connect::Kept)> {
+    let config = velarx_config::Config::load_or_default(cli.config())
+        .map_err(|e| anyhow::anyhow!("{}: {e}", cli.config().display()))?;
+    let socket = config.build_socket();
+    let exe = std::env::current_exe()?
+        .parent()
+        .map(|d| d.join("velarx-build"))
+        .filter(|p| p.is_file())
+        .context("no `velarx-build` next to velarx-kube to build the images of the play")?;
+    let command = || {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--config").arg(cli.config());
+        if let Some(engine) = &cli.engine_socket {
+            cmd.arg("--engine-socket").arg(engine);
+        }
+        if cli.no_start_engine {
+            cmd.arg("--no-start-engine");
+        }
+        cmd.args(["service", "--listen-fd", "3"]);
+        cmd
+    };
+    let kept = velarx_proto::connect::keep_engine(&socket, command)
+        .map_err(|e| anyhow::anyhow!("cannot start the builder on {}: {e}", socket.display()))?;
+    Ok((socket, kept))
 }
 
 /// Make sure the engine serves its socket, for as long as the command
@@ -324,7 +371,11 @@ async fn run(
     }
     let socket = engine_socket(cli)?;
     let _kept = keep_engine(cli, &socket).await?;
-    let engine = Engine::dialed(dials.into_iter().next().expect("the engine's"));
+    let mut dials = dials.into_iter();
+    let mut engine = Engine::dialed(dials.next().expect("the engine's"));
+    if let Some(builder) = dials.next() {
+        engine = engine.with_builder(builder);
+    }
     let mut needs = Needs::default();
     match command {
         Command::Play {

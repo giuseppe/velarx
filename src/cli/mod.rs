@@ -9,13 +9,13 @@ pub mod attach;
 pub mod autoupdate;
 pub mod checkpoint;
 pub mod commands;
+pub mod companion;
 pub mod cp;
 pub mod engine;
 pub mod events;
 pub mod gpg;
-pub mod kube;
 pub mod manifest;
-pub mod progress;
+pub use velarx_wire::progress;
 pub mod run;
 pub mod sigstore_key;
 pub mod transport;
@@ -503,7 +503,7 @@ pub fn parse() -> Cli {
                 if let (clap::error::ErrorKind::TooManyValues, Some(invalid)) =
                     (e.kind(), e.get(clap::error::ContextKind::InvalidArg))
                 {
-                    if layout::plain_bool_flag(&mut args, &invalid.to_string()) {
+                    if velarx_wire::flags::plain_bool_flag(&mut args, &invalid.to_string()) {
                         continue;
                     }
                 }
@@ -511,7 +511,7 @@ pub fn parse() -> Cli {
                 if let (clap::error::ErrorKind::InvalidValue, Some(invalid)) =
                     (e.kind(), e.get(clap::error::ContextKind::InvalidArg))
                 {
-                    if layout::go_bool_value(&mut args, &invalid.to_string()) {
+                    if velarx_wire::flags::go_bool_value(&mut args, &invalid.to_string()) {
                         continue;
                     }
                 }
@@ -538,12 +538,6 @@ pub fn parse() -> Cli {
             }
         }
     };
-    // `build --runtime-flag`, `--hooks-dir`: those of the RUN containers,
-    // which are all the containers the command makes
-    if let Commands::Image(ImageCommands::Build { extra, .. }) = &mut cli.command {
-        cli.global.runtime_flag.append(&mut extra.runtime_flag);
-        cli.global.hooks_dir.append(&mut extra.hooks_dir);
-    }
     if cli.global.signature_policy.is_some() && !takes_signature_policy(&cli.command) {
         refuse("unknown flag: --signature-policy".to_string());
     }

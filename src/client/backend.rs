@@ -29,23 +29,6 @@ pub enum Kind {
     Pod,
 }
 
-/// What a build tells as it goes.
-#[derive(Debug, Clone)]
-pub enum BuildEvent {
-    /// A step starts: its instruction.
-    Step(String),
-    /// What the build says of a step (standard output, not with `--quiet`).
-    Output(String),
-    /// What a RUN writes, on its standard output or error.
-    Run { stderr: bool, output: String },
-    /// The pulls of the bases (standard error, not with `--quiet`).
-    Report(String),
-    /// The progress of a blob (a base image pulled, the image committed).
-    Progress(TransferProgress),
-    /// The build for a platform of several starts (`os/arch[/variant]`).
-    Platform(String),
-}
-
 /// `secret create`.
 #[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
 pub struct SecretCreate {

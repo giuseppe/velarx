@@ -24,6 +24,7 @@ use velarx_wire::request::NetworkMode;
 use velarx_wire::request::*;
 pub use velarx_wire::wire::{ContainerStats, TopResult};
 
+mod build_steps;
 pub(crate) mod bundle;
 mod commit;
 mod cputune;
@@ -308,11 +309,7 @@ pub struct ContainerService {
     pub(crate) default_scope: bool,
     /// What the plugins of NRI may change (`[nri]` of the configuration).
     pub(crate) nri_policy: velarx_nri_core::Policy,
-    /// The containers of the RUN steps of this process's builds that run
-    /// (their ids are chosen before they are made):
-    /// [`ContainerService::prune_build_containers`] leaves them.
-    pub(crate) build_steps: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// `[cpu]` of the configuration: the reserved and shared CPUs, and the
+    /// `[cpu] of the configuration: the reserved and shared CPUs, and the
     /// files the tuning of the CPUs of a container writes
     pub(crate) cpu: velarx_config::CpuConfig,
 }
@@ -441,7 +438,6 @@ impl ContainerService {
             default_cgroups: CgroupsMode::Unset,
             default_scope: false,
             nri_policy: Default::default(),
-            build_steps: Default::default(),
             cpu: Default::default(),
         })
     }
@@ -544,9 +540,14 @@ impl ContainerService {
 
     /// The OCI runtime a container was made with.
     pub(crate) fn runtime_for(&self, config: &ContainerConfig) -> Arc<OciRuntime> {
-        match &config.runtime {
+        let runtime = match &config.runtime {
             Some(path) => self.runtime_at(path, config.runtime_name.as_deref()),
             None => Arc::clone(&self.runtime),
+        };
+        if config.runtime_flags.is_empty() {
+            runtime
+        } else {
+            Arc::new(runtime.with_flags(&config.runtime_flags))
         }
     }
 

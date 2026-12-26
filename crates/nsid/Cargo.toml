@@ -22,7 +22,7 @@ doctest = false
 [dependencies]
 velarx-sys = { path = "../sys" }
 velarx-base = { path = "../base" }
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "thread"] }
 
 [dev-dependencies]
 tempfile.workspace = true

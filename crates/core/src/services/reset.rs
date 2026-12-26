@@ -30,6 +30,18 @@ fn removed(result: io::Result<()>, path: &Path) -> io::Result<()> {
 /// leave with a database and a staging area that are gone.  A process that starts to use the store
 /// meanwhile waits for the end of this one.
 pub fn claim_store(paths: &StorePaths) -> io::Result<()> {
+    // (a build is no user of the store: it holds a hold of the staging
+    // area for as long as it runs, and its builder its work directory;
+    // asked first, so that a refusal claims nothing)
+    use velarx_content::pull::holds;
+    if holds::any_live_of(&paths.staging(), "build-")?
+        || holds::any_live_of(&paths.build(), "build-")?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "a build runs on the store (velarx-build): stop it before the reset",
+        ));
+    }
     users::exclusive(&paths.store).map_err(|e| {
         io::Error::new(
             e.kind(),

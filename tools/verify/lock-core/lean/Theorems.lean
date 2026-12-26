@@ -93,6 +93,9 @@ example : LockCore.APullKeepsItsImageUntilItLetsGo := LockCore.a_pull_keeps_its_
 example : LockCore.AFinishedActorHasNoPin := LockCore.a_finished_actor_has_no_pin
 example : LockCore.AStagingIsRemovedOnlyUnderItsLease := LockCore.a_staging_is_removed_only_under_its_lease
 example : LockCore.TheStoreHasNoDeadlock := LockCore.the_store_has_no_deadlock
+example : LockCore.ABuildPinsOnlyAnImageThatIsThere := LockCore.a_build_pins_only_an_image_that_is_there
+example : LockCore.ABuildHoldsItsPin := LockCore.a_build_holds_its_pin
+example : LockCore.OnlyAForcedRemovalTakesTheImageOfABuild := LockCore.only_a_forced_removal_takes_the_image_of_a_build
 
 #proved LockCore.the_mode_of_a_volume_operation
 #proved LockCore.the_verdict_of_a_volume_to_take_away
@@ -179,3 +182,6 @@ example : LockCore.TheStoreHasNoDeadlock := LockCore.the_store_has_no_deadlock
 #proved LockCore.a_finished_actor_has_no_pin
 #proved LockCore.a_staging_is_removed_only_under_its_lease
 #proved LockCore.the_store_has_no_deadlock
+#proved LockCore.a_build_pins_only_an_image_that_is_there
+#proved LockCore.a_build_holds_its_pin
+#proved LockCore.only_a_forced_removal_takes_the_image_of_a_build

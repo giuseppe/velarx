@@ -30,7 +30,7 @@ impl ContainerService {
     /// those of its image, so not a part of the request.  The RUN steps of a
     /// build have the proxy variables alone, which the build gives them.
     pub(super) fn default_env(&self, req: &CreateContainerRequest) -> ContainerResult<Vec<String>> {
-        if req.restored || req.build_owner.is_some() || req.unsetenv_all {
+        if req.restored || req.build_hold.is_some() || req.unsetenv_all {
             return Ok(Vec::new());
         }
         self.containers_config
@@ -93,7 +93,7 @@ fn apply(
         req.shm_size = conf.shm_bytes()?;
     }
     // (buildah's RUN steps have the umask 0022 and the zone of the image)
-    if req.build_owner.is_none() {
+    if req.build_hold.is_none() {
         let set = |s: &String| Some(s.clone()).filter(|s| !s.is_empty());
         req.timezone = req.timezone.take().or_else(|| set(&conf.tz));
         req.umask = req.umask.take().or_else(|| set(&conf.umask));
@@ -200,7 +200,7 @@ mod tests {
         assert_eq!(of(&r), pair("local", "0077"));
         let r = made(|r| r.umask = Some("0".into()));
         assert_eq!(of(&r), pair("UTC", "0"));
-        let step = made(|r| r.build_owner = Some(1));
+        let step = made(|r| r.build_hold = Some("build-1".into()));
         assert_eq!(of(&step), (None, None));
         assert_eq!(step.shm_size, Some(1 << 20));
     }

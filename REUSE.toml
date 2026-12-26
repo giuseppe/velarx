@@ -29,6 +29,32 @@ path = "crates/nri-proto/proto/nri/pkg/api/v1alpha1/api.proto"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "The containerd Authors"
 SPDX-License-Identifier = "Apache-2.0"
+[[annotations]]
+path = "crates/buildkit/proto/github.com/moby/buildkit/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "The BuildKit Authors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "crates/buildkit/proto/github.com/tonistiigi/fsutil/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2017 Tõnis Tiigi"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "crates/buildkit/proto/google/rpc/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Google LLC"
+SPDX-License-Identifier = "Apache-2.0"
+
+# (the well-known types the protos above import: not every protoc package
+# ships them, Ubuntu's protobuf-compiler does not)
+[[annotations]]
+path = "crates/buildkit/proto/google/protobuf/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2008 Google Inc."
+SPDX-License-Identifier = "BSD-3-Clause"
+
 
 [[annotations]]
 path = "crates/cri/src/spdy_dictionary.bin"

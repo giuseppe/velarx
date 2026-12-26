@@ -22,6 +22,39 @@ pub struct Split<'a> {
     pub digest: Option<&'a str>,
 }
 
+/// `name` with the registry a new name gets: its own, else Docker Hub when
+/// `docker_hub` (the Docker API, as the configuration asks), else
+/// `localhost`.
+pub fn qualify_name(docker_hub: bool, name: &str) -> String {
+    let qualified = name
+        .split_once('/')
+        .is_some_and(|(first, _)| is_registry_domain(first));
+    if qualified {
+        docker_hub_name(name)
+    } else if docker_hub {
+        if name.contains('/') {
+            format!("docker.io/{name}")
+        } else {
+            format!("docker.io/library/{name}")
+        }
+    } else {
+        format!("localhost/{name}")
+    }
+}
+
+/// A name of Docker Hub as podman normalises it: `docker.io/foo` is
+/// `docker.io/library/foo` (and `index.docker.io` is `docker.io`).
+fn docker_hub_name(name: &str) -> String {
+    let rest = name
+        .strip_prefix("docker.io/")
+        .or_else(|| name.strip_prefix("index.docker.io/"));
+    match rest {
+        Some(r) if !r.contains('/') => format!("docker.io/library/{r}"),
+        Some(r) => format!("docker.io/{r}"),
+        None => name.to_string(),
+    }
+}
+
 /// The parts of any string as the grammar of `velarx-ref-core` (rule 3)
 /// places them: the digest is after the first `@`, the tag after the first
 /// `:` of the last component before it, so the port of a registry
@@ -147,6 +180,20 @@ fn describe(e: &velarx_ref_core::Error, s: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_hub_names_are_normalised() {
+        assert_eq!(
+            docker_hub_name("docker.io/foo:1"),
+            "docker.io/library/foo:1"
+        );
+        assert_eq!(
+            docker_hub_name("index.docker.io/foo"),
+            "docker.io/library/foo"
+        );
+        assert_eq!(docker_hub_name("docker.io/a/foo:1"), "docker.io/a/foo:1");
+        assert_eq!(docker_hub_name("quay.io/foo:1"), "quay.io/foo:1");
+    }
 
     #[test]
     fn a_name_is_split_at_the_tag_and_the_digest() {

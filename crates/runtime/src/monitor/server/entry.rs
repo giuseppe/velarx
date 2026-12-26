@@ -502,6 +502,7 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
     let cfg_stall_ms = cfg.client_stall_ms;
     let restarts = super::super::restart::Restarts::after(cfg.restart.count);
 
+    let cfg_build_hold = cfg.build_hold.clone();
     // (`--rm` removes its anonymous volumes)
     let plan = proto::ExitPlan {
         remove: cfg.auto_remove,
@@ -542,6 +543,17 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
         execs: Vec::new(),
         exec_seq: 0,
         oom_watch: None,
+        build_hold: match cfg_build_hold
+            .as_deref()
+            .map(buildhold::BuildHoldWatch::start)
+        {
+            Some(Ok(w)) => Some(w),
+            Some(Err(e)) => {
+                diag(&format!("cannot follow the hold of the build: {e}"));
+                None
+            }
+            None => None,
+        },
         oom: false,
         notify_sock: None,
         notifier: None,

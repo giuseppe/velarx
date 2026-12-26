@@ -112,16 +112,27 @@ pub fn socket(
     Ok(std::path::absolute(socket)?)
 }
 
-/// The engine service.
+/// The engine service, and the builder of the images of a play.
 #[derive(Debug, Clone)]
 pub struct Engine {
     dial: connect::Dial,
+    /// `velarx-build service`, which builds the images of a play
+    builder: Option<connect::Dial>,
 }
 
 impl Engine {
     /// The engine reached by `dial`.
     pub fn dialed(dial: connect::Dial) -> Self {
-        Self { dial }
+        Self {
+            dial,
+            builder: None,
+        }
+    }
+
+    /// The engine whose images are built by the builder `dial` reaches.
+    pub fn with_builder(mut self, dial: connect::Dial) -> Self {
+        self.builder = Some(dial);
+        self
     }
 
     async fn conn(&self) -> Result<Conn> {
@@ -277,10 +288,10 @@ impl Engine {
         call!(self, registry_credential_scopes(reference, false)).map(|r| r.scopes)
     }
 
-    /// Build the directory the descriptor `dir` is as an image named `tag`;
-    /// the progress is not printed.  The engine is given the descriptor,
-    /// never a path: it reads what the directory held when the call was
-    /// made, whatever the path of it becomes.
+    /// Build the directory the descriptor `dir` is as an image named `tag`
+    /// (`Builder.ImageBuild`); the progress is not printed.  The builder is
+    /// given the descriptor, never a path: it reads what the directory held
+    /// when the call was made, whatever the path of it becomes.
     pub async fn image_build(
         &self,
         dir: std::os::fd::BorrowedFd<'_>,
@@ -289,11 +300,14 @@ impl Engine {
         access: &RegistryAccess,
     ) -> Result<()> {
         use tokio::io::AsyncBufReadExt;
-        use velarx_proto::buildspec::{BuildEvent, BuildEventKind, BuildSpec};
+        use velarx_proto::buildspec::{BuildClient, BuildEvent, BuildEventKind, BuildSpec};
+        // (podman's build of a play: it ends when this reader of its
+        // progress goes)
         let spec = BuildSpec {
             tags: vec![tag.to_string()],
             layers: true,
             tls_verify,
+            client: BuildClient::Libpod,
             ..Default::default()
         };
         let body = serde_json::to_vec(&spec).map_err(|e| Error::new(e.to_string()))?;
@@ -302,11 +316,24 @@ impl Engine {
         let (access, credentials) = access.sealed()?;
         let access = access.map(|_| 2);
         pipes.extend(credentials);
-        let mut conn = self.conn().await?;
+        use velarx_proto::builder::BuilderProxy;
+        let dial = self
+            .builder
+            .as_ref()
+            .ok_or_else(|| Error::new("no builder (velarx-build) builds the images"))?;
+        let stream = dial.stream().await?;
+        let uid = stream.peer_cred()?.uid();
+        if !velarx_proto::trusted_uid(uid) {
+            return Err(Error::new(format!(
+                "the builder on {} is served by uid {uid}",
+                dial.socket().display()
+            )));
+        }
+        let mut conn = zlink::Connection::new(zlink::tokio::unix::Stream::try_from(stream)?);
         let (stream, fds) = conn.image_build(0, Some(1), false, access, pipes).await?;
         stream.map_err(Error::from)?;
         let fd = connect::take_fd(fds, 0)
-            .ok_or_else(|| Error::new("the engine opened a build with no progress"))?;
+            .ok_or_else(|| Error::new("the builder opened a build with no progress"))?;
         let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(fd)?;
         let mut lines = tokio::io::BufReader::new(reader).lines();
         while let Some(line) = lines.next_line().await? {

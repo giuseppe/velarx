@@ -33,19 +33,7 @@ use velarx_wire::chain::Chain;
 /// composefs image of the layer (podman's `composefs-verity` branch).
 pub const LAYER_EROFS_ANNOTATION: &str = "io.containers.composefs.digest";
 
-/// The annotation of the merged EROFS of an image whose digests are made
-/// with `alg`: the fs-verity hash over blocks of 4096 bytes, as the objects.
-pub fn merged_annotation(alg: Algorithm) -> String {
-    format!("composefs.merged.erofs.v1.fsverity-{}-12", alg.name())
-}
-
-/// Whether `key` is the annotation of a merged EROFS digest, of either
-/// algorithm.
-pub fn is_merged_annotation(key: &str) -> bool {
-    Algorithm::ALL
-        .into_iter()
-        .any(|a| key == merged_annotation(a))
-}
+pub use velarx_types::oci::{is_merged_annotation, merged_annotation};
 
 /// The digests the manifest states for the merged EROFS (at most one of
 /// each algorithm), lowercase hex of the length of the algorithm.

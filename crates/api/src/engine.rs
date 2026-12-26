@@ -266,6 +266,16 @@ pub struct Engine {
     /// The calls are those of a Docker route: a label filter `KEY=` is the
     /// empty value only.
     pub empty_label_value_only: bool,
+    /// The builder the BuildKit routes are relayed to
+    builder: Option<Arc<Builder>>,
+}
+
+/// The builder (`velarx-build service`): where its socket is reached,
+/// and the `Builder-Version` the API announces.
+#[derive(Debug)]
+struct Builder {
+    dial: connect::Dial,
+    version: u32,
 }
 
 /// A connection to the engine, counted in [`MAX_CALLS`] or [`MAX_WAITS`]
@@ -389,7 +399,80 @@ impl Engine {
             idle: connect::Idle::default(),
             deadline,
             empty_label_value_only: false,
+            builder: None,
         }
+    }
+
+    /// The engine whose BuildKit routes are relayed to the builder reached
+    /// by `dial`, and whose `GET /_ping` says `Builder-Version: version`.
+    pub fn with_builder(mut self, dial: connect::Dial, version: u32) -> Self {
+        self.builder = Some(Arc::new(Builder { dial, version }));
+        self
+    }
+
+    /// The `Builder-Version` of `GET /_ping`.
+    pub fn builder_version(&self) -> u32 {
+        self.builder.as_ref().map_or(1, |b| b.version)
+    }
+
+    /// A connection to the builder (`velarx-build service`), checked: 501
+    /// when none listens, 503 when it does not answer or is not the
+    /// engine's user.
+    async fn builder_conn(&self) -> ApiResult<zlink::Connection<zlink::tokio::unix::Stream>> {
+        let absent = |why: &dyn std::fmt::Display| {
+            ApiError::not_implemented(format!(
+                "builds need the builder, `velarx-build service` of the package \
+                 velarx-build: {why}"
+            ))
+        };
+        let Some(builder) = &self.builder else {
+            return Err(absent(&"no builder is configured"));
+        };
+        let socket = builder.dial.socket();
+        let stream = builder.dial.stream().await.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                absent(&format_args!("nothing listens on {}", socket.display()))
+            }
+            _ => ApiError::new(
+                503,
+                format!("the builder does not answer on {}: {e}", socket.display()),
+            ),
+        })?;
+        let uid = stream
+            .peer_cred()
+            .map_err(|e| ApiError::internal(format!("the builder: {e}")))?
+            .uid();
+        if !velarx_proto::trusted_uid(uid) {
+            return Err(ApiError::new(
+                503,
+                format!("the builder on {} is served by uid {uid}", socket.display()),
+            ));
+        }
+        let stream = zlink::tokio::unix::Stream::try_from(stream)
+            .map_err(|e| ApiError::internal(format!("the builder: {e}")))?;
+        Ok(zlink::Connection::new(stream))
+    }
+
+    /// Hand the builder a connection for `endpoint` (`Builder.Connect`):
+    /// the end of a socket pair that is returned is what the client's
+    /// upgraded connection is relayed to.  501 when no builder listens.
+    pub async fn builder_connect(
+        &self,
+        endpoint: &str,
+        headers: &BTreeMap<String, Vec<String>>,
+    ) -> ApiResult<tokio::net::UnixStream> {
+        use velarx_proto::builder::BuilderProxy;
+        check_args("builder_connect", &(endpoint, headers))?;
+        let mut conn = self.builder_conn().await?;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair()
+            .map_err(|e| ApiError::internal(format!("a socket pair: {e}")))?;
+        conn.connect(endpoint, headers, 0, vec![theirs.into()])
+            .await
+            .map_err(|e| ApiError::internal(format!("the builder: {e}")))?
+            .map_err(failed)?;
+        ours.set_nonblocking(true)
+            .and_then(|()| tokio::net::UnixStream::from_std(ours))
+            .map_err(|e| ApiError::internal(format!("a socket pair: {e}")))
     }
 
     pub fn socket(&self) -> &Path {
@@ -767,9 +850,9 @@ impl Engine {
 
     /// Build an image from `spec` and the context (the body of the request,
     /// streamed through a pipe as it arrives, never held; none when the spec
-    /// names a remote one, or a directory of the host).  The answer is the
-    /// progress as a stream; the errors of the request and of the context
-    /// come before it.
+    /// names a remote one, or a directory of the host), through the builder
+    /// (`Builder.ImageBuild`).  The answer is the progress as a stream; the
+    /// errors of the request and of the context come before it.
     pub async fn image_build(
         &self,
         spec: &BuildSpec,
@@ -800,13 +883,12 @@ impl Engine {
             }
             None => {}
         }
-        let mut conn = self.conn().await?;
+        use velarx_proto::builder::BuilderProxy;
+        let mut conn = self.builder_conn().await?;
         let reply = conn
             .image_build(0, context_at, sections, access, pipes)
             .await;
         if !matches!(reply, Ok((Ok(_), _))) {
-            // (its connection to the engine is one of a bounded pool: free
-            // for other requests while this one waits for its client)
             drop(conn);
             // A refusal that does not read the context: the client that is
             // still uploading it gets the answer once the upload is over (up

@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-build"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Builds of images from a Containerfile, a client of the engine: org.velarx.Builder and the command line of velarx-build"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# The builds, apart from the engine: a client of `org.velarx.Engine` (its
+# images, commits and containers) that serves `org.velarx.Builder`.  The
+# engine links nothing of it; `velarx build` runs the binary
+# (crates/build/bin).  BuildKit's API for buildx (`buildkit`) needs protoc.
+
+autobins = false
+
+[lib]
+name = "velarx_build"
+path = "src/lib.rs"
+doctest = false
+
+[features]
+default = []
+# BuildKit's control API and session for buildx (velarx-buildkit)
+buildkit = ["dep:velarx-buildkit"]
+
+[dependencies]
+velarx-base = { path = "../base" }
+velarx-buildkit = { path = "../buildkit", optional = true }
+velarx-config = { path = "../config" }
+velarx-activation = { path = "../activation" }
+velarx-archive = { path = "../archive" }
+velarx-files = { path = "../files" }
+velarx-imgpath-core = { path = "../imgpath-core" }
+velarx-mcs-core = { path = "../mcs-core" }
+velarx-nsid = { path = "../nsid" }
+velarx-proto = { path = "../proto", features = ["service"] }
+velarx-registry = { path = "../registry" }
+velarx-sandbox = { path = "../sandbox" }
+velarx-stage-core = { path = "../stage-core" }
+velarx-volspec-core = { path = "../volspec-core" }
+velarx-sys = { path = "../sys", features = ["tokio", "seccompiler"] }
+velarx-types = { path = "../types", default-features = false }
+velarx-wire = { path = "../wire", features = ["progress"] }
+velarx-tarsplit = { path = "../tarsplit" }
+velarx-shape = { path = "../shape" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "process", "net", "signal", "fs", "io-util", "io-std"] }
+zlink = { workspace = true, features = ["tokio", "proxy", "service", "tracing"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+rustix = { workspace = true, features = ["mount", "fs", "process", "net", "rand", "event", "pipe", "stdio", "thread", "param"] }
+libc.workspace = true
+tempfile.workspace = true
+tar.workspace = true
+bytes.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+async-trait.workspace = true
+sha2.workspace = true
+hex.workspace = true
+futures.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+seccompiler.workspace = true
+landlock.workspace = true
+flate2.workspace = true
+anyhow.workspace = true
+percent-encoding.workspace = true
+clap = { workspace = true, features = ["derive"] }
+zeroize.workspace = true
+xattr.workspace = true
+tokio-stream.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
+clap_mangen.workspace = true
+velarx-wire = { path = "../wire", features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -597,6 +597,7 @@ impl Fixture {
             notify_label: None,
             pid_file: None,
             monitor_pid_file: None,
+            build_hold: None,
             private_mounts: false,
             auto_remove: false,
             seccomp_notifier: None,
@@ -654,6 +655,7 @@ impl Fixture {
             db: db.clone(),
             start_lock,
             storage_lock: self.dir.path().join("storage.lock"),
+            staging: None,
             events: velarx_wire::events::log::EventLog::File {
                 path: events.clone(),
                 max_size: 1 << 20,

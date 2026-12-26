@@ -16,7 +16,7 @@
 
 pub mod access;
 pub mod chunked;
-pub mod holds;
+pub use velarx_files::holds;
 pub mod index;
 pub mod lazy;
 pub mod made;

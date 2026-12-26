@@ -111,6 +111,7 @@ impl CreateContainerRequest {
         // is shown to the plugins again)
         r.nri = None;
         r.env.retain(|e| !self.secret_env.contains(e));
+        r.secret_env.clear();
         r.mounts
             .retain(|m| !std::path::Path::new(&m.source).starts_with(secrets_dir));
         r
@@ -158,12 +159,13 @@ pub struct CreateContainerRequest {
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub annotations: BTreeMap<String, String>,
-    /// The pid of the build process that makes this container (a RUN step,
-    /// the export of `--output`).  Only the engine's build code and the
-    /// clients of a build set it: a label or an image cannot, so `system
-    /// prune --build` takes no other container for one of a build.
+    /// The hold of the build that makes this container (a RUN step, the
+    /// export of `--output`; `ImageHold`): the container is in use while
+    /// the hold lives, and goes when it ends.  Only a build sets it (the
+    /// REST API clears it): a label or an image cannot, so no other
+    /// container is taken for one of a build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_owner: Option<u32>,
+    pub build_hold: Option<String>,
     #[serde(default)]
     pub hostname: String,
     #[serde(default)]
@@ -480,6 +482,16 @@ pub struct CreateContainerRequest {
     /// or a name in PATH.  A member of a pod takes the pod's
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
+    /// Global flags of the OCI runtime for this container, after the
+    /// engine's (`debug` for `--debug`, as `--runtime-flag` gives them): a
+    /// build's `--runtime-flag`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_flags: Vec<String>,
+    /// The directories of the OCI hooks of this container, in place of the
+    /// engine's `[containers] hooks_dir` (as `--hooks-dir` gives them): a
+    /// build's `--hooks-dir`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks_dirs: Vec<String>,
     /// Replace existing container with same name
     #[serde(default)]
     pub replace: bool,
@@ -502,9 +514,10 @@ pub struct CreateContainerRequest {
     /// which the container is recorded a user with its row
     #[serde(skip)]
     pub secret_ids: Vec<String>,
-    /// Set by the engine, never by a client: the variables the API added for
-    /// the secrets (the request kept in the bundle has none)
-    #[serde(skip)]
+    /// The variables of `env` that are the values of secrets (those the
+    /// API added for the secrets, those of a build's RUN step): never
+    /// recorded (the request kept in the bundle has none, nor this list)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_env: Vec<String>,
     /// The SELinux level wanted (a restored container's: its processes
     /// keep their labels), taken only when no container's level overlaps
@@ -1043,6 +1056,12 @@ pub struct BuildRun {
     pub subuidname: Option<String>,
     /// `--userns-gid-map-group`
     pub subgidname: Option<String>,
+    /// `--runtime-flag`: global flags of the OCI runtime (`debug` for
+    /// `--debug`), after the engine's
+    pub runtime_flags: Vec<String>,
+    /// `--hooks-dir`: the directories of the OCI hooks, in place of the
+    /// engine's
+    pub hooks_dirs: Vec<String>,
 }
 
 /// Ulimit configuration
@@ -1899,6 +1918,23 @@ mod namespace_tests {
             }),
             None
         );
+    }
+
+    /// The variables of secrets reach the engine (a build's RUN step is a
+    /// client), and the request kept has neither them nor their list.
+    #[test]
+    fn the_request_kept_has_no_variables_of_secrets() {
+        let r = CreateContainerRequest {
+            env: vec!["A=1".into(), "TOKEN=s3cret".into()],
+            secret_env: vec!["TOKEN=s3cret".into()],
+            ..Default::default()
+        };
+        let sent: CreateContainerRequest =
+            serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(sent.secret_env, r.secret_env);
+        let kept = sent.without_secret_values(std::path::Path::new("/secrets"));
+        assert!(!serde_json::to_string(&kept).unwrap().contains("s3cret"));
+        assert_eq!(kept.env, ["A=1"]);
     }
 
     /// The answers of the NRI plugins are for one create: the request kept

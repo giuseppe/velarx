@@ -25,6 +25,12 @@ pub fn broadcast() -> String {
     BROADCAST.to_string()
 }
 
+/// The description of `org.velarx.Builder`, as [`engine`] gives the one
+/// of the engine.
+pub fn builder() -> String {
+    BUILDER.to_string()
+}
+
 /// The description of `org.velarx.Fetcher`, as [`engine`] gives
 /// the one of the engine.
 pub fn fetcher() -> String {

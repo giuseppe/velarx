@@ -269,6 +269,9 @@ fn main() -> anyhow::Result<()> {
     // thread yet): this one confines itself to look up no socket by name.
     let connector = velarx_sys::connector::Connector::start(&config.engine_socket)
         .map_err(|e| anyhow::anyhow!("cannot start the connector to the engine: {e}"))?;
+    // (and to the builder, which the BuildKit routes are relayed to)
+    let build_connector = velarx_sys::connector::Connector::start(&config.build_socket)
+        .map_err(|e| anyhow::anyhow!("cannot start the connector to the builder: {e}"))?;
 
     // The engine: started by its socket (systemd), else here
     let start_engine = args
@@ -310,6 +313,28 @@ fn main() -> anyhow::Result<()> {
     let started_engine = engine_kept
         .as_ref()
         .is_some_and(|kept| kept.started.is_some());
+    // The builder (`velarx-build service`, of the package velarx-build)
+    // likewise, when it is installed: without it the builds answer 501.
+    let builder = std::env::current_exe()?
+        .parent()
+        .map(|d| d.join("velarx-build"))
+        .filter(|p| start_engine && p.is_file());
+    let _builder_kept = match builder {
+        Some(exe) => {
+            let command = || {
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.arg("--config")
+                    .arg(&args.config)
+                    .args(["service", "--listen-fd", "3"]);
+                cmd
+            };
+            Some(
+                connect::keep_engine(&config.build_socket, command)
+                    .map_err(|e| anyhow::anyhow!("cannot start the builder: {e}"))?,
+            )
+        }
+        None => None,
+    };
 
     // (podman's spec of its API is a file it reads after)
     velarx_api::podman::system::open_swagger();
@@ -332,7 +357,14 @@ fn main() -> anyhow::Result<()> {
     let engine = Engine::reached(velarx_proto::connect::Dial::Connector(
         std::sync::Arc::new(connector),
         config.engine_socket.clone(),
-    ));
+    ))
+    .with_builder(
+        velarx_proto::connect::Dial::Connector(
+            std::sync::Arc::new(build_connector),
+            config.build_socket.clone(),
+        ),
+        config.api.builder_version.unwrap_or(1),
+    );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)

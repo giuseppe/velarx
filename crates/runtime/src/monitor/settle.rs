@@ -821,6 +821,7 @@ mod tests {
             db: dir.join("missing.db"),
             start_lock: dir.join("c1.lock"),
             storage_lock: dir.join("storage.lock"),
+            staging: None,
             events: EventLog::File {
                 path: dir.join("events"),
                 max_size: 0,

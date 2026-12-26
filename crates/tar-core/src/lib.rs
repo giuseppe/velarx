@@ -22,6 +22,9 @@ pub const MAX_NAME_LEN: usize = 4096;
 /// needs, and well below what a name of `MAX_NAME_LEN` bytes can hold.
 pub const MAX_PATH_DEPTH: usize = 512;
 
+/// The most entries of a layer, as many as a pull takes.
+pub const MAX_ENTRIES: usize = 4 << 20;
+
 /// Largest PAX extended header or GNU long name record accepted.
 pub const MAX_EXTENSION_SIZE: u64 = 1024 * 1024;
 

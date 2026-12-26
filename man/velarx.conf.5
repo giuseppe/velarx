@@ -91,8 +91,13 @@ containers has its own
 .TP
 .B api
 .BR velarx\-api (8):
-where it listens, the token of its TCP listeners and whether it starts the
-engine.
+where it listens, the token of its TCP listeners, whether it starts the
+engine, the socket of the builder,
+.BR velarx\-build (1),
+that the builds and the BuildKit routes of buildx go to
+.RB ( build_socket )
+and the builder its ping announces
+.RB ( builder_version ).
 .TP
 .B storage
 The store: its root, the fs\-verity of
@@ -285,6 +290,13 @@ by default, or
 overrides it, it never applies to a pull, and
 .B commit
 follows the image of its container).
+Read by
+.BR velarx\-build (1),
+which runs the builds: how long its service stays with nothing to do
+.RB ( service_idle_secs ),
+and for buildx the wait for a session and the most of its files a build
+takes
+.RB ( session_wait_secs ", " max_session_context_gib ).
 .TP
 .B containers
 The containers: the log driver and its files

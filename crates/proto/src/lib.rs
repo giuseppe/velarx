@@ -36,7 +36,10 @@ pub mod bearer;
 #[cfg(feature = "proxy")]
 pub mod broadcast;
 pub mod build;
+#[cfg(feature = "proxy")]
+pub mod builder;
 pub mod buildspec;
+pub mod buildwork;
 #[cfg(feature = "proxy")]
 pub mod byte_stream;
 pub mod caps;

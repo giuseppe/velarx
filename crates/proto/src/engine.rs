@@ -53,6 +53,9 @@
     reason = "the macros of zlink make a function of every method of the interface, with one parameter for each field of the call"
 )]
 
+use crate::buildwork::{
+    BuildHeld, ChangesOpened, DigestAlgorithm, MaybeImage, Namespaces, Qualified, UrlFetched,
+};
 use crate::health::OnFailure;
 use crate::hides;
 use crate::lazy::LazyPolicy;
@@ -146,6 +149,13 @@ pub struct Document {
     pub inline: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fd: Option<u32>,
+}
+
+/// What `ImageDocuments` answers: the image as a build reads it (a
+/// `buildwork::ImageDocuments`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
+pub struct ImageDocumented {
+    pub image: Document,
 }
 
 /// What `ContainerRequest` answers: the request that made a container
@@ -873,6 +883,11 @@ pub struct PullSpec {
     /// of the namespace (`[pull] policy_dir`) judges the pull when it has one
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_namespace: Option<String>,
+    /// The hold of a build (`ImageHold`, live) that pins the image before
+    /// it is recorded (or as it is found, when the store has it): no
+    /// removal but a forced one takes it before the build is done
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<String>,
 }
 
 /// A layer of an image that cannot be pulled lazily, and why: `no_toc`,
@@ -2383,54 +2398,16 @@ pub trait EngineProxy {
         width: i64,
     ) -> zlink::Result<Result<Ack, EngineError>>;
 
-    /// Build an image from the spec ([`crate::buildspec::BuildSpec`], JSON)
-    /// that the descriptor `spec` names (the read end of a pipe) holds: the engine reads it to its end, at
-    /// most `MAX_BUILD_SPEC` bytes.  `context`: the build context, as
-    /// the descriptor the client opened: a pipe, a tar in frames the
-    /// frontend streams from its client (never held in memory; the call
-    /// ends when it was all read and unpacked), or a directory, which the build
-    /// reads in place, through the descriptor (nothing is copied: COPY and
-    /// ADD, the digests their steps are cached under, the Containerfile and
-    /// the ignore files are looked up below it, no link followed out of it;
-    /// a file that changes meanwhile is read as it is when a step reads it).
-    /// A source of `RUN --mount` from it, and the context an SBOM scanner
-    /// mounts, is a copy that the confined worker makes for the step (the
-    /// kernel does not clone a mount of the client's mount namespace for the
-    /// runtime);
-    /// absent the spec names where the context is: a
-    /// `remote` one, or `local_dir`, a directory of the host of the engine
-    /// (podman's local route).  After
-    /// the pipes the call names come, in this order, the socket of the
-    /// broker of the ssh agents when the spec names agents, and the standard
-    /// input of the client when the spec has `stdin`; `access` names the
-    /// credentials (a sealed memory file).  With `sections` the context pipe
-    /// carries the main context and the named contexts of a multipart body,
-    /// each as its name, its content in frames and the empty frame (see
-    /// `crate::build`).  The reply is the progress as a stream: a
-    /// `BuildEvent` as JSON each line, the last one `complete` or `error`
-    /// (the frontends lay them out for podman's and Docker's clients).  The
-    /// build stops when the reader of the stream closes it, except for the
-    /// command line's (the `client` of the spec), which goes on.
-    #[zlink(return_fds)]
-    async fn image_build(
+    /// Record the event `action` of the image `id` (`build`, `remove`), as
+    /// the engine records its own: `velarx events` and the event routes of
+    /// the API show it.  A client that changes the store through the engine
+    /// (velarx-build) tells what it did in its own words; only events of
+    /// images are taken.
+    async fn event_emit(
         &mut self,
-        spec: u32,
-        context: Option<u32>,
-        sections: bool,
-        access: Option<u32>,
-        #[zlink(fds)] pipes: Vec<OwnedFd>,
-    ) -> zlink::Result<(Result<Stream, EngineError>, Vec<OwnedFd>)>;
-
-    /// Answer the question of a build for credentials (a `BuildEvent` of the
-    /// kind `credentials` with this `ask`).  `answer` is one descriptor, the sealed memory
-    /// file with the answer (JSON: the credentials by `REGISTRY` or
-    /// `REGISTRY/REPOSITORY`, the object `auths` of a `RegistryAccess`).
-    /// `NoSuchObject` when no build asks it.
-    async fn image_build_answer(
-        &mut self,
-        ask: &str,
-        answer: u32,
-        #[zlink(fds)] fds: Vec<OwnedFd>,
+        kind: crate::workload::EventKind,
+        action: &str,
+        id: &str,
     ) -> zlink::Result<Result<Ack, EngineError>>;
 
     /// Remove the build cache nothing uses (the images of its steps, the
@@ -3137,6 +3114,144 @@ pub trait EngineProxy {
     ) -> zlink::Result<
         impl zlink::futures_util::Stream<Item = zlink::Result<Result<Pushed, EngineError>>>,
     >;
+
+    // What a build asks of the engine (velarx-build).
+
+    /// The user and mount namespaces of the rootless user of the store
+    /// (those the engine runs in, kept by their pause process), as
+    /// descriptors (`user`, `mnt`: the index of each in the reply), which
+    /// a client that writes files for the store (velarx-build) joins, the
+    /// user one first, before it starts any thread.  None for the store of
+    /// root.
+    #[zlink(return_fds)]
+    async fn get_namespaces(
+        &mut self,
+    ) -> zlink::Result<(Result<Namespaces, EngineError>, Vec<OwnedFd>)>;
+
+    /// A new hold of a build: the images pinned in it (`ImagePin`, a pull
+    /// or a commit that names it, `BuildCacheGet`) stay in the store while
+    /// it lives, and so do the containers made for it (`build_hold`).  The
+    /// reply carries its directory as the descriptor `hold`, locked: the
+    /// hold lives while the build keeps that descriptor open (an engine
+    /// that restarts meanwhile keeps nothing of it), and ends when the
+    /// build closes it, however it ends, or with `ImageHoldRelease`.  The
+    /// build gives the descriptor to no other process.
+    #[zlink(return_fds)]
+    async fn image_hold(&mut self)
+        -> zlink::Result<(Result<BuildHeld, EngineError>, Vec<OwnedFd>)>;
+
+    /// End the hold `name`, whose descriptor `hold` names (the one of
+    /// `ImageHold`): the containers made for it are removed, then it is let
+    /// go.  A hold that ended already is no error.
+    async fn image_hold_release(
+        &mut self,
+        name: &str,
+        hold: u32,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<Result<Ack, EngineError>>;
+
+    /// The image `reference` (a name or an id) pinned in the hold `hold`,
+    /// looked up and pinned at once: its id, none when there is no such
+    /// image.  `InvalidState` (`hold-ended`) when the hold is not live.
+    async fn image_pin(
+        &mut self,
+        hold: &str,
+        reference: &str,
+    ) -> zlink::Result<Result<MaybeImage, EngineError>>;
+
+    /// The image the build cache has for the step `key` on `parent` (an
+    /// image id, or `scratch` for a step on no image), pinned in the hold
+    /// `hold` first: none when the cache has none.
+    async fn build_cache_get(
+        &mut self,
+        hold: &str,
+        parent: &str,
+        key: &str,
+    ) -> zlink::Result<Result<MaybeImage, EngineError>>;
+
+    /// Record the image `id` (pinned in the live hold `hold`) as the one of
+    /// the step `key` on `parent`.
+    async fn build_cache_put(
+        &mut self,
+        hold: &str,
+        parent: &str,
+        key: &str,
+        id: &str,
+    ) -> zlink::Result<Result<Ack, EngineError>>;
+
+    /// Commit the files of a directory as a new image: `spec` names the
+    /// pipe of what goes in it besides the files (a `LayerCommit` as JSON,
+    /// read to its end), `dir` the directory, a descriptor the client
+    /// opened (none: the configuration only).  The replies are the
+    /// progress of the layer, then the id of the image.
+    #[zlink(more)]
+    async fn image_commit_dir(
+        &mut self,
+        spec: u32,
+        dir: Option<u32>,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<
+        impl zlink::futures_util::Stream<Item = zlink::Result<Result<Committed, EngineError>>>,
+    >;
+
+    /// Commit the writable layer of the container `name` (of a build: it
+    /// does not run) as a new image, as `ImageCommitDir` does a directory:
+    /// `spec` is the descriptor of the pipe of its `LayerCommit`.
+    #[zlink(more)]
+    async fn container_commit_writable(
+        &mut self,
+        name: &str,
+        spec: u32,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<
+        impl zlink::futures_util::Stream<Item = zlink::Result<Result<Committed, EngineError>>>,
+    >;
+
+    /// The changes of the writable layer of the container `name` (of a
+    /// build: it does not run) as a directory in the overlay's form
+    /// (whiteouts, opaque directories), and the id mappings of its user
+    /// namespace: the reply carries the directory as the descriptor `dir`,
+    /// none when the container has no writable layer.
+    #[zlink(return_fds)]
+    async fn container_changes(
+        &mut self,
+        name: &str,
+    ) -> zlink::Result<(Result<ChangesOpened, EngineError>, Vec<OwnedFd>)>;
+
+    /// The algorithm of the digests of a new image: `requested` (`sha256`,
+    /// `sha512`), else the engine's `[build] digest`; an error when the
+    /// store cannot take images of it.
+    async fn check_digest_algorithm(
+        &mut self,
+        requested: Option<&str>,
+    ) -> zlink::Result<Result<DigestAlgorithm, EngineError>>;
+
+    /// The one fully qualified name a short name stands for: the image
+    /// built here (`localhost/NAME`) or the first candidate the store has
+    /// an image of, else the first a pull tries.  A name with a registry or
+    /// a digest, or an image id, is itself.
+    async fn image_qualify(&mut self, name: &str) -> zlink::Result<Result<Qualified, EngineError>>;
+
+    /// The image `name` as the store has it: its ids, digests, manifest and
+    /// configuration (an `ImageDocuments` in the document of the reply, or
+    /// in the pipe of its descriptor).
+    #[zlink(return_fds)]
+    async fn image_documents(
+        &mut self,
+        name: &str,
+    ) -> zlink::Result<(Result<ImageDocumented, EngineError>, Vec<OwnedFd>)>;
+
+    /// Download `url` (http or https, through the proxies and with the
+    /// certificates of the registries) into `file`, the descriptor of a
+    /// regular file the client opened for writing: at most `limit` bytes (more is the error
+    /// `InvalidArgument` with the cause `too large`).
+    async fn url_fetch(
+        &mut self,
+        url: &str,
+        limit: u64,
+        file: u32,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<Result<UrlFetched, EngineError>>;
 }
 
 #[cfg(test)]

@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-buildkit"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "BuildKit's API for buildx (the control API, its gateway and the client session) over the builds of velarx"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+# The gRPC of BuildKit (tonic, prost; it needs protoc to build), which only
+# the builder links: not a default member of the workspace, and nothing of
+# the engine.  The builder implements `Builds` and serves the connections
+# velarx-api relays.
+[lib]
+name = "velarx_buildkit"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+tonic.workspace = true
+prost.workspace = true
+prost-types = "0.14"
+tonic-prost.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "net", "io-util", "fs"] }
+tokio-stream.workspace = true
+hyper = { workspace = true, features = ["client", "server", "http2"] }
+hyper-util.workspace = true
+http = "1"
+async-trait.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
+rustix = { workspace = true, features = ["fs", "net"] }
+velarx-proto = { path = "../proto", default-features = false }
+velarx-registry = { path = "../registry", default-features = false }
+velarx-sys = { path = "../sys", features = ["tokio"] }
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+
+[lints]
+workspace = true

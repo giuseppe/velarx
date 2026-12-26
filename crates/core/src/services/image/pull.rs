@@ -137,6 +137,8 @@ fn utf8(bytes: &[u8], what: &str) -> ImageResult<String> {
 pub(super) struct PullNames<'a> {
     pub tags: &'a [ImageTag],
     pub digest_names: &'a [(String, Digest)],
+    /// The hold of a build that pins the image the store has
+    pub hold: Option<&'a str>,
 }
 
 /// The layers a pull is fetching, held until the pull has recorded them: a
@@ -184,6 +186,8 @@ pub(super) struct EngineOptions {
     pub reach: LayerReach,
     /// The platform asked for; by default the one of the host.
     pub platform: Option<Platform>,
+    /// The hold of a build that pins the image ([`Incoming::hold`])
+    pub hold: Option<String>,
 }
 
 /// An image to install, as it was received or made, and where its layers
@@ -1057,6 +1061,10 @@ impl ImageService {
         {
             Self::check_platform(&config, p, progress);
         }
+        // (under the store lock, as a pull that records it pins it)
+        if let Some(h) = names.hold {
+            holds::pin(&self.staging_dir.join(h), holds::IMAGE, [&image.id])?;
+        }
         velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::AddNames));
         for tag in names.tags {
             self.db.insert_image_tag(tag).await?;
@@ -1191,6 +1199,7 @@ impl ImageService {
             reach,
             ref platform,
             ref sources,
+            ref hold,
         } = *options;
         let lazy = policy.is_lazy();
         // (an option the driver lacks is refused before anything is fetched)
@@ -1313,6 +1322,7 @@ impl ImageService {
         let names = PullNames {
             tags: &tags,
             digest_names: &digest_names,
+            hold: hold.as_deref(),
         };
 
         // The configuration of a stored image is not fetched either.
@@ -1381,7 +1391,7 @@ impl ImageService {
             reach,
             seal: false,
             states: false,
-            hold: None,
+            hold: hold.clone(),
             pulled: signed,
             indexes,
             access: Some(access.clone()),
@@ -1543,6 +1553,7 @@ impl ImageService {
                     PullNames {
                         tags: &tags,
                         digest_names: &digest_names,
+                        hold: image_hold.as_deref(),
                     },
                     None,
                     start,
@@ -2579,6 +2590,7 @@ mod stored_tests {
                         PullNames {
                             tags: &[],
                             digest_names: &[],
+                            hold: None,
                         },
                         None,
                         std::time::Instant::now(),
@@ -2742,7 +2754,7 @@ mod stored_tests {
         assert!(why.contains("in use by the container c1"), "{why}");
         assert!(service.get(&id).await.is_ok());
         assert_eq!(
-            replay::<Store>(Pc::RmStart, &record).unwrap().pc,
+            replay::<Store>(Pc::RmStart(false), &record).unwrap().pc,
             Pc::Done,
             "{record:?}"
         );
@@ -2793,6 +2805,7 @@ mod stored_tests {
         let names = PullNames {
             tags: &[],
             digest_names: &[],
+            hold: None,
         };
         let now = std::time::Instant::now;
         start_record();
@@ -2854,7 +2867,7 @@ mod stored_tests {
         service.remove(&id, false).await.unwrap();
         let record = take_record();
         assert_eq!(
-            replay::<Store>(Pc::RmStart, &record).unwrap().pc,
+            replay::<Store>(Pc::RmStart(false), &record).unwrap().pc,
             Pc::Done,
             "{record:?}"
         );

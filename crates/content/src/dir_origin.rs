@@ -315,8 +315,12 @@ fn read_origin(
             max
         };
         let limit = crate::pull::inflate_limit(original, ratio, floor, max);
-        let unpacked = crate::external::unpacked(target, staging, limit)
-            .map_err(|e| FetcherError::failed(e.to_string()))?;
+        let unpacked = crate::external::unpacked(
+            target,
+            || crate::pull::unnamed::unnamed_file_at(staging),
+            limit,
+        )
+        .map_err(|e| FetcherError::failed(e.to_string()))?;
         let meta = unpacked
             .metadata()
             .map_err(|e| FetcherError::failed(e.to_string()))?;

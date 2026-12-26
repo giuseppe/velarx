@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 pub mod artifact;
 pub mod boot;
-pub mod build;
 mod cancel;
 mod cgroup;
 pub mod cgroups_mode;
@@ -44,7 +43,6 @@ mod volume;
 pub type ByteStream =
     std::pin::Pin<Box<dyn futures::Stream<Item = std::io::Result<bytes::Bytes>> + Send>>;
 
-pub use build::*;
 pub use cancel::Cancel;
 pub use cgroup::*;
 pub use check::*;

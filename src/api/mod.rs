@@ -9,7 +9,6 @@ pub mod status;
 
 use std::sync::Arc;
 use velarx_config::Config;
-use velarx_core::services::build::front::Front;
 use velarx_core::services::{
     ContainerService, ImageService, PodService, ServerService, VolumeService,
 };
@@ -34,8 +33,6 @@ pub struct AppState {
     pub userns_manager: Arc<UserNamespaceManager>,
     pub server_service: Arc<ServerService>,
     pub volume_service: Arc<VolumeService>,
-    /// The builds: the build service, and the requests of the clients
-    pub build: Arc<Front>,
     pub pod_service: Arc<PodService>,
     pub podman: podman::PodmanState,
 }

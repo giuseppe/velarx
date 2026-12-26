@@ -228,6 +228,34 @@ pub fn own(kind: Kind) -> io::Result<NamespaceId> {
     id_of(open_of("self", kind)?.as_fd())
 }
 
+/// Join the user namespace `user`, unless this process is in it already (a
+/// process may not join its own: `EINVAL`).  Before any thread: a process
+/// of more than one cannot join a user namespace.
+pub fn join_user(user: BorrowedFd<'_>) -> io::Result<()> {
+    if id_of(user)?.is_same(&own(Kind::User)?) {
+        return Ok(());
+    }
+    setns(user, rustix::thread::LinkNameSpaceType::User, "user")
+}
+
+/// Join the user namespace `user` ([`join_user`]) and the mount namespace
+/// `mnt` of it, which leaves this process at its root.
+pub fn join_user_and_mount(user: BorrowedFd<'_>, mnt: BorrowedFd<'_>) -> io::Result<()> {
+    join_user(user)?;
+    setns(mnt, rustix::thread::LinkNameSpaceType::Mount, "mount")
+}
+
+fn setns(
+    fd: BorrowedFd<'_>,
+    kind: rustix::thread::LinkNameSpaceType,
+    what: &str,
+) -> io::Result<()> {
+    rustix::thread::move_into_link_name_space(fd, Some(kind)).map_err(|e| {
+        let e = io::Error::from(e);
+        io::Error::new(e.kind(), format!("cannot join the {what} namespace: {e}"))
+    })
+}
+
 /// A descriptor of the namespace `id` is, made from its handle
 /// (`open_by_handle_at`), whether or not a process or a file holds it open
 /// now.  The kernel decides who may: root of the initial user namespace

@@ -9,6 +9,25 @@ impl Monitor {
     /// `Remove`: the container goes with its exit, now.  The answer comes
     /// once it is removed, or the removal failed.
     pub(super) fn remove_call(&mut self, id: u64, p: iface::RemoveParams) -> Option<Vec<u8>> {
+        self.removal(Some(id), p)
+    }
+
+    /// The build the container is a step of ended: it is killed and
+    /// removed, as one asks with force (`buildhold`).
+    pub(super) fn build_gone(&mut self) {
+        self.build_hold = None;
+        diag("the build of the container ended: it is removed");
+        let force = iface::RemoveParams {
+            force: true,
+            volumes: true,
+            timeout_ms: Some(0),
+        };
+        // (refused, or removed already: nobody waits for the answer)
+        let _ = self.removal(None, force);
+    }
+
+    /// The removal `p`; `waiter`: the client that waits for its answer.
+    fn removal(&mut self, waiter: Option<u64>, p: iface::RemoveParams) -> Option<Vec<u8>> {
         match velarx_monitor_core::remove_verdict(
             self.settler.plan_absent(),
             phase(self.run_state()),
@@ -29,7 +48,7 @@ impl Monitor {
                 ))
             }
             Removal::Wait => {
-                self.remove_waiters.push(id);
+                self.remove_waiters.extend(waiter);
                 return None;
             }
             Removal::RemoveCreated => {
@@ -40,7 +59,7 @@ impl Monitor {
                 };
                 self.removing_created = true;
                 self.settler.start_exit(None, true, p.volumes);
-                self.remove_waiters.push(id);
+                self.remove_waiters.extend(waiter);
                 return None;
             }
             Removal::NeedsForce => {
@@ -55,7 +74,7 @@ impl Monitor {
             remove: true,
             volumes: p.volumes,
         };
-        self.remove_waiters.push(id);
+        self.remove_waiters.extend(waiter);
         if self.exit.is_some() {
             // (exited: the exit job, or the removal, goes on with the plan)
             self.settler.request_removal(p.volumes);

@@ -51,7 +51,10 @@
 # container), velarx-registry (the registry fetcher: the package crates/registry-lib/bin,
 # which the engine finds next to itself and starts), velarx-kube (play, down,
 # generate and apply of Kubernetes YAML: the packages crates/kube and crates/kube/bin,
-# a frontend that calls the engine over varlink and links no engine code), velarx-quadlet
+# a frontend that calls the engine over varlink and links no engine code), velarx-build
+# (the packages crates/build and crates/build/bin: the builds of images, `velarx build`
+# and the service org.velarx.Builder of the frontends, a client of the engine that links
+# no engine code; with protoc it serves BuildKit's API to buildx too), velarx-quadlet
 # (the packages crates/quadlet and crates/quadlet/bin: the Quadlet generator, list, print,
 # rm and install; it links no engine code), velarx-p2p (the packages crates/p2p and crates/p2p/bin, the only one that links
 # a peer-to-peer stack and QUIC; `cargo build` does not build it), velarx-cri (the packages
@@ -134,7 +137,7 @@ P2P_LOCK ?= /var/tmp/p2p-rig.lock
 export P2P_LOCK
 LEAN ?=
 # every binary the bats files may run, copied to E2E_BINDIR when built
-E2E_BINARIES = velarx velarx-client velarx-monitor velarx-registry velarx-dir velarx-kube velarx-quadlet velarx-api velarx-cri velarx-p2p store-conformance store-conformance
+E2E_BINARIES = velarx velarx-client velarx-monitor velarx-registry velarx-dir velarx-kube velarx-build velarx-quadlet velarx-api velarx-cri velarx-p2p store-conformance store-conformance
 SUDO ?= $(if $(filter 0,$(shell id -u)),,sudo)
 FUZZ ?=
 FUZZ_TIME ?= 60
@@ -155,17 +158,17 @@ P2P ?= $(if $(wildcard $(TARGETDIR)/velarx-p2p),yes,)
 CRI ?= $(if $(wildcard $(TARGETDIR)/velarx-cri),yes,)
 # velarx-api and its units when it was built.
 API ?= $(if $(wildcard $(TARGETDIR)/velarx-api),yes,)
-BINARIES = velarx velarx-registry velarx-dir velarx-kube velarx-quadlet velarx-client velarx-monitor $(if $(P2P),velarx-p2p,) $(if $(CRI),velarx-cri,) $(if $(API),velarx-api,)
+BINARIES = velarx velarx-registry velarx-dir velarx-kube velarx-build velarx-quadlet velarx-client velarx-monitor $(if $(P2P),velarx-p2p,) $(if $(CRI),velarx-cri,) $(if $(API),velarx-api,)
 # The Quadlet generators: links to velarx-quadlet.
 GENERATORS = system user
 SYSTEM_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service velarx-p2p-overlay.service) $(if $(API),,velarx-api.service velarx-api.socket) $(if $(CRI),,velarx-cri.service velarx-cri.socket),$(sort $(notdir $(wildcard systemd/system/*.service systemd/system/*.socket systemd/system/*.timer))))
 USER_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service) $(if $(API),,velarx-api.service velarx-api.socket) $(if $(CRI),,velarx-cri.service velarx-cri.socket),$(sort $(notdir $(wildcard systemd/user/*.service systemd/user/*.socket systemd/user/*.timer))))
 
 .DEFAULT_GOAL := all
-.PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands rustdoc-check build build-debug build-default build-engine build-shared build-registry build-kube build-quadlet build-client build-p2p \
+.PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands rustdoc-check build build-debug build-default build-engine build-shared build-registry build-kube build-build build-quadlet build-client build-p2p \
 	build-api build-cri build-pkg man \
 	fmt fmt-check clippy check install install-files uninstall list \
-	test test-diff test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri cri-tests cri-e2e critest-root cri-kubelet test-workspace test-all \
+	test test-diff test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri test-buildkit cri-tests cri-e2e critest-root cri-kubelet test-workspace test-all \
 	test-fuzz-corpus e2e e2e-bin e2e-rootless e2e-root e2e-p2p p2p-rig e2e-list fuzz fuzz-list fuzz-all \
 	coverage \
 	check-dco audit licenses ci bench-startup perf-compare test-perf-compare dist srpm rpm clean setup-env unsetup-env
@@ -210,7 +213,7 @@ unsetup-env: ## remove .velarx-dev.mk written by setup-env
 
 # ---- build ----
 
-build: build-shared build-registry build-kube build-client build-p2p build-api build-cri ## all binaries (velarx, monitor, client, p2p, api, cri)
+build: build-shared build-registry build-kube build-build build-client build-p2p build-api build-cri ## all binaries (velarx, monitor, client, build, p2p, api, cri)
 
 # The binaries whose packages resolve the features of every crate alike, in
 # one cargo build: the crates they share are compiled once, and none of them
@@ -220,7 +223,7 @@ build: build-shared build-registry build-kube build-client build-p2p build-api b
 # once_cell, tokio-util and others, and the default features of velarx),
 # velarx-registry (its `net` feature, an HTTP client), velarx-kube (no
 # engine feature of velarx-config and velarx-registry), the frontends (TLS,
-# HTTP servers) and the thin client: their own builds.
+# HTTP servers), velarx-build and the thin client: their own builds.
 SHARED_BINS = velarx velarx-monitor velarx-dir velarx-quadlet
 build-shared: ## velarx, velarx-monitor, velarx-dir and velarx-quadlet, in one cargo build
 	$(BUILD) -p velarx-bin -p velarx-monitor-bin -p velarx-dir -p velarx-quadlet-bin $(addprefix --bin ,$(SHARED_BINS))
@@ -251,6 +254,9 @@ build-p2p: ## velarx-p2p, the peer-to-peer service
 build-kube: ## velarx-kube, play, down, generate and apply of Kubernetes YAML
 	$(BUILD) -p velarx-kube-bin
 
+build-build: ## velarx-build, the builds of images (with BuildKit's API for buildx when protoc is there)
+	$(BUILD) -p velarx-build-bin $(if $(shell command -v protoc),--features buildkit,)
+
 build-quadlet: ## velarx-quadlet, the Quadlet generator and its list, print, rm and install
 	$(BUILD) -p velarx-quadlet-bin
 
@@ -269,6 +275,7 @@ build-pkg: ## one package: make build-pkg PKG=velarx-core
 
 # The pages that a clap definition writes (examples/generate-man.rs: the
 # command line itself and the thin client in section 1;
+# crates/build/examples/generate-man-build.rs: velarx-build in section 1;
 # crates/p2p/examples/generate-man-p2p.rs: the service of the peers in
 # section 8) go to $(GENMANDIR);
 # man/ holds the hand-written ones (velarx-kube(1), velarx-registry(1), velarx-dir(1), velarx-quadlet(1), velarx-monitor(8), velarx-api(8),
@@ -279,6 +286,7 @@ build-pkg: ## one package: make build-pkg PKG=velarx-core
 # and velarx.conf(5) drift apart.
 man: ## write the man pages of share/man and man/ and the completions (never in git)
 	$(CARGO) run $(CARGOFLAGS) -p velarx --no-default-features --example generate-man -- $(GENMANDIR)
+	$(CARGO) run $(CARGOFLAGS) -p velarx-build --example generate-man-build -- $(GENMANDIR)
 	$(if $(P2P),$(CARGO) run $(CARGOFLAGS) -p velarx-p2p --example generate-man-p2p -- $(GENMANDIR))
 	$(INSTALL) -m 0644 man/velarx-kube.1 man/velarx-quadlet.1 man/velarx-registry.1 man/velarx-dir.1 man/velarx-monitor.8 man/velarx-api.8 man/velarx.conf.5 $(GENMANDIR)/
 	$(if $(wildcard $(TARGETDIR)/velarx),,\
@@ -510,6 +518,11 @@ test-api: ## the REST API frontend (crates/api)
 test-cri: ## the CRI frontend (crates/cri), needs protoc
 	$(CARGO) test -p velarx-cri $(CARGOFLAGS) $(TESTARGS)
 
+# BuildKit's API for buildx (crates/buildkit): a build in memory, with a
+# fake buildx and a fake builder; needs protoc.
+test-buildkit: ## BuildKit's API for buildx (crates/buildkit), needs protoc
+	$(CARGO) test -p velarx-buildkit $(CARGOFLAGS) $(TESTARGS)
+
 # Every CRI test in one idempotent command (tests/cri/run-all.sh --help): the build,
 # the mapping tests, the bats files, the images of critest, critest and a kubelet,
 # all as root where the CRI needs it. The steps alone: critest-root and
@@ -636,8 +649,8 @@ ci: reuse issue-refs features-check patches-check deps-check docs-check rustdoc-
 
 # The stripped size, the shared libraries and the hyperfine -N startup time
 # of every release binary.
-bench-startup: ## release build of velarx, velarx-monitor and velarx-client, then their size and hyperfine --version startup
-	$(MAKE) build-engine build-kube build-client PROFILE=release
+bench-startup: ## release build of velarx, velarx-monitor, velarx-client and velarx-build, then their size and hyperfine --version startup
+	$(MAKE) build-engine build-kube build-build build-client PROFILE=release
 	tools/bench-startup $(TARGETBASE)/release
 
 # Velarx against podman on the same operations, measured by hyperfine, both

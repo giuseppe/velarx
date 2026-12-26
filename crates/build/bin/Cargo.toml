@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-build-bin"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The binary velarx-build: builds of images, apart from the engine"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "../../base/build-support/bin.rs"
+
+# The command `velarx-build`, which `velarx build` runs: the command line
+# of a build, the service `org.velarx.Builder` (`velarx-build service`),
+# and the modes the build runs itself in (its worker and git helper).  A
+# client of the engine, which knows nothing of it; an optional package.
+[[bin]]
+name = "velarx-build"
+path = "src/main.rs"
+
+[features]
+default = []
+# BuildKit's API for buildx (needs protoc)
+buildkit = ["velarx-build/buildkit"]
+
+[dependencies]
+velarx-build = { path = ".." }
+velarx-base = { path = "../../base" }
+velarx-sys = { path = "../../sys" }
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+rustix = { workspace = true, features = ["fs", "pipe", "process"] }
+tar.workspace = true
+flate2.workspace = true
+xattr.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

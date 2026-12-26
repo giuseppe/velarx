@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-activation"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The activation of velarx's services: the lock, bind and descriptor-3 start of a socket, idle exit, the limits of the connections"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# What a service of velarx (the store service, the fetchers, the builder)
+# needs to be started on demand and serve varlink, and nothing of the
+# store: velarx-content and velarx-build use it.
+
+[lib]
+name = "velarx_activation"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+velarx-base = { path = "../base" }
+velarx-config = { path = "../config" }
+velarx-files = { path = "../files" }
+velarx-sys = { path = "../sys" }
+velarx-wire = { path = "../wire" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+zlink = { workspace = true, features = ["tokio", "proxy", "service", "tracing"] }
+rustix = { workspace = true, features = ["fs", "process", "net"] }
+serde_json.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["test-util"] }
+velarx-proto = { path = "../proto", features = ["service"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

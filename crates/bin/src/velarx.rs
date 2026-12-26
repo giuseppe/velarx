@@ -11,16 +11,6 @@ fn main() -> anyhow::Result<()> {
     velarx_base::buildinfo::set(env!("VELARX_GIT_COMMIT"), env!("VELARX_BUILD_TIME"));
     let mut args = std::env::args_os().skip(1);
     match args.next() {
-        // The confined copies of COPY and ADD.
-        Some(a) if a == "build-worker" => {
-            velarx_wire::proctitle::set("velarx-build");
-            velarx_core::services::build::worker::main(&startup)
-        }
-        // The confined clones of ADD of a git repository.
-        Some(a) if a == "git-clone" => {
-            velarx_wire::proctitle::set("velarx-git");
-            velarx_core::services::build::git::main(&startup)
-        }
         // The store service (`store_service`): the content of the store, by
         // digest, for the services that give it to others; started by systemd or on demand.
         Some(a) if a == "store-service" => {

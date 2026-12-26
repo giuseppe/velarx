@@ -561,10 +561,10 @@ mod tests {
                 gid_map: own(rustix::process::getgid().as_raw()),
                 root: root_entry,
                 below: below.map(|mode| {
-                    std::sync::Arc::new(velarx_storage::TocEntry {
+                    std::sync::Arc::new(dirtar::below_entry(&velarx_storage::TocEntry {
                         mode,
                         ..velarx_storage::TocEntry::new("./", velarx_storage::TocEntryType::Dir)
-                    })
+                    }))
                 }),
                 ..Default::default()
             };

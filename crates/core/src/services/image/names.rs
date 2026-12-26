@@ -15,33 +15,7 @@ pub fn image_id(rec: &ImageRecord) -> String {
 /// the Docker API (not `libpod`) when the configuration asks, else
 /// `localhost`.
 pub fn qualify_name(config: &velarx_config::Config, libpod: bool, name: &str) -> String {
-    let qualified = name
-        .split_once('/')
-        .is_some_and(|(first, _)| velarx_base::reference::is_registry_domain(first));
-    if qualified {
-        docker_hub_name(name)
-    } else if !libpod && config.api.compat_api_enforce_docker_hub {
-        if name.contains('/') {
-            format!("docker.io/{name}")
-        } else {
-            format!("docker.io/library/{name}")
-        }
-    } else {
-        format!("localhost/{name}")
-    }
-}
-
-/// A name of Docker Hub as podman normalises it: `docker.io/foo` is
-/// `docker.io/library/foo` (and `index.docker.io` is `docker.io`).
-fn docker_hub_name(name: &str) -> String {
-    let rest = name
-        .strip_prefix("docker.io/")
-        .or_else(|| name.strip_prefix("index.docker.io/"));
-    match rest {
-        Some(r) if !r.contains('/') => format!("docker.io/library/{r}"),
-        Some(r) => format!("docker.io/{r}"),
-        None => name.to_string(),
-    }
+    velarx_base::reference::qualify_name(!libpod && config.api.compat_api_enforce_docker_hub, name)
 }
 
 /// Why [`ImageService::resolve_image`] found no image, in podman's words.
@@ -81,24 +55,5 @@ impl ImageService {
                 invalid: None,
             }),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn docker_hub_names_are_normalised() {
-        assert_eq!(
-            docker_hub_name("docker.io/foo:1"),
-            "docker.io/library/foo:1"
-        );
-        assert_eq!(
-            docker_hub_name("index.docker.io/foo"),
-            "docker.io/library/foo"
-        );
-        assert_eq!(docker_hub_name("docker.io/a/foo:1"), "docker.io/a/foo:1");
-        assert_eq!(docker_hub_name("quay.io/foo:1"), "quay.io/foo:1");
     }
 }

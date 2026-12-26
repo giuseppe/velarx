@@ -7,6 +7,6 @@
 //! stream of the changes in a directory (commit, build).
 
 pub mod dirtar;
-pub mod holes;
+pub use velarx_archive::holes;
 pub mod reproduce;
 pub mod writer;

@@ -1894,7 +1894,7 @@ impl RunContainerArgs {
             no_hosts,
             lazy,
             pull,
-            platform: super::platform_of(platform, os, arch, variant),
+            platform: velarx_wire::flags::platform_of(platform, os, arch, variant),
             tls_verify,
             secret,
             rootfs,

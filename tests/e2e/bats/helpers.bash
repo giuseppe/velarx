@@ -351,6 +351,8 @@ e2e_teardown_file () {
     e2e_stop_services "$WORKDIR"
     pid=$(cat "$WORKDIR/api.pid" 2> /dev/null)
     [ -z "$pid" ] || kill "$pid" 2> /dev/null
+    pid=$(cat "$WORKDIR/builder.pid" 2> /dev/null)
+    [ -z "$pid" ] || kill "$pid" 2> /dev/null
     pid=$(cat "$WORKDIR/daemon.pid" 2> /dev/null)
     if [ -n "$pid" ]; then
         kill -INT "$pid" 2> /dev/null
@@ -588,6 +590,20 @@ e2e_start_api () {
     e2e_wait_path "$SOCK" 10 && return 0
     echo "velarx-api does not start" >&2
     tail "$WORKDIR/api.log" >&2
+    exit 1
+}
+
+# e2e_start_builder: velarx-build service on its socket of the configuration,
+# for the engine that answers on $ESOCK (the builds of the REST API that
+# e2e_start_api serves: that one starts none); stopped by e2e_teardown_file.
+e2e_start_builder () {
+    "$BIN/velarx-build" --config "$XDG_CONFIG_HOME/velarx/config.toml" --engine-socket "$ESOCK" \
+        service > "$WORKDIR/builder.log" 2>&1 3>&- &
+    echo $! > "$WORKDIR/builder.pid"
+    # (in the services directory, next to the socket of the server)
+    e2e_wait_path "$(dirname "$SOCK")/services/build.sock" 10 && return 0
+    echo "velarx-build service does not start" >&2
+    tail "$WORKDIR/builder.log" >&2
     exit 1
 }
 

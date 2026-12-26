@@ -12,6 +12,33 @@ use std::path::Path;
 
 /// Methods with such arguments that need no check, and why.
 const EXEMPT: &[(&str, &str)] = &[
+    // velarx-build's: the builds are its, not this frontend's
+    ("ImagePin", "velarx-build, not this frontend, calls it"),
+    (
+        "ImageHoldRelease",
+        "velarx-build, not this frontend, calls it",
+    ),
+    ("BuildCacheGet", "velarx-build, not this frontend, calls it"),
+    ("BuildCachePut", "velarx-build, not this frontend, calls it"),
+    (
+        "CheckDigestAlgorithm",
+        "velarx-build, not this frontend, calls it",
+    ),
+    ("ImageQualify", "velarx-build, not this frontend, calls it"),
+    (
+        "ImageDocuments",
+        "velarx-build, not this frontend, calls it",
+    ),
+    ("UrlFetch", "velarx-build, not this frontend, calls it"),
+    (
+        "ContainerCommitWritable",
+        "velarx-build, not this frontend, calls it",
+    ),
+    (
+        "ContainerChanges",
+        "velarx-build, not this frontend, calls it",
+    ),
+    ("EventEmit", "velarx-build, not this frontend, calls it"),
     // the command line's: podman's REST API mounts no volume
     (
         "VolumeMount",
@@ -91,10 +118,6 @@ const EXEMPT: &[(&str, &str)] = &[
     (
         "ContainerRequest",
         "a client of the engine, not this frontend, calls it",
-    ),
-    (
-        "ImageBuildAnswer",
-        "the command line answers its build, not a frontend",
     ),
 ];
 

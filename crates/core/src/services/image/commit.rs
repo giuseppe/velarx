@@ -21,85 +21,7 @@ use velarx_content::pull::stored::stored_tocs;
 
 const MEDIA_TYPE_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
-/// An edit of the `config` object of an image configuration.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub enum ConfigEdit {
-    /// Replace a setting (`Cmd`, `User`...).
-    Set(String, Value),
-    /// Remove a setting (an ENTRYPOINT resets the CMD of the base image).
-    Unset(String),
-    /// Add the keys of an object (`Labels`, `ExposedPorts`, `Volumes`).
-    Merge(String, Map<String, Value>),
-    /// Set environment variables, replacing the ones of the same name.
-    Env(Vec<(String, String)>),
-    /// Remove environment variables by name.
-    UnsetEnv(Vec<String>),
-    /// Remove keys of an object (`Labels`).
-    Remove(String, Vec<String>),
-}
-
-impl ConfigEdit {
-    pub(crate) fn apply(&self, c: &mut Map<String, Value>) {
-        match self {
-            Self::Set(k, v) => {
-                c.insert(k.clone(), v.clone());
-            }
-            Self::Unset(k) => {
-                c.remove(k);
-            }
-            Self::Merge(k, values) => {
-                let entry = c.entry(k.clone()).or_insert_with(|| json!({}));
-                if !entry.is_object() {
-                    *entry = json!({});
-                }
-                if let Some(o) = entry.as_object_mut() {
-                    for (key, value) in values {
-                        o.insert(key.clone(), value.clone());
-                    }
-                }
-            }
-            Self::UnsetEnv(names) => {
-                if let Some(env) = c.get_mut("Env").and_then(Value::as_array_mut) {
-                    env.retain(|e| {
-                        !e.as_str().is_some_and(|e| {
-                            names.iter().any(|n| {
-                                e.strip_prefix(n.as_str())
-                                    .is_some_and(|r| r.starts_with('='))
-                            })
-                        })
-                    });
-                }
-            }
-            Self::Remove(k, keys) => {
-                if let Some(o) = c.get_mut(k).and_then(Value::as_object_mut) {
-                    for key in keys {
-                        o.remove(key);
-                    }
-                }
-            }
-            Self::Env(vars) => {
-                let entry = c.entry("Env").or_insert_with(|| json!([]));
-                if !entry.is_array() {
-                    *entry = json!([]);
-                }
-                let Some(env) = entry.as_array_mut() else {
-                    return;
-                };
-                for (key, value) in vars {
-                    let prefix = format!("{key}=");
-                    let new = json!(format!("{key}={value}"));
-                    match env
-                        .iter_mut()
-                        .find(|e| e.as_str().is_some_and(|e| e.starts_with(&prefix)))
-                    {
-                        Some(old) => *old = new,
-                        None => env.push(new),
-                    }
-                }
-            }
-        }
-    }
-}
+pub use velarx_proto::buildwork::ConfigEdit;
 
 /// What goes in a committed image besides the files.
 #[derive(Debug, Clone)]
@@ -179,24 +101,36 @@ pub enum Changes {
     /// A directory of files (what a build step filled): read as it is, with
     /// the options of the commit.
     Dir(PathBuf),
+    /// A directory a client of the engine opened (what a step of
+    /// `velarx-build` filled), read through its descriptor as `Dir`.
+    DirFd(Arc<rustix::fd::OwnedFd>),
     /// The writable layer of a container, read by its storage driver.
     Writable(crate::storage_driver::WritableDiff),
 }
 
 impl Changes {
-    /// The directory of the changes and how to walk it, for what reads the
-    /// changes as a directory (the squash: `commit --squash`).
-    fn directory(
+    /// The directory of the changes, open, and how to walk it.
+    fn open(
         &self,
         walk: &dirtar::Options,
-    ) -> std::io::Result<crate::storage_driver::ChangesDir> {
-        match self {
-            Self::Dir(d) => Ok(crate::storage_driver::ChangesDir {
+    ) -> std::io::Result<(rustix::fd::OwnedFd, dirtar::Options)> {
+        use rustix::fs::{openat, Mode, OFlags};
+        let dir = match self {
+            Self::DirFd(fd) => return Ok((fd.try_clone()?, walk.clone())),
+            Self::Dir(d) => crate::storage_driver::ChangesDir {
                 path: d.clone(),
                 walk: walk.clone(),
-            }),
-            Self::Writable(w) => w.directory(walk),
-        }
+            },
+            Self::Writable(w) => w.directory(walk)?,
+        };
+        let fd = openat(
+            rustix::fs::CWD,
+            &dir.path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| std::io::Error::new(e.kind(), format!("open {}: {e}", dir.path.display())))?;
+        Ok((fd, dir.walk))
     }
 }
 
@@ -234,7 +168,6 @@ struct SquashedTree<'a> {
 /// What makes the layer of the merged tree of an image (`--squash-all`),
 /// with the changes in a directory applied (`commit --squash`), and its meter.
 fn producer_of_tree(squash: SquashedTree<'_>) -> std::io::Result<(Producer, Meter)> {
-    use rustix::fs::{openat, Mode, OFlags};
     let SquashedTree {
         tree,
         size,
@@ -246,17 +179,8 @@ fn producer_of_tree(squash: SquashedTree<'_>) -> std::io::Result<(Producer, Mete
     } = squash;
     let upper = changes
         .map(|c| {
-            let d = c.directory(walk)?;
-            let fd = openat(
-                rustix::fs::CWD,
-                &d.path,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| {
-                std::io::Error::new(e.kind(), format!("open {}: {e}", d.path.display()))
-            })?;
-            super::squash::Upper::record(fd, &d.walk)
+            let (fd, walk) = c.open(walk)?;
+            super::squash::Upper::record(fd, &walk)
         })
         .transpose()?;
     let size = size + upper.as_ref().map_or(Ok(0), |u| u.len())?;
@@ -283,22 +207,10 @@ impl ImageService {
     ) -> ImageResult<Blob> {
         let walk = walk.clone();
         let produce: Producer = Box::new(move |sink, max, observe| {
-            let dir = changes.directory(&walk)?;
-            let fd = rustix::fs::openat(
-                rustix::fs::CWD,
-                &dir.path,
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::DIRECTORY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(|e| {
-                std::io::Error::new(e.kind(), format!("open {}: {e}", dir.path.display()))
-            })?;
+            let (fd, walk) = changes.open(&walk)?;
             velarx_content::pull::made::from_dir(
                 rustix::fd::AsFd::as_fd(&fd),
-                &dir.walk,
+                &walk,
                 sink,
                 alg,
                 max,
@@ -468,9 +380,130 @@ pub(super) fn new_config(
     Ok(config)
 }
 
+/// The walk of the changes of a commit of a build: what it leaves out, its
+/// root and its times.
+pub fn walk_options(w: &velarx_proto::buildwork::Walk) -> dirtar::Options {
+    use velarx_proto::buildwork::{WalkMtime, WalkRoot};
+    dirtar::Options {
+        exclude: w.exclude.clone(),
+        root: match w.root {
+            WalkRoot::Never => dirtar::Root::Never,
+            WalkRoot::Changed => dirtar::Root::Changed,
+            WalkRoot::Always => dirtar::Root::Always,
+        },
+        mtime: match w.mtime {
+            WalkMtime::Keep => dirtar::Mtime::Keep,
+            WalkMtime::Fixed(t) => dirtar::Mtime::Fixed(t),
+            WalkMtime::Clamp(t) => dirtar::Mtime::Clamp(t),
+        },
+        ..Default::default()
+    }
+}
+
 impl ImageService {
-    /// A hold for a build of this process, which pins nothing yet: live
-    /// while it exists.
+    /// The options of the commit of a build: `progress` gets the progress
+    /// of the layer.  The root of a layer of files (`WalkRoot::Changed`) is
+    /// that of the image `walk.root_of`.
+    pub async fn layer_commit_options(
+        &self,
+        spec: velarx_proto::buildwork::LayerCommit,
+        progress: Option<mpsc::Sender<TransferProgress>>,
+    ) -> ImageResult<CommitOptions> {
+        use velarx_proto::buildwork::WalkRoot;
+        let digest = spec
+            .digest
+            .as_deref()
+            .map(|d| Algorithm::from_name(d).map_err(|e| ImageError::Invalid(e.to_string())))
+            .transpose()?;
+        let platform = spec
+            .platform
+            .as_deref()
+            .map(velarx_registry::target::Platform::parse)
+            .transpose()
+            .map_err(ImageError::Invalid)?;
+        let below = match (&spec.walk.root_of, spec.walk.root) {
+            (Some(image), WalkRoot::Changed) => self
+                .root_entry(image)
+                .await?
+                .map(|e| Arc::new(dirtar::below_entry(&e))),
+            _ => None,
+        };
+        let walk = dirtar::Options {
+            below,
+            ..walk_options(&spec.walk)
+        };
+        Ok(CommitOptions {
+            edits: spec.edits,
+            changes: spec.changes,
+            author: spec.author,
+            message: spec.message,
+            created_by: spec.created_by,
+            digest,
+            names: spec.names,
+            walk,
+            hold: Some(spec.hold),
+            platform,
+            progress,
+            squash_all: spec.squash_all,
+            cancel: Default::default(),
+            created: spec.created,
+            omit_history: spec.omit_history,
+            annotations: spec.annotations.into_iter().collect(),
+            config_root: spec.config_root,
+        })
+    }
+
+    /// What the merged tree of the layers of the image `id` has for its
+    /// root.
+    pub async fn root_entry(&self, id: &str) -> ImageResult<Option<velarx_storage::TocEntry>> {
+        let rec = self.get(id).await?;
+        let tocs = self.layer_tocs(&rec).await?;
+        let refs: Vec<&Toc> = tocs.iter().collect();
+        let tree = velarx_fuse::MergedTree::build(&refs).map_err(ImageError::Layer)?;
+        Ok(tree.node(velarx_fuse::ROOT).map(|n| n.entry.clone()))
+    }
+
+    /// The directory of the hold `name` (not checked: see
+    /// [`ImageService::build_hold_live`]).
+    pub fn hold_path(&self, name: &str) -> std::path::PathBuf {
+        self.staging_dir.join(name)
+    }
+
+    /// Whether `name` is the hold of a build (`build-<id>`) that its build
+    /// still holds.
+    pub fn build_hold_live(&self, name: &str) -> ImageResult<bool> {
+        Ok(name.starts_with("build-")
+            && velarx_content::pull::holds::live(&self.staging_dir, name)?)
+    }
+
+    /// The hold `name` whose descriptor its build gave back
+    /// ([`velarx_content::pull::holds::Hold::adopt`]), to let it go: none
+    /// when it ended already.
+    pub fn adopt_build_hold(
+        &self,
+        name: &str,
+        fd: std::os::fd::OwnedFd,
+    ) -> ImageResult<Option<velarx_content::pull::holds::Hold>> {
+        if !name.starts_with("build-") {
+            return Err(ImageError::Invalid(format!(
+                "{name:?} is not the hold of a build"
+            )));
+        }
+        velarx_content::pull::holds::Hold::adopt(&self.staging_dir, name, fd)
+            .map_err(|e| ImageError::Invalid(e.to_string()))
+    }
+
+    /// Whether a build holds a hold of the store (it runs).
+    pub fn any_build_live(&self) -> ImageResult<bool> {
+        Ok(velarx_content::pull::holds::any_live_of(
+            &self.staging_dir,
+            "build-",
+        )?)
+    }
+
+    /// A new hold for a build, which pins nothing yet: live while it
+    /// exists ([`velarx_content::pull::holds::Hold::hand_over`] gives it to
+    /// the build).
     pub fn hold_build(&self) -> ImageResult<velarx_content::pull::holds::Hold> {
         use velarx_content::pull::holds;
         std::fs::create_dir_all(&self.staging_dir)?;
@@ -499,26 +532,27 @@ impl ImageService {
         let Some(id) = self.db.build_cache_get(parent, key).await? else {
             return Ok(None);
         };
-        self.pin_image(hold, id).await
+        self.pin_image(hold, &id).await
     }
 
-    /// Pin the image `id` in the hold `hold`, so that a prune leaves it
-    /// alone: the image, or None if it was removed before it was pinned.
-    pub async fn pin_image(&self, hold: &str, id: String) -> ImageResult<Option<String>> {
-        // (a prune removes an image under the exclusive lock, after it asked
-        // the holds: pinned and looked at under the shared one, the image is
-        // either pinned for it or gone)
+    /// The image `reference` (a name or an id) pinned in the hold `hold`,
+    /// so that no removal but a forced one takes it while the hold lives:
+    /// its id, or None if there is no such image.  Looked up and pinned
+    /// under the store held shared: a removal (exclusive) asks the holds
+    /// after, so the image is either pinned for it or gone.
+    pub async fn pin_image(&self, hold: &str, reference: &str) -> ImageResult<Option<String>> {
         let _store = self.lock_store().await?;
+        let id = match self.get(reference).await {
+            Ok(rec) => rec.id,
+            Err(ImageError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
         velarx_content::pull::holds::pin(
             &self.staging_dir.join(hold),
             velarx_content::pull::holds::IMAGE,
             [&id],
         )?;
-        match self.db.get_image(&id).await {
-            Ok(_) => Ok(Some(id)),
-            Err(velarx_types::db::DbError::NotFound(_)) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        Ok(Some(id))
     }
 
     /// The image each image a build made was built on, by id

@@ -71,44 +71,6 @@ impl Sink for PipeSink {
     }
 }
 
-pub struct JsonLines<W: Sink = DuplexStream> {
-    w: W,
-}
-
-impl<W: Sink> JsonLines<W> {
-    pub fn new(w: W) -> Self {
-        Self { w }
-    }
-
-    /// False when the client is gone.
-    pub async fn send(&mut self, v: &impl serde::Serialize) -> bool {
-        let mut b = match serde_json::to_vec(v) {
-            Ok(b) => b,
-            Err(_) => return true,
-        };
-        b.push(b'\n');
-        self.w.write_all(&b).await.is_ok()
-    }
-
-    /// The result of `f`, or none if the client went away first.
-    pub async fn while_there<T>(&self, f: impl Future<Output = T>) -> Option<T> {
-        tokio::select! {
-            v = f => Some(v),
-            () = self.w.gone() => None,
-        }
-    }
-}
-
-impl<W: Sink + Sync> velarx_core::services::build::front::EventOut for JsonLines<W> {
-    async fn send(&mut self, event: &velarx_proto::buildspec::BuildEvent) -> bool {
-        JsonLines::send(self, event).await
-    }
-
-    async fn while_there<T: Send>(&self, f: impl Future<Output = T> + Send) -> Option<T> {
-        JsonLines::while_there(self, f).await
-    }
-}
-
 /// Docker's stream types.
 pub const STDOUT: u8 = 1;
 pub const STDERR: u8 = 2;

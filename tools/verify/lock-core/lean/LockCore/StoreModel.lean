@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: N actors that each run a program of crates/lock-core/src/store.rs (a pull,
--- a create, a settle, the removal of an image, a collection, the sweep of what no row names), on
--- one store, in every order.
+-- a create, a settle, the removal of an image, a collection, the sweep of what no row names, a
+-- build that pins its image), on one store, in every order.
 --
 -- Why it is needed: whether a collection can take a layer an image names, or a sweep a bundle a
 -- create is making, depends on the ORDER of the steps of the actors, so the claims of Spec.lean
@@ -21,13 +21,14 @@ namespace LockCore.Store
 
 /-- The world of the store, as far as the protocol is concerned: the row of the one image, the
 rows of the one layer it names, and for each actor `j` its pin (a pull in flight keeps the layer),
-its bundle directory and the row of its container. -/
+its bundle directory, the row of its container and its hold (a build that pins the image). -/
 structure W (n : Nat) where
   image : Bool
   layer : Bool
   pin : Fin n → Bool
   dir : Fin n → Bool
   row : Fin n → Bool
+  hold : Fin n → Bool
 
 /-- Some container row exists. -/
 noncomputable def W.rows {n : Nat} (w : W n) : Bool := by
@@ -36,6 +37,10 @@ noncomputable def W.rows {n : Nat} (w : W n) : Bool := by
 /-- Some pull in flight pins the layer. -/
 noncomputable def W.pinned {n : Nat} (w : W n) : Bool := by
   classical exact decide (∃ j, w.pin j = true)
+
+/-- The hold of some build pins the image. -/
+noncomputable def W.held {n : Nat} (w : W n) : Bool := by
+  classical exact decide (∃ j, w.hold j = true)
 
 /-- What a step of the actor `i` does to the world (locks are not part of it): each case is the
 operation of `store::Op` of that name; the ones that name "the actor's" thing touch only the actor
@@ -57,6 +62,8 @@ def W.apply {n : Nat} (w : W n) (i : Fin n) : store.Op → W n
   | store.Op.DeleteImage => { w with image := false }
   | store.Op.RemoveLayer => { w with layer := false }
   | store.Op.RemoveOrphans => { w with dir := fun j => w.dir j && w.row j }
+  | store.Op.PinImage => { w with hold := fun j => if j = i then true else w.hold j }
+  | store.Op.UnpinImage => { w with hold := fun j => if j = i then false else w.hold j }
 
 /-- What an actor at `pc` holds of the lock `l`, as `store::held` says. -/
 def holds (pc : store.Pc) (l : store.Lock) : Hold :=
@@ -87,7 +94,8 @@ def tried : store.Pc → store.Lock
 exclusive). -/
 noncomputable def G.obs {n : Nat} (g : G n) (i : Fin n) : store.Obs :=
   { image := g.w.image, layer := g.w.layer, rows := g.w.rows, pinned := g.w.pinned,
-    free := by classical exact decide (∀ j, j ≠ i → holds (g.pc j) (tried (g.pc i)) = Hold.No) }
+    free := by classical exact decide (∀ j, j ≠ i → holds (g.pc j) (tried (g.pc i)) = Hold.No),
+    image_pinned := g.w.held }
 
 /-- The state after the actor `i` took the step `r`. -/
 def G.after {n} (g : G n) (i : Fin n) (r : store.Step) : G n :=
@@ -104,16 +112,16 @@ inductive Move {n : Nat} : G n → G n → Prop where
 
 /-- Where an actor starts. -/
 def AtStart : store.Pc → Prop
-  | store.Pc.PullStart | store.Pc.CreateStart | store.Pc.SettleStart _ | store.Pc.RmStart
-  | store.Pc.GcStart | store.Pc.UnownedStart => True
+  | store.Pc.PullStart | store.Pc.CreateStart | store.Pc.SettleStart _ | store.Pc.RmStart _
+  | store.Pc.GcStart | store.Pc.UnownedStart | store.Pc.BuildStart => True
   | _ => False
 
 /-- The world a run starts in: the layer is there when the image is, a container row names an
 image that is there (the removal of an image refuses one a container uses), and no pull has
-pinned anything.  Bundle directories may be anywhere (a crash leaves them). -/
+pinned anything, no build either.  Bundle directories may be anywhere (a crash leaves them). -/
 def Consistent {n : Nat} (w : W n) : Prop :=
   (w.image = true → w.layer = true) ∧ (∀ j, w.row j = true → w.image = true) ∧
-    (∀ j, w.pin j = false)
+    (∀ j, w.pin j = false) ∧ (∀ j, w.hold j = false)
 
 /-- A state a run can start in: any actors at their starts, any consistent world. -/
 def Init {n : Nat} (g : G n) : Prop := (∀ i, AtStart (g.pc i)) ∧ Consistent g.w
@@ -143,6 +151,11 @@ def Naming : store.Pc → Prop
 /-- A pull that recorded its image and has not let go of the store. -/
 def Recorded : store.Pc → Prop
   | store.Pc.PullRecorded | store.Pc.PullUnpinned => True
+  | _ => False
+
+/-- A build that pinned its image, from the pin to the end of its hold. -/
+def Building : store.Pc → Prop
+  | store.Pc.BuildPinned | store.Pc.BuildHolding => True
   | _ => False
 
 /-- A collection, from the store it took to the one it lets go. -/

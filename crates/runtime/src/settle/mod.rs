@@ -42,6 +42,10 @@ pub struct SettlePlan {
     /// The lock of the store (`<root>/storage.lock`): held shared while the
     /// container's files are removed
     pub storage_lock: PathBuf,
+    /// The staging area of the store, whose holds pin the images of the
+    /// builds that run: `--rmi` leaves an image one pins
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging: Option<PathBuf>,
     /// Where the events are kept
     pub events: EventLog,
     /// The release of the network

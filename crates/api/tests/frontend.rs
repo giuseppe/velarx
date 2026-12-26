@@ -292,105 +292,6 @@ mod service {
             .boxed()
         }
 
-        /// The context is counted as it comes; the answer says what the
-        /// spec was.
-        #[zlink(return_fds)]
-        async fn image_build(
-            &self,
-            spec: u32,
-            context: Option<u32>,
-            sections: bool,
-            access: Option<u32>,
-            #[zlink(fds)] pipes: Vec<OwnedFd>,
-        ) -> (Result<Stream, EngineError>, Vec<OwnedFd>) {
-            use tokio::io::AsyncReadExt;
-            let mut named = velarx_proto::descriptors::Descriptors::new(pipes);
-            // (the credentials are a sealed memory file, never a pipe)
-            let access_given = named
-                .take_opt("the credentials", access)
-                .unwrap()
-                .map(|fd| {
-                    velarx_base::sealed::read_sealed_whole(&std::fs::File::from(fd), 1 << 20)
-                        .unwrap()
-                });
-            let spec_fd = named.take("the spec", spec).unwrap();
-            let context_fd = named.take_opt("the context", context).unwrap();
-            let mut spec = Vec::new();
-            let mut file = tokio::net::unix::pipe::Receiver::from_owned_fd(spec_fd).unwrap();
-            file.read_to_end(&mut spec).await.unwrap();
-            let spec_text = String::from_utf8(spec.clone()).unwrap();
-            let spec: velarx_proto::buildspec::BuildSpec = serde_json::from_slice(&spec).unwrap();
-            // (the frames of the context; `end` when its end frame came; the
-            // sections of a multipart body: a name, the frames, the empty one)
-            let (mut bytes, mut end) = (0u64, false);
-            let mut named = Vec::new();
-            if let Some(context_fd) = context_fd {
-                let mut file = tokio::net::unix::pipe::Receiver::from_owned_fd(context_fd).unwrap();
-                let mut head = [0u8; 4];
-                let mut section: Option<Vec<u8>> = None;
-                let mut name = String::new();
-                while file.read_exact(&mut head).await.is_ok() {
-                    let n = u32::from_be_bytes(head) as usize;
-                    if n == 0 {
-                        if sections && section.is_some() {
-                            let text = String::from_utf8(section.take().unwrap()).unwrap();
-                            if name != "main" {
-                                named.push(text);
-                            }
-                            continue;
-                        }
-                        end = true;
-                        break;
-                    }
-                    assert!(n <= velarx_proto::build::MAX_CONTEXT_FRAME);
-                    let mut buf = vec![0u8; n];
-                    file.read_exact(&mut buf).await.unwrap();
-                    if sections && section.is_none() {
-                        name = String::from_utf8(buf).unwrap();
-                        section = Some(Vec::new());
-                        continue;
-                    }
-                    if name == "main" || !sections {
-                        bytes += n as u64;
-                    }
-                    if let Some(s) = section.as_mut() {
-                        s.extend_from_slice(&buf);
-                    }
-                }
-            }
-            let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
-            let line = serde_json::json!({"kind": "output", "stream": "stdout", "text": format!(
-                "{bytes} {end} {:?} {:?} {} {} {named:?} {}",
-                spec.client,
-                spec.tags,
-                access_given.is_some(),
-                spec_text.contains("hunter2"),
-                serde_json::to_string(&serde_json::json!({
-                    "quiet": spec.quiet, "layers": spec.layers, "args": spec.build_args,
-                    "ulimits": spec.run.ulimits.len(), "platform": spec.platform,
-                    "contexts": spec.contexts, "secrets": spec.secrets, "remote": spec.remote,
-                    "containerfile": spec.containerfile, "pull": spec.pull,
-                    "squash": [spec.squash, spec.squash_all],
-                })).unwrap(),
-            )});
-            std::io::Write::write_all(
-                &mut std::fs::File::from(write),
-                format!("{line}\n").as_bytes(),
-            )
-            .unwrap();
-            (Ok(Stream { tty: false }), vec![read])
-        }
-
-        async fn image_build_answer(
-            &self,
-            ask: String,
-            answer: u32,
-            #[zlink(fds)] pipes: Vec<OwnedFd>,
-        ) -> Result<Ack, EngineError> {
-            let _ = (ask, answer, pipes);
-            Ok(Ack {})
-        }
-
         async fn image_tag(
             &self,
             name: String,
@@ -1606,6 +1507,139 @@ mod service {
 }
 
 /// Serve `mock` on `socket` (in the `LocalSet` the test runs in).
+/// The builder (`velarx-build service`) of the frontend's builds.
+#[derive(Clone)]
+struct BuilderMock;
+
+mod builder_service {
+    use super::*;
+
+    #[zlink::service(
+        interface = "org.velarx.Builder",
+        vendor = "org.velarx",
+        product = "mock",
+        version = "0",
+        url = "https://example.org"
+    )]
+    impl BuilderMock {
+        /// The context is counted as it comes; the answer says what the
+        /// spec was.
+        #[zlink(return_fds)]
+        async fn image_build(
+            &self,
+            spec: u32,
+            context: Option<u32>,
+            sections: bool,
+            access: Option<u32>,
+            #[zlink(fds)] pipes: Vec<OwnedFd>,
+        ) -> (Result<Stream, EngineError>, Vec<OwnedFd>) {
+            use tokio::io::AsyncReadExt;
+            let mut named = velarx_proto::descriptors::Descriptors::new(pipes);
+            // (the credentials are a sealed memory file, never a pipe)
+            let access_given = named
+                .take_opt("the credentials", access)
+                .unwrap()
+                .map(|fd| {
+                    velarx_base::sealed::read_sealed_whole(&std::fs::File::from(fd), 1 << 20)
+                        .unwrap()
+                });
+            let spec_fd = named.take("the spec", spec).unwrap();
+            let context_fd = named.take_opt("the context", context).unwrap();
+            let mut spec = Vec::new();
+            let mut file = tokio::net::unix::pipe::Receiver::from_owned_fd(spec_fd).unwrap();
+            file.read_to_end(&mut spec).await.unwrap();
+            let spec_text = String::from_utf8(spec.clone()).unwrap();
+            let spec: velarx_proto::buildspec::BuildSpec = serde_json::from_slice(&spec).unwrap();
+            // (the frames of the context; `end` when its end frame came; the
+            // sections of a multipart body: a name, the frames, the empty one)
+            let (mut bytes, mut end) = (0u64, false);
+            let mut named = Vec::new();
+            if let Some(context_fd) = context_fd {
+                let mut file = tokio::net::unix::pipe::Receiver::from_owned_fd(context_fd).unwrap();
+                let mut head = [0u8; 4];
+                let mut section: Option<Vec<u8>> = None;
+                let mut name = String::new();
+                while file.read_exact(&mut head).await.is_ok() {
+                    let n = u32::from_be_bytes(head) as usize;
+                    if n == 0 {
+                        if sections && section.is_some() {
+                            let text = String::from_utf8(section.take().unwrap()).unwrap();
+                            if name != "main" {
+                                named.push(text);
+                            }
+                            continue;
+                        }
+                        end = true;
+                        break;
+                    }
+                    assert!(n <= velarx_proto::build::MAX_CONTEXT_FRAME);
+                    let mut buf = vec![0u8; n];
+                    file.read_exact(&mut buf).await.unwrap();
+                    if sections && section.is_none() {
+                        name = String::from_utf8(buf).unwrap();
+                        section = Some(Vec::new());
+                        continue;
+                    }
+                    if name == "main" || !sections {
+                        bytes += n as u64;
+                    }
+                    if let Some(s) = section.as_mut() {
+                        s.extend_from_slice(&buf);
+                    }
+                }
+            }
+            let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+            let line = serde_json::json!({"kind": "output", "stream": "stdout", "text": format!(
+                "{bytes} {end} {:?} {:?} {} {} {named:?} {}",
+                spec.client,
+                spec.tags,
+                access_given.is_some(),
+                spec_text.contains("hunter2"),
+                serde_json::to_string(&serde_json::json!({
+                    "quiet": spec.quiet, "layers": spec.layers, "args": spec.build_args,
+                    "ulimits": spec.run.ulimits.len(), "platform": spec.platform,
+                    "contexts": spec.contexts, "secrets": spec.secrets, "remote": spec.remote,
+                    "containerfile": spec.containerfile, "pull": spec.pull,
+                    "squash": [spec.squash, spec.squash_all],
+                })).unwrap(),
+            )});
+            std::io::Write::write_all(
+                &mut std::fs::File::from(write),
+                format!("{line}\n").as_bytes(),
+            )
+            .unwrap();
+            (Ok(Stream { tty: false }), vec![read])
+        }
+
+        async fn image_build_answer(
+            &self,
+            ask: String,
+            answer: u32,
+            #[zlink(fds)] pipes: Vec<OwnedFd>,
+        ) -> Result<Ack, EngineError> {
+            let _ = (ask, answer, pipes);
+            Ok(Ack {})
+        }
+    }
+}
+
+/// Serve the builder mock on `socket`.
+fn serve_builder(socket: &Path) {
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    tokio::task::spawn_local(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let stream = zlink::tokio::unix::Stream::try_from(stream).unwrap();
+            let server = zlink::Server::new(zlink::ReadyListener::new(stream), BuilderMock);
+            tokio::task::spawn_local(async move {
+                let _ = server.run().await;
+            });
+        }
+    });
+}
+
 fn serve(socket: &Path, mock: Mock) {
     let listener = tokio::net::UnixListener::bind(socket).unwrap();
     tokio::task::spawn_local(async move {
@@ -1664,13 +1698,18 @@ fn mock(count: usize) -> (Mock, Arc<Mutex<Seen>>) {
     )
 }
 
-/// The router of a frontend that talks to `mock` on a socket of a directory
-/// that stays as long as the first is kept.
+/// The router of a frontend that talks to `mock` (and to the builder mock)
+/// on sockets of a directory that stays as long as the first is kept.
 fn app(mock: Mock) -> (tempfile::TempDir, axum::Router) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("engine.sock");
     serve(&socket, mock);
-    (dir, router(Engine::new(&socket)))
+    let build = dir.path().join("build.sock");
+    serve_builder(&build);
+    (
+        dir,
+        router(Engine::new(&socket).with_builder(velarx_proto::connect::Dial::Path(build), 1)),
+    )
 }
 
 async fn get(
@@ -1726,7 +1765,7 @@ async fn the_tcp_listeners_ask_for_the_token() {
 async fn ping_goes_to_the_engine_and_answers_as_podman() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let (_dir, app) = app(mock(0).0);
+            let (dir, app) = app(mock(0).0);
             for uri in [
                 "/_ping",
                 "/libpod/_ping",
@@ -1739,7 +1778,16 @@ async fn ping_goes_to_the_engine_and_answers_as_podman() {
                 assert_eq!(headers["cache-control"], "no-cache");
                 assert_eq!(headers["libpod-api-version"], "5.8.9");
                 assert_eq!(headers["api-version"], "1.44");
+                assert_eq!(headers["builder-version"], "1");
             }
+            // the classic builder, unless BuildKit is announced
+            let socket = dir.path().join("engine.sock");
+            let buildkit = router(Engine::new(&socket).with_builder(
+                velarx_proto::connect::Dial::Path(dir.path().join("build.sock")),
+                2,
+            ));
+            let (_, headers, _) = get(&buildkit, "GET", "/_ping").await;
+            assert_eq!(headers["builder-version"], "2");
             let (status, headers, body) = get(&app, "HEAD", "/_ping").await;
             assert_eq!(status, 200);
             assert!(body.is_empty());

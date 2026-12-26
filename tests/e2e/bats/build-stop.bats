@@ -70,24 +70,27 @@ wait_run_step () {
     check "no container is left" "" "$("$SH" ps -a --format '{{.ID}}' 2>&1)"
 }
 
-@test "velarx build in an engine of its own, killed: system prune --build removes its container" {
+@test "velarx build in an engine of its own, killed: its RUN container goes with its hold" {
     local log=$WORKDIR/killed-build.log pid build id
     VELARX_SOCKET= "$SH" build -t localhost/stop:killed "$CTX" > "$log" 2>&1 &
     build=$!
     pid=$(wait_run_step "$log")
     [ -n "$pid" ] && [ "$pid" != 0 ] || e2e_die "no RUN container: $(sc ps -a 2>&1)"
     id=$("$SH" ps -a -q --filter is-build=true)
-    check "the RUN container is of this build" "$build" "$("$SH" inspect --format '{{.BuildOwner}}' "$id" 2>&1)"
+    check_match "the RUN container is of a hold of a build" "^build-" \
+        "$("$SH" inspect --format '{{.BuildHold}}' "$id" 2>&1)"
     "$SH" system prune -f --build > /dev/null 2>&1
+    "$SH" container prune -f > /dev/null 2>&1
     check "the container of a build that runs stays" "$id" "$("$SH" ps -a -q --filter is-build=true)"
     kill -KILL "$build"
     wait "$build" || true
-    check "the container of the build that was killed is left" "$id" "$("$SH" ps -a -q --filter is-build=true)"
-    out=$("$SH" system prune -f --build 2>&1)
-    check "system prune --build" 0 $?
-    check "the container of a build that is gone goes" "" "$("$SH" ps -a -q --filter is-build=true)"
+    # (its monitor waits on the lock of the hold: the kill ends it at once)
+    timeout 30 "$SH" container wait --condition removed "$id" > /dev/null 2>&1
+    check "the container of the build that was killed goes" "" "$("$SH" ps -a -q --filter is-build=true)"
     e2e_wait_exit "$pid" 30
     check "its process is gone" gone "$(e2e_alive "$pid")"
+    out=$("$SH" system prune -f --build 2>&1)
+    check "system prune --build" 0 $?
 }
 
 # post_build [CURL ARGS...]: POST /build of the REST API with the context;
@@ -110,6 +113,7 @@ post_build () {
     printf '[build]\nmax_concurrent = 1\nmax_pending = 2\n' >> "$XDG_CONFIG_HOME/velarx/config.toml"
     e2e_start_daemon
     e2e_start_api
+    e2e_start_builder
     tar -C "$CTX" -cf "$WORKDIR/ctx.tar" .
     local a b code i pid
     post_build > "$WORKDIR/rest-a.log" &

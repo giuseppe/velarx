@@ -121,24 +121,6 @@ fn access_without_file(
     Ok(access)
 }
 
-/// What `build` sends: `--creds` and the certificates as they are; the
-/// auth file stays here, and the build asks for the entries of the
-/// endpoints of each reference it pulls (the references are known once the
-/// daemon has read the Containerfile).
-pub(super) fn build_access(
-    args: &cli::RegistryAccessArgs,
-) -> anyhow::Result<(registry::auth::RegistryAccess, Option<registry::AuthConfig>)> {
-    let access = access_without_file(args)?;
-    let Some(path) = &args.authfile else {
-        return Ok((access, None));
-    };
-    check_authfile(path)?;
-    let file = registry::AuthConfig::load_file(path);
-    // (a file that cannot be read is an error now, not at the first pull)
-    file.export_for(&[]).map_err(|e| anyhow::anyhow!(e))?;
-    Ok((access, Some(file)))
-}
-
 /// `--authfile` or `--compat-auth-file` (a Docker config file has the same
 /// `auths`): not both, as podman.
 pub(super) fn one_authfile(

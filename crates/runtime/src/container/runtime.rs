@@ -108,10 +108,11 @@ pub struct ContainerConfig {
     pub working_dir: String,
     pub env: Vec<String>,
     pub labels: HashMap<String, String>,
-    /// The pid of the build process that made the container, from the
-    /// request of the build: never from a label, which an image sets
+    /// The hold of the build that made the container (its name in the
+    /// staging directory of the store), from the request of the build:
+    /// never from a label, which an image sets
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_owner: Option<u32>,
+    pub build_hold: Option<String>,
     pub hostname: String,
     /// The names its /etc/hosts has on the address of a sandbox whose
     /// network gives it as it attaches (on the loopback until then)
@@ -124,6 +125,10 @@ pub struct ContainerConfig {
     pub runtime: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_name: Option<String>,
+    /// The options of the OCI runtime for this container alone, after the
+    /// others (`--debug`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_flags: Vec<String>,
     /// `--user`, else the `User` of the image
     pub user: String,
     /// `--group-add`
@@ -839,6 +844,18 @@ impl OciRuntime {
             runtime_path,
             state_dir: self.state_dir.clone(),
             own_args: own_args_of(name),
+        }
+    }
+
+    /// This runtime with `flags` after its own options (those of a
+    /// container).
+    pub fn with_flags(&self, flags: &[String]) -> Self {
+        let mut own_args = self.own_args.clone();
+        own_args.extend(flags.iter().cloned());
+        Self {
+            runtime_path: self.runtime_path.clone(),
+            state_dir: self.state_dir.clone(),
+            own_args,
         }
     }
 
@@ -2155,6 +2172,11 @@ mod tests {
             );
             // (a path names no table)
             assert_eq!(default.with_runtime(runsc, None).args(), ["--debug"]);
+            // the flags of a container come last
+            assert_eq!(
+                kvm.with_flags(&["--log-format=json".into()]).args(),
+                ["--debug", "--platform=kvm", "--log-format=json"]
+            );
         });
     }
 

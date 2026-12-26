@@ -39,7 +39,7 @@ pub(super) fn effective_user(requested: &str, image: &str) -> String {
 /// `io.velarx.` ones (the CRI's kind of an object), but the version a build
 /// stamps, which podman's `io.buildah.version` is the like of.
 pub(crate) fn is_engine_label(key: &str) -> bool {
-    key.starts_with("io.velarx.") && key != crate::services::build::IDENTITY_LABEL
+    key.starts_with("io.velarx.") && key != velarx_proto::buildwork::IDENTITY_LABEL
 }
 
 /// The labels of a container: the image's under the user's, as podman's

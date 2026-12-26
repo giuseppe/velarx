@@ -53,20 +53,6 @@ impl Local {
         Ok((server, EngineClient::in_process(hand)))
     }
 
-    /// The builds of this engine end as builds asked to stop do, as those of
-    /// the engine service at its end: their RUN containers are the builds'
-    /// own, and nothing would end them after this process.
-    pub fn stop_builds(&self) {
-        let limit = std::time::Duration::from_secs(self.state.config.server.shutdown_timeout_secs);
-        let left = self.rt.block_on(self.state.build.builds.stop_all(limit));
-        if left > 0 {
-            tracing::warn!(
-                "{left} builds did not stop in {}s: `system prune --build` removes their containers",
-                limit.as_secs()
-            );
-        }
-    }
-
     /// Wait until no connection holds the service [`Local::serve`] made (the
     /// work the calls still do after their replies, such as the release of
     /// a lease, is done before the command ends).

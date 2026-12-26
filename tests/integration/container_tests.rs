@@ -649,10 +649,12 @@ async fn test_a_create_syncs_its_bundle_and_the_log_only_for_a_container_that_st
     std::fs::create_dir(&rootfs).unwrap();
     let syncs = || velarx_db::testing::LOG_SYNCS.with(|s| s.take());
     let id = |n: u8| format!("{n:02x}").repeat(32);
+    // (the step of a build that runs: its hold lives)
+    let _hold = velarx_content::pull::holds::Hold::create(&e.staging, "build-1").unwrap();
     let throw_aways: [fn(&mut velarx_wire::request::CreateContainerRequest); 3] = [
         |r| r.auto_remove = true,
         |r| r.volatile = true,
-        |r| r.build_owner = Some(1),
+        |r| r.build_hold = Some("build-1".into()),
     ];
     for (n, throw_away) in throw_aways.into_iter().enumerate() {
         let mut req = create_with_id(&rootfs, &id(n as u8 + 1));

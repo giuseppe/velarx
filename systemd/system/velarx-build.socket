@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=Velarx builder socket
+Documentation=man:velarx-build(1) man:velarx.conf(5)
+
+[Socket]
+# org.velarx.Builder: the builds of the frontends (velarx-api, velarx-kube,
+# buildx through velarx-api), started by the first connection
+ListenStream=/run/velarx/services/build.sock
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target

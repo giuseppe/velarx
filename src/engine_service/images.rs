@@ -112,125 +112,6 @@ pub(super) async fn build_cache_prune(engine: &Engine) -> Result<Reclaimed, Engi
         .map(|space| Reclaimed { space })
 }
 
-pub(super) async fn build(
-    engine: &Engine,
-    spec: u32,
-    context: Option<u32>,
-    sections: bool,
-    access: Option<u32>,
-    pipes: Vec<OwnedFd>,
-) -> (Result<Stream, EngineError>, Vec<OwnedFd>) {
-    with_fds(
-        async {
-            let refused = |m: &str| EngineError::invalid(m.into());
-            let mut named = Descriptors::new(pipes);
-            let spec = named.take("the spec", spec).map_err(EngineError::invalid)?;
-            let context = named
-                .take_opt("the context", context)
-                .map_err(EngineError::invalid)?;
-            let access = registry_access_in(&mut named, access)?;
-            let spec = build_spec(spec).await?;
-            let mut pipes = named.rest().into_iter();
-            let broker = if spec.ssh.is_empty() {
-                None
-            } else {
-                let fd = pipes.next().ok_or_else(|| {
-                    refused("a build with ssh agents carries the socket of their broker")
-                })?;
-                Some(fd)
-            };
-            let stdin = if spec.stdin {
-                let fd = pipes
-                    .next()
-                    .ok_or_else(|| refused("a build with --stdin carries the standard input"))?;
-                Some(fd)
-            } else {
-                None
-            };
-            if pipes.next().is_some() {
-                return Err(refused("a build carries no pipe but those of its call"));
-            }
-            if spec.stdin && spec.client != velarx_proto::buildspec::BuildClient::Cli {
-                return Err(refused(
-                    "only the command line gives its standard input to a build",
-                ));
-            }
-            if sections && context.is_none() {
-                return Err(refused("sections are the content of a context"));
-            }
-            // A directory of the host: no context is sent.
-            if spec.local_dir.is_some() || spec.containerfile_host.is_some() {
-                if context.is_some() || broker.is_some() || stdin.is_some() {
-                    return Err(refused(
-                        "a build of a directory of the host carries no context, agent or input",
-                    ));
-                }
-                let run = engine
-                    .api(ErrorKind::Image, |state| async move {
-                        front::local_build_of(&state.build, spec, access)
-                            .await
-                            .map_err(Into::into)
-                    })
-                    .await?;
-                return engine.build_stream(run);
-            }
-            // A directory the client opened: the engine reads what
-            // the descriptor is, no path.
-            let context = match context {
-                Some(fd)
-                    if is_directory(&fd)
-                        .map_err(|e| EngineError::failed(format!("the build context: {e}")))? =>
-                {
-                    if sections {
-                        return Err(refused(
-                            "sections are the content of a stream, not a directory",
-                        ));
-                    }
-                    if broker.is_some() || stdin.is_some() {
-                        return Err(refused("a build of a directory carries no agent or input"));
-                    }
-                    let run = engine
-                        .api(ErrorKind::Image, |state| async move {
-                            front::dir_build_of(&state.build, spec, access, fd)
-                                .await
-                                .map_err(Into::into)
-                        })
-                        .await?;
-                    return engine.build_stream(run);
-                }
-                other => other,
-            };
-            let source = match context {
-                Some(fd) => match tokio::net::unix::pipe::Receiver::from_owned_fd(fd) {
-                    Ok(r) => front::PipeSource(Some(r)),
-                    Err(e) => {
-                        return Err(EngineError::failed(format!("the build context: {e}")));
-                    }
-                },
-                None => front::PipeSource(None),
-            };
-            if spec.client == velarx_proto::buildspec::BuildClient::Cli {
-                return Box::pin(engine.cli_build(spec, access, source, broker, stdin)).await;
-            }
-            let run = engine
-                .api(ErrorKind::Image, |state| async move {
-                    Box::pin(front::build_of(
-                        &state.build,
-                        spec,
-                        access,
-                        source,
-                        sections,
-                    ))
-                    .await
-                    .map_err(Into::into)
-                })
-                .await?;
-            engine.build_stream(run)
-        }
-        .await,
-    )
-}
-
 pub(super) async fn mount(
     engine: &Engine,
     reference: String,
@@ -258,36 +139,53 @@ pub(super) async fn mount(
     with_fds(mounted.map(|(image, mount)| (ImageMounted { image, mount: 0 }, vec![mount])))
 }
 
-pub(super) async fn build_answer(
+pub(super) async fn event_emit(
     engine: &Engine,
-    ask: String,
-    answer: u32,
-    fds: Vec<OwnedFd>,
+    kind: velarx_proto::workload::EventKind,
+    action: String,
+    id: String,
 ) -> Result<Ack, EngineError> {
-    let mut fds = Descriptors::new(fds);
-    let bytes =
-        take_sealed(&mut fds, Some(answer), MAX_BUILD_ANSWER, "the answer")?.unwrap_or_default();
-    fds.finish().map_err(EngineError::invalid)?;
-    // (not serde's words: they quote what they could not read)
-    let answer = serde_json::from_slice(&bytes).map_err(|_| {
-        EngineError::invalid("the answer is not the credentials by registry".into())
-    })?;
-    if engine.state.build.asks.answer(&ask, answer) {
-        Ok(Ack {})
-    } else {
-        Err(EngineError::NoSuchObject {
-            cause: String::new(),
-            message: "no build asks for credentials".into(),
-        })
+    if kind != velarx_proto::workload::EventKind::Image {
+        return Err(EngineError::invalid(
+            "only the events of images are emitted by a client".into(),
+        ));
     }
+    if !matches!(action.as_str(), "build" | "remove") {
+        return Err(EngineError::invalid(format!(
+            "`{action}` is not an event a client emits"
+        )));
+    }
+    if !velarx_types::digest::is_hex_id(&id) {
+        return Err(EngineError::invalid(format!(
+            "`{id}` is not the id of an image"
+        )));
+    }
+    engine
+        .run(|state| async move {
+            state
+                .podman
+                .events
+                .emit(podman::events::Event::new(kind, &action, &id, ""));
+            Ack {}
+        })
+        .await
 }
 
 pub(super) async fn build_prune(engine: &Engine) -> Result<BuildPruned, EngineError> {
     engine
         .api(ErrorKind::None, |state| async move {
-            front::build_prune(&state.build, &BuildHost(state.clone()))
-                .await
-                .map_err(Into::into)
+            let (ids, mut space) = state.image_service.prune_build_cache().await?;
+            // (and the directories of RUN --mount=type=cache nothing uses)
+            space += podman::images::prune_build_cache_of(&state).await?;
+            for id in &ids {
+                state.podman.events.emit(podman::events::Event::new(
+                    velarx_proto::workload::EventKind::Image,
+                    "remove",
+                    id,
+                    "",
+                ));
+            }
+            Ok(BuildPruned { ids, space })
         })
         .await
 }
@@ -378,6 +276,9 @@ pub(super) async fn pull(
 ) -> impl futures::Stream<Item = Result<zlink::Reply<Pulled>, EngineError>> + Unpin {
     use futures::StreamExt;
     let opened = (|| {
+        if let Some(hold) = &spec.hold {
+            super::builds::live_hold(engine, hold)?;
+        }
         let mut fds = Descriptors::new(fds);
         let access = registry_access_in(&mut fds, access)?;
         let target = match spec.source_fd {
@@ -419,6 +320,7 @@ pub(super) async fn pull(
             access,
             sources: spec.sources,
             policy_namespace: spec.policy_namespace,
+            hold: spec.hold,
         };
         podman::images::pull::pull_images(&state, args, tx).await
     });

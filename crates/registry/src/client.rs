@@ -3014,6 +3014,7 @@ mod tests {
 
     use super::*;
     use crate::hints::Hint;
+    use crate::platform::{cpu_variant, oci_arch};
     use crate::target::*;
 
     /// Only a 401 or a 403 is a refusal of the credentials.

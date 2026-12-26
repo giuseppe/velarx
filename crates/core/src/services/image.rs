@@ -73,6 +73,9 @@ pub struct PullOptions {
     /// The list of fetchers of this pull (`--sources`), the head first;
     /// none: `[pull] sources`
     pub sources: Option<Vec<String>>,
+    /// The hold of a build (live, by its name) that pins the image as it
+    /// is recorded, or as it is found when the store has it
+    pub hold: Option<String>,
 }
 
 impl Default for PullOptions {
@@ -82,6 +85,7 @@ impl Default for PullOptions {
             platform: None,
             access: Default::default(),
             sources: None,
+            hold: None,
         }
     }
 }
@@ -176,7 +180,7 @@ pub(crate) use storage::leave_inlined;
 
 pub use archive::LoadedImage;
 pub use artifact::ArtifactOptions;
-pub use commit::{Changes, CommitOptions, ConfigEdit};
+pub use commit::{walk_options, Changes, CommitOptions, ConfigEdit};
 pub use manifest::{AddOptions, InstanceOptions, ListPushOptions, ManifestList, ManifestRequest};
 pub use push::{check_manifest_format, PathPush, PushOptions, PushResult, TransportPush};
 pub use search::{SearchFilter, SearchOptions};
@@ -744,7 +748,8 @@ impl ImageService {
         progress_tx: mpsc::Sender<TransferProgress>,
     ) -> ImageResult<PullResult> {
         // (a lazy pull outlives this command: the engine service makes it)
-        if lazy.is_lazy() {
+        // (not a pull for a hold: the engine service does not hold it)
+        if lazy.is_lazy() && options.hold.is_none() {
             if let Some(h) = self.hand_off() {
                 return h.pull_lazy(reference, lazy, options).await;
             }
@@ -768,6 +773,7 @@ impl ImageService {
                 certs: options.access.certs.is_some(),
             },
             platform,
+            hold: options.hold.clone(),
         };
         // A short name can mean several images: they are tried in order.
         let candidates = self.candidates(reference)?;
@@ -1201,7 +1207,7 @@ impl ImageService {
     /// `alg` (SHA-512 on a kernel or file system that lacks it) fails here,
     /// by name, before anything is made, and never falls back to another
     /// hash.  SHA-256 is what every store takes.
-    pub(crate) fn check_digest_algorithm(&self, alg: Algorithm) -> ImageResult<()> {
+    pub fn check_digest_algorithm(&self, alg: Algorithm) -> ImageResult<()> {
         if alg == Algorithm::Sha256 || self.fsverity == velarx_storage::VerityMode::Off {
             return Ok(());
         }
@@ -1259,10 +1265,7 @@ impl ImageService {
             )));
         }
         // (the rows go with the lock of the store held exclusive, for a
-        // forced removal too: what a pull reads of the image holds it shared.
-        // A build that pins the image holds it shared while it does: asked
-        // under the exclusive one, the image is pinned or still free; a
-        // forced removal takes it away pinned)
+        // forced removal too: what a pull reads of the image holds it shared)
         let exclusive = StoreHeld::wait(
             &StorageLock::path_of_staging(&self.staging_dir),
             StoreRole::Take,
@@ -1282,7 +1285,17 @@ impl ImageService {
         // have removed the image: then it is not there, as for a removal
         // that comes after)
         let (found, users) = self.look_under_lock(&image.id).await?;
-        let image = match (image_verdict(found.is_some(), !users.is_empty()), found) {
+        // (a build pins an image under the lock held shared, after it
+        // looked that the image is there: asked under the exclusive one, the
+        // image is pinned or still free.  A forced removal takes it pinned,
+        // as podman's rmi -f; a prune is never forced)
+        let forced = force && !unless_pinned;
+        let pinned = found.is_some() && !forced && self.image_is_pinned(&image.id)?;
+        if !forced {
+            velarx_lock_core::traced!(saw_store(|s| s.image_pinned = Some(pinned)));
+        }
+        let verdict = image_verdict(found.is_some(), !users.is_empty(), pinned, forced);
+        let image = match (verdict, found) {
             (ImageVerdict::Go, Some(found)) => found,
             (ImageVerdict::InUse, _) => {
                 return Err(ImageError::Storage(format!(
@@ -1295,16 +1308,14 @@ impl ImageService {
                     }
                 )))
             }
+            (ImageVerdict::Pinned, _) if unless_pinned => return Ok(None),
+            (ImageVerdict::Pinned, _) => {
+                return Err(ImageError::Storage(
+                    "image is in use by a build in progress: wait for it, or force".into(),
+                ))
+            }
             _ => return Err(ImageError::NotFound(reference.to_string())),
         };
-        if (unless_pinned || !force) && self.image_is_pinned(&image.id)? {
-            if unless_pinned {
-                return Ok(None);
-            }
-            return Err(ImageError::Storage(
-                "image is in use by a build in progress: wait for it, or force".into(),
-            ));
-        }
         // (a removal that had the lock first may have removed it: then it
         // is not there, as for a removal that comes after)
         let deleted = match unchanged {

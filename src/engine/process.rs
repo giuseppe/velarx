@@ -65,10 +65,6 @@ fn end() {
     ENDED.call_once(|| {
         let Some(engine) = ENGINE.get() else { return };
         if let Some(s) = SERVICE.get() {
-            // The builds first, as the engine service does at its end: a
-            // build runs on the thread of the service, and stopping the
-            // service drops it there, its RUN container left running.
-            engine.stop_builds();
             let activity = {
                 let mut server = s.server.locked();
                 server.stop();
