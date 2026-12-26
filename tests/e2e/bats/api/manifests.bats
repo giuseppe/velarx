@@ -206,7 +206,8 @@ test_manifest_artifact () { # REQUEST-JSON-FIELDS EXPECTED...
 Deleted: $cid" "$out"
     "$CLI" manifest exists clist
     check "the list is gone" 1 $?
-    check_match "rm of a missing list" "no such manifest list" "$("$CLI" manifest rm clist 2>&1)"
+    # (the words of podman, as cli-compat.bats checks them)
+    check_match "rm of a missing list" "clist: image not known" "$("$CLI" manifest rm clist 2>&1)"
     check "manifest rm" 0 $?
     pm manifest exists mlist
     check "the list is gone" 1 $?
