@@ -440,6 +440,8 @@ enum Commit {
     Linking,
     /// The staged name went and the store does not have the file
     Lost,
+    /// Nothing
+    Nothing,
 }
 
 /// A fetcher that stages the file `body` as its fs-verity digest, and before
@@ -471,11 +473,11 @@ impl StagingFetcher for CommittedMeanwhile {
             std::fs::write(&staged, &self.body).map_err(failed)?;
             let object = velarx_storage::Object::new(name, false).unwrap();
             let stored = self.store.join(object.rel());
-            if !matches!(self.commit, Commit::Lost) {
+            if matches!(self.commit, Commit::Took | Commit::Linking) {
                 std::fs::create_dir_all(stored.parent().unwrap()).map_err(failed)?;
                 std::fs::hard_link(&staged, &stored).map_err(failed)?;
             }
-            if !matches!(self.commit, Commit::Linking) {
+            if matches!(self.commit, Commit::Took | Commit::Lost) {
                 std::fs::remove_file(&staged).map_err(failed)?;
             }
         }
@@ -527,6 +529,7 @@ async fn a_file_a_lazy_commit_took_meanwhile_is_the_store_s() {
                 assert!(session.holds(&key, body.len() as u64).unwrap());
                 assert!(session.commit(None).unwrap().is_empty());
             }
+            Commit::Nothing => unreachable!("not of this test"),
             Commit::Lost => {
                 let e = walked.unwrap_err().to_string();
                 assert!(e.contains("first") && e.contains(&key), "{e}");
@@ -534,4 +537,71 @@ async fn a_file_a_lazy_commit_took_meanwhile_is_the_store_s() {
             }
         }
     }
+}
+
+/// A store whose files a pull counts on none of: the one that is pulled
+/// again because a file it counted on was gone.
+struct CountsNone(velarx_storage::FileStore);
+
+impl crate::pull::session::Held for CountsNone {
+    fn holds(&self, _key: &str, _size: u64) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    fn counts(&self) -> bool {
+        false
+    }
+
+    fn open(&self, key: &str) -> Option<velarx_storage::ChunkFile> {
+        crate::pull::session::Held::open(&self.0, key)
+    }
+
+    fn others(&self) -> bool {
+        true
+    }
+
+    fn sync(&self) -> velarx_base::sync::SyncMode {
+        crate::pull::session::Held::sync(&self.0)
+    }
+}
+
+/// The copy such a pull makes of a staged file is checked as it is made:
+/// other bytes than the name says fail the pull naming the fetcher and the
+/// file, and nothing is staged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_copied_from_a_staging_with_wrong_bytes_fails_the_pull_naming_the_fetcher() {
+    let key = velarx_storage::fsverity_digest_of(
+        velarx_types::digest::Algorithm::Sha256,
+        b"what the table says",
+    );
+    let (desc, mut toc) = layer_and_toc();
+    let mut entry = velarx_storage::TocEntry::new("shared", velarx_storage::TocEntryType::Reg);
+    entry.size = b"what the table says".len() as u64;
+    entry.fsverity = velarx_storage::to_toc(&key);
+    toc.entries.push(entry);
+    let root = tempfile::tempdir().unwrap();
+    let fetcher = Arc::new(CommittedMeanwhile {
+        body: b"what the fetcher wrote".to_vec(),
+        store: root.path().join("objects"),
+        commit: Commit::Nothing,
+    });
+    let (staged, _keep) = walk_of(vec![("first", fetcher)], Arc::new(Stages), root.path()).await;
+    let store = velarx_storage::FileStore::new(root.path().join("objects")).unwrap();
+    let session =
+        crate::pull::session::Session::create(root.path(), Arc::new(CountsNone(store))).unwrap();
+    let sink: Arc<Session> = session.clone();
+    let layer = staged.open_layer(&desc).await.unwrap();
+    let walked = staged
+        .fetch_files(
+            &layer,
+            &desc,
+            (&toc, &toc_z(&toc)),
+            (vec![key.clone()], &Reuses::default()),
+            (&sink, &Arc::new(tokio::sync::Semaphore::new(2))),
+            &|_| {},
+        )
+        .await;
+    let e = walked.unwrap_err().to_string();
+    assert!(e.contains("first") && e.contains(&key), "{e}");
+    assert!(!session.has_staged(&key));
 }

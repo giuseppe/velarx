@@ -33,6 +33,9 @@ pub trait Held: Send + Sync {
     /// Whether the store has the file `key` whole as an object of its own,
     /// `size` bytes long (and with fs-verity where it keeps it).
     fn holds(&self, key: &str, size: u64) -> io::Result<bool>;
+    /// Whether the pull counts on the files of the store: one that does not
+    /// names none of them, and [`Held::holds`] says no to each.
+    fn counts(&self) -> bool;
     /// The content of `key` wherever the store has it: its own object, the
     /// object of a read-only store, or the file in the image of a layer
     /// (`layers.inline`), as the extent of a file.
@@ -48,6 +51,10 @@ pub trait Held: Send + Sync {
 impl Held for FileStore {
     fn holds(&self, key: &str, size: u64) -> io::Result<bool> {
         Ok(FileStore::holds(self, key, size))
+    }
+
+    fn counts(&self) -> bool {
+        true
     }
 
     fn open(&self, key: &str) -> Option<velarx_storage::ChunkFile> {
@@ -396,7 +403,10 @@ impl Session {
             let size = velarx_storage::copy_sparse(&mut from, &to, |b| hasher.update(b))?;
             let got = hasher.finish();
             if got != digest {
-                return Err(io::Error::other(format!("its content is {got}")));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("its content is {got}"),
+                ));
             }
             Ok(size)
         })();
@@ -624,6 +634,14 @@ impl Session {
     /// [`Session::adopt_file`].  Whether the file was kept: a content that
     /// is staged or in the store is not, and its name stays in the staging
     /// that goes with the layer.
+    ///
+    /// The staging of a layer is shared with lazy pulls, whose commit takes
+    /// files from it, and what a session finds gone is the store's object,
+    /// which a pull that counts on no file of the store cannot name: such a
+    /// pull makes its own copy of a file known by its fs-verity digest
+    /// here, from the descriptor, so that no later step looks at a name a
+    /// commit can take.  Fails with [`io::ErrorKind::InvalidData`] when the
+    /// content copied is not what `digest` says.
     pub fn adopt_staged(
         &self,
         layer: &Arc<LayerStaging>,
@@ -634,6 +652,14 @@ impl Session {
         let rel = crate::stager::staged_rel(digest)
             .and_then(|r| r.strip_prefix("files/").map(str::to_string))
             .ok_or_else(|| io::Error::other(format!("{digest} is not the key of a file")))?;
+        if let Some(name) = verity_keyed.filter(|_| !self.held.counts()) {
+            if self.staged.locked().contains_key(digest) {
+                return Ok(false);
+            }
+            self.stage_from(file, digest)?;
+            self.known_by_verity(digest, name);
+            return Ok(true);
+        }
         let size = file.metadata()?.len();
         let path = layer.files().join(rel);
         self.stage_in(layer, &path, digest, size, Some(verity_keyed))
@@ -2021,15 +2047,21 @@ mod tests {
     struct TakenAtLook {
         store: FileStore,
         armed: Mutex<Option<(PathBuf, bool)>>,
+        /// The pull counts on no file of the store
+        counts_none: bool,
     }
 
     impl Held for TakenAtLook {
         fn holds(&self, key: &str, size: u64) -> io::Result<bool> {
-            let had = Held::holds(&self.store, key, size)?;
+            let had = !self.counts_none && Held::holds(&self.store, key, size)?;
             if let Some((staged, linking)) = self.armed.locked().take() {
                 lazy_commit_takes(&staged, &self.store, key, linking);
             }
             Ok(had)
+        }
+
+        fn counts(&self) -> bool {
+            !self.counts_none
         }
 
         fn open(&self, key: &str) -> Option<velarx_storage::ChunkFile> {
@@ -2037,7 +2069,7 @@ mod tests {
         }
 
         fn others(&self) -> bool {
-            false
+            self.counts_none
         }
 
         fn sync(&self) -> velarx_base::sync::SyncMode {
@@ -2050,6 +2082,7 @@ mod tests {
     /// file's key and where it is staged.
     fn staged_by_verity(
         tmp: &Path,
+        counts_none: bool,
     ) -> (
         Arc<Session>,
         Arc<TakenAtLook>,
@@ -2060,6 +2093,7 @@ mod tests {
         let store = Arc::new(TakenAtLook {
             store: FileStore::new(tmp.join("files")).unwrap(),
             armed: Mutex::default(),
+            counts_none,
         });
         let root = tmp.join("staging");
         let s = Session::create(&root, store.clone()).unwrap();
@@ -2084,7 +2118,7 @@ mod tests {
     fn a_file_a_lazy_commit_takes_as_the_commit_looks_is_the_store_s() {
         for linking in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
-            let (s, store, key, path, _layer) = staged_by_verity(tmp.path());
+            let (s, store, key, path, _layer) = staged_by_verity(tmp.path(), false);
             *store.armed.locked() = Some((path, linking));
             let committed = s.commit(None).unwrap();
             assert_eq!(
@@ -2099,12 +2133,41 @@ mod tests {
         }
     }
 
+    /// A pull that counts on no file of the store cannot take the store's
+    /// object for a file a lazy commit took from the staging it shares: it
+    /// has its own copy from the start, and commits that whenever the
+    /// staged name goes (before the verification, or after it) or gets the
+    /// store's name too.
+    #[test]
+    fn a_pull_that_counts_on_no_store_file_keeps_what_a_lazy_commit_takes() {
+        for (linking, after_verify) in [(false, false), (true, false), (false, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (s, store, key, path, _layer) = staged_by_verity(tmp.path(), true);
+            let take = || lazy_commit_takes(&path, &store.store, &key, linking);
+            if !after_verify {
+                take();
+            }
+            let verified = s.verify(None).unwrap();
+            if after_verify {
+                take();
+            }
+            let (_, at) = verified.objects().unwrap();
+            for staged in at.values() {
+                assert_eq!(fs::read(staged).unwrap(), b"shared with a lazy layer");
+            }
+            let committed = s.commit_verified(verified).unwrap();
+            assert_eq!(committed.len(), 1, "{linking} {after_verify}");
+            assert_eq!(committed[0].digest, key);
+            assert!(s.puts().contains_local(&key));
+        }
+    }
+
     /// The same, when the commit of the lazy layer takes the file after the
     /// session verified it, before its link.
     #[test]
     fn a_file_a_lazy_commit_took_after_the_verification_is_the_store_s() {
         let tmp = tempfile::tempdir().unwrap();
-        let (s, store, key, path, _layer) = staged_by_verity(tmp.path());
+        let (s, store, key, path, _layer) = staged_by_verity(tmp.path(), false);
         let verified = s.verify(None).unwrap();
         lazy_commit_takes(&path, &store.store, &key, false);
         let committed = s.commit_verified(verified).unwrap();
@@ -2123,7 +2186,7 @@ mod tests {
     #[test]
     fn a_file_gone_that_the_store_does_not_have_fails_the_commit() {
         let tmp = tempfile::tempdir().unwrap();
-        let (s, _store, key, path, _layer) = staged_by_verity(tmp.path());
+        let (s, _store, key, path, _layer) = staged_by_verity(tmp.path(), false);
         let verified = s.verify(None).unwrap();
         fs::remove_file(&path).unwrap();
         let e = s.commit_verified(verified).unwrap_err().to_string();

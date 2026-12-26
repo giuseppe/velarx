@@ -36,7 +36,17 @@ pub(super) fn give(
             _ => return Err(e),
         },
     };
-    sink.adopt_staged(layer, &file, key, named.map(|(name, _)| name))?;
+    sink.adopt_staged(layer, &file, key, named.map(|(name, _)| name))
+        .map_err(|e| match e.kind() {
+            // (the copy a pull makes of it reads it)
+            std::io::ErrorKind::InvalidData => {
+                reject_staged(&layer.dir, key);
+                ImageError::Contradicted(format!(
+                    "the staged file {key} is not what its name says: {e}"
+                ))
+            }
+            _ => ImageError::from(e),
+        })?;
     Ok(())
 }
 

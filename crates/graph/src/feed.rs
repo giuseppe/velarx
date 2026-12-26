@@ -573,6 +573,10 @@ impl StoreHeld {
 }
 
 impl Held for StoreHeld {
+    fn counts(&self) -> bool {
+        self.counted
+    }
+
     fn holds(&self, key: &str, size: u64) -> std::io::Result<bool> {
         if !self.counted {
             return Ok(false);
