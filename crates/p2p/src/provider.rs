@@ -3856,10 +3856,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fake.sizes.lock().unwrap().clone().len(), 1);
-        // striping off
+        // striping off (and hedging: a second peer is asked when the first
+        // takes longer than its usual time, which this test does not control)
         let big = big_chunks(8);
         let fake = Arc::new(Fake::default());
         let off = PeerSource::with_peers(Arc::new(fake.clone())).with_policy(Policy {
+            hedge: false,
             stripe_peers: 1,
             ..Policy::default()
         });
