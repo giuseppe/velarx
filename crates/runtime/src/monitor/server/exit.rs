@@ -163,6 +163,11 @@ impl Monitor {
         self.out_r = None;
         self.err_r = None;
         self.pty = None;
+        // (the output is read: its deadline, past, would wake the loop for
+        // as long as the restart waits)
+        if let Some(e) = &mut self.exited {
+            e.drain_until = None;
+        }
         let delay = self.restarts.count();
         diag(&format!(
             "the container exited with {}: restart {} in {delay:?}",
