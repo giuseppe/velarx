@@ -222,7 +222,26 @@ fn spawn_connection<S>(
             if let Some(socket) = &socket {
                 req.extensions_mut().insert(socket.clone());
             }
-            async move { router.call(req).await }
+            let outlives = crate::podman::outlives_client(req.method(), req.uri().path());
+            let answer = router.call(req);
+            // (spawned here, not when the future below is first polled: the
+            // connection of a client that left is dropped with that future,
+            // at any await of it, the reading of the body included)
+            let answer = match outlives {
+                true => Ok(tokio::spawn(answer)),
+                false => Err(answer),
+            };
+            async move {
+                match answer {
+                    Ok(task) => task.await.unwrap_or_else(|e| {
+                        warn!("API: a request failed: {e}");
+                        Ok(axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        ))
+                    }),
+                    Err(answer) => answer.await,
+                }
+            }
         });
         // Header names as Go writes them (`Api-Version`), which some
         // clients compare
@@ -350,6 +369,38 @@ mod tests {
     use std::cell::Cell;
     use std::pin::pin;
     use std::time::Duration;
+
+    /// An exec start whose client leaves while its body is read is carried
+    /// out all the same.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_that_outlives_its_client_is_carried_out() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::mpsc;
+        let (began, mut begun) = mpsc::unbounded_channel();
+        let (read, mut reads) = mpsc::unbounded_channel();
+        let router = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let (began, read) = (began.clone(), read.clone());
+            async move {
+                began.send(()).unwrap();
+                let body = axum::body::to_bytes(req.into_body(), 16).await;
+                read.send(body.map(|b| b.to_vec()).map_err(|e| e.to_string()))
+                    .unwrap();
+            }
+        });
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        let activity = std::sync::Arc::new(velarx_proto::serving::Activity::default());
+        super::spawn_connection(server, None, router, activity.begin(), &activity, None);
+        client
+            .write_all(b"POST /exec/x/start HTTP/1.1\r\nContent-Length: 2\r\n\r\n")
+            .await
+            .unwrap();
+        begun.recv().await.unwrap();
+        // (on the one thread, the server runs again only once this test
+        // waits: it finds the body and the end of the stream together)
+        client.write_all(b"{}").await.unwrap();
+        drop(client);
+        assert_eq!(reads.recv().await, Some(Ok(b"{}".to_vec())));
+    }
 
     /// A frontend that stopped asks its connection to end once, and the
     /// task waits for it: no loop that asks again without yielding.

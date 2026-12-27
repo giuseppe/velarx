@@ -204,14 +204,7 @@ async fn start(mut call: Call) -> ApiResult {
     let id = call.param(0).to_string();
     let int = |k| field(&b, k).and_then(Value::as_i64).unwrap_or(0);
     let (detach, h, w) = (flag(&b, "Detach")?, int("h"), int("w"));
-    // (in a task of its own: a client that hangs up before the answer, which
-    // drops this request, still has its command started, and it goes on, as
-    // podman's)
-    let engine = call.engine.clone();
-    let started = tokio::spawn(async move { engine.exec_start(&id, upgraded, detach, h, w).await })
-        .await
-        .map_err(|e| ApiError::internal(format!("exec start: {e}")))?;
-    match started? {
+    match call.engine.exec_start(&id, upgraded, detach, h, w).await? {
         None => Ok(reply::empty(200)),
         Some(h) => hijack::respond(&mut call, h),
     }
@@ -246,7 +239,16 @@ pub(super) static ROUTES: &[Route] = &[
     route!("POST", "/exec/{}/kill", LIBPOD, Exec, kill),
     route!("POST", "/containers/{}/exec", BOTH, Container, create),
     route!("GET", "/exec/{}/json", BOTH, Exec, inspect),
-    route!("POST", "/exec/{}/start", BOTH, Exec, start),
+    // (a client that hangs up before the answer still has its command
+    // started, and it goes on, as podman's)
+    route!(
+        "POST",
+        "/exec/{}/start",
+        BOTH,
+        Exec,
+        start,
+        outlives_client = true
+    ),
     route!("POST", "/exec/{}/resize", BOTH, Exec, resize),
     route!("POST", "/exec/{}/remove", LIBPOD, Exec, remove),
 ];

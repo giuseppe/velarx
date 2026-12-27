@@ -398,8 +398,10 @@ PY
         fail "rpol was not restarted twice within 30 s"
     n=$(pm inspect rpol --format '{{.RestartCount}}')
     check_match "restarted by its policy" "^[2-9]|^[1-9][0-9]" "$n"
-    e2e_wait_condition rpol running 30 || fail "rpol running again within 30 s"
-    check "and running again" running "$(pm inspect rpol --format '{{.State.Status}}')"
+    # (the wait is the check: a run lasts half a second, so a later inspect
+    # may come between two runs and see it exited)
+    e2e_wait_condition rpol running 30
+    check "and running again" 0 $?
     pm stop -t 1 rpol > /dev/null
     n=$(pm inspect rpol --format '{{.RestartCount}}')
     # (a window in which a restart of the policy would have come: no event

@@ -56,17 +56,23 @@ pub struct Route {
     pub flags: u8,
     pub kind: Kind,
     pub handler: fn(Call) -> HandlerFuture,
+    /// The request is carried out also when its client leaves before the
+    /// answer (another one is dropped with its connection)
+    pub outlives_client: bool,
 }
 
-/// `route!("GET", "/containers/json", BOTH, Container, containers::list)`
+/// `route!("GET", "/containers/json", BOTH, Container, containers::list)`;
+/// `, outlives_client = true` after the handler sets
+/// [`Route::outlives_client`].
 macro_rules! route {
-    ($m:literal, $p:literal, $f:ident, $k:ident, $h:path) => {
+    ($m:literal, $p:literal, $f:ident, $k:ident, $h:path $(, outlives_client = $outlives:literal)?) => {
         $crate::podman::Route {
             method: $m,
             pattern: $p,
             flags: $crate::podman::$f,
             kind: $crate::podman::error::Kind::$k,
             handler: |c| Box::pin($h(c)),
+            outlives_client: false $(|| $outlives)?,
         }
     };
 }
@@ -213,6 +219,13 @@ fn find_route<'a>(tables: &[&'a [Route]], method: &Method, libpod: bool, path: &
     } else {
         Found::None
     }
+}
+
+/// Whether the request of `method` and `path` (as received) is one of a
+/// route with [`Route::outlives_client`].
+pub fn outlives_client(method: &Method, path: &str) -> bool {
+    let (libpod, path) = split_libpod(split_version(path).1);
+    matches!(find_route(&tables(), method, libpod, path), Found::Route(r, _) if r.outlives_client)
 }
 
 fn common_headers(res: &mut Response) {
