@@ -197,8 +197,9 @@ def needed(config):
     return out
 
 
-def check_store(root, where, offline=False):
-    """The invariants of a store with nothing running on it."""
+def check_store(root, where, offline=False, removing_volumes=()):
+    """The invariants of a store with nothing running on it (and, offline,
+    of one whose removal of the volumes removing_volumes is under way)."""
     db = db_path(root)
     if not os.path.exists(db):
         return
@@ -228,7 +229,10 @@ def check_store(root, where, offline=False):
                         fail("%s: container %s needs %s, which is gone" % (where, name, n))
         vols = c.execute("SELECT name, mountpoint FROM volumes").fetchall()
         for name, mp in vols:
-            if mp.startswith(os.path.join(root, "volumes")) and not os.path.isdir(mp):
+            # (a removal moves the directory away before it deletes the row;
+            # the next command finishes it)
+            if name not in removing_volumes and \
+                    mp.startswith(os.path.join(root, "volumes")) and not os.path.isdir(mp):
                 fail("%s: volume %s has a row and no directory" % (where, name))
         for sid, name, going in c.execute("SELECT id, name, deleting FROM secrets"):
             if not going and not os.path.exists(os.path.join(root, "secrets", sid)) \
@@ -602,8 +606,11 @@ class Devices:
     def down(self):
         umount([self.points[k] for k in ("volumes", "bundles", "db") if
                 os.path.ismount(self.points[k])])
+        # (the logs have the last writes once their devices are gone)
         for d in self.dm:
-            subprocess.run(["dmsetup", "remove", "--retry", d], capture_output=True)
+            r = subprocess.run(["dmsetup", "remove", "--retry", d], capture_output=True, text=True)
+            if r.returncode != 0:
+                fail("dmsetup remove %s: %s" % (d, r.stderr.strip()))
         for l in self.loops:
             subprocess.run(["losetup", "-d", l], capture_output=True)
         self.dm, self.loops = [], []
@@ -753,11 +760,18 @@ def replay_and_check(a, v, devs, expect):
             subprocess.run(["rm", "-rf", a.state])
             os.makedirs(a.state, exist_ok=True)
             where = "power loss at %s" % m
-            check_store(a.root, where, offline=True)
+            settled = {}
             for _, checks in expect[:i + 1]:
                 for what, want in checks:
                     # (only the last word on a name counts)
                     states[what] = want
+                    if want is not None:
+                        settled[what] = want
+            # (there, and changing: a removal.  The mark of the volumes is
+            # taken after that of the database, and may see its first step)
+            removing = {key for (kind, key), want in states.items()
+                        if kind == "volume" and want is None and settled.get((kind, key))}
+            check_store(a.root, where, offline=True, removing_volumes=removing)
             for what, want in states.items():
                 if want is not None and present(a.root, what) != want:
                     row = ""
