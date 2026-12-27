@@ -3,12 +3,13 @@
 
 use std::io;
 use std::path::Path;
+use velarx_sys::flock::Held;
 
 /// Lock the file `path` (created when it is not there) exclusively.  The
 /// removal of a container unlinks the file while it holds the lock: a lock
 /// on a file that is gone is none, the one that waited takes the lock again
 /// on the file that replaces it (else two processes would hold "the" lock).
-pub fn exclusive(path: &Path) -> io::Result<std::fs::File> {
+pub fn exclusive(path: &Path) -> io::Result<Held> {
     use std::os::unix::fs::OpenOptionsExt;
     loop {
         if let Some(dir) = path.parent() {
@@ -21,16 +22,16 @@ pub fn exclusive(path: &Path) -> io::Result<std::fs::File> {
             .mode(0o600)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(path)?;
-        velarx_sys::flock::flock_retrying(&file, rustix::fs::FlockOperation::LockExclusive)?;
-        if is_file_at(&file, path)? {
-            return Ok(file);
+        let held = Held::lock(file, rustix::fs::FlockOperation::LockExclusive)?;
+        if is_file_at(held.file(), path)? {
+            return Ok(held);
         }
     }
 }
 
 /// [`exclusive`] on the file `path` as it is, never made: none when it is
 /// not there (the container is removed, the removal took its file away).
-pub fn exclusive_existing(path: &Path) -> io::Result<Option<std::fs::File>> {
+pub fn exclusive_existing(path: &Path) -> io::Result<Option<Held>> {
     use std::os::unix::fs::OpenOptionsExt;
     loop {
         let file = match std::fs::OpenOptions::new()
@@ -42,17 +43,17 @@ pub fn exclusive_existing(path: &Path) -> io::Result<Option<std::fs::File>> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        velarx_sys::flock::flock_retrying(&file, rustix::fs::FlockOperation::LockExclusive)?;
-        if is_file_at(&file, path)? {
-            return Ok(Some(file));
+        let held = Held::lock(file, rustix::fs::FlockOperation::LockExclusive)?;
+        if is_file_at(held.file(), path)? {
+            return Ok(Some(held));
         }
     }
 }
 
 /// Remove the file `path` of the lock `held`, taken for a container whose
 /// row is gone: taking it made the file again, which nothing else removes.
-pub fn remove_held(path: &Path, held: &std::fs::File) -> io::Result<()> {
-    if !is_file_at(held, path)? {
+pub fn remove_held(path: &Path, held: &Held) -> io::Result<()> {
+    if !is_file_at(held.file(), path)? {
         return Ok(());
     }
     match std::fs::remove_file(path) {
@@ -86,7 +87,7 @@ mod tests {
         assert!(!path.exists());
         let other = exclusive(&path).unwrap();
         remove_held(&path, &held).unwrap();
-        assert!(is_file_at(&other, &path).unwrap());
+        assert!(is_file_at(other.file(), &path).unwrap());
     }
 
     /// A lock on a file that is not there is none, and makes no file.
@@ -99,7 +100,7 @@ mod tests {
         let held = exclusive(&path).unwrap();
         drop(held);
         let held = exclusive_existing(&path).unwrap().unwrap();
-        assert!(is_file_at(&held, &path).unwrap());
+        assert!(is_file_at(held.file(), &path).unwrap());
     }
 
     /// A lock on a file that was unlinked while it was waited for is none:
@@ -110,12 +111,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.lock");
         let holder = exclusive(&path).unwrap();
-        assert!(is_file_at(&holder, &path).unwrap());
+        assert!(is_file_at(holder.file(), &path).unwrap());
         std::fs::remove_file(&path).unwrap();
-        assert!(!is_file_at(&holder, &path).unwrap());
+        assert!(!is_file_at(holder.file(), &path).unwrap());
         let second = exclusive(&path).unwrap();
-        assert!(!is_file_at(&holder, &path).unwrap());
-        assert!(is_file_at(&second, &path).unwrap());
+        assert!(!is_file_at(holder.file(), &path).unwrap());
+        assert!(is_file_at(second.file(), &path).unwrap());
         // the lock of the new file excludes a third holder
         let third = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         assert!(

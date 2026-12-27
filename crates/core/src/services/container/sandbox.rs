@@ -52,7 +52,7 @@ pub(in crate::services) struct SandboxGate {
     /// Whether the container it was taken for joins the sandbox itself, not
     /// through a container that joins it.
     direct: bool,
-    _lock: std::fs::File,
+    _lock: velarx_sys::flock::Held,
 }
 
 impl SandboxGate {

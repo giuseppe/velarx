@@ -480,7 +480,7 @@ pub fn start_engine(socket: &Path, mut cmd: std::process::Command) -> io::Result
         .truncate(false)
         .write(true)
         .open(lock_path(socket))?;
-    velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+    let _lock = velarx_sys::flock::Held::lock(lock, rustix::fs::FlockOperation::LockExclusive)?;
     if std::os::unix::net::UnixStream::connect(socket).is_ok() {
         return Ok(None);
     }

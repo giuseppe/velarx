@@ -4,7 +4,6 @@
 //! `sharing=locked`), and `system prune --build` (the engine) removes those
 //! no build holds.
 
-use rustix::fd::OwnedFd;
 use rustix::fs::{Mode, OFlags};
 use std::path::{Path, PathBuf};
 
@@ -17,7 +16,11 @@ pub fn cache_mounts_dir(work_dir: &Path) -> PathBuf {
 
 /// The lock of a cache directory, taken as `exclusive` says; `wait`: until
 /// it is free, else `None` when it is held.
-pub fn lock_file(path: &Path, exclusive: bool, wait: bool) -> std::io::Result<Option<OwnedFd>> {
+pub fn lock_file(
+    path: &Path,
+    exclusive: bool,
+    wait: bool,
+) -> std::io::Result<Option<velarx_sys::flock::Held>> {
     use rustix::fs::FlockOperation as Op;
     let fd = rustix::fs::open(
         path,
@@ -30,8 +33,8 @@ pub fn lock_file(path: &Path, exclusive: bool, wait: bool) -> std::io::Result<Op
         (false, true) => Op::LockShared,
         (false, false) => Op::NonBlockingLockShared,
     };
-    match velarx_sys::flock::flock_retrying(&fd, op) {
-        Ok(()) => Ok(Some(fd)),
+    match velarx_sys::flock::Held::lock(fd.into(), op) {
+        Ok(held) => Ok(Some(held)),
         Err(e) if !wait && e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
         Err(e) => Err(e),
     }
@@ -102,5 +105,22 @@ mod tests {
             drop(held);
             assert_eq!(prune_cache_mounts(&d.path().join("none")).unwrap(), 0);
         });
+    }
+
+    /// A cache directory a build let go of is unused at once, though a copy
+    /// of the descriptor of its lock lives (that of a child being spawned):
+    /// a `sharing=private` step takes it, and a prune removes it.
+    #[test]
+    fn a_cache_lock_let_go_leaves_nothing_with_a_copy_of_its_descriptor() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("c")).unwrap();
+        let lock = d.path().join("c.lock");
+        let held = lock_file(&lock, false, true).unwrap().unwrap();
+        let copy = rustix::io::dup(&held).unwrap();
+        drop(held);
+        assert!(lock_file(&lock, true, false).unwrap().is_some(), "in use");
+        prune_cache_mounts(d.path()).unwrap();
+        assert!(!d.path().join("c").exists(), "the prune left it");
+        drop(copy);
     }
 }

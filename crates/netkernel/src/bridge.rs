@@ -348,13 +348,13 @@ pub fn shared_lock() -> PathBuf {
         .join("networks.lock")
 }
 
-/// Lock the networks of the run root: released when the file is dropped.
-pub fn lock_networks(state: &Path) -> io::Result<File> {
+/// Lock the networks of the run root: released when the guard is dropped.
+pub fn lock_networks(state: &Path) -> io::Result<velarx_sys::flock::Held> {
     lock_in(&state.join(NETWORK_LOCK))
 }
 
 /// Lock PATH, in a directory made if it is not there.
-fn lock_in(path: &Path) -> io::Result<File> {
+fn lock_in(path: &Path) -> io::Result<velarx_sys::flock::Held> {
     if let Some(dir) = path.parent() {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -364,8 +364,8 @@ fn lock_in(path: &Path) -> io::Result<File> {
     lock_file(path)
 }
 
-/// Lock PATH (created): released when the file is dropped.
-fn lock_file(path: &Path) -> io::Result<File> {
+/// Lock PATH (created): released when the guard is dropped.
+fn lock_file(path: &Path) -> io::Result<velarx_sys::flock::Held> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -375,8 +375,7 @@ fn lock_file(path: &Path) -> io::Result<File> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(|e| io::Error::new(e.kind(), format!("open {}: {e}", path.display())))?;
-    velarx_sys::flock::flock_retrying(&f, FlockOperation::LockExclusive)?;
-    Ok(f)
+    velarx_sys::flock::Held::lock(f, FlockOperation::LockExclusive)
 }
 
 fn write_sysctl(path: &str, value: &str) -> io::Result<()> {

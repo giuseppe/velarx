@@ -657,7 +657,10 @@ mod service {
                             in_use: u.in_use.into_iter().collect(),
                             hold: (0..u.hold.len() as u32).collect(),
                         };
-                        (unused, u.hold)
+                        // (handed over: the reply is what holds the locks
+                        // from here)
+                        let hold = u.hold.into_iter().map(|h| h.into_file().into()).collect();
+                        (unused, hold)
                     }),
             )
         }

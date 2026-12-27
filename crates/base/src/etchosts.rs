@@ -175,8 +175,20 @@ fn edit_file_waiting(
     wait: std::time::Duration,
     f: impl FnOnce(&str) -> Option<String>,
 ) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
     lock_for(file, what, wait)?;
+    let r = edit_locked(file, what, f);
+    // (let go for every copy of the descriptor, not left to a close: the
+    // caller may keep the file, and a process being spawned has a copy)
+    let _ = rustix::fs::flock(&*file, rustix::fs::FlockOperation::Unlock);
+    r
+}
+
+fn edit_locked(
+    file: &mut std::fs::File,
+    what: &Path,
+    f: impl FnOnce(&str) -> Option<String>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
     // The engine wrote the file, from base_hosts_file (blocklists of the
     // host are megabytes): the limit only bounds what a container that grew
     // its own file makes the engine read.

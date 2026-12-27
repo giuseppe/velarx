@@ -32,7 +32,7 @@ struct StepMounts {
     /// Removed after the step.
     scratch: Vec<PathBuf>,
     /// The locks of the cache directories.
-    locks: Vec<OwnedFd>,
+    locks: Vec<velarx_sys::flock::Held>,
     /// The servers of the agent sockets.
     agents: Vec<tokio::task::JoinHandle<()>>,
     /// The scratch space the copies hold.

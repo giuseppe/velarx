@@ -278,8 +278,8 @@ pub fn bind_unique(path: &Path, private: bool) -> io::Result<UnixListener> {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
     let lock = lock_beside(path)?;
     // (held for the check and the bind: they are short; released when
-    // `lock` is closed, after the listen)
-    velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+    // `lock` is dropped, after the listen)
+    let _lock = velarx_sys::flock::Held::lock(lock, rustix::fs::FlockOperation::LockExclusive)?;
     let addr = SocketAddrUnix::new(path)?;
     if listens(&addr)? {
         return Err(io::Error::new(

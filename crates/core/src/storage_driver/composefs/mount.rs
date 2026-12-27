@@ -266,9 +266,16 @@ impl ComposefsDriver {
             _ => failed(e),
         };
         let file = cfs::open_layer_image(&l.image).map_err(|e| refused(e, None))?;
-        let got = cfs::measure_layer_image(&file, &l.image, accepted, strict)
-            .map_err(|e| refused(e, Some(&file)))?;
-        Ok((file, got))
+        match cfs::measure_layer_image(&file, &l.image, accepted, strict) {
+            Ok(got) => Ok((file, got)),
+            Err(e) => {
+                let e = refused(e, Some(&file));
+                // (nothing was handed it: let go also for the copy a
+                // process forked meanwhile has)
+                drop(velarx_sys::flock::Held::new(file));
+                Err(e)
+            }
+        }
     }
 
     /// The kernel mounts of `m` from the measured `images` (the top layer

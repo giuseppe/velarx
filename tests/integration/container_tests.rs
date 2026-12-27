@@ -387,13 +387,12 @@ async fn test_a_listing_asks_the_runtime_once_for_each_running_container() {
     assert_eq!(with.states_asked(), 24);
 }
 
-/// A lock released by its holder is still held while a child that was
-/// forked while it was held has not exec'd (the child has a copy of the
-/// descriptor, a flock goes with the last copy): other tests of a process
-/// fork all the time, so a lock is waited for, never probed, to know it
-/// is free.  The pod locks are all taken that way.
+/// A lock released by its holder is free at once, also while a child that
+/// was forked while it was held has not exec'd (the child has a copy of the
+/// descriptor, and a flock only closed would go with the last copy): the
+/// holder unlocks it.
 #[tokio::test]
-async fn a_pod_lock_is_free_once_a_child_forked_while_it_was_held_has_exec_d() {
+async fn a_pod_lock_is_free_while_a_child_forked_while_it_was_held_has_not_exec_d() {
     use velarx_core::services::{CreateContainerRequest, PodService, PodSpec};
 
     let e = super::common::env().await;
@@ -432,16 +431,12 @@ async fn a_pod_lock_is_free_once_a_child_forked_while_it_was_held_has_exec_d() {
     rustix::io::read(&ready_r, &mut byte).unwrap();
     drop(joining);
 
-    // released by its holder, held by the copy
+    // released by its holder, though the child still has its copy
     let f = std::fs::File::open(tmp.path().join(format!("pods-root/pods/.{id}.op.lock"))).unwrap();
-    assert_eq!(
-        rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap_err(),
-        rustix::io::Errno::WOULDBLOCK
-    );
-    // the child execs: the lock is free for whoever waits for it
+    let free = rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive);
     rustix::io::write(&go_w, &[1]).unwrap();
     assert!(spawning.join().unwrap().unwrap().success());
-    drop(pods.lock_operation(&id).await.unwrap());
+    free.expect("the copy of the child held the lock");
 }
 
 /// A container made for a pod holds the pod's operation lock (the one a
@@ -481,10 +476,8 @@ async fn test_a_container_made_for_a_pod_holds_the_operation_lock_of_the_pod() {
     assert_eq!(try_lock().unwrap_err(), rustix::io::Errno::WOULDBLOCK);
     pods.add_container(joining.id(), "c1").await.unwrap();
     drop(joining);
-    // (released: waited for, not probed: a copy of the descriptor that
-    // another test of this process forked at that moment holds the lock
-    // until the child execs, see the test below)
-    drop(pods.lock_operation(&id).await.unwrap());
+    // (released)
+    drop(try_lock().unwrap());
 
     // a removal (which holds the lock all through) asked for while a
     // container joins waits for it: the member is there to go with the pod

@@ -53,7 +53,7 @@ impl Host {
         self.dir.join(format!("{id}.json"))
     }
 
-    fn lock(&self) -> io::Result<std::fs::File> {
+    fn lock(&self) -> io::Result<velarx_sys::flock::Held> {
         crate::settle::lock::exclusive(&self.dir.join("lock"))
     }
 }

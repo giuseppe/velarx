@@ -387,9 +387,9 @@ pub struct UnusedLayers {
     /// no lock) is not in it.
     pub in_use: HashSet<LayerKey>,
     /// What keeps the other layers from being taken while they are removed:
-    /// one lease, a descriptor that holds a lock, for each of them.  Closed
-    /// when the collection is done with them.
-    pub hold: Vec<std::os::fd::OwnedFd>,
+    /// one lease, a lock of its image, for each of them.  Let go when the
+    /// collection is done with them.
+    pub hold: Vec<velarx_sys::flock::Held>,
 }
 
 /// What a collection of a driver removed.

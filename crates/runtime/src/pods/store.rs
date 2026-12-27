@@ -121,7 +121,7 @@ impl PodStore {
             .truncate(false)
             .write(true)
             .open(dir.join(".lock"))?;
-        velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+        let _lock = velarx_sys::flock::Held::lock(lock, rustix::fs::FlockOperation::LockExclusive)?;
         f(&dir)
     }
 
@@ -134,7 +134,7 @@ impl PodStore {
     /// A pod that is gone (`NotFound`) has no lock: its removal unlinks the
     /// file while it holds it, so a lock taken on the file it unlinked, or
     /// on one made again after, is no lock of the pod.
-    pub fn lock_file(&self, id: &str, kind: &str) -> StoreResult<std::fs::File> {
+    pub fn lock_file(&self, id: &str, kind: &str) -> StoreResult<velarx_sys::flock::Held> {
         use std::os::unix::fs::MetadataExt;
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(format!(".{id}.{kind}"));
@@ -144,9 +144,10 @@ impl PodStore {
                 .truncate(false)
                 .write(true)
                 .open(&path)?;
-            velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+            let lock =
+                velarx_sys::flock::Held::lock(lock, rustix::fs::FlockOperation::LockExclusive)?;
             let at_path = match std::fs::symlink_metadata(&path) {
-                Ok(m) => m.ino() == lock.metadata()?.ino(),
+                Ok(m) => m.ino() == lock.file().metadata()?.ino(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                 Err(e) => return Err(e.into()),
             };

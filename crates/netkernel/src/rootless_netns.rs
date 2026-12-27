@@ -102,13 +102,11 @@ pub fn ns_path(pid: i32) -> PathBuf {
 }
 
 /// Lock the use of the namespace of `run` for a setup of a container's
-/// networks, until the file is dropped: between the namespace being made
+/// networks, until the guard is dropped: between the namespace being made
 /// and the bridge being in it nothing shows that it is used, and a release
 /// (the cleanup of the last container of the others) would take it away.
-pub fn keep(run: &Path) -> io::Result<std::fs::File> {
-    let f = users_file(run)?;
-    velarx_sys::flock::flock_retrying(&f, rustix::fs::FlockOperation::LockShared)?;
-    Ok(f)
+pub fn keep(run: &Path) -> io::Result<velarx_sys::flock::Held> {
+    velarx_sys::flock::Held::lock(users_file(run)?, rustix::fs::FlockOperation::LockShared)
 }
 
 /// The lock a release holds while it looks whether the namespace is used:
@@ -116,10 +114,8 @@ pub fn keep(run: &Path) -> io::Result<std::fs::File> {
 /// that gave up instead would leave the namespace and its pasta to a setup
 /// that fails, or to a `network create` that only looks at the routes.
 /// Never taken while [`keep`] is held by the same task.
-pub fn release_lock(run: &Path) -> io::Result<std::fs::File> {
-    let f = users_file(run)?;
-    velarx_sys::flock::flock_retrying(&f, rustix::fs::FlockOperation::LockExclusive)?;
-    Ok(f)
+pub fn release_lock(run: &Path) -> io::Result<velarx_sys::flock::Held> {
+    velarx_sys::flock::Held::lock(users_file(run)?, rustix::fs::FlockOperation::LockExclusive)
 }
 
 pub fn users_file(run: &Path) -> io::Result<std::fs::File> {

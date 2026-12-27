@@ -994,12 +994,12 @@ impl Staging {
             OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
         )?);
-        velarx_sys::flock::flock_retrying(&file, FlockOperation::LockExclusive)?;
+        let held = velarx_sys::flock::Held::lock(file, FlockOperation::LockExclusive)?;
         // (removed with the pull while this waited)
-        if std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) == 0 {
+        if std::os::unix::fs::MetadataExt::nlink(&held.file().metadata()?) == 0 {
             return Err(io::ErrorKind::NotFound.into());
         }
-        Ok(velarx_sys::flock::Held::new(file))
+        Ok(held)
     }
 
     /// The token of the staged layer `key`: what the FUSE servers of the

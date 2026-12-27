@@ -77,7 +77,7 @@ impl ComposefsDriver {
                     debug!("composefs: the layer {key} is in use: its image is locked");
                     out.in_use.insert(*key);
                 }
-                cfs::LayerUse::Unused(Some(file)) => out.hold.push(file.into()),
+                cfs::LayerUse::Unused(Some(file)) => out.hold.push(file),
                 cfs::LayerUse::Unused(None) => {}
             }
         }

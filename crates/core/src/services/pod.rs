@@ -132,8 +132,12 @@ impl From<StoreError> for PodError {
 
 /// The blocking calls of the store, off the async threads.
 trait StoreBlocking {
-    async fn lock_blocking(&self, id: &str, kind: &'static str) -> PodResult<std::fs::File>;
-    async fn lock_pod_blocking(&self, id: &str) -> PodResult<std::fs::File>;
+    async fn lock_blocking(
+        &self,
+        id: &str,
+        kind: &'static str,
+    ) -> PodResult<velarx_sys::flock::Held>;
+    async fn lock_pod_blocking(&self, id: &str) -> PodResult<velarx_sys::flock::Held>;
     async fn modify_blocking<R: Send + 'static>(
         &self,
         id: &str,
@@ -145,7 +149,11 @@ trait StoreBlocking {
 }
 
 impl StoreBlocking for PodStore {
-    async fn lock_blocking(&self, id: &str, kind: &'static str) -> PodResult<std::fs::File> {
+    async fn lock_blocking(
+        &self,
+        id: &str,
+        kind: &'static str,
+    ) -> PodResult<velarx_sys::flock::Held> {
         let (store, id) = (self.clone(), id.to_string());
         tokio::task::spawn_blocking(move || store.lock_file(&id, kind))
             .await
@@ -153,7 +161,7 @@ impl StoreBlocking for PodStore {
             .map_err(Into::into)
     }
 
-    async fn lock_pod_blocking(&self, id: &str) -> PodResult<std::fs::File> {
+    async fn lock_pod_blocking(&self, id: &str) -> PodResult<velarx_sys::flock::Held> {
         self.lock_blocking(id, "lock").await
     }
 
@@ -606,7 +614,7 @@ impl podlogs::Observe for PodMembers {
 #[derive(Debug)]
 pub struct JoinedPod {
     id: String,
-    _lock: std::fs::File,
+    _lock: velarx_sys::flock::Held,
 }
 
 impl JoinedPod {
@@ -1253,8 +1261,8 @@ impl PodService {
     /// Take the operation lock of the pod `id`: the start, stop, kill,
     /// pause, restart and removal of a pod hold it, so that two of them on
     /// one pod (of this process or another) run one after the other.  The
-    /// lock is released when the returned file is dropped.
-    pub async fn lock_operation(&self, id: &str) -> PodResult<std::fs::File> {
+    /// lock is released when the returned guard is dropped.
+    pub async fn lock_operation(&self, id: &str) -> PodResult<velarx_sys::flock::Held> {
         self.store.lock_blocking(id, "op.lock").await
     }
 
@@ -1846,7 +1854,7 @@ impl PodService {
     /// [`Self::adopt_sandboxes`] of the pod `id`, whose operation lock is
     /// `_op`: what a start or a stop of a command of its own left is what
     /// is looked at.
-    async fn adopt_sandbox_locked(&self, id: &str, _op: std::fs::File) -> bool {
+    async fn adopt_sandbox_locked(&self, id: &str, _op: velarx_sys::flock::Held) -> bool {
         let pod = match self.get_pod_by_id(id).await {
             Ok(pod) => pod,
             Err(PodError::NotFound(_)) => return true,

@@ -316,7 +316,7 @@ impl Store {
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(&path)
             .map_err(|e| context(format!("open {}", path.display()), e))?;
-        velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)
+        let lock = velarx_sys::flock::Held::lock(lock, rustix::fs::FlockOperation::LockExclusive)
             .map_err(|e| context(format!("lock {}", path.display()), e))?;
         let before = self.records()?;
         let mut change = Change {

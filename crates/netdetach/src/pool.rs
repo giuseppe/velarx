@@ -68,7 +68,7 @@ fn random_slot() -> NetworkResult<String> {
 }
 
 impl Detach {
-    fn pool_lock(&self) -> NetworkResult<fs::File> {
+    fn pool_lock(&self) -> NetworkResult<velarx_sys::flock::Held> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -80,9 +80,8 @@ impl Detach {
             .truncate(false)
             .mode(0o600)
             .open(self.pool_dir.join(".lock"))?;
-        velarx_sys::flock::flock_retrying(&f, rustix::fs::FlockOperation::LockExclusive)
-            .map_err(NetworkError::Io)?;
-        Ok(f)
+        velarx_sys::flock::Held::lock(f, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(NetworkError::Io)
     }
 
     /// The networks and interfaces of the container: what a pooled

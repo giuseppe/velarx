@@ -715,7 +715,10 @@ impl LayerStore for Remote {
         let (u, fds): (Unused, _) = self.call("LockUnusedLayers", &OfLayers { layers }, &[])?;
         let mut fds = Descriptors::new(fds);
         let hold = (u.hold.iter())
-            .map(|at| fds.take("a lease", *at))
+            .map(|at| {
+                fds.take("a lease", *at)
+                    .map(|fd| velarx_sys::flock::Held::new(fd.into()))
+            })
             .collect::<Result<_, _>>()
             .map_err(|e| self.bad(e))?;
         fds.finish().map_err(|e| self.bad(e))?;

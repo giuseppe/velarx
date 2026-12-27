@@ -93,7 +93,7 @@ struct WorkerConfig {
 
 const MAX_CONFIG: usize = 16 << 20;
 
-fn lock_file(path: &Path, op: FlockOperation) -> io::Result<File> {
+fn lock_file(path: &Path, op: FlockOperation) -> io::Result<velarx_sys::flock::Held> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -101,8 +101,7 @@ fn lock_file(path: &Path, op: FlockOperation) -> io::Result<File> {
         .truncate(false)
         .mode(0o600)
         .open(path)?;
-    velarx_sys::flock::flock_retrying(&f, op)?;
-    Ok(f)
+    velarx_sys::flock::Held::lock(f, op)
 }
 
 fn bind_socket(gateway: Ipv4Addr, ty: SocketType) -> io::Result<OwnedFd> {
@@ -316,7 +315,7 @@ impl Keeper {
     }
 
     /// Serve until the server is to exit: the network lock it exits holding.
-    fn serve(&mut self) -> io::Result<File> {
+    fn serve(&mut self) -> io::Result<velarx_sys::flock::Held> {
         loop {
             let mut fds = vec![PollFd::new(&self.control, PollFlags::IN)];
             if let Some(w) = &self.worker {
@@ -1185,7 +1184,7 @@ fn worker_main(child: velarx_sys::spawn::InChild, keeper: OwnedFd) -> ! {
 /// first thing in `main`, while the process has a single thread.  The
 /// network lock the server exits holding (if it does) is returned: the
 /// caller keeps it until the process ends.
-pub fn server_main(state: &Path) -> io::Result<Option<File>> {
+pub fn server_main(state: &Path) -> io::Result<Option<velarx_sys::flock::Held>> {
     let state = state.to_path_buf();
     let dir = dns_dir(&state);
     fs::DirBuilder::new()

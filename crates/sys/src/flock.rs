@@ -149,6 +149,12 @@ fn open_writable(file: &std::fs::File) -> io::Result<std::fs::File> {
 pub struct Held(Option<std::fs::File>);
 
 impl Held {
+    /// `file` locked with `op` ([`flock_retrying`]), and held.
+    pub fn lock(file: std::fs::File, op: FlockOperation) -> io::Result<Self> {
+        flock_retrying(&file, op)?;
+        Ok(Self::new(file))
+    }
+
     /// `file`, locked by the caller.
     pub fn new(file: std::fs::File) -> Self {
         Self(Some(file))
