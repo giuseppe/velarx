@@ -940,6 +940,44 @@ fn wait_log_line(path: &std::path::Path, needle: &str) {
     );
 }
 
+/// A `Remove` that comes after the init exited, while the output is still
+/// read (a process of the container holds it open), ends the restarts too:
+/// the exit that follows is the last one.
+#[test]
+fn a_remove_while_the_output_of_an_exit_drains_ends_the_restarts() {
+    // (what the init leaves behind says when the init was reaped, by the
+    // monitor, and keeps the output open)
+    let mut fx = Fixture::new(
+        "(tail --pid=$$ -f /dev/null; echo \"reaped $BASHPID\"; exec sleep 30) & exit 0",
+    );
+    let store = fx.with_store();
+    fx.config.restart = restart_policy("always", 0, 0);
+    // (the time the request has to arrive in, and what the test takes)
+    fx.config.drain_ms = 5_000;
+    let mut m = fx.start_monitor();
+    assert!(ctl(&fx.run_dir, &Ctl::Start { attach_wait_ms: 0 }).ok);
+    wait_log_line(&fx.log, "reaped ");
+    let left = fx.log_lines().join("\n");
+    let left: i32 = left
+        .split("reaped ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .expect("the pid of what was left");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run_dir = fx.run_dir.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(client::remove(&run_dir, true, Some(0), true));
+    });
+    let status = rx.recv_timeout(std::time::Duration::from_secs(60));
+    kill(left, 9);
+    let status = status.expect("removed within 60 s").unwrap();
+    assert!(status.settled.is_some_and(|s| s.removed));
+    assert_eq!(store.row(), None);
+    assert!(!store.events().contains(&"container/restart".to_string()));
+    m.child.wait().unwrap();
+}
+
 /// The live members (not zombies) of the process group `pgid`.
 fn group_members(pgid: i32) -> Vec<i32> {
     std::fs::read_dir("/proc")

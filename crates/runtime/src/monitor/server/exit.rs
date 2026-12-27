@@ -78,7 +78,10 @@ impl Monitor {
         if self.exit.is_some() {
             // (exited: the exit job, or the removal, goes on with the plan)
             self.settler.request_removal(p.volumes);
-        } else if self.restart.is_some() || self.running() {
+        } else {
+            // (also between the exit of the init and the end of its output:
+            // the restart policy would start it again, and the removal wait
+            // for ever)
             let timeout = Duration::from_millis(p.timeout_ms.unwrap_or(0));
             self.stop(self.cfg.stop_signal, timeout, true);
         }
