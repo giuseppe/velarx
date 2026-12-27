@@ -61,11 +61,11 @@ pub fn leave_and_remove(plan: &CgroupPlan, start_lock: &Path) -> io::Result<()> 
     // (a lock file that is gone: the container was removed, none starts)
     let _lock = match std::fs::OpenOptions::new().write(true).open(start_lock) {
         Ok(file) => {
-            match velarx_sys::flock::flock_retrying(
-                &file,
+            match velarx_sys::flock::Held::lock(
+                file,
                 rustix::fs::FlockOperation::NonBlockingLockExclusive,
             ) {
-                Ok(()) => Some(file),
+                Ok(held) => Some(held),
                 Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK) => return Ok(()),
                 Err(e) => return Err(e),
             }
@@ -115,6 +115,28 @@ mod tests {
         leave_and_remove(&plan, &lock).unwrap();
         assert!(dir.join("runtime").exists());
         drop(held);
+    }
+
+    /// A lock of the start let go is free at once, though a copy of its
+    /// descriptor lives (that of a child being spawned): the monitor that
+    /// ends removes the cgroups, which it leaves to a start otherwise.
+    #[test]
+    fn a_lock_let_go_leaves_nothing_with_a_copy_of_its_descriptor() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("ctr");
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        let lock = d.path().join("ctr.lock");
+        let held = super::super::lock::exclusive(&lock).unwrap();
+        let copy = rustix::io::dup(&held).unwrap();
+        drop(held);
+        let plan = CgroupPlan {
+            parent: d.path().to_path_buf(),
+            dir: dir.clone(),
+            pod_dir: None,
+        };
+        leave_and_remove(&plan, &lock).unwrap();
+        assert!(!dir.exists(), "the cgroups were left");
+        drop(copy);
     }
 
     #[test]

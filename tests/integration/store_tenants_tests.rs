@@ -208,3 +208,46 @@ async fn a_pull_fetches_a_file_that_another_engine_collected_meanwhile() {
         assert!(tenants::holds(&mine, &tenants::object_of(c)));
     }
 }
+
+/// The hold the store answers `LockUnusedLayers` with is handed over: the
+/// image stays locked while the engine keeps it, and is free when the engine
+/// lets it go.
+#[test]
+fn the_hold_on_unused_layers_is_the_engines_to_let_go() {
+    use velarx_fuse::composefs::{layer_image_path, lock_unused_layer_image, LayerUse};
+    use velarx_graph::LayerStore as _;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let db = rt.block_on(Database::open(dir.path().join("db"))).unwrap();
+    let pool = velarx_fuse::composefs::pool_dir(dir.path());
+    let files = Arc::new(FileStore::new(pool.clone()).unwrap());
+    let server = FsServer::new(
+        "/nonexistent/velarx-monitor".into(),
+        dir.path().join("run"),
+        Arc::new(velarx_config::Config::default()),
+    );
+    let driver = Arc::new(ComposefsDriver::new(
+        db,
+        files,
+        dir.path().join("staging"),
+        VerityMode::Off,
+        ComposefsOptions::new(server),
+    ));
+    let key = velarx_db::LayerKey::parse(&format!("sha256:{}", "ab".repeat(32))).unwrap();
+    let image = layer_image_path(&pool, &key.file_stem());
+    std::fs::write(&image, b"an image").unwrap();
+    let state = dir.path().join("serve");
+    let store = Store::in_process(driver, &state, 1, (dir, rt));
+    let tenant = store.tenant("a").unwrap();
+    let found = tenant.lock_unused_layers(&[key]).unwrap();
+    assert_eq!(found.hold.len(), 1);
+    assert!(matches!(
+        lock_unused_layer_image(&image).unwrap(),
+        LayerUse::InUse
+    ));
+    drop(found);
+    assert!(matches!(
+        lock_unused_layer_image(&image).unwrap(),
+        LayerUse::Unused(Some(_))
+    ));
+}

@@ -21,6 +21,7 @@
 //!   `EEXIST`) over a directory with entries.  The directories moved this
 //!   way are never empty.
 
+use crate::flock::Held;
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, RenameFlags, CWD};
 use rustix::io::Errno;
 use std::cell::Cell;
@@ -82,7 +83,7 @@ struct TempName {
     dir: OwnedFd,
     name: Vec<u8>,
     /// The shared `flock` that tells a live writer
-    _lock: File,
+    _lock: Held,
     remove: bool,
 }
 
@@ -196,7 +197,7 @@ fn named(
             return Ok(Unnamed { file, name: None });
         }
         let lock = crate::fd::reopen_read_only(&file)?;
-        crate::flock::flock_retrying(&lock, FlockOperation::LockShared)?;
+        let lock = Held::lock(lock, FlockOperation::LockShared)?;
         // (a sweep that took the name before it was locked: another name)
         if !is_named(dir.as_fd(), &name, file.as_fd())? {
             continue;
@@ -320,6 +321,7 @@ pub fn sweep(dir: &Path) -> io::Result<usize> {
         else {
             continue;
         };
+        let file = Held::new(file);
         if is_named(fd.as_fd(), name.as_bytes(), file.as_fd())? {
             match rustix::fs::unlinkat(&fd, &name, AtFlags::empty()) {
                 Ok(()) => removed += 1,

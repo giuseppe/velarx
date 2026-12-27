@@ -151,9 +151,9 @@ pub(super) fn remove(dir: &Path) -> io::Result<()> {
 }
 
 /// Take the lock of the record in `dir` (made with the directory when it is
-/// not there), waiting for the process that holds it: let go when the file
-/// is closed.  The lock of whoever writes the record or makes the pair.
-pub(super) fn lock(dir: &Path) -> io::Result<std::fs::File> {
+/// not there), waiting for the process that holds it: let go when the guard
+/// is dropped.  The lock of whoever writes the record or makes the pair.
+pub(super) fn lock(dir: &Path) -> io::Result<velarx_sys::flock::Held> {
     lock_as(dir, rustix::fs::FlockOperation::LockExclusive)
 }
 
@@ -162,11 +162,11 @@ pub(super) fn lock(dir: &Path) -> io::Result<std::fs::File> {
 /// the namespaces.  Whoever takes [`lock`] waits for those that hold it,
 /// so a process that joins is in the pair, where a search of its
 /// processes finds it, before the pair can be given up for a new one.
-pub(super) fn lock_shared(dir: &Path) -> io::Result<std::fs::File> {
+pub(super) fn lock_shared(dir: &Path) -> io::Result<velarx_sys::flock::Held> {
     lock_as(dir, rustix::fs::FlockOperation::LockShared)
 }
 
-fn lock_as(dir: &Path, op: rustix::fs::FlockOperation) -> io::Result<std::fs::File> {
+fn lock_as(dir: &Path, op: rustix::fs::FlockOperation) -> io::Result<velarx_sys::flock::Held> {
     use std::os::unix::fs::OpenOptionsExt;
     velarx_base::ipc::create_private_dirs(dir)?;
     let path = dir.join(LOCK);
@@ -179,9 +179,8 @@ fn lock_as(dir: &Path, op: rustix::fs::FlockOperation) -> io::Result<std::fs::Fi
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
         .map_err(|e| context(format!("open {}", path.display()), e))?;
-    velarx_sys::flock::flock_retrying(&file, op)
-        .map_err(|e| context(format!("lock {}", path.display()), e))?;
-    Ok(file)
+    velarx_sys::flock::Held::lock(file, op)
+        .map_err(|e| context(format!("lock {}", path.display()), e))
 }
 
 /// The namespaces of `pair` opened by their handles (`open_by_handle_at`).

@@ -5,12 +5,12 @@
 //! the lock that the path still names the file it holds, and takes it
 //! again if not.
 
-use rustix::fs::{flock, FlockOperation};
+use rustix::fs::FlockOperation;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use velarx_sys::flock::{flock_retrying, Held};
+use velarx_sys::flock::Held;
 
 fn open(path: &Path, create: bool) -> io::Result<File> {
     OpenOptions::new()
@@ -56,13 +56,13 @@ pub fn lock(path: &Path, wait: bool) -> io::Result<Option<Held>> {
         } else {
             FlockOperation::NonBlockingLockExclusive
         };
-        match flock_retrying(&file, op) {
-            Ok(()) => {}
+        let held = match Held::lock(file, op) {
+            Ok(held) => held,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
             Err(e) => return Err(e),
-        }
-        if names(path, &file) {
-            return Ok(Some(Held::new(file)));
+        };
+        if names(path, &held) {
+            return Ok(Some(held));
         }
     }
 }
@@ -80,8 +80,8 @@ pub fn remove_unused(dir: &Path) -> usize {
         };
         // (removed while held: a holder that opened it before checks
         // the path after it has the lock)
-        if flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok()
-            && std::fs::remove_file(&path).is_ok()
+        if Held::lock(file, FlockOperation::NonBlockingLockExclusive)
+            .is_ok_and(|_held| std::fs::remove_file(&path).is_ok())
         {
             removed += 1;
         }

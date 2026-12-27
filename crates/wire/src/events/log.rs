@@ -342,7 +342,7 @@ fn write_file(path: &Path, max_size: u64, ev: &Stored) -> io::Result<()> {
         .append(true)
         .mode(0o600)
         .open(path.with_extension("lock"))?;
-    velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+    let _lock = velarx_sys::flock::Held::lock(lock, rustix::fs::FlockOperation::LockExclusive)?;
     if std::fs::metadata(path).is_ok_and(|m| m.len() + line.len() as u64 > max_size) {
         std::fs::rename(path, rotated(path))?;
     }

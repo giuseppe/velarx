@@ -194,7 +194,8 @@ fn server_ended(dir: &Path) -> bool {
     let Ok(file) = std::fs::File::open(log) else {
         return false;
     };
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_ok()
+    velarx_sys::flock::Held::lock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .is_ok()
 }
 
 /// What a node that requires signatures asks of the image of a mount

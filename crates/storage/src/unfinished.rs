@@ -17,37 +17,30 @@ use std::fs::File;
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::path::Path;
+use velarx_sys::flock::Held;
 
 /// The lock of a temporary file, held as long as this value lives.
 #[derive(Debug)]
 pub struct TempLock {
-    file: File,
+    file: Held,
 }
 
 impl TempLock {
     /// The file, open for reading only (for what needs a descriptor of the
     /// file that is not open for writing).
     pub fn file(&self) -> &File {
-        &self.file
-    }
-}
-
-impl Drop for TempLock {
-    /// Unlocked, not only closed: a process started meanwhile holds a copy
-    /// of the descriptor until its exec, and the lock with it.
-    fn drop(&mut self) {
-        let _ = rustix::fs::flock(&self.file, FlockOperation::Unlock);
+        self.file.file()
     }
 }
 
 /// Open `path` for reading and take the exclusive lock without waiting;
 /// `None` when someone holds it or the file is gone.
-fn try_lock(path: &Path) -> io::Result<Option<File>> {
+fn try_lock(path: &Path) -> io::Result<Option<Held>> {
     try_lock_at(rustix::fs::CWD, path)
 }
 
 /// [`try_lock`] of the name `name` in the directory `dir`.
-fn try_lock_at(dir: BorrowedFd<'_>, name: &Path) -> io::Result<Option<File>> {
+fn try_lock_at(dir: BorrowedFd<'_>, name: &Path) -> io::Result<Option<Held>> {
     let fd = match rustix::fs::openat(
         dir,
         name,
@@ -62,7 +55,7 @@ fn try_lock_at(dir: BorrowedFd<'_>, name: &Path) -> io::Result<Option<File>> {
         File::from(fd),
         FlockOperation::NonBlockingLockExclusive,
     ) {
-        Ok(file) => Ok(Some(file)),
+        Ok(file) => Ok(Some(Held::new(file))),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
         Err(e) => Err(e),
     }
@@ -87,7 +80,7 @@ pub fn create_locked(
             .permissions(std::fs::Permissions::from_mode(mode))
             .tempfile_in(dir)?;
         match try_lock(temp.path()) {
-            Ok(Some(file)) if still_named(&file, temp.as_file())? => {
+            Ok(Some(file)) if still_named(file.file(), temp.as_file())? => {
                 return Ok((temp, TempLock { file }))
             }
             Ok(Some(_)) => {}
@@ -126,7 +119,7 @@ pub fn create_locked_at(
             Err(e) => return Err(e.into()),
         };
         match try_lock_at(dir, Path::new(&name)) {
-            Ok(Some(file)) if still_named(&file, &made)? => {
+            Ok(Some(file)) if still_named(file.file(), &made)? => {
                 return Ok((made, name, TempLock { file }))
             }
             Ok(Some(_)) | Ok(None) => {}
@@ -156,7 +149,7 @@ pub fn remove_abandoned(path: &Path) -> io::Result<Option<u64>> {
     };
     // (removed while the lock is held: a writer that opened it after this
     // sees it taken)
-    let size = file.metadata()?.len();
+    let size = file.file().metadata()?.len();
     match std::fs::remove_file(path) {
         Ok(()) => Ok(Some(size)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -257,7 +250,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let made = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
             let locked = try_lock(made.path()).unwrap().unwrap();
-            assert!(still_named(&locked, made.as_file()).unwrap());
+            assert!(still_named(locked.file(), made.as_file()).unwrap());
             drop(locked);
             let opened = File::open(made.path()).unwrap();
             assert_eq!(remove_abandoned(made.path()).unwrap(), Some(0));
@@ -267,7 +260,7 @@ mod tests {
             // (another file at the same place is not the one that was made)
             std::fs::write(made.path(), b"").unwrap();
             let other = try_lock(made.path()).unwrap().unwrap();
-            assert!(!still_named(&other, made.as_file()).unwrap());
+            assert!(!still_named(other.file(), made.as_file()).unwrap());
         });
     }
 }

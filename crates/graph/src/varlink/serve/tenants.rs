@@ -202,24 +202,23 @@ impl Tenants {
     /// The lock of the store's tenants, held for one call and never across
     /// calls: `exclusive` for a claim and for what removes files (nothing
     /// that adds a file runs meanwhile), shared for what adds them.
-    fn flock(&self, op: rustix::fs::FlockOperation) -> io::Result<std::fs::File> {
+    fn flock(&self, op: rustix::fs::FlockOperation) -> io::Result<velarx_sys::flock::Held> {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .mode(0o600)
             .open(self.dir.join("tenants.lock"))?;
-        velarx_sys::flock::flock_retrying(&file, op)?;
-        Ok(file)
+        velarx_sys::flock::Held::lock(file, op)
     }
 
     /// The lock of what adds files (a put, the making of a layer).
-    pub(super) fn shared(&self) -> io::Result<std::fs::File> {
+    pub(super) fn shared(&self) -> io::Result<velarx_sys::flock::Held> {
         self.flock(rustix::fs::FlockOperation::LockShared)
     }
 
     /// The lock of a claim and of what removes files.
-    pub(super) fn exclusive(&self) -> io::Result<std::fs::File> {
+    pub(super) fn exclusive(&self) -> io::Result<velarx_sys::flock::Held> {
         self.flock(rustix::fs::FlockOperation::LockExclusive)
     }
 
@@ -330,8 +329,7 @@ impl Tenants {
             .write(true)
             .mode(0o600)
             .open(self.tenant_dir(tenant).join("lock"))?;
-        velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)?;
-        Ok(velarx_sys::flock::Held::new(lock))
+        velarx_sys::flock::Held::lock(lock, rustix::fs::FlockOperation::LockExclusive)
     }
 
     fn journal_files(&self, tenant: &str) -> io::Result<Vec<PathBuf>> {

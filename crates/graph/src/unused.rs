@@ -9,7 +9,6 @@
 //! every such path answers for a layer in use the same way.
 
 use crate::{DriverResult, LayerStore};
-use std::os::fd::OwnedFd;
 use velarx_db::LayerKey;
 
 /// The most layers a caller holds the lock of at once: far below the soft
@@ -26,7 +25,7 @@ pub struct UnusedBatch<T> {
     pub unused: Vec<T>,
     /// The items a mount or a server uses: the caller keeps them.
     pub in_use: Vec<T>,
-    _hold: Vec<OwnedFd>,
+    _hold: Vec<velarx_sys::flock::Held>,
 }
 
 /// The batches of `items`, in order ([`unused_batches`]).

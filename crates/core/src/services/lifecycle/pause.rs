@@ -7,7 +7,7 @@ use super::*;
 
 /// The lock of the pauses of a container, until it is dropped.
 pub struct PauseLock {
-    _file: std::fs::File,
+    _file: velarx_sys::flock::Held,
 }
 
 impl ContainerService {

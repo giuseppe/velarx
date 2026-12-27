@@ -215,7 +215,7 @@ pub enum LayerUse {
     /// Nothing holds the image (or there is none): the descriptor, when
     /// there is an image, holds the lock exclusive until it is dropped, so
     /// that no mount or server takes the layer while it is removed.
-    Unused(Option<std::fs::File>),
+    Unused(Option<velarx_sys::flock::Held>),
     /// A mount or a server holds the image.
     InUse,
 }
@@ -237,7 +237,7 @@ pub fn lock_unused_layer_image(path: &Path) -> std::io::Result<LayerUse> {
         }
     };
     match velarx_sys::flock::flock_exclusive(file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(file) => Ok(LayerUse::Unused(Some(file))),
+        Ok(file) => Ok(LayerUse::Unused(Some(velarx_sys::flock::Held::new(file)))),
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(LayerUse::InUse),
         Err(e) => Err(std::io::Error::new(
             e.kind(),
@@ -373,6 +373,23 @@ pub(crate) mod tests {
             layer_image_path(objects, &whole),
             layer_image_path(objects, &toc)
         );
+    }
+
+    /// The hold of a collection on an unused image, let go, is gone at once
+    /// though a copy of its descriptor lives (that of a child being
+    /// spawned): a mount does not find the image being removed.
+    #[test]
+    fn a_hold_let_go_leaves_nothing_with_a_copy_of_its_descriptor() {
+        let d = tempfile::tempdir().unwrap();
+        let image = d.path().join("x.erofs");
+        std::fs::write(&image, b"an image").unwrap();
+        let LayerUse::Unused(Some(held)) = lock_unused_layer_image(&image).unwrap() else {
+            panic!("nothing uses the image");
+        };
+        let copy = rustix::io::dup(&held).unwrap();
+        drop(held);
+        open_layer_image(&image).expect("the image is free");
+        drop(copy);
     }
 
     /// An open image holds a shared lock for as long as the descriptor is

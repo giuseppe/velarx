@@ -97,12 +97,12 @@ impl Shared {
     }
 
     /// The lock of what adds files, held until the guard is dropped.
-    fn lock_adding(&self) -> DriverResult<std::fs::File> {
+    fn lock_adding(&self) -> DriverResult<velarx_sys::flock::Held> {
         self.tenants.shared().map_err(|e| self.state(e))
     }
 
     /// The lock of a claim and of what removes files.
-    fn lock_removing(&self) -> DriverResult<std::fs::File> {
+    fn lock_removing(&self) -> DriverResult<velarx_sys::flock::Held> {
         self.tenants.exclusive().map_err(|e| self.state(e))
     }
 

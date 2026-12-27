@@ -39,7 +39,7 @@ enum Core<T> {
 
 /// The lock of the restarts of a container, until it is dropped.
 pub struct RestartLock {
-    _file: std::fs::File,
+    _file: velarx_sys::flock::Held,
 }
 
 impl ContainerService {

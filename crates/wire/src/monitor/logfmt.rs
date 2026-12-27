@@ -212,7 +212,11 @@ fn compressed_name(name: &str, n: u32) -> String {
 /// sees each one once, and all of them.  A reader finds no lock when no
 /// writer made it yet: there is nothing to shift, and it goes without; any
 /// other failure is an error.
-fn lock_files(dir: &OwnedFd, name: &str, exclusive: bool) -> io::Result<Option<OwnedFd>> {
+fn lock_files(
+    dir: &OwnedFd,
+    name: &str,
+    exclusive: bool,
+) -> io::Result<Option<velarx_sys::flock::Held>> {
     let lock = format!("{name}.lock");
     let fd = if exclusive {
         rustix::fs::openat(
@@ -239,8 +243,8 @@ fn lock_files(dir: &OwnedFd, name: &str, exclusive: bool) -> io::Result<Option<O
     } else {
         rustix::fs::FlockOperation::LockShared
     };
-    match velarx_sys::flock::flock_retrying(&fd, op) {
-        Ok(()) => Ok(Some(fd)),
+    match velarx_sys::flock::Held::lock(fd.into(), op) {
+        Ok(held) => Ok(Some(held)),
         Err(e) => Err(io::Error::new(e.kind(), format!("{lock}: {e}"))),
     }
 }

@@ -205,7 +205,7 @@ impl ArtifactStore {
         })
     }
 
-    fn lock(&self, exclusive: bool) -> ArtifactResult<File> {
+    fn lock(&self, exclusive: bool) -> ArtifactResult<velarx_sys::flock::Held> {
         use rustix::fs::FlockOperation;
         let f = fs::OpenOptions::new()
             .create(true)
@@ -217,8 +217,7 @@ impl ArtifactStore {
         } else {
             FlockOperation::LockShared
         };
-        velarx_sys::flock::flock_retrying(&f, op)?;
-        Ok(f)
+        Ok(velarx_sys::flock::Held::lock(f, op)?)
     }
 
     /// Where the blob `digest` is.

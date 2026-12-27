@@ -161,7 +161,7 @@ fn pod_ns_held_by(
 
 /// The lock of the start of a container, until it is dropped.
 pub struct StartLock {
-    _file: std::fs::File,
+    _file: velarx_sys::flock::Held,
 }
 
 /// The start lock, held by the adopter of a container (the program of
@@ -3453,7 +3453,11 @@ impl ContainerService {
     /// `id`, taken with `flock`.  A container that was removed while this
     /// waited, or that a command names after its removal: the file of the
     /// lock made again is not left behind.
-    pub(super) async fn mon_lock(&self, path: PathBuf, id: &str) -> ContainerResult<std::fs::File> {
+    pub(super) async fn mon_lock(
+        &self,
+        path: PathBuf,
+        id: &str,
+    ) -> ContainerResult<velarx_sys::flock::Held> {
         let file = {
             let path = path.clone();
             crate::off_thread(move || velarx_runtime::settle::lock::exclusive(&path))
