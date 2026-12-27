@@ -106,12 +106,15 @@ start_in_group () {
     BG=$!
 }
 
-# The mounts of the bundles of containers, in the namespaces of the engine.
+# The mounts of the bundles of containers of the stores of this file, in the
+# namespaces of the engine (as root, the table is the host's: it has the
+# mounts of the files that run beside this one too).
 mounts_of_bundles () {
+    local count='index($5, d "/") == 1 && index($5, "/bundles/") { n++ } END { print n + 0 }'
     if test "$(id -u)" = 0; then
-        grep -c '/bundles/' /proc/self/mountinfo
+        awk -v d="$WORKDIR" "$count" /proc/self/mountinfo
     else
-        sh_ unshare sh -c "grep -c '/bundles/' /proc/self/mountinfo; true" 2> /dev/null
+        sh_ unshare awk -v d="$WORKDIR" "$count" /proc/self/mountinfo 2> /dev/null
     fi
 }
 
