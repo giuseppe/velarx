@@ -602,8 +602,11 @@ class Devices:
     def down(self):
         umount([self.points[k] for k in ("volumes", "bundles", "db") if
                 os.path.ismount(self.points[k])])
+        # (the logs have the last writes once their devices are gone)
         for d in self.dm:
-            subprocess.run(["dmsetup", "remove", "--retry", d], capture_output=True)
+            r = subprocess.run(["dmsetup", "remove", "--retry", d], capture_output=True, text=True)
+            if r.returncode != 0:
+                fail("dmsetup remove %s: %s" % (d, r.stderr.strip()))
         for l in self.loops:
             subprocess.run(["losetup", "-d", l], capture_output=True)
         self.dm, self.loops = [], []

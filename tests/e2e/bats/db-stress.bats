@@ -28,8 +28,9 @@ teardown_file () {
     e2e_teardown_file
 }
 
+# stress MODE [ARGS...]: under STRESS_IN, a command that runs it elsewhere.
 stress () {
-    python3 -I "$E2E_DIR/db_stress.py" "$@" --velarx "$SH" --socket "$ESOCK" \
+    ${STRESS_IN:-} python3 -I "$E2E_DIR/db_stress.py" "$@" --velarx "$SH" --socket "$ESOCK" \
         --root "$XDG_DATA_HOME/velarx" --state "$XDG_RUNTIME_DIR/velarx" --workdir "$WORKDIR"
 }
 
@@ -45,7 +46,10 @@ stress () {
     grep -qw log-writes <(dmsetup targets) || skip "no dm-log-writes"
     # (a store of its own: the devices are mounted at its root)
     rm -rf "$XDG_DATA_HOME/velarx"
-    run stress powerloss --workers 3 --ops 12
+    # (in a mount namespace of its own: one that another process makes of
+    # the host's while the devices are mounted keeps them mounted, and busy,
+    # after the unmount: their logs then miss the last writes)
+    STRESS_IN="unshare -m --propagation private" run stress powerloss --workers 3 --ops 12
     echo "$output"
     [ "$status" = 0 ] || exit 1
 }
