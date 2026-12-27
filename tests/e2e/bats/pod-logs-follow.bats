@@ -104,18 +104,37 @@ short_id () {
 @test "following a pod merges the containers by time, labelled with the names" {
     pod_create lf
     check "pod create" 0 $?
-    # a prints at 0, 1, 2 s and b half a second later
-    pod_run lf lf-a 'for i in 1 2 3; do echo a$i; sleep 1; done'
-    pod_run lf lf-b 'sleep 0.5; for i in 1 2 3; do echo b$i; sleep 1; done'
-    "$SH" pod logs --follow --names lf > "$WORKDIR/lf.out" 2> "$WORKDIR/lf.err" 3>&- &
+    # each container prints a line when the test writes it one, and the test
+    # writes the next once that line was followed: the times in the logs are
+    # in this order, however long the containers take to start
+    local c fdA fdB l
+    for c in lf-a lf-b; do
+        mkfifo "$WORKDIR/$c.in"
+    done
+    # (held open, so that a container neither waits for a writer nor reads
+    # the end between two lines)
+    exec {fdA}<> "$WORKDIR/lf-a.in" {fdB}<> "$WORKDIR/lf-b.in"
+    for c in lf-a lf-b; do
+        sh_ container run -d --pod lf --name $c --log-driver k8s-file -v "$WORKDIR/$c.in:/in:z" \
+            "$IMAGE" sh -c 'for i in 1 2 3; do read -r line; echo $line; done < /in' > /dev/null
+    done
+    "$SH" pod logs --follow --names lf > "$WORKDIR/lf.out" 2> "$WORKDIR/lf.err" 3>&- {fdA}>&- {fdB}>&- &
     local pid=$!
     echo $pid >> "$WORKDIR/followers"
+    echo a1 >&$fdA
     e2e_wait_line "$WORKDIR/lf.out" 'lf-a a1' 20
     check "the first line arrives while the containers run" 0 $?
     check "the containers are still running" running \
         "$(sh_ container inspect lf-b | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["state"])')"
-    e2e_wait_line "$WORKDIR/lf.out" 'lf-b b3' 20
-    check "the last line arrives" 0 $?
+    for l in b1 a2 b2 a3 b3; do
+        case $l in
+        a*) echo $l >&$fdA ;;
+        b*) echo $l >&$fdB ;;
+        esac
+        e2e_wait_line "$WORKDIR/lf.out" "lf-${l%?} $l" 20
+        check "the line $l arrives" 0 $?
+    done
+    exec {fdA}>&- {fdB}>&-
     # as podman's: the infra container runs as long as the pod does, and the
     # following goes on with it (a window: it must not end on its own)
     sleep 1
@@ -177,9 +196,11 @@ short_id () {
 
 @test "stdout and stderr of the containers, --color, the none log driver" {
     pod_create ls
-    pod_run ls ls-a 'echo out; echo err >&2; sleep 1'
-    pod_run ls ls-b 'sleep 0.3; echo second'
-    sh_ container wait ls-a ls-b > /dev/null
+    pod_run ls ls-a 'echo out; echo err >&2'
+    # (its lines are logged before the second container exists)
+    sh_ container wait ls-a > /dev/null
+    pod_run ls ls-b 'echo second'
+    sh_ container wait ls-b > /dev/null
     sh_ pod stop -t 0 ls > /dev/null 2>&1
     sh_ pod logs --names ls > "$WORKDIR/ls.out" 2> "$WORKDIR/ls.err"
     check "the stdout of the containers" "ls-a out ls-b second" "$(flat < "$WORKDIR/ls.out")"
