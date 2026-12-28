@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-glob-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The patterns of a build: the match of a name by a pattern of Go's filepath.Match, and the patterns of a .containerignore"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on code points: no dependency, no I/O.  The shell
+# (velarx-wire, parse) reads the text and calls them.
+
+[lib]
+name = "velarx_glob_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

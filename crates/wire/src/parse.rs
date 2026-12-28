@@ -897,69 +897,12 @@ fn shell_match(pat: &str, value: &str) -> bool {
 }
 
 fn glob(pat: &str, name: &str, classes: bool) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    let n: Vec<char> = name.chars().collect();
-    // The positions to go back to after a `*`.
-    let (mut pi, mut ni) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while ni < n.len() {
-        let step = match p.get(pi) {
-            Some('*') => {
-                star = Some((pi, ni));
-                pi += 1;
-                continue;
-            }
-            Some('?') => Some(1),
-            Some('[') if classes => class(&p[pi..], n[ni])
-                .filter(|(m, _)| *m)
-                .map(|(_, len)| len),
-            Some('\\') if pi + 1 < p.len() => (p[pi + 1] == n[ni]).then_some(2),
-            Some(c) => (*c == n[ni]).then_some(1),
-            None => None,
-        };
-        match step {
-            Some(len) => {
-                pi += len;
-                ni += 1;
-            }
-            None => match star {
-                Some((sp, sn)) => {
-                    pi = sp + 1;
-                    ni = sn + 1;
-                    star = Some((sp, sn + 1));
-                }
-                None => return false,
-            },
-        }
-    }
-    p[pi..].iter().all(|c| *c == '*')
+    velarx_glob_core::glob(&code_points(pat), &code_points(name), classes)
 }
 
-/// Match `c` against the class at the start of `p`: whether it matches
-/// and the length of the class.  `None` if it is not a class.
-fn class(p: &[char], c: char) -> Option<(bool, usize)> {
-    let mut i = 1;
-    let negate = p.get(i) == Some(&'^');
-    if negate {
-        i += 1;
-    }
-    let mut matched = false;
-    let mut first = true;
-    loop {
-        let lo = *p.get(i)?;
-        if lo == ']' && !first {
-            return Some((matched != negate, i + 1));
-        }
-        first = false;
-        if p.get(i + 1) == Some(&'-') && p.get(i + 2).is_some_and(|h| *h != ']') {
-            let hi = p[i + 2];
-            matched |= lo <= c && c <= hi;
-            i += 3;
-        } else {
-            matched |= lo == c;
-            i += 1;
-        }
-    }
+/// The characters of `s`, as the patterns are matched.
+fn code_points(s: &str) -> Vec<u32> {
+    s.chars().map(u32::from).collect()
 }
 
 /// Whether a path component has glob characters.
@@ -971,53 +914,12 @@ pub fn has_glob(s: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ignore {
     /// The components of the pattern and whether it is negated (`!`).
-    patterns: Vec<(Vec<String>, bool)>,
+    patterns: Vec<(Vec<Vec<u32>>, bool)>,
 }
 
-fn components(s: &str) -> Vec<String> {
-    s.split('/')
-        .filter(|c| !c.is_empty() && *c != ".")
-        .map(str::to_string)
-        .collect()
-}
-
-/// The components of an ignore pattern cleaned as Go's `filepath.Clean`
-/// does, which Docker applies to each: a `..` takes the component before it
-/// away, stays at the start of a relative pattern and is nothing at the root.
-fn pattern_components(pat: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for c in components(pat) {
-        match (c.as_str(), out.last().map(String::as_str)) {
-            ("..", Some(last)) if last != ".." => {
-                out.pop();
-            }
-            ("..", None) if pat.starts_with('/') => {}
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Whether the pattern components `p` match all of `s`; `**` matches any
-/// number of components.  Bottom-up, so in O(|p| |s|): no backtracking.
-fn match_parts(p: &[String], s: &[&str]) -> bool {
-    let ns = s.len();
-    // `next[j]`: the rest of the pattern after the current component
-    // matches `s[j..]`.
-    let mut next = vec![false; ns + 1];
-    next[ns] = true;
-    for comp in p.iter().rev() {
-        let mut cur = vec![false; ns + 1];
-        for j in (0..=ns).rev() {
-            cur[j] = if comp == "**" {
-                next[j] || (j < ns && cur[j + 1])
-            } else {
-                j < ns && next[j + 1] && fnmatch(comp, s[j])
-            };
-        }
-        next = cur;
-    }
-    next[0]
+/// The components of a path relative to the context.
+fn components(path: &str) -> Vec<Vec<u32>> {
+    velarx_glob_core::components(&code_points(path))
 }
 
 impl Ignore {
@@ -1032,8 +934,8 @@ impl Ignore {
                 Some(p) => (true, p.trim_matches(is_space)),
                 None => (false, line),
             };
-            let mut parts = pattern_components(pat);
-            parts.dedup_by(|a, b| a == "**" && b == "**");
+            let mut parts = velarx_glob_core::pattern_components(&code_points(pat));
+            parts.dedup_by(|a, b| velarx_glob_core::is_any(a) && velarx_glob_core::is_any(b));
             if !parts.is_empty() {
                 patterns.push((parts, negated));
             }
@@ -1051,19 +953,7 @@ impl Ignore {
     /// that names a path in it (`!dir/keep`), or any with a wildcard before
     /// a trailing `/*` or `/**`, which makes it look into every one.
     pub fn may_take_back(&self, dir: &str) -> bool {
-        let dir = components(dir).join("/") + "/";
-        self.patterns.iter().filter(|(_, n)| *n).any(|(pat, _)| {
-            let mut pat = &pat[..];
-            for trailing in ["**", "*"] {
-                if let [head @ .., last] = pat {
-                    if last == trailing && !head.is_empty() {
-                        pat = head;
-                    }
-                }
-            }
-            let pat = pat.join("/");
-            pat.contains(['*', '?', '[', ']', '^', '\\']) || (pat + "/").starts_with(&dir)
-        })
+        velarx_glob_core::may_take_back(&self.patterns, &components(dir))
     }
 
     /// Whether there is a `!` pattern.
@@ -1079,24 +969,19 @@ impl Ignore {
     /// Whether `path` (relative to the context) is left out: the last
     /// pattern that matches it or one of its parents decides.
     pub fn ignored(&self, path: &str) -> bool {
-        let parts: Vec<&str> = path
-            .split('/')
-            .filter(|c| !c.is_empty() && *c != ".")
-            .collect();
-        let mut ignored = false;
-        for (pat, negated) in &self.patterns {
-            if (1..=parts.len()).any(|k| match_parts(pat, &parts[..k])) {
-                ignored = !negated;
-            }
-        }
-        ignored
+        velarx_glob_core::ignored(&self.patterns, &components(path))
     }
 
     /// The patterns as lines, for a worker.
     pub fn lines(&self) -> Vec<String> {
+        let text =
+            |c: &Vec<u32>| -> String { c.iter().filter_map(|c| char::from_u32(*c)).collect() };
         self.patterns
             .iter()
-            .map(|(p, n)| format!("{}{}", if *n { "!" } else { "" }, p.join("/")))
+            .map(|(p, n)| {
+                let parts: Vec<String> = p.iter().map(text).collect();
+                format!("{}{}", if *n { "!" } else { "" }, parts.join("/"))
+            })
             .collect()
     }
 }

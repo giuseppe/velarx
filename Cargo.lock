@@ -5244,6 +5244,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "velarx-glob-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-graph"
 version = "0.1.0"
 dependencies = [
@@ -6037,6 +6041,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "velarx-base",
+ "velarx-glob-core",
  "velarx-health-core",
  "velarx-net-addr-core",
  "velarx-overlay-core",
