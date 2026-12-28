@@ -506,6 +506,27 @@ EOT
     sh_ rmi localhost/e2e-from:1 > /dev/null 2>&1
 }
 
+@test "build: a link into what .dockerignore leaves out leads nowhere" {
+    local ctx=$WORKDIR/ictx src
+    mkdir -p "$ctx/ign" "$ctx/open"
+    echo secret > "$ctx/ign/secret"
+    echo ok > "$ctx/open/ok"
+    ln -s ign "$ctx/todir"
+    ln -s ign/secret "$ctx/tofile"
+    echo ign > "$ctx/.dockerignore"
+    for src in todir/secret tofile; do
+        printf 'FROM %s\nCOPY %s /x\n' "$IMAGE" "$src" > "$ctx/Containerfile"
+        # (a context sent as a tar has the ignored files)
+        out=$(tar -C "$ctx" -c . | sh_ image build -q --no-cache -t localhost/e2e-ignored:1 - 2>&1)
+        check "COPY $src" 125 $?
+        check_match "...finds nothing" "no such file or directory" "$out"
+    done
+    printf 'FROM %s\nCOPY open/ok /x\n' "$IMAGE" > "$ctx/Containerfile"
+    tar -C "$ctx" -c . | sh_ image build -q --no-cache -t localhost/e2e-ignored:1 - > /dev/null
+    check "a context sent as a tar" 0 $?
+    sh_ rmi localhost/e2e-ignored:1 > /dev/null 2>&1
+}
+
 @test "build: a WORKDIR the image lacks is made, owned by the USER" {
     local ctx=$WORKDIR/wctx
     mkdir -p "$ctx"

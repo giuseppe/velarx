@@ -23,7 +23,7 @@ use rustix::fs::{
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use velarx_base::walk::{Visit, Walk};
 use velarx_overlay_core::{class, Class};
@@ -91,14 +91,18 @@ pub fn open_in_root(
             b => format!("{}/{b}", dir.trim_end_matches('/')),
         }
     };
-    open_resolved(root, &resolved, flags)
+    open_resolved(root, Path::new(&resolved), flags)
 }
 
 /// Open the path `path` of `root` that has no link but maybe its last
 /// component, which is not followed.
-pub fn open_resolved(root: BorrowedFd<'_>, path: &str, flags: OFlags) -> io::Result<OwnedFd> {
-    let rel = path.trim_start_matches('/');
-    let rel = if rel.is_empty() { "." } else { rel };
+pub fn open_resolved(root: BorrowedFd<'_>, path: &Path, flags: OFlags) -> io::Result<OwnedFd> {
+    let rel = path.strip_prefix("/").unwrap_or(path);
+    let rel = if rel.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        rel
+    };
     let flags = flags | OFlags::NOFOLLOW;
     // (no link at all: the path has none)
     openat_in_root(root, rel, flags, ResolveFlags::NO_SYMLINKS).map_err(io::Error::from)
@@ -108,22 +112,35 @@ pub fn open_resolved(root: BorrowedFd<'_>, path: &str, flags: OFlags) -> io::Res
 /// kernel resolves it with `RESOLVE_IN_ROOT`; the last component may be
 /// missing.
 pub fn resolve_in_root(root: BorrowedFd<'_>, path: &str) -> io::Result<String> {
-    let (out, _) = walk(path, true, |comps, last, _| {
-        let fd = match open_resolved(root, &comps.join("/"), OFlags::PATH) {
+    let (out, _) = walk_in_root(root, path, |_, _, _| {})?;
+    let out: Vec<_> = out.iter().map(|c| c.to_string_lossy()).collect();
+    Ok(format!("/{}", out.join("/")))
+}
+
+/// [`walk`] in the tree under `root`, links resolved as the kernel does with
+/// `RESOLVE_IN_ROOT`; the last component may be missing.  `met` is given
+/// each node on the way, the links included: the path it is at, the node
+/// (opened with `O_PATH`) and its status.
+pub fn walk_in_root(
+    root: BorrowedFd<'_>,
+    path: &str,
+    mut met: impl FnMut(&[OsString], BorrowedFd<'_>, &Stat),
+) -> io::Result<(Vec<OsString>, bool)> {
+    walk(path, true, |comps, last, _| {
+        let at: std::path::PathBuf = comps.iter().collect();
+        let fd = match open_resolved(root, &at, OFlags::PATH) {
             Ok(fd) => fd,
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) && last => return Ok(Probe::Missing),
             Err(e) => return Err(e),
         };
         let st = fstat(&fd)?;
+        met(comps, fd.as_fd(), &st);
         if FileType::from_raw_mode(st.st_mode) != FileType::Symlink {
             return Ok(Probe::Plain);
         }
         let target = readlinkat(&fd, "", Vec::new())?;
-        Ok(Probe::Link(
-            String::from_utf8_lossy(target.as_bytes()).into_owned(),
-        ))
-    })?;
-    Ok(format!("/{}", out.join("/")))
+        Ok(Probe::Link(OsString::from_vec(target.into_bytes())))
+    })
 }
 
 /// What a path names so far, in a tree walked by [`walk`].
@@ -133,7 +150,7 @@ pub enum Probe {
     /// A node that is not a link (or a link that is not followed).
     Plain,
     /// A link, to this target.
-    Link(String),
+    Link(OsString),
 }
 
 /// Resolve `path` in a root a component at a time, links followed as the
@@ -146,20 +163,20 @@ pub enum Probe {
 pub fn walk(
     path: &str,
     follow_last: bool,
-    mut probe: impl FnMut(&[String], bool, bool) -> io::Result<Probe>,
-) -> io::Result<(Vec<String>, bool)> {
-    let mut todo: Vec<String> = clean_path(path)
+    mut probe: impl FnMut(&[OsString], bool, bool) -> io::Result<Probe>,
+) -> io::Result<(Vec<OsString>, bool)> {
+    let mut todo: Vec<OsString> = clean_path(path)
         .split('/')
         .filter(|c| !c.is_empty())
         .rev()
-        .map(str::to_string)
+        .map(OsString::from)
         .collect();
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<OsString> = Vec::new();
     let mut links = 0;
     while let Some(c) = todo.pop() {
-        match c.as_str() {
-            "" | "." => continue,
-            ".." => {
+        match c.as_bytes() {
+            b"" | b"." => continue,
+            b".." => {
                 out.pop();
                 continue;
             }
@@ -176,10 +193,11 @@ pub fn walk(
                     return Err(io::Error::from_raw_os_error(libc::ELOOP));
                 }
                 out.pop();
-                if target.starts_with('/') {
+                if target.as_bytes().starts_with(b"/") {
                     out.clear();
                 }
-                todo.extend(target.split('/').rev().map(str::to_string));
+                let parts = target.as_bytes().split(|b| *b == b'/').rev();
+                todo.extend(parts.map(|c| OsStr::from_bytes(c).to_os_string()));
             }
         }
     }
@@ -1617,7 +1635,7 @@ mod tests {
             FileType::Symlink
         );
         // what is opened has no link left: a path with one fails
-        assert!(open_resolved(root.as_fd(), "/abs/f", OFlags::RDONLY).is_err());
+        assert!(open_resolved(root.as_fd(), Path::new("/abs/f"), OFlags::RDONLY).is_err());
     }
 
     #[test]

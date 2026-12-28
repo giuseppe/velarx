@@ -346,8 +346,15 @@ impl<'a> StoppedView<'a> {
     /// one too when `follow_last`): the components and the entry, `None`
     /// if only the last component is missing.
     fn resolve(&self, path: &str, follow_last: bool) -> io::Result<(Vec<String>, Option<Entry>)> {
+        // (every name and target of the view is text)
+        let text = |comps: &[std::ffi::OsString]| -> Vec<String> {
+            comps
+                .iter()
+                .map(|c| c.to_string_lossy().into_owned())
+                .collect()
+        };
         let (out, missing) = cp::walk(path, follow_last, |comps, last, follow| {
-            let Some(e) = self.locate(comps)? else {
+            let Some(e) = self.locate(&text(comps))? else {
                 return if last {
                     Ok(cp::Probe::Missing)
                 } else {
@@ -355,10 +362,11 @@ impl<'a> StoppedView<'a> {
                 };
             };
             if follow && self.kind(&e) == Some(FileType::Symlink) {
-                return Ok(cp::Probe::Link(self.readlink(&e)?));
+                return Ok(cp::Probe::Link(self.readlink(&e)?.into()));
             }
             Ok(cp::Probe::Plain)
         })?;
+        let out = text(&out);
         if missing {
             return Ok((out, None));
         }

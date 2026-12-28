@@ -6,9 +6,10 @@
 //! directory held open, the build context or the root of an image
 //! (`COPY --from`, `RUN --mount from=`), or are the archive of a context a
 //! client sent.  Nothing is followed out of a root: a source is resolved
-//! with `RESOLVE_IN_ROOT` in it, and below it every entry is opened
-//! relative to its directory with `O_NOFOLLOW`, its type checked before it
-//! is opened for reading.  The
+//! in it (as `RESOLVE_IN_ROOT` does) to a path that has no link, which is
+//! what the ignore patterns are asked about and what is opened, and below
+//! it every entry is opened relative to its directory with `O_NOFOLLOW`,
+//! its type checked before it is opened for reading.  The
 //! destination is a directory the build created empty: its directories
 //! are created one component at a time, a link or a file in the way is
 //! replaced (never followed), files are created `O_EXCL`.  Copies keep
@@ -32,10 +33,10 @@ use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use velarx_base::walk::{Cursor, Visit, Walk};
 use velarx_sys::fs::{openat2_retry, openat_in_root};
-use velarx_wire::cp::MAX_DEPTH;
+use velarx_wire::cp::{open_resolved, walk_in_root, MAX_DEPTH};
 use velarx_wire::parse::{fnmatch, has_glob, Ignore};
 
 const BENEATH: ResolveFlags = ResolveFlags::BENEATH
@@ -248,10 +249,10 @@ struct Node<'a> {
 }
 
 /// How to open the regular file of an entry for reading: by its name in
-/// its directory, or by its path in the root of the context.
+/// its directory, or by its path, which has no link, in the source tree.
 enum Opener<'a> {
     At(BorrowedFd<'a>, &'a OsStr),
-    InRoot(BorrowedFd<'a>, &'a str),
+    InRoot(BorrowedFd<'a>, &'a Path),
 }
 
 impl Opener<'_> {
@@ -261,12 +262,7 @@ impl Opener<'_> {
         let flags = OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let fd = match self {
             Opener::At(dir, name) => openat(dir, *name, flags | OFlags::NOFOLLOW, Mode::empty())?,
-            Opener::InRoot(root, rel) => openat_in_root(
-                *root,
-                if rel.is_empty() { "." } else { rel },
-                flags,
-                ResolveFlags::empty(),
-            )?,
+            Opener::InRoot(root, to) => open_resolved(*root, to, flags)?,
         };
         same_node(&fd, st)?;
         Ok(fd)
@@ -511,48 +507,39 @@ impl Dest<'_> {
         Ok(())
     }
 
-    /// The links the path `rel` of the context goes through are nodes of
-    /// the copy too: a retargeted one changes what the path names, whatever
-    /// the times of what it names.
-    fn note_links(&mut self, root: BorrowedFd<'_>, rel: &str) -> io::Result<()> {
-        if self.job.unchanged_since.is_none() || self.changed || rel.is_empty() {
+    /// The directories and links on the way to the path `rel` of the
+    /// context are nodes of the copy too: a directory swapped for another or
+    /// a retargeted link changes what the path names, whatever the times of
+    /// what it names.
+    fn note_path(&mut self, root: BorrowedFd<'_>, rel: &str) -> io::Result<()> {
+        if self.job.unchanged_since.is_none() || self.changed {
             return Ok(());
         }
-        match links_on_path(root, rel) {
-            Ok(links) => {
-                for link in &links {
-                    self.note_change(link.as_fd())?;
-                }
+        let mut noted = Ok(());
+        let found = walk_in_root(root, rel, |_, fd, _| {
+            if noted.is_ok() {
+                noted = self.note_change(fd);
             }
+        });
+        match found {
+            Ok((_, false)) => {}
             // (a path that resolved when it was first opened and no longer
             // does changed meanwhile)
-            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
-                self.changed = true
-            }
-            Err(e) => return Err(e.into()),
+            Ok(_) => self.changed = true,
+            Err(e) if missing(&e) || e.raw_os_error() == Some(libc::ELOOP) => self.changed = true,
+            Err(e) => return Err(e),
         }
-        Ok(())
+        noted
     }
 
     /// Whether the directory `rel` of the context, which a glob looked in,
     /// changed since `job.unchanged_since`.
     fn note_listed(&mut self, root: BorrowedFd<'_>, rel: &str) -> io::Result<()> {
-        if self.job.unchanged_since.is_none() || self.changed {
-            return Ok(());
+        // (the root is on no path)
+        if rel.is_empty() {
+            return self.note_change(root);
         }
-        match openat_in_root(
-            root,
-            if rel.is_empty() { "." } else { rel },
-            OFlags::PATH | OFlags::DIRECTORY,
-            ResolveFlags::empty(),
-        ) {
-            Ok(dir) => self.note_change(dir.as_fd())?,
-            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
-                self.changed = true
-            }
-            Err(e) => return Err(e.into()),
-        }
-        self.note_links(root, rel)
+        self.note_path(root, rel)
     }
 
     /// Copy the node `node` to `name` in `dst`.
@@ -1182,8 +1169,8 @@ fn run_dest(d: &mut Dest<'_>, source: OwnedFd) -> io::Result<()> {
             let matches = context_matches(job, &d.ignore, source.as_fd(), &mut listed)?;
             let several = matches.iter().map(|(_, f)| f.len()).sum::<usize>() > 1;
             for (item, found) in matches {
-                for rel in found {
-                    copy_source(d, source.as_fd(), item, &rel, several)?;
+                for found in found {
+                    copy_source(d, source.as_fd(), item, &found, several)?;
                 }
             }
             // (a match of a glob removed since the digest is not copied:
@@ -1196,13 +1183,30 @@ fn run_dest(d: &mut Dest<'_>, source: OwnedFd) -> io::Result<()> {
     }
 }
 
-/// The paths of the context that each item of a job copies.
+/// A path of the tree an item copies.
+struct Match {
+    /// As the item names it: what the copy is named by.
+    rel: String,
+    /// Where its links lead, a path without any: what the ignore patterns
+    /// were asked about, and what is opened.
+    to: PathBuf,
+}
+
+impl Match {
+    /// What was matched, opened: no link is followed, so it is what is at
+    /// the path the patterns allowed.
+    fn open(&self, root: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+        open_resolved(root, &self.to, OFlags::PATH)
+    }
+}
+
+/// The paths of the tree that each item of a job copies.
 fn context_matches<'a>(
     job: &'a CopyJob,
     ignore: &Ignore,
     root: BorrowedFd<'_>,
     listed: &mut Vec<String>,
-) -> io::Result<Vec<(&'a Item, Vec<String>)>> {
+) -> io::Result<Vec<(&'a Item, Vec<Match>)>> {
     let mut matches = Vec::new();
     for item in &job.items {
         let found = if has_glob(&item.src) {
@@ -1210,15 +1214,19 @@ fn context_matches<'a>(
         } else {
             vec![parts(&item.src).collect::<Vec<_>>().join("/")]
         };
-        // What the ignore file leaves out is not in the context.
-        let found: Vec<String> = found
-            .into_iter()
-            .filter(|r| r.is_empty() || !ignore.ignored(r))
-            .collect();
-        if found.is_empty() {
+        let mut kept = Vec::new();
+        for rel in found {
+            // What the ignore file leaves out is not in the context.
+            match in_context(root, ignore, &rel) {
+                Ok(m) => kept.extend(m),
+                Err(e) if missing(&e) => return Err(not_found(&item.src)),
+                Err(e) => return Err(e),
+            }
+        }
+        if kept.is_empty() {
             return Err(not_found(&item.src));
         }
-        matches.push((item, found));
+        matches.push((item, kept));
     }
     Ok(matches)
 }
@@ -1246,15 +1254,12 @@ pub fn digest(job: &CopyJob, source: OwnedFd) -> io::Result<String> {
     let root = source.as_fd();
     for (_, found) in context_matches(job, &ignore, root, &mut Vec::new())? {
         h.field(&(found.len() as u64).to_le_bytes());
-        for rel in found {
-            let src = openat_in_root(
-                root,
-                if rel.is_empty() { "." } else { rel.as_str() },
-                OFlags::PATH,
-                ResolveFlags::empty(),
-            )?;
+        for m in found {
+            let src = m.open(root)?;
             let st = fstat(&src)?;
-            h.node(&src, &Opener::InRoot(root, &rel), &st, &rel)?;
+            // (as text, for the patterns)
+            let to = m.to.to_string_lossy();
+            h.node(&src, &Opener::InRoot(root, &m.to), &st, &m.rel, &to)?;
         }
     }
     Ok(format!("sha256:{}", hex::encode(h.hasher.finalize())))
@@ -1331,7 +1336,14 @@ impl Digester<'_> {
 
     /// The node `src` (opened with `O_PATH`, seen as `st`) at `rel`: a
     /// directory is walked, with the digest of its entries after its own.
-    fn node(&mut self, src: &OwnedFd, open: &Opener<'_>, st: &Stat, rel: &str) -> io::Result<()> {
+    fn node(
+        &mut self,
+        src: &OwnedFd,
+        open: &Opener<'_>,
+        st: &Stat,
+        rel: &str,
+        to: &str,
+    ) -> io::Result<()> {
         self.head(st, rel);
         if kind(st) == FileType::Directory {
             // (the attributes of a directory are those of its listing, the
@@ -1342,7 +1354,7 @@ impl Digester<'_> {
                 skip_gone: false,
                 lenient: false,
             }
-            .run(open_listing(src, st)?, rel.to_string(), self)?;
+            .run(open_listing(src, st)?, to.to_string(), self)?;
             return Ok(());
         }
         self.leaf(src, open, st)
@@ -1397,74 +1409,88 @@ impl Digester<'_> {
     }
 }
 
-/// The links the path `rel` of the context goes through, opened as links:
-/// those of its components, those they point to, and so on, as its
-/// resolution in the context (`IN_ROOT`) follows them.
-fn links_on_path(root: BorrowedFd<'_>, rel: &str) -> rustix::io::Result<Vec<OwnedFd>> {
+/// A path of a tree resolved in it, as the kernel does with
+/// `RESOLVE_IN_ROOT`.
+struct Resolved {
+    /// The paths of the links on the way, those they point to and so on.
+    links: Vec<String>,
+    /// Where they all lead: a path without a link.
+    to: PathBuf,
+    /// Nothing is there.
+    missing: bool,
+}
+
+fn resolve(root: BorrowedFd<'_>, rel: &str) -> io::Result<Resolved> {
     let mut links = Vec::new();
-    // (the components left, the next one last, and the part resolved,
-    // which has no link)
-    let mut rest: Vec<OsString> = parts(rel).map(OsString::from).collect();
-    rest.reverse();
-    let mut at = std::path::PathBuf::new();
-    while let Some(c) = rest.pop() {
-        let next = at.join(&c);
-        let fd = openat_in_root(
-            root,
-            next.as_path(),
-            OFlags::PATH | OFlags::NOFOLLOW,
-            ResolveFlags::empty(),
-        )?;
-        if kind(&fstat(&fd)?) != FileType::Symlink {
-            at = next;
-            continue;
+    let (to, missing) = walk_in_root(root, rel, |comps, _, st| {
+        if kind(st) == FileType::Symlink {
+            let path: PathBuf = comps.iter().collect();
+            links.push(path.to_string_lossy().into_owned());
         }
-        // (as many as the kernel follows)
-        if links.len() == 40 {
-            return Err(rustix::io::Errno::LOOP);
-        }
-        let target = OsString::from_vec(readlinkat(&fd, "", Vec::new())?.into_bytes());
-        links.push(fd);
-        let target = Path::new(&target);
-        if target.has_root() {
-            at = std::path::PathBuf::new();
-        }
-        for c in target.components().rev() {
-            match c {
-                Component::Normal(n) => rest.push(n.to_os_string()),
-                Component::ParentDir => rest.push("..".into()),
-                _ => {}
-            }
-        }
+    })?;
+    Ok(Resolved {
+        links,
+        to: to.iter().collect(),
+        missing,
+    })
+}
+
+/// Whether a path does not resolve: a component is missing or is no
+/// directory.
+fn missing(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// What the path `rel` of the tree names, or `None` when the ignore file
+/// leaves it out: what it leaves out is not in the context, so a link to it
+/// leads nowhere, as with BuildKit, which is not sent it.  An error
+/// [`missing`] when nothing is at `rel`.
+fn in_context(root: BorrowedFd<'_>, ignore: &Ignore, rel: &str) -> io::Result<Option<Match>> {
+    let left_out = |p: &str| !p.is_empty() && ignore.ignored(p);
+    let gone = || match left_out(rel) {
+        true => Ok(None),
+        false => Err(io::Error::from(io::ErrorKind::NotFound)),
+    };
+    let found = match resolve(root, rel) {
+        Ok(f) if !f.missing => f,
+        Ok(_) => return gone(),
+        Err(e) if missing(&e) => return gone(),
+        Err(e) => return Err(e),
+    };
+    if left_out(&found.to.to_string_lossy()) || found.links.iter().any(|p| left_out(p)) {
+        return Ok(None);
     }
-    Ok(links)
+    Ok(Some(Match {
+        rel: rel.to_string(),
+        to: found.to,
+    }))
 }
 
 fn copy_source(
     d: &mut Dest<'_>,
     root: BorrowedFd<'_>,
     item: &Item,
-    rel: &str,
+    found: &Match,
     several: bool,
 ) -> io::Result<()> {
+    let rel = found.rel.as_str();
     let clean = format!("/{}", parts(&item.dst).collect::<Vec<_>>().join("/"));
     let item = &Item {
         dst: clean,
         ..item.clone()
     };
-    let src = openat_in_root(
-        root,
-        if rel.is_empty() { "." } else { rel },
-        OFlags::PATH,
-        ResolveFlags::empty(),
-    )
-    .map_err(|e| match e {
-        rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR => not_found(&item.src),
-        e => e.into(),
+    let src = found.open(root).map_err(|e| match missing(&e) {
+        true => not_found(&item.src),
+        false => e,
     })?;
     let st = fstat(&src)?;
-    d.note_links(root, rel)?;
-    let open = Opener::InRoot(root, rel);
+    d.note_path(root, rel)?;
+    let open = Opener::InRoot(root, &found.to);
+    // (as text, for the patterns)
+    let to = found.to.to_string_lossy();
     // (an image is bounded in its entries, as an archive is)
     if d.job.source == Source::Image {
         d.spend(0, 1)?;
@@ -1494,10 +1520,10 @@ fn copy_source(
         // the owner, mode and times of the source directory are not its,
         // as buildah's (`COPY dir /etc` left /etc with the mode of dir).
         if parts(&item.dst).next().is_none() {
-            return d.copy_contents(&src, &st, Some(rel), d.root);
+            return d.copy_contents(&src, &st, Some(&to), d.root);
         }
         let out = d.open_path(&item.dst)?;
-        return d.copy_contents(&src, &st, Some(rel), out.as_fd());
+        return d.copy_contents(&src, &st, Some(&to), out.as_fd());
     }
     if d.job.add && kind(&st) == FileType::RegularFile {
         let file = std::fs::File::from(open.open(&st)?);
@@ -1945,6 +1971,19 @@ mod tests {
         digest(j, open(&s.ctx))
     }
 
+    /// A link is followed to a target whatever its bytes.
+    #[test]
+    fn a_link_leads_to_a_name_that_is_not_utf8() {
+        let s = setup();
+        let name = OsStr::from_bytes(b"caf\xe9");
+        std::fs::write(s.ctx.join(name), "bytes").unwrap();
+        symlink(name, s.ctx.join("to-bytes")).unwrap();
+        let j = job(&[("to-bytes", "/x", false)]);
+        digest_of(&s, &j).unwrap();
+        run_job(&s, &j).unwrap();
+        assert_eq!(std::fs::read_to_string(s.out.join("x")).unwrap(), "bytes");
+    }
+
     /// A copy says whether a node it copied (a file, a link, a directory's
     /// listing) had its status changed at or after `unchanged_since`.
     #[test]
@@ -1997,23 +2036,14 @@ mod tests {
         symlink("/a/l2", s.ctx.join("a/l1")).unwrap();
         symlink("../../../a/rel", s.ctx.join("a/l2")).unwrap();
         symlink("nothing", s.ctx.join("a/gone")).unwrap();
-        let ino = |p: &str| std::fs::symlink_metadata(s.ctx.join(p)).unwrap().ino();
-        let links = |rel: &str| {
-            links_on_path(open(&s.ctx).as_fd(), rel).map(|l| {
-                l.iter()
-                    .map(|f| fstat(f).unwrap().st_ino)
-                    .collect::<Vec<_>>()
-            })
-        };
-        assert_eq!(
-            links("d/l1").unwrap(),
-            ["d", "a/l1", "a/l2", "a/rel"].map(ino)
-        );
-        assert!(links("a/one.txt").unwrap().is_empty());
-        assert_eq!(links("d/sub/two.log").unwrap(), [ino("d")]);
+        let links = |rel: &str| resolve(open(&s.ctx).as_fd(), rel).map(|f| (f.links, f.missing));
+        let through = |rel: &str| links(rel).unwrap().0;
+        assert_eq!(through("d/l1"), ["d", "a/l1", "a/l2", "a/rel"]);
+        assert!(through("a/one.txt").is_empty());
+        assert_eq!(through("d/sub/two.log"), ["d"]);
         // (a dangling link, a link out of the context: no source)
-        assert_eq!(links("a/gone").unwrap_err(), rustix::io::Errno::NOENT);
-        assert_eq!(links("link").unwrap_err(), rustix::io::Errno::NOENT);
+        assert!(links("a/gone").unwrap().1);
+        assert_eq!(links("link").unwrap_err().kind(), io::ErrorKind::NotFound);
         // a copy notes each: the newest of them is a change
         let newest = ["d", "a/l1", "a/l2", "a/rel"]
             .map(|p| {
@@ -2042,6 +2072,20 @@ mod tests {
         // (and a directory a glob listed: a match removed is a change)
         let m = std::fs::symlink_metadata(s.ctx.join("a")).unwrap();
         assert!(copy((m.ctime(), m.ctime_nsec()), "a/*.txt"));
+        // (a directory on the way swapped for another one: nothing of the
+        // source changed, the directories did)
+        for d in ["x/y/a", "x/z/a"] {
+            std::fs::create_dir_all(s.ctx.join(d)).unwrap();
+        }
+        // (times that were asked for are not given again: the renames are
+        // after all that was made)
+        for d in ["x/y", "x/z"] {
+            std::fs::symlink_metadata(s.ctx.join(d)).unwrap();
+        }
+        std::fs::rename(s.ctx.join("x/y"), s.ctx.join("x/old")).unwrap();
+        std::fs::rename(s.ctx.join("x/z"), s.ctx.join("x/y")).unwrap();
+        let m = std::fs::symlink_metadata(s.ctx.join("x/y")).unwrap();
+        assert!(copy((m.ctime(), m.ctime_nsec()), "x/y/a"));
     }
 
     /// The files below the output of a job, sorted.
@@ -2225,6 +2269,41 @@ mod tests {
 
         assert!(digest_of(&s, &job(&[("nothere", "/dst", false)])).is_err());
         assert!(digest_of(&s, &job(&[("*.none", "/dst", false)])).is_err());
+    }
+
+    /// A link does not reach what the ignore file leaves out.
+    #[test]
+    fn a_link_to_an_ignored_path_leads_nowhere() {
+        let s = setup();
+        for d in ["ign", "open"] {
+            std::fs::create_dir(s.ctx.join(d)).unwrap();
+        }
+        std::fs::write(s.ctx.join("ign/secret"), "s").unwrap();
+        std::fs::write(s.ctx.join("ign/kept"), "k").unwrap();
+        std::fs::write(s.ctx.join("open/ok"), "o").unwrap();
+        symlink("ign", s.ctx.join("todir")).unwrap();
+        symlink("ign/secret", s.ctx.join("tofile")).unwrap();
+        symlink("../open", s.ctx.join("ign/via")).unwrap();
+        symlink("ign/via/ok", s.ctx.join("through")).unwrap();
+        let ignoring = |src: &str, patterns: &[&str]| {
+            let mut j = job(&[(src, "/dst", true)]);
+            j.ignore = patterns.iter().map(|p| p.to_string()).collect();
+            j
+        };
+        for src in ["todir", "tofile", "through", "todir/secret", "to*/secret"] {
+            let j = ignoring(src, &["ign"]);
+            for e in [run_job(&s, &j), digest_of(&s, &j).map(drop)] {
+                assert_eq!(e.unwrap_err().kind(), io::ErrorKind::NotFound, "{src}");
+            }
+        }
+        assert!(!s.out.join("dst").exists());
+        // the path they lead to decides, for what is below it too
+        let j = ignoring("todir", &["ign/secret"]);
+        let d = digest_of(&s, &j).unwrap();
+        run_job(&s, &j).unwrap();
+        assert!(s.out.join("dst/kept").exists() && !s.out.join("dst/secret").exists());
+        std::fs::write(s.ctx.join("ign/secret"), "changed").unwrap();
+        assert_eq!(digest_of(&s, &j).unwrap(), d);
     }
 
     /// The paths a glob matches are part of the digest.
