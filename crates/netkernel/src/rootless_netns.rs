@@ -294,7 +294,6 @@ impl Rootless {
         // (a release does not take it away while its pasta is started)
         let _keep = keep(&self.run)?;
         let pid_file = pasta_pid_file(&self.run);
-        let log_file = self.run.join("rootless-netns.pasta.log");
         std::fs::create_dir_all(&self.run)?;
         let _lock = crate::bridge::lock_networks(&self.run)?;
         let (path, started) = start(&self.run, &self.state, self.own_scope)?;
@@ -311,10 +310,10 @@ impl Rootless {
         let prog = crate::pasta::require_pasta()?;
         let as_root = rustix::process::geteuid().is_root();
         let plan = crate::pasta::plan(&prog, &[], None, &[], as_root);
-        crate::pasta::start(&plan.argv, &path, &pid_file, &log_file)?;
+        crate::pasta::start(&plan.argv, &path, &pid_file)?;
         tracing::info!("the rootless network namespace is connected by pasta");
         if let Some(s) = &self.supervisor {
-            s.watch(PASTA_WATCH, plan.argv, &path, &pid_file, &log_file);
+            s.watch(PASTA_WATCH, plan.argv, &path, &pid_file);
         }
         Ok(path)
     }

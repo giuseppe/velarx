@@ -14,7 +14,7 @@ use crate::bridge::NetnsFate;
 use crate::driver::{Attachment, NetDriver, Rest, Words};
 use crate::error::NetworkResult;
 use std::collections::HashMap;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -345,7 +345,9 @@ fn option_value<'a>(options: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 /// Run pasta on the network namespace NETNS; it daemonizes once the
-/// namespace is configured and writes its pid to PID_FILE.
+/// namespace is configured and writes its pid to PID_FILE.  What it prints
+/// on an error is read through a pipe: a file the engine made could be one
+/// pasta may not write (SELinux), and its words would be lost.
 ///
 /// pasta ends by itself, by default, when the path of its namespace is
 /// deleted (a bound file, or the entry of a process that ended in procfs):
@@ -363,13 +365,12 @@ fn option_value<'a>(options: &'a [String], name: &str) -> Option<&'a str> {
 /// * the pasta of the rootless network namespace: the holder when it is
 ///   asked to end, else the next holder (before it starts its own), the
 ///   release of the namespace and the start of an engine.
-pub fn start(argv: &[String], netns: &Path, pid_file: &Path, log_file: &Path) -> io::Result<()> {
+pub fn start(argv: &[String], netns: &Path, pid_file: &Path) -> io::Result<()> {
     let (prog, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no pasta"))?;
     let _ = std::fs::remove_file(pid_file);
-    let log = std::fs::File::create(log_file)?;
-    let status = Command::new(prog)
+    let mut child = Command::new(prog)
         .args(args)
         .arg("--no-netns-quit")
         .arg("--netns")
@@ -378,16 +379,30 @@ pub fn start(argv: &[String], netns: &Path, pid_file: &Path, log_file: &Path) ->
         .arg(pid_file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(log)
-        .status()?;
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let status = child.wait()?;
     if status.success() {
         return Ok(());
     }
-    let mut msg = String::new();
-    if let Ok(f) = std::fs::File::open(log_file) {
-        let _ = f.take(4096).read_to_string(&mut msg);
+    // (what the process that ended wrote; not read to the end of the pipe,
+    // which a pasta that did daemonize could hold open)
+    let mut msg = Vec::new();
+    if let Some(err) = child.stderr.take() {
+        let fd = std::os::fd::OwnedFd::from(err);
+        rustix::fs::fcntl_setfl(&fd, rustix::fs::OFlags::NONBLOCK)?;
+        let mut buf = [0u8; 4096];
+        while msg.len() < 4096 {
+            match rustix::io::read(&fd, &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => msg.extend_from_slice(&buf[..n]),
+            }
+        }
     }
-    Err(io::Error::other(format!("pasta failed: {}", msg.trim())))
+    Err(io::Error::other(format!(
+        "pasta failed: {}",
+        String::from_utf8_lossy(&msg).trim()
+    )))
 }
 
 /// One pasta to keep running.
@@ -395,7 +410,6 @@ struct Watched {
     argv: Vec<String>,
     netns: PathBuf,
     pid_file: PathBuf,
-    log_file: PathBuf,
     /// The namespace NETNS was when the watch began, held open: pasta is
     /// started again only on that one, never on one that was pinned on the
     /// path since (device and inode)
@@ -435,14 +449,7 @@ pub struct Supervisor {
 impl Supervisor {
     /// Watch the pasta of the container ID from a thread: restart it (at
     /// most a few times a minute) until `unwatch`.
-    pub fn watch(
-        &self,
-        id: &str,
-        argv: Vec<String>,
-        netns: &Path,
-        pid_file: &Path,
-        log_file: &Path,
-    ) {
+    pub fn watch(&self, id: &str, argv: Vec<String>, netns: &Path, pid_file: &Path) {
         let ended = match rustix::event::eventfd(
             0,
             rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
@@ -458,7 +465,6 @@ impl Supervisor {
             argv,
             netns: netns.to_path_buf(),
             pid_file: pid_file.to_path_buf(),
-            log_file: log_file.to_path_buf(),
             namespace: open_namespace(netns),
             stop: stop.clone(),
             ended: ended.clone(),
@@ -537,12 +543,11 @@ fn watch_again(
     argv: Vec<String>,
     netns: &Path,
     pid_file: &Path,
-    log_file: &Path,
 ) -> io::Result<()> {
     if !is_running(pid_file) {
-        start(&argv, netns, pid_file, log_file)?;
+        start(&argv, netns, pid_file)?;
     }
-    s.watch(id, argv, netns, pid_file, log_file);
+    s.watch(id, argv, netns, pid_file);
     Ok(())
 }
 
@@ -577,7 +582,7 @@ fn supervise(id: &str, w: Watched) {
         }
         restarts.push(now);
         debug!("pasta of {id} exited, starting it again");
-        if let Err(e) = start(&w.argv, &w.netns, &w.pid_file, &w.log_file) {
+        if let Err(e) = start(&w.argv, &w.netns, &w.pid_file) {
             warn!("cannot restart pasta of {id}: {e}");
             return;
         }
@@ -770,7 +775,7 @@ pub struct PastaOptions {
 /// The pasta driver: pasta in the namespace of the container makes its
 /// network and publishes its ports.
 pub struct Pasta {
-    /// `<state>/networks/pasta`: the pid and log files, by container
+    /// `<state>/networks/pasta`: the pid files, by container
     dir: PathBuf,
     options: PastaOptions,
     supervisor: Option<Arc<Supervisor>>,
@@ -815,13 +820,10 @@ impl NetDriver for Pasta {
             rustix::process::geteuid().is_root(),
         );
         std::fs::create_dir_all(&self.dir)?;
-        let (pid_file, log_file) = (
-            self.file(&a.container, "pid"),
-            self.file(&a.container, "log"),
-        );
-        start(&plan.argv, netns, &pid_file, &log_file)?;
+        let pid_file = self.file(&a.container, "pid");
+        start(&plan.argv, netns, &pid_file)?;
         if let Some(s) = &self.supervisor {
-            s.watch(&a.container, plan.argv, netns, &pid_file, &log_file);
+            s.watch(&a.container, plan.argv, netns, &pid_file);
         }
         Ok(())
     }
@@ -841,11 +843,8 @@ impl NetDriver for Pasta {
             &self.options.options,
             rustix::process::geteuid().is_root(),
         );
-        let (pid_file, log_file) = (
-            self.file(&a.container, "pid"),
-            self.file(&a.container, "log"),
-        );
-        watch_again(s, &a.container, plan.argv, netns, &pid_file, &log_file)?;
+        let pid_file = self.file(&a.container, "pid");
+        watch_again(s, &a.container, plan.argv, netns, &pid_file)?;
         Ok(())
     }
 
@@ -855,15 +854,11 @@ impl NetDriver for Pasta {
         if let Some(s) = &self.supervisor {
             s.unwatch(&a.container);
         }
-        let (pid_file, log_file) = (
-            self.file(&a.container, "pid"),
-            self.file(&a.container, "log"),
-        );
+        let pid_file = self.file(&a.container, "pid");
         let wait = !a.ports.is_empty();
         let found = find(&pid_file, wait);
         Ok(Box::new(move || {
             stop_found(&pid_file, found, wait);
-            let _ = std::fs::remove_file(log_file);
             Ok(())
         }))
     }
@@ -905,7 +900,6 @@ pub mod testing {
         pub argv: Vec<String>,
         pub netns: PathBuf,
         pub pid_file: PathBuf,
-        pub log_file: PathBuf,
         started: std::fs::File,
     }
 
@@ -954,7 +948,6 @@ pub mod testing {
             Self {
                 argv: vec!["/bin/sh".into(), launch.to_string_lossy().into_owned()],
                 pid_file: p.join("pid"),
-                log_file: p.join("log"),
                 netns,
                 started,
                 _dir: dir,
@@ -964,7 +957,7 @@ pub mod testing {
 
     impl FakePasta {
         pub fn start(&self) {
-            start(&self.argv, &self.netns, &self.pid_file, &self.log_file).unwrap();
+            start(&self.argv, &self.netns, &self.pid_file).unwrap();
             self.wait_started();
         }
 
@@ -972,6 +965,7 @@ pub mod testing {
         /// that never comes fails the test).
         pub fn wait_started(&self) {
             use rustix::event::{poll, PollFd, PollFlags};
+            use std::io::Read;
             let limit = rustix::event::Timespec {
                 tv_sec: 30,
                 tv_nsec: 0,
@@ -1169,7 +1163,6 @@ mod tests {
             argv: fake.argv.clone(),
             netns: fake.netns.clone(),
             pid_file: fake.pid_file.clone(),
-            log_file: fake.log_file.clone(),
             namespace: open_namespace(&fake.netns),
             stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ended: ended.clone(),
@@ -1192,6 +1185,18 @@ mod tests {
         )
     }
 
+    /// What a pasta that fails prints is in the error.
+    #[test]
+    fn the_words_of_a_pasta_that_fails_are_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let prog = dir.path().join("pasta");
+        velarx_base::testing::write_script(&prog, "echo 'Couldn'\\''t open PID file' >&2; exit 1");
+        let pid_file = dir.path().join("pid");
+        let argv = [prog.display().to_string()];
+        let e = start(&argv, Path::new("/nonexistent"), &pid_file).unwrap_err();
+        assert_eq!(e.to_string(), "pasta failed: Couldn't open PID file");
+    }
+
     /// A pasta that dies while its container runs is started again, and the
     /// watch goes on until `unwatch`, after which a pasta that goes is not
     /// started again.
@@ -1200,13 +1205,7 @@ mod tests {
         let fake = FakePasta::default();
         let supervisor = Supervisor::default();
         fake.start();
-        supervisor.watch(
-            "c",
-            fake.argv.clone(),
-            &fake.netns,
-            &fake.pid_file,
-            &fake.log_file,
-        );
+        supervisor.watch("c", fake.argv.clone(), &fake.netns, &fake.pid_file);
         fake.kill();
         fake.wait_started();
         fake.kill();
@@ -1577,9 +1576,9 @@ mod tests {
             .unwrap();
             mount_bind("/proc/self/ns/net", &netns).unwrap();
             std::fs::set_permissions(&ns_dir, std::fs::Permissions::from_mode(0o311)).unwrap();
-            let (pid_file, log_file) = (dir.path().join("pid"), dir.path().join("log"));
+            let pid_file = dir.path().join("pid");
             let plan = plan(&prog, &[], None, &[], true);
-            start(&plan.argv, &netns, &pid_file, &log_file).unwrap();
+            start(&plan.argv, &netns, &pid_file).unwrap();
             assert!(is_running(&pid_file));
             stop(&pid_file, true);
             assert!(!is_running(&pid_file));
@@ -1596,13 +1595,7 @@ mod tests {
         let supervisor = Supervisor::default();
         let fake = FakePasta::default();
         fake.start();
-        supervisor.watch(
-            "c",
-            fake.argv.clone(),
-            &fake.netns,
-            &fake.pid_file,
-            &fake.log_file,
-        );
+        supervisor.watch("c", fake.argv.clone(), &fake.netns, &fake.pid_file);
         supervisor.unwatch("c");
         assert!(!supervisor.is_watched("c"), "the watch outlived the run");
         fake.kill();
@@ -1623,7 +1616,6 @@ mod tests {
             fake.argv.clone(),
             &fake.netns,
             &fake.pid_file,
-            &fake.log_file,
         )
         .unwrap();
         fake.wait_started();
