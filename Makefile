@@ -43,6 +43,7 @@
 #. PREFIX BINDIR LIBDIR SYSTEMDDIR TMPFILESDIR DOCDIR LICENSEDIR DESTDIR   install locations
 #. LICENSESOUT  licenses-binary: where THIRD-PARTY-LICENSES.<binary> go (default THIRD-PARTY-LICENSES/)
 #. MANDIR BASHCOMPDIR ZSHCOMPDIR FISHCOMPDIR   man pages and completions
+#. INSTALL_WILD=1   setup-env: also `cargo binstall` the wild linker when it is missing
 #. INSTALL_KACHE=1  setup-env: also `cargo install` kache when it is missing
 #
 # The binaries: velarx (the engine and the command line; the
@@ -186,21 +187,35 @@ help: ## list the targets and the variables
 
 # The repository builds with the default tools. This optional rule detects the
 # faster ones on this machine and writes $(DEVENV_MK) (git ignored, read by
-# this Makefile): mold as the linker when it is installed (a release build also
-# merges identical functions, --icf=safe: 1.4% smaller; never forced, the
-# default linker of the repository stays). kache is already
-# used by every build through tools/rustc-wrapper when it is installed.
-setup-env: ## optional: detect mold and kache, write .velarx-dev.mk (INSTALL_KACHE=1 installs kache)
-	@host=$$(rustc -vV | sed -n 's/^host: //p'); \
+# this Makefile); never forced, the default linker of the repository stays.
+# The linker: wild when it is installed, else mold.  A release build links
+# with mold when it is there, which merges identical functions (--icf=safe:
+# 1.4% smaller; wild does not merge them yet), else with wild.  kache is
+# already used by every build through tools/rustc-wrapper when it is
+# installed.
+setup-env: ## optional: detect wild, mold and kache, write .velarx-dev.mk (INSTALL_WILD=1, INSTALL_KACHE=1 install them)
+	@if ! command -v wild > /dev/null 2>&1 && [ -n "$(INSTALL_WILD)" ]; then \
+	  echo "wild: installing with cargo binstall"; $(CARGO) binstall -y wild-linker || exit 1; \
+	fi; \
+	host=$$(rustc -vV | sed -n 's/^host: //p'); \
 	var=CARGO_TARGET_$$(echo "$$host" | tr 'a-z-' 'A-Z_')_RUSTFLAGS; \
+	mold=; wild=; \
+	command -v mold > /dev/null 2>&1 && mold=-C\ link-arg=-fuse-ld=mold; \
+	command -v wild > /dev/null 2>&1 && wild=-C\ link-arg=-fuse-ld=wild; \
+	release=$${mold:+$$mold -C link-arg=-Wl,--icf=safe}; release=$${release:-$$wild}; \
+	dev=$${wild:-$$mold}; \
 	{ echo "# written by make setup-env; remove with make unsetup-env"; \
-	  if command -v mold > /dev/null 2>&1; then \
-	    echo "ifeq (\$$(PROFILE),release)"; \
-	    echo "export $$var ?= -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--icf=safe"; \
-	    echo "else"; echo "export $$var ?= -C link-arg=-fuse-ld=mold"; echo "endif"; \
-	    echo "mold: found ($$(command -v mold)), used as the linker (release builds also merge identical functions: --icf=safe, 1.4% smaller)" >&2; \
-	  else echo "mold: not found (dnf install mold / apt install mold): the default linker is used" >&2; fi; \
+	  if [ -n "$$dev" ]; then \
+	    echo "ifeq (\$$(PROFILE),release)"; echo "export $$var ?= $$release"; \
+	    echo "else"; echo "export $$var ?= $$dev"; echo "endif"; \
+	  fi; \
 	} > $(DEVENV_MK); \
+	if [ -n "$$wild" ]; then echo "wild: found ($$(command -v wild)), the linker of the builds"; \
+	else echo "wild: not found (make setup-env INSTALL_WILD=1, or cargo binstall wild-linker)" >&2; fi; \
+	if [ -n "$$mold" ] && [ -n "$$wild" ]; then echo "mold: found ($$(command -v mold)), the linker of release builds (it merges identical functions: --icf=safe, 1.4% smaller)"; \
+	elif [ -n "$$mold" ]; then echo "mold: found ($$(command -v mold)), the linker of the builds (release builds also merge identical functions: --icf=safe, 1.4% smaller)"; \
+	else echo "mold: not found (dnf install mold / apt install mold)" >&2; fi; \
+	[ -n "$$dev" ] || echo "the default linker is used" >&2; \
 	if command -v kache > /dev/null 2>&1 || [ -x "$$HOME/.local/bin/kache" ] || [ -x "$$HOME/.cargo/bin/kache" ]; then \
 	  echo "kache: found, every build uses it"; \
 	elif [ -n "$(INSTALL_KACHE)" ]; then \

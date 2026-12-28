@@ -5,7 +5,5 @@
 # contains .cargo. RUSTC_WRAPPER in the environment wins.
 rustc-wrapper = "tools/rustc-wrapper"
 
-# Optional faster linkers are not selected here (`make setup-env`
-# detects mold). For example, for wild with gcc:
-# [target.x86_64-unknown-linux-gnu]
-# rustflags = ["-C", "link-arg=-B/home/you/.local/lib/wild"]
+# Optional faster linkers are not selected here: `make setup-env` detects
+# wild and mold.
