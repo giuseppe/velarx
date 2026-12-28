@@ -78,6 +78,11 @@ jobs:
       # a lint test reads `cargo metadata --offline`
       - run: cargo fetch --locked
       - run: make clippy
+      # without the features the tests switch on, which clippy (every
+      # target) and the test job have: what is for tests only must not be
+      # needed to build
+      - name: The build without the dev-dependencies
+        run: cargo check --locked
 
   # the documentation, a broken link or a stray tag being an error
   rustdoc:
@@ -166,11 +171,11 @@ jobs:
       - name: The build
         run: >-
           lima bash -lc 'cd /var/tmp/velarx && cargo fetch --locked
-          && make build-default PROFILE=debug CARGOFLAGS=--locked'
+          && make build-unit PROFILE=debug CARGOFLAGS=--locked'
       - name: The unit tests
         run: >-
           lima bash -lc 'cd /var/tmp/velarx && RUST_BACKTRACE=1
-          make test-unit CARGOFLAGS="--locked --no-fail-fast"'
+          make test-unit PROFILE=debug CARGOFLAGS="--locked --no-fail-fast"'
 
   # whether what the Lean proofs prove, or what proves it, has changed
   lean-changes:

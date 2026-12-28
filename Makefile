@@ -168,7 +168,7 @@ USER_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service) $(if $(API),,velarx-a
 .PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands rustdoc-check build build-debug build-default build-engine build-shared build-registry build-kube build-build build-quadlet build-client build-p2p \
 	build-api build-cri build-pkg man \
 	fmt fmt-check clippy check install install-files uninstall list \
-	test test-diff test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri test-buildkit cri-tests cri-e2e critest-root cri-kubelet test-workspace test-all \
+	test test-diff build-unit test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri test-buildkit cri-tests cri-e2e critest-root cri-kubelet test-workspace test-all \
 	test-fuzz-corpus e2e e2e-bin e2e-rootless e2e-root e2e-p2p p2p-rig e2e-list fuzz fuzz-list fuzz-all \
 	coverage \
 	check-dco audit licenses ci bench-startup perf-compare test-perf-compare dist srpm rpm clean setup-env unsetup-env
@@ -402,13 +402,23 @@ test: ## quick tier, once per series: fmt-check, clippy, check-fuzzing, debug bu
 	$(CARGO) build -p velarx-store-conformance $(CARGOFLAGS)
 	$(MAKE) e2e-bin
 	$(MAKE) e2e-man VELARX_BINDIR=$(E2E_BINDIR)
-	$(CARGO) test --no-run $(CARGOFLAGS)
-	$(CARGO) test -p velarx-api --no-run $(CARGOFLAGS)
+	$(MAKE) build-unit
 	$(MAKE) -O -j2 test-unit e2e-rootless VELARX_BINDIR=$(E2E_BINDIR)
 
+# The packages of test-unit, the default members and velarx-api, for one
+# cargo call: a call of its own for velarx-api resolves other features, and
+# compiles most of the workspace again.
+UNIT_PKGS = $(CARGO) metadata --no-deps --format-version 1 | python3 -I -c 'import json, sys; m = json.load(sys.stdin); d = set(m["workspace_default_members"]); print(" ".join("-p " + p["name"] for p in m["packages"] if p["id"] in d or p["name"] == "velarx-api"))'
+
+# The test executables and every binary of the packages, with the features
+# of the tests (the dev-dependencies switch some on, so that a plain
+# `cargo build` compiles the workspace a second time): test-unit then
+# compiles nothing.
+build-unit: ## build what test-unit runs: the test executables and the binaries the tests start
+	pkgs=$$($(UNIT_PKGS)) && $(CARGO) build --bins --tests --examples $$pkgs $(CARGOFLAGS)
+
 test-unit: ## the unit tests and the integration binary (cargo test of the default members) and velarx-api's (TESTARGS=filter)
-	$(OPEN_FILES) $(CARGO) test $(CARGOFLAGS) $(TESTARGS)
-	$(CARGO) test -p velarx-api $(CARGOFLAGS) $(TESTARGS)
+	pkgs=$$($(UNIT_PKGS)) && $(OPEN_FILES) $(CARGO) test $$pkgs $(CARGOFLAGS) $(TESTARGS)
 
 # Phases: the lint tools (no build); clippy, check and one build (the
 # binaries, the examples some bats files run, the test executables); then
