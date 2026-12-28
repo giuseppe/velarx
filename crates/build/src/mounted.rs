@@ -5,12 +5,13 @@
 
 use super::{FileEntry, FileKind, ImageFiles, ImageTree};
 use rustix::fd::{AsFd, OwnedFd};
-use rustix::fs::{openat, readlinkat, statat, AtFlags, FileType, Mode, OFlags, Stat};
+use rustix::fs::{fstat, openat, readlinkat, FileType, Mode, OFlags, Stat};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 use velarx_base::sync::Locked;
+use velarx_sys::fs::{open_beneath, Beneath};
 
 /// The tree and the files of an image under the root of a mount of it.
 /// The nodes are the paths looked up so far, numbered in the order they
@@ -61,13 +62,15 @@ impl MountedImage {
         self.nodes.locked().paths.get(node).cloned()
     }
 
+    /// The node at `path`, a path of the tree (no link on the way to it):
+    /// what `what` says, below the root.
+    fn beneath(&self, path: &str, what: Beneath) -> Option<OwnedFd> {
+        let path = if path.is_empty() { "." } else { path };
+        open_beneath(self.root.as_fd(), Path::new(path), what).ok()
+    }
+
     fn stat(&self, path: &str) -> Option<Stat> {
-        statat(
-            &self.root,
-            if path.is_empty() { "." } else { path },
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .ok()
+        fstat(self.beneath(path, Beneath::Path)?).ok()
     }
 
     /// The node `path` is, numbered when it is met first.
@@ -126,8 +129,9 @@ impl ImageTree for MountedImage {
         let st = self.stat(&path)?;
         let kind = kind_of(&st);
         let link = (kind == FileKind::Symlink)
-            .then(|| readlinkat(&self.root, path.as_str(), Vec::new()).ok())
+            .then(|| self.beneath(&path, Beneath::Path))
             .flatten()
+            .and_then(|fd| readlinkat(&fd, "", Vec::new()).ok())
             .map(|t| t.to_string_lossy().into_owned());
         Some(FileEntry {
             kind,
@@ -143,12 +147,7 @@ impl ImageTree for MountedImage {
         let Some(path) = self.path(dir) else {
             return Vec::new();
         };
-        let Ok(fd) = openat(
-            &self.root,
-            if path.is_empty() { "." } else { path.as_str() },
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) else {
+        let Some(fd) = self.beneath(&path, Beneath::Directory) else {
             return Vec::new();
         };
         let Ok(entries) = rustix::fs::Dir::read_from(&fd) else {
