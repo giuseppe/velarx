@@ -162,32 +162,42 @@ impl<'a> Build<'a> {
     }
 
     /// The attributes the current image has for the directories on the way
-    /// to `paths`.
+    /// to `paths`, a component of which may be a pattern (every directory it
+    /// matches).
     pub(super) fn parents(tree: &dyn ImageTree, paths: &[String]) -> Vec<ParentDir> {
         let mut out: Vec<ParentDir> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for p in paths {
-            let mut node = tree.root();
-            let mut so_far = String::new();
+            let mut found = vec![(String::new(), tree.root())];
             for c in p.split('/').filter(|c| !c.is_empty()) {
-                let Some(n) = tree.lookup(node, c) else { break };
-                let Some(e) = tree.entry(n) else {
-                    break;
-                };
-                if e.kind != FileKind::Dir {
-                    break;
+                let mut next = Vec::new();
+                for (path, node) in found {
+                    let mut names = vec![c.to_string()];
+                    if parse::has_glob(c) {
+                        let matched = tree.names(node).into_iter();
+                        names.extend(matched.filter(|n| n != c && parse::fnmatch(c, n)));
+                    }
+                    for name in names {
+                        let Some(n) = tree.lookup(node, &name) else {
+                            continue;
+                        };
+                        let Some(e) = tree.entry(n).filter(|e| e.kind == FileKind::Dir) else {
+                            continue;
+                        };
+                        let so_far = format!("{path}/{name}");
+                        if seen.insert(so_far.clone()) {
+                            out.push(ParentDir {
+                                path: so_far.clone(),
+                                mode: e.mode & 0o7777,
+                                uid: e.uid,
+                                gid: e.gid,
+                                mtime: e.mtime,
+                            });
+                        }
+                        next.push((so_far, n));
+                    }
                 }
-                so_far.push('/');
-                so_far.push_str(c);
-                if !out.iter().any(|d| d.path == so_far) {
-                    out.push(ParentDir {
-                        path: so_far.clone(),
-                        mode: e.mode & 0o7777,
-                        uid: e.uid,
-                        gid: e.gid,
-                        mtime: e.mtime,
-                    });
-                }
-                node = n;
+                found = next;
             }
         }
         out
@@ -650,9 +660,9 @@ impl<'a> Build<'a> {
     }
 }
 
-/// The destinations of the items of a job, and for `--parents` the leading
-/// components of their sources that no glob changes: the directories the
-/// copy may have to make.
+/// The destinations of the items of a job, and for `--parents` what is
+/// kept of their sources below them (patterns included): the directories
+/// the copy may have to make.
 pub(super) fn item_paths(job: &CopyJob) -> Vec<String> {
     job.items
         .iter()
@@ -663,7 +673,6 @@ pub(super) fn item_paths(job: &CopyJob) -> Vec<String> {
                     .split('/')
                     .filter(|c| !c.is_empty())
                     .skip(pivot)
-                    .take_while(|c| !parse::has_glob(c))
                     .collect();
                 velarx_wire::cp::clean_path(&format!("{}/{}", i.dst, kept.join("/")))
             }

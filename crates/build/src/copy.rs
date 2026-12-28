@@ -231,6 +231,10 @@ struct Dest<'a> {
     /// The directories of the image created on the way, whose times are
     /// set again at the end (what is written in them changes them).
     created: Vec<(String, i64)>,
+    /// `COPY --parents`: the directories of the sources, by the path they
+    /// are made at: a directory the copy creates there is given the
+    /// attributes its source has, as BuildKit's.
+    source_dirs: std::collections::HashMap<String, (Stat, Xattrs)>,
     /// Bytes written and archive entries extracted so far.
     bytes: u64,
     entries: u64,
@@ -402,7 +406,8 @@ impl Dest<'_> {
     }
 
     /// The directory `path` (absolute in the image), the missing
-    /// components created with the attributes the image has for them.
+    /// components created with the attributes the image has for them, else
+    /// those of the source they stand for (`--parents`).
     fn open_path(&mut self, path: &str) -> io::Result<OwnedFd> {
         let mut cur = rustix::io::fcntl_dupfd_cloexec(self.root, 0)?;
         let mut so_far = String::new();
@@ -418,6 +423,12 @@ impl Dest<'_> {
                     set_owner(&next, p.uid, p.gid)?;
                     fchmod(&next, Mode::from_raw_mode(p.mode & 0o7777))?;
                     self.created.push((so_far.clone(), p.mtime));
+                } else if let Some((st, xattrs)) = self.source_dirs.get(&so_far) {
+                    self.finish(next.as_fd(), st, self.owner(st))?;
+                    for (name, value) in xattrs {
+                        set_xattr(next.as_fd(), name, value)?;
+                    }
+                    self.created.push((so_far.clone(), st.st_mtime));
                 } else if let Some((uid, gid)) = self.job.chown {
                     // (a directory the image lacks gets the owner of
                     // `--chown`, not its mode, as buildah's)
@@ -500,6 +511,30 @@ impl Dest<'_> {
         }
         self.bytes = b;
         self.entries = e;
+        Ok(())
+    }
+
+    /// Note what each directory of the path `--parents` keeps of the source
+    /// `rel` is like (the source itself too when it is a directory), for
+    /// those the copy makes below `dst`.
+    fn note_source_dirs(
+        &mut self,
+        root: BorrowedFd<'_>,
+        dst: &str,
+        rel: &str,
+        pivot: usize,
+        is_dir: bool,
+    ) -> io::Result<()> {
+        let comps: Vec<&str> = parts(rel).collect();
+        let end = comps.len() - usize::from(!is_dir);
+        for i in pivot..end {
+            let (dir, st) = open_dir_of(root, &comps[..=i].join("/"))?;
+            let kept = comps[pivot..=i].join("/");
+            let made = format!("{}/{kept}", dst.trim_end_matches('/'));
+            self.source_dirs
+                .insert(made, (st, kept_xattrs(dir.as_fd())?));
+            self.note_change(dir.as_fd())?;
+        }
         Ok(())
     }
 
@@ -1168,6 +1203,7 @@ pub fn run(
         ignore: Ignore::parse(&job.ignore.join("\n")),
         exclude: Ignore::parse(&job.exclude.join("\n")),
         created: Default::default(),
+        source_dirs: Default::default(),
         bytes: Default::default(),
         entries: Default::default(),
         cancel,
@@ -1319,6 +1355,10 @@ pub fn digest(job: &CopyJob, source: OwnedFd) -> io::Result<String> {
             h.below = below_source(item, &m.rel);
             // (as text, for the patterns)
             h.source = m.to.to_string_lossy().into_owned();
+            // (the directories `--parents` makes like the sources')
+            if let Some(pivot) = item.pivot {
+                h.parents(root, &m.rel, pivot)?;
+            }
             let to = h.source.clone();
             h.node(&src, &Opener::InRoot(root, &m.to), &st, &m.rel, &to)?;
         }
@@ -1424,6 +1464,19 @@ impl Digester<'_> {
             return Ok(());
         }
         self.leaf(src, open, st)
+    }
+
+    /// The modes and xattrs of the directories on the way to `rel`, from
+    /// its component `pivot` on.
+    fn parents(&mut self, root: BorrowedFd<'_>, rel: &str, pivot: usize) -> io::Result<()> {
+        let comps: Vec<&str> = parts(rel).collect();
+        for i in pivot..comps.len().saturating_sub(1) {
+            let path = comps[..=i].join("/");
+            let (dir, st) = open_dir_of(root, &path)?;
+            self.head(&st, &path);
+            self.xattrs(dir.as_fd())?;
+        }
+        Ok(())
     }
 
     /// The path and the mode of a node.
@@ -1546,6 +1599,20 @@ fn in_context(root: BorrowedFd<'_>, ignore: &Ignore, rel: &str) -> io::Result<Op
     Ok(Some(m))
 }
 
+/// The directory `rel` of the tree, links followed in it, opened to be
+/// read.
+fn open_dir_of(root: BorrowedFd<'_>, rel: &str) -> io::Result<(OwnedFd, Stat)> {
+    let dir = openat_in_root(
+        root,
+        rel,
+        OFlags::RDONLY | OFlags::DIRECTORY,
+        ResolveFlags::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let st = fstat(&dir)?;
+    Ok((dir, st))
+}
+
 /// The path of the source `rel` as the `--exclude` patterns know it: none
 /// but with `--parents`, where they are below what the path kept of it
 /// starts from.
@@ -1601,6 +1668,8 @@ fn copy_source(
                 item
             } else {
                 dest_dir = false;
+                let is_dir = kind(&st) == FileType::Directory;
+                d.note_source_dirs(root, &item.dst, rel, pivot, is_dir)?;
                 placed = Item {
                     dst: format!("{}/{}", item.dst.trim_end_matches('/'), kept.join("/")),
                     ..item.clone()
@@ -2274,6 +2343,30 @@ mod tests {
             (m.mode(), m.uid(), m.gid(), m.mtime(), m.mtime_nsec())
         };
         assert_eq!(of(s.out.join("t/top.txt")), of(s.ctx.join("top.txt")));
+    }
+
+    /// The directories `--parents` creates have the mode of the sources',
+    /// and the digest says it.
+    #[test]
+    fn parents_are_like_the_sources() {
+        let s = setup();
+        let chmod = |dir: &str, mode| {
+            std::fs::set_permissions(s.ctx.join(dir), std::fs::Permissions::from_mode(mode))
+                .unwrap()
+        };
+        let mode = |p: &str| std::fs::metadata(s.out.join(p)).unwrap().mode() & 0o7777;
+        for src in ["a/sub/two.log", "a/s?b"] {
+            chmod("a", 0o750);
+            chmod("a/sub", 0o711);
+            let mut j = job(&[(src, "/x", true)]);
+            j.items[0].pivot = Some(0);
+            let digest = digest_of(&s, &j).unwrap();
+            run_job(&s, &j).unwrap();
+            assert_eq!((mode("x/a"), mode("x/a/sub")), (0o750, 0o711), "{src}");
+            chmod("a", 0o700);
+            assert_ne!(digest_of(&s, &j).unwrap(), digest, "{src}");
+            std::fs::remove_dir_all(s.out.join("x")).unwrap();
+        }
     }
 
     /// `--exclude` is asked about the paths below each source, with
