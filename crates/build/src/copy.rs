@@ -509,6 +509,51 @@ impl Dest<'_> {
         Ok(())
     }
 
+    /// The links the path `rel` of the context goes through are nodes of
+    /// the copy too: a retargeted one changes what the path names, whatever
+    /// the times of what it names.
+    fn note_links(&mut self, root: BorrowedFd<'_>, rel: &str) -> io::Result<()> {
+        if self.job.unchanged_since.is_none() || self.changed || rel.is_empty() {
+            return Ok(());
+        }
+        match links_on_path(root, rel) {
+            Ok(links) => {
+                for link in &links {
+                    self.note_change(link.as_fd())?;
+                }
+            }
+            // (a path that resolved when it was first opened and no longer
+            // does changed meanwhile)
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                self.changed = true
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    /// Whether the directory `rel` of the context, which a glob looked in,
+    /// changed since `job.unchanged_since`.
+    fn note_listed(&mut self, root: BorrowedFd<'_>, rel: &str) -> io::Result<()> {
+        if self.job.unchanged_since.is_none() || self.changed {
+            return Ok(());
+        }
+        match openat2_retry(
+            root,
+            if rel.is_empty() { "." } else { rel },
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            IN_ROOT,
+        ) {
+            Ok(dir) => self.note_change(dir.as_fd())?,
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                self.changed = true
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.note_links(root, rel)
+    }
+
     /// Copy the node `node` to `name` in `dst`.
     fn copy_node(&mut self, node: Node<'_>, dst: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
         let Node { src, open, st, rel } = node;
@@ -741,59 +786,93 @@ impl Visit for CopyWalk<'_, '_> {
     }
 }
 
-/// The paths of the context that `pattern` matches, sorted; the glob
-/// components are matched against the names of the directories, which
-/// are resolved in the context.  The directories it lists go to `listed`: a name added to or removed
-/// from one of them changes what the pattern matches.
+/// The paths of the context that `pattern` matches, sorted, as Go's
+/// `filepath.Glob` matches them for BuildKit and buildah: a glob component
+/// is matched against the names of the directories matched so far, and
+/// what follows the first one must exist in them (a match that is a file,
+/// a directory without the next name, or one the process is refused, gives
+/// nothing; the worker keeps `CAP_DAC_OVERRIDE`, so it reads the
+/// directories whatever their modes, as podman does).  A link on the way
+/// is resolved in the context, never out of it.  The directories looked in
+/// go to `listed`: a name added to or removed from one of them changes what
+/// the pattern matches.
 fn expand_glob(
     root: BorrowedFd<'_>,
     pattern: &str,
-    listed: &mut Vec<OwnedFd>,
+    listed: &mut Vec<String>,
 ) -> io::Result<Vec<String>> {
     let mut found = vec![String::new()];
+    let mut globbed = false;
     for c in parts(pattern) {
-        if !has_glob(c) {
+        if c == ".." {
+            return Err(invalid(format!("`{pattern}` goes up")));
+        }
+        let glob = has_glob(c);
+        globbed |= glob;
+        // (the path up to the first glob is opened by what follows)
+        if !globbed {
             for p in &mut found {
-                if !p.is_empty() {
-                    p.push('/');
-                }
-                p.push_str(c);
+                *p = join(p, c);
             }
             continue;
         }
         let mut next = Vec::new();
-        for p in &found {
+        for p in found {
+            // (to look a name up takes no permission to list)
+            let access = if glob { OFlags::RDONLY } else { OFlags::PATH };
             let dir = match openat2_retry(
                 root,
                 if p.is_empty() { "." } else { p.as_str() },
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                access | OFlags::DIRECTORY | OFlags::CLOEXEC,
                 Mode::empty(),
                 IN_ROOT,
             ) {
                 Ok(d) => d,
-                Err(rustix::io::Errno::NOENT) | Err(rustix::io::Errno::NOTDIR) => continue,
+                Err(
+                    rustix::io::Errno::NOENT
+                    | rustix::io::Errno::NOTDIR
+                    | rustix::io::Errno::LOOP
+                    | rustix::io::Errno::ACCESS,
+                ) => continue,
                 Err(e) => return Err(e.into()),
             };
-            let names = list(dir.as_fd())?;
-            listed.push(dir);
-            for name in names {
-                let Some(n) = name.to_str() else { continue };
-                if fnmatch(c, n) {
-                    next.push(if p.is_empty() {
-                        n.to_string()
-                    } else {
-                        format!("{p}/{n}")
-                    });
-                    if next.len() > MAX_MATCHES {
-                        return Err(invalid(format!("`{pattern}` matches too many files")));
+            let mut add = |path| {
+                if next.len() == MAX_MATCHES {
+                    return Err(invalid(format!("`{pattern}` matches too many files")));
+                }
+                next.push(path);
+                Ok(())
+            };
+            if glob {
+                for name in list(dir.as_fd())? {
+                    let Some(n) = name.to_str() else { continue };
+                    if fnmatch(c, n) {
+                        add(join(&p, n))?;
                     }
                 }
+            } else {
+                match statat(&dir, c, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(_) => add(join(&p, c))?,
+                    Err(rustix::io::Errno::NOENT | rustix::io::Errno::ACCESS) => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
+            // (its path, not its descriptor: there may be very many)
+            listed.push(p);
         }
         found = next;
     }
     found.sort();
     Ok(found)
+}
+
+/// `name` below the path `dir` of the context (`""`: its root).
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
 }
 
 /// A fifo `name` in `dir`, mode 0600 until it is finished.
@@ -1162,7 +1241,7 @@ fn run_dest(d: &mut Dest<'_>, source: OwnedFd) -> io::Result<()> {
             // (a match of a glob removed since the digest is not copied:
             // its directory says it)
             for dir in &listed {
-                d.note_change(dir.as_fd())?;
+                d.note_listed(source.as_fd(), dir)?;
             }
             Ok(())
         }
@@ -1174,7 +1253,7 @@ fn context_matches<'a>(
     job: &'a CopyJob,
     ignore: &Ignore,
     root: BorrowedFd<'_>,
-    listed: &mut Vec<OwnedFd>,
+    listed: &mut Vec<String>,
 ) -> io::Result<Vec<(&'a Item, Vec<String>)>> {
     let mut matches = Vec::new();
     for item in &job.items {
@@ -1260,11 +1339,7 @@ impl Visit for Digester<'_> {
         let n = child
             .to_str()
             .ok_or_else(|| invalid(format!("`{rel}/{}` is not UTF-8", child.to_string_lossy())))?;
-        let p = if rel.is_empty() {
-            n.to_string()
-        } else {
-            format!("{rel}/{n}")
-        };
+        let p = join(rel, n);
         let fd = openat(
             dir,
             child,
@@ -1443,24 +1518,7 @@ fn copy_source(
         e => e.into(),
     })?;
     let st = fstat(&src)?;
-    // The links the path of the source goes through are nodes of the copy
-    // too: a retargeted one changes what the path names, whatever the
-    // times of what it names.
-    if d.job.unchanged_since.is_some() && !d.changed && !rel.is_empty() {
-        match links_on_path(root, rel) {
-            Ok(links) => {
-                for link in &links {
-                    d.note_change(link.as_fd())?;
-                }
-            }
-            // (a path that resolved when the source was opened and no
-            // longer does changed meanwhile)
-            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
-                d.changed = true
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
+    d.note_links(root, rel)?;
     let open = Opener::InRoot(root, rel);
     let mut dest_dir = item.dest_dir || several;
     // `COPY --parents`: the path of the source goes below the destination
@@ -2089,6 +2147,102 @@ mod tests {
         // (and a directory a glob listed: a match removed is a change)
         let m = std::fs::symlink_metadata(s.ctx.join("a")).unwrap();
         assert!(copy((m.ctime(), m.ctime_nsec()), "a/*.txt"));
+    }
+
+    /// The files below the output of a job, sorted.
+    fn files(dir: &Path) -> Vec<String> {
+        fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let p = join(rel, e.file_name().to_str().unwrap());
+                if e.file_type().unwrap().is_dir() {
+                    walk(&e.path(), &p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, "", &mut out);
+        out.sort();
+        out
+    }
+
+    /// The paths the glob `pattern` matches in the context.
+    fn glob(s: &Setup, pattern: &str) -> Vec<String> {
+        expand_glob(open(&s.ctx).as_fd(), pattern, &mut Vec::new()).unwrap()
+    }
+
+    /// A wildcard may be in any component: what follows it matches only
+    /// where it exists, a file or a directory without it gives nothing, and
+    /// a pattern that matches nothing at all is an error.
+    #[test]
+    fn a_wildcard_in_any_component() {
+        let s = setup();
+        for d in ["ab/b1", "ab/c", "ac/b2", "b", "e"] {
+            std::fs::create_dir_all(s.ctx.join(d)).unwrap();
+        }
+        for f in ["a/file", "ab/b1/c", "ac/b2/c", "ab/c/c", "b/other", "afile"] {
+            std::fs::write(s.ctx.join(f), f).unwrap();
+        }
+        assert_eq!(glob(&s, "*/file"), ["a/file"]);
+        assert_eq!(glob(&s, "?/file"), ["a/file"]);
+        assert_eq!(glob(&s, "[ab]/file"), ["a/file"]);
+        assert_eq!(glob(&s, "[^b]/file"), ["a/file"]);
+        assert_eq!(glob(&s, "a*/b*/c"), ["ab/b1/c", "ac/b2/c"]);
+        assert_eq!(glob(&s, "a*/c"), ["ab/c"]);
+        assert_eq!(glob(&s, "a*/c/c"), ["ab/c/c"]);
+        // files and directories alike
+        assert_eq!(glob(&s, "a*"), ["a", "ab", "ac", "afile"]);
+        for none in ["*/none", "*/file/x", "a*/b*/none", "none*/file", "*/[x]"] {
+            assert!(glob(&s, none).is_empty(), "{none}");
+            let j = job(&[(none, "/d/", true)]);
+            let e = run_job(&s, &j).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{none}: {e}");
+            assert!(digest_of(&s, &j).is_err(), "{none}");
+        }
+        let j = job(&[("*/file", "/dir/", true)]);
+        assert!(digest_of(&s, &j).is_ok());
+        run_job(&s, &j).unwrap();
+        assert_eq!(files(&s.out), ["dir/file"]);
+        // files go into the destination, directories give their content
+        run_job(&s, &job(&[("a[bf]*", "/mix/", true)])).unwrap();
+        assert_eq!(
+            files(&s.out.join("mix")),
+            ["afile", "b1/c", "c/c"].map(str::to_string)
+        );
+        let mut j = job(&[("a*/b*/c", "/p", true)]);
+        j.items[0].pivot = Some(0);
+        run_job(&s, &j).unwrap();
+        assert_eq!(files(&s.out.join("p")), ["ab/b1/c", "ac/b2/c"]);
+    }
+
+    /// A glob passes over what may not be read.
+    #[test]
+    fn a_glob_passes_over_the_unreadable() {
+        let s = setup();
+        std::fs::create_dir(s.ctx.join("locked")).unwrap();
+        std::fs::set_permissions(s.ctx.join("locked"), std::fs::Permissions::from_mode(0o0))
+            .unwrap();
+        assert_eq!(glob(&s, "*/one.txt"), ["a/one.txt"]);
+        std::fs::set_permissions(s.ctx.join("locked"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+
+    /// A match removed between the digest and the copy is a change, which
+    /// only the directory it was in tells.
+    #[test]
+    fn a_match_of_a_glob_removed_is_a_change() {
+        use std::os::unix::fs::MetadataExt;
+        let s = setup();
+        std::fs::create_dir(s.ctx.join("b")).unwrap();
+        std::fs::write(s.ctx.join("b/one.txt"), "1").unwrap();
+        let mut j = job(&[("*/one.txt", "/dst/", true)]);
+        digest_of(&s, &j).unwrap();
+        std::fs::remove_file(s.ctx.join("b/one.txt")).unwrap();
+        let m = std::fs::metadata(s.ctx.join("b")).unwrap();
+        j.unchanged_since = Some((m.ctime(), m.ctime_nsec()));
+        assert!(run(&j, open(&s.out).as_fd(), open(&s.ctx), &Cancel::default()).unwrap());
     }
 
     /// The digest is what the copy reads: the same files (whatever their

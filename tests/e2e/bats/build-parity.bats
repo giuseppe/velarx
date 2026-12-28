@@ -461,6 +461,20 @@ EOT
     check "the files kept" "d/subdir1/sub1" "$(cd "$WORKDIR/iout" && find d/subdir1 d/subdir2 -type f | sort)"
 }
 
+@test "build: a wildcard in any component of a COPY source matches as buildah's" {
+    local ctx=$WORKDIR/gctx
+    mkdir -p "$ctx/a" "$ctx/b"
+    touch "$ctx/a/file" "$ctx/b/other"
+    printf 'FROM scratch\nCOPY */file /dir/\n' > "$ctx/Dockerfile"
+    sh_ image build -q --no-cache -o "$WORKDIR/gout" "$ctx" > /dev/null
+    check "build" 0 $?
+    check "the file is copied" dir/file "$(cd "$WORKDIR/gout" && find . -type f -printf '%P\n')"
+    printf 'FROM scratch\nCOPY */none /dir/\n' > "$ctx/Dockerfile"
+    out=$(sh_ image build -q --no-cache "$ctx" 2>&1)
+    check "a pattern that matches nothing fails" 125 $?
+    check_match "...and says so" "no such file or directory" "$out"
+}
+
 @test "build: a WORKDIR the image lacks is made, owned by the USER" {
     local ctx=$WORKDIR/wctx
     mkdir -p "$ctx"
