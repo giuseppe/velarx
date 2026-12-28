@@ -144,6 +144,33 @@ impl Runner {
             digest: false,
             ..job
         };
+        self.copied(job, dest, source, cancel).await
+    }
+
+    /// Whether what [`Runner::digest`] of `job` reads changed since
+    /// `job.unchanged_since`, which is set (see [`copy::changed`]).
+    pub async fn changed(
+        &self,
+        job: CopyJob,
+        dest: &Path,
+        source: JobSource,
+        cancel: &Cancel,
+    ) -> io::Result<bool> {
+        let job = CopyJob {
+            digest: true,
+            ..job
+        };
+        Ok(self.copied(job, dest, source, cancel).await?.changed)
+    }
+
+    /// Run a job that answers what it did.
+    async fn copied(
+        &self,
+        job: CopyJob,
+        dest: &Path,
+        source: JobSource,
+        cancel: &Cancel,
+    ) -> io::Result<Copied> {
         let answer = self.start(job, dest, source, cancel).await?;
         serde_json::from_str(&answer).map_err(io::Error::other)
     }
@@ -210,12 +237,18 @@ fn run_here(
     source: OwnedFd,
     cancel: &Cancel,
 ) -> io::Result<String> {
-    if job.digest {
-        copy::digest(job, source)
-    } else {
-        let copied = copy::run(job, dest, source, cancel)?;
-        serde_json::to_string(&copied).map_err(io::Error::other)
+    if job.digest && job.unchanged_since.is_none() {
+        return copy::digest(job, source);
     }
+    let copied = if job.digest {
+        Copied {
+            changed: copy::changed(job, source)?,
+            ..Copied::default()
+        }
+    } else {
+        copy::run(job, dest, source, cancel)?
+    };
+    serde_json::to_string(&copied).map_err(io::Error::other)
 }
 
 /// A stream as a pipe: a file given to the worker is a node it could change

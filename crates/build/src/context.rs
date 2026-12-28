@@ -94,8 +94,13 @@ pub(super) fn leaves_out(root: OwnedFd, rel: &str, ignore: &Ignore) -> std::io::
 /// digest a COPY step is looked up in the cache by is taken before it
 /// copies: a copy that finds a node it copied changed since (its ctime, see
 /// `CopyJob::unchanged_since`) records the step under the digest of what it
-/// copied instead, and a RUN step whose mount source copied from the context
-/// changed so is not recorded in the cache.  The sources of the mounts of
+/// copied instead, and a RUN step one of whose mount sources changed so,
+/// copied from the context or mounted where it is (looked at once the step
+/// is over), is not recorded in the cache.  The times say less than the
+/// content: an edit that keeps a file's ctime (a write through a mapping
+/// may set it late), a FUSE or network file system that reports the times
+/// of its backend, or a clock skewed from the one that stamps the files is
+/// not seen.  The sources of the mounts of
 /// RUN and the SBOM scan are mounted where the engine has the directory
 /// (`path`) when the ignore file leaves nothing out below them; otherwise
 /// one filtered copy of each source is made per build and every step and

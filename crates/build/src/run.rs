@@ -45,8 +45,11 @@ struct StepMounts {
     /// When the step began to read its sources (see
     /// `CopyJob::unchanged_since`).
     since: Option<(i64, i64)>,
-    /// A source copied for the step changed since: the step is not recorded
-    /// under the key its digests made.
+    /// The bind sources mounted where they are that may change meanwhile:
+    /// looked at once the step is over.
+    in_place: Vec<(OwnedFd, CopyJob)>,
+    /// A source changed since `since`: the step is not recorded under the
+    /// key its digests made.
     changed: bool,
 }
 
@@ -55,6 +58,22 @@ impl StepMounts {
     fn give(&mut self, fd: OwnedFd, uid: u32, gid: u32) -> std::io::Result<()> {
         self.owners.push((fd.try_clone()?, uid, gid));
         self.bound.push(fd);
+        Ok(())
+    }
+
+    /// What `job` reads of the directory `root` is mounted where it is: to
+    /// be looked at once the step is over, in one job for all of a directory
+    /// (a worker is started for each).
+    fn watch(&mut self, root: &OwnedFd, job: CopyJob) -> std::io::Result<()> {
+        let node = |fd: &OwnedFd| rustix::fs::fstat(fd).map(|s| (s.st_dev, s.st_ino));
+        let id = node(root)?;
+        for (fd, held) in &mut self.in_place {
+            if held.ignore == job.ignore && node(fd)? == id {
+                held.items.extend(job.items);
+                return Ok(());
+            }
+        }
+        self.in_place.push((root.try_clone()?, job));
         Ok(())
     }
 }
@@ -184,6 +203,22 @@ impl Looked {
         let mut spec = bind_of(&self.base, target, rw, Some(m));
         spec.options.subpath = self.subpath;
         (spec, self.fd)
+    }
+}
+
+/// The job that reads what the source `source` of a mount shows, the
+/// `ignore` patterns left out.
+fn mount_job(source: &str, ignore: Vec<String>) -> CopyJob {
+    CopyJob {
+        items: vec![Item {
+            src: source.into(),
+            literal: true,
+            dst: "/".into(),
+            dest_dir: true,
+            ..Default::default()
+        }],
+        ignore,
+        ..CopyJob::new(Source::Context)
     }
 }
 
@@ -590,29 +625,13 @@ impl Build<'_> {
                     key["files"] = json!(digest);
                     return Ok(key);
                 }
-                let job = CopyJob {
-                    items: vec![Item {
-                        src: if m.source.is_empty() {
-                            ".".into()
-                        } else {
-                            m.source.clone()
-                        },
-                        literal: true,
-                        dst: "/".into(),
-                        dest_dir: true,
-                        ..Default::default()
-                    }],
-                    ignore: root.ignore.lines(),
-                    ..CopyJob::new(Source::Context)
-                };
-                let scratch = self.work.path().join("digest");
-                let _ = std::fs::create_dir(&scratch);
+                let job = mount_job(&rel, root.ignore.lines());
                 let digest = self
                     .svc
                     .runner
                     .digest(
                         job,
-                        &scratch,
+                        &self.digest_dir(),
                         JobSource::Fd(root.fd.try_clone()?),
                         &self.cancel,
                     )
@@ -645,6 +664,38 @@ impl Build<'_> {
             _ => {}
         }
         Ok(key)
+    }
+
+    /// The empty directory a job that copies nothing is given.
+    fn digest_dir(&self) -> PathBuf {
+        let dir = self.work.path().join("digest");
+        let _ = std::fs::create_dir(&dir);
+        dir
+    }
+
+    /// Whether a source mounted where it is changed since the step began to
+    /// read its sources: it may not be what its digest, in the key, was
+    /// taken of, or show what the ignore file leaves out, which was not
+    /// there when the step decided to mount it so.  What cannot be looked at
+    /// (it is gone) changed.
+    async fn in_place_changed(&self, mounts: &StepMounts) -> bool {
+        for (root, job) in &mounts.in_place {
+            let job = CopyJob {
+                unchanged_since: mounts.since,
+                ..job.clone()
+            };
+            let changed = match root.try_clone() {
+                Ok(fd) => {
+                    let (dir, fd) = (self.digest_dir(), JobSource::Fd(fd));
+                    self.svc.runner.changed(job, &dir, fd, &self.cancel).await
+                }
+                Err(e) => Err(e),
+            };
+            if changed.unwrap_or(true) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Make the mount `m` (its source `root`) for the step.
@@ -925,6 +976,11 @@ impl Build<'_> {
                 });
             }
             let (fd, kind) = node.map_err(|e| step(&e))?;
+            // (what a cache mount is seeded with is in no key; nothing
+            // writes a context the build made)
+            if m.kind == Kind::Bind && !self.owns(root.fd.as_fd())? {
+                mounts.watch(&root.fd, mount_job(&rel, root.ignore.lines()))?;
+            }
             return Ok(Looked {
                 base: std::fs::read_link(velarx_sys::fd::proc_path(&root.fd))
                     .map_err(|e| step(&e))?,
@@ -995,23 +1051,15 @@ impl Build<'_> {
         };
         // (a directory's content goes to `dir`, a file is `dir/file`: no
         // name of the tree decides what is mounted)
-        let job = CopyJob {
-            items: vec![Item {
-                src: if rel.is_empty() {
-                    ".".into()
-                } else {
-                    rel.into()
-                },
-                dst: if is_dir { "/".into() } else { "/file".into() },
-                literal: true,
-                dest_dir: is_dir,
-                ..Default::default()
-            }],
+        let mut job = CopyJob {
             limits: self.svc.job_limits(space)?,
-            ignore: ignore.lines(),
             unchanged_since: since,
-            ..CopyJob::new(Source::Context)
+            ..mount_job(rel, ignore.lines())
         };
+        if !is_dir {
+            job.items[0].dst = "/file".into();
+            job.items[0].dest_dir = false;
+        }
         let changed = self
             .svc
             .runner
@@ -1305,6 +1353,9 @@ impl Build<'_> {
         };
         let committed = match result {
             Ok(0) => {
+                if self.caching(st) && !mounts.changed {
+                    mounts.changed = self.in_place_changed(&mounts).await;
+                }
                 let walk = Walk {
                     exclude: targets,
                     root: WalkRoot::Changed,

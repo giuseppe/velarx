@@ -125,7 +125,8 @@ pub struct CopyJob {
     pub add: bool,
     pub limits: Limits,
     /// Nothing is copied: the job answers the digest of what it would copy
-    /// from the context (see [`digest`]).
+    /// from the context (see [`digest`]); with `unchanged_since`, only
+    /// whether something of it changed since (see [`changed`]).
     pub digest: bool,
     /// A copy from a context answers that a node it copied had its status
     /// changed (its ctime) at or after this time (seconds, nanoseconds): what
@@ -183,6 +184,11 @@ impl Copied {
             self.skipped_names.push(name);
         }
     }
+}
+
+/// Whether the node of `st` changed (its ctime) at or after `since`.
+fn changed_since(st: &Stat, (sec, nsec): (i64, i64)) -> bool {
+    (st.st_ctime, st.st_ctime_nsec as i64) >= (sec, nsec)
 }
 
 fn invalid(msg: String) -> io::Error {
@@ -580,9 +586,8 @@ impl Dest<'_> {
     /// listing was read) changed since `job.unchanged_since`: looked at
     /// once it is copied, so a change during the copy is seen too.
     fn note_change(&mut self, fd: BorrowedFd<'_>) -> io::Result<()> {
-        if let (Some((sec, nsec)), false) = (self.job.unchanged_since, self.copied.changed) {
-            let st = fstat(fd)?;
-            self.copied.changed = (st.st_ctime, st.st_ctime_nsec as i64) >= (sec, nsec);
+        if let (Some(since), false) = (self.job.unchanged_since, self.copied.changed) {
+            self.copied.changed = changed_since(&fstat(fd)?, since);
         }
         Ok(())
     }
@@ -1464,6 +1469,27 @@ fn context_matches<'a>(
 /// does not for a copy's tree, and the context a client sends is a new
 /// directory each time.
 pub fn digest(job: &CopyJob, source: OwnedFd) -> io::Result<String> {
+    use sha2::Digest;
+    let (hasher, _) = digest_walk(job, source, None)?;
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+/// Whether a node that [`digest`] reads for `job`, or a link on the way to
+/// one, changed (its ctime) at or after `job.unchanged_since`: for what is
+/// mounted where it is, once the step is over, the digest taken before it
+/// may then not be of what it saw.  A name added to or removed from a
+/// directory read changes it, an ignored one too.  Nothing is read but what
+/// the times are of.  The sources of `job` are names, not patterns.
+pub fn changed(job: &CopyJob, source: OwnedFd) -> io::Result<bool> {
+    Ok(digest_walk(job, source, job.unchanged_since)?.1)
+}
+
+/// The walk of [`digest`], hashed, and, `since` given, that of [`changed`].
+fn digest_walk(
+    job: &CopyJob,
+    source: OwnedFd,
+    since: Option<(i64, i64)>,
+) -> io::Result<(sha2::Sha256, bool)> {
     use sha2::{Digest, Sha256};
     if job.source != Source::Context {
         return Err(invalid("only the files of a context have a digest".into()));
@@ -1476,6 +1502,8 @@ pub fn digest(job: &CopyJob, source: OwnedFd) -> io::Result<String> {
         exclude: &exclude,
         source: String::new(),
         below: String::new(),
+        since,
+        changed: false,
         buf: vec![0u8; 256 * 1024],
     };
     let root = source.as_fd();
@@ -1491,11 +1519,16 @@ pub fn digest(job: &CopyJob, source: OwnedFd) -> io::Result<String> {
             if let Some(pivot) = item.pivot {
                 h.parents(root, &m.rel, pivot)?;
             }
+            // (the directories and links on the way: swapped for others,
+            // the source is another one)
+            if since.is_some() {
+                walk_in_root(root, &m.rel, |_, _, st| h.note_change(st))?;
+            }
             let to = h.source.clone();
             h.node(&src, &Opener::InRoot(root, &m.to), &st, &m.rel, &to)?;
         }
     }
-    Ok(format!("sha256:{}", hex::encode(h.hasher.finalize())))
+    Ok((h.hasher, h.changed))
 }
 
 /// The digest is a walk of the context: the state of a directory is its
@@ -1511,7 +1544,7 @@ impl Visit for Digester<'_> {
         &mut self,
         dir: BorrowedFd<'_>,
         child: &OsStr,
-        _: &Stat,
+        st: &Stat,
         depth: usize,
         parent: &mut String,
     ) -> io::Result<Option<String>> {
@@ -1525,13 +1558,20 @@ impl Visit for Digester<'_> {
             .to_str()
             .ok_or_else(|| invalid(format!("`{rel}/{}` is not UTF-8", child.to_string_lossy())))?;
         let p = join(rel, n);
-        let fd = openat(
-            dir,
-            child,
-            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        let cst = fstat(&fd)?;
+        // (to look at its times, what the walk saw of it is enough)
+        let fd = match self.since {
+            Some(_) => None,
+            None => Some(openat(
+                dir,
+                child,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?),
+        };
+        let cst = match &fd {
+            Some(fd) => fstat(fd)?,
+            None => *st,
+        };
         // As a copy: an ignored path is left out, but for a directory a `!`
         // pattern may take something back from.
         let below = p.strip_prefix(&self.source).unwrap_or(&p);
@@ -1544,7 +1584,9 @@ impl Visit for Digester<'_> {
         if kind(&cst) == FileType::Directory {
             return Ok(Some(p));
         }
-        self.leaf(&fd, &Opener::At(dir, child), &cst)?;
+        if let Some(fd) = &fd {
+            self.leaf(fd, &Opener::At(dir, child), &cst)?;
+        }
         Ok(None)
     }
 
@@ -1561,6 +1603,9 @@ struct Digester<'a> {
     /// The source walked, as it is opened and as `--exclude` knows it.
     source: String,
     below: String,
+    /// Looking for changes since then: no content is read.
+    since: Option<(i64, i64)>,
+    changed: bool,
     buf: Vec<u8>,
 }
 
@@ -1611,8 +1656,15 @@ impl Digester<'_> {
         Ok(())
     }
 
+    fn note_change(&mut self, st: &Stat) {
+        if let Some(since) = self.since {
+            self.changed |= changed_since(st, since);
+        }
+    }
+
     /// The path and the mode of a node.
     fn head(&mut self, st: &Stat, rel: &str) {
+        self.note_change(st);
         self.field(rel.as_bytes());
         self.field(&st.st_mode.to_le_bytes());
     }
@@ -1620,6 +1672,9 @@ impl Digester<'_> {
     /// The content or the target of a node that is no directory.
     fn leaf(&mut self, src: &OwnedFd, open: &Opener<'_>, st: &Stat) -> io::Result<()> {
         use sha2::Digest;
+        if self.since.is_some() {
+            return Ok(());
+        }
         match kind(st) {
             FileType::RegularFile => {
                 let input = open.open(st)?;
@@ -1650,6 +1705,9 @@ impl Digester<'_> {
     }
 
     fn xattrs(&mut self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        if self.since.is_some() {
+            return Ok(());
+        }
         let kept = kept_xattrs(fd)?;
         self.field(&(kept.len() as u64).to_le_bytes());
         for (name, value) in kept {
@@ -2410,6 +2468,64 @@ mod tests {
         assert!(copy(Some(ctime("a/sub")), "a"));
         // (a link is a node too)
         assert!(copy(Some(ctime("a/rel")), "a/rel"));
+    }
+
+    /// What the digest of a source reads, and the links to it, is looked at
+    /// for changes, as for a source mounted where it is once its step is
+    /// over: a file, a name of a directory (an ignored one too, which the
+    /// mount shows).
+    #[test]
+    fn what_a_digest_reads_is_looked_at_for_changes() {
+        let s = setup();
+        std::fs::create_dir(s.ctx.join("a/out")).unwrap();
+        std::fs::write(s.ctx.join("a/out/f"), "").unwrap();
+        symlink("a", s.ctx.join("d")).unwrap();
+        let ctime = |p: &str| {
+            let m = std::fs::symlink_metadata(s.ctx.join(p)).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        let changed_at = |since, src: &str| {
+            let j = CopyJob {
+                unchanged_since: Some(since),
+                ignore: vec!["a/out".into(), "**/*.tmp".into()],
+                ..job(&[(src, "/", true)])
+            };
+            changed(&j, open(&s.ctx))
+        };
+        let later = |p: &str| (ctime(p).0 + 1, 0);
+        let newest = ["a", "a/sub", "a/one.txt", "a/sub/two.log", "a/rel"]
+            .map(ctime)
+            .into_iter()
+            .max()
+            .unwrap();
+        for src in ["a", "d/sub", "a/one.txt", "."] {
+            assert!(!changed_at((newest.0 + 2, 0), src).unwrap(), "{src}");
+        }
+        assert!(changed_at(newest, "a").unwrap());
+        // (a link on the way, the source a file)
+        assert!(changed_at(ctime("d"), "d/one.txt").unwrap());
+        std::fs::write(s.ctx.join("a/sub/two.log"), "changed").unwrap();
+        assert!(changed_at(ctime("a/sub/two.log"), "a").unwrap());
+        // (an ignored file added: its directory)
+        std::fs::write(s.ctx.join("a/sub/new.tmp"), "").unwrap();
+        assert!(changed_at(ctime("a/sub"), "a").unwrap());
+        // (what is below an ignored directory is not looked at)
+        std::fs::write(s.ctx.join("a/out/f"), "changed").unwrap();
+        assert!(!changed_at(later("a/out/f"), "a").unwrap());
+        // (a directory on the way swapped for another one; times that were
+        // asked for are not given again, so the renames are after all that
+        // was made)
+        for d in ["x/y/a", "x/z/a"] {
+            std::fs::create_dir_all(s.ctx.join(d)).unwrap();
+        }
+        ctime("x/y");
+        ctime("x/z");
+        std::fs::rename(s.ctx.join("x/y"), s.ctx.join("x/old")).unwrap();
+        std::fs::rename(s.ctx.join("x/z"), s.ctx.join("x/y")).unwrap();
+        assert!(changed_at(ctime("x/y"), "x/y/a").unwrap());
+        // (a source that is gone is no source)
+        std::fs::remove_file(s.ctx.join("a/one.txt")).unwrap();
+        assert!(changed_at(later("a"), "a/one.txt").is_err());
     }
 
     /// The links a source path goes through are nodes of the copy: those of

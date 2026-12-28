@@ -6,8 +6,17 @@
 
 load ../helpers
 load ../api_helpers
+load ../wait
 
 setup_file () {
+    # A source older than all the file does before the test that mounts it
+    # where it is: what a step finds changed within its last two seconds it
+    # takes as changing, and only the test's edit is to be that.
+    export CHANGING=$BATS_FILE_TMPDIR/changing
+    mkdir -p "$CHANGING/src"
+    echo before > "$CHANGING/src/f"
+    # (the step waits, at its open of the fifo, for the test's)
+    mkfifo "$CHANGING/src/gate"
     api_setup_file
 }
 
@@ -18,6 +27,11 @@ teardown_file () {
 # podman on a store of its own (rootless) leaves a pause process that holds
 # bats's fd 3: the commands close it, the test stops the process.
 teardown () {
+    # (a step left waiting at its fifo by a failed test: opened and closed)
+    if [ -n "${GATE:-}" ]; then
+        : <> "$GATE"
+        rm -rf "$CHANGING"
+    fi
     [ -n "${WORKDIR:-}" ] || return 0
     local pp=$XDG_RUNTIME_DIR/libpod/tmp/pause.pid
     [ ! -f "$pp" ] || kill "$(cat "$pp")" 2> /dev/null
@@ -169,6 +183,34 @@ echo done
     out=$(api -s -o /dev/null -w '%{http_code}' -X POST "http://d/v5.0.0/libpod/local/build?localcontextdir=$WORKDIR/none&t=localhost/localbuild:2")
     check_match "a directory that is not there is refused" "^(400|404)$" "$out"
     pm rmi localhost/localbuild:1 > /dev/null 2>&1
+}
+
+@test "a RUN whose source, mounted where it is, changes meanwhile is not cached" {
+    local d=$CHANGING log=$WORKDIR/changing.log build n
+    local url="http://d/v5.0.0/libpod/local/build?localcontextdir=$d&layers=true&labelopts=%5B%22disable%22%5D&t=localhost/changing"
+    GATE=$d/src/gate
+    cat > "$d/Dockerfile" <<EOT
+FROM $IMG
+RUN echo unchanged > /first
+RUN --mount=type=bind,source=src,target=/m echo started; cat /m/gate; cat /m/f > /out
+EOT
+    for n in 1 2; do
+        api -N -X POST "$url:$n" > "$log" 2>&1 3>&- &
+        build=$!
+        # (a step taken from the cache would not start)
+        e2e_wait_line "$log" '"started' 60 || e2e_die "the step of build $n did not run: $(cat "$log")"
+        [ $n != 1 ] || echo after > "$d/src/f"
+        timeout 60 sh -c ': > "$1"' sh "$GATE" 3>&- || e2e_die "the step of build $n does not wait: $(cat "$log")"
+        wait "$build"
+        if [ $n = 1 ]; then
+            check "the step saw the change" after "$(pm run --rm localhost/changing:1 cat /out 2>&1)"
+            # (the source as the key of that step has it)
+            echo before > "$d/src/f"
+        fi
+    done
+    check_match "the step before it is from the cache" "Using cache" "$(cat "$log")"
+    check "the next build has the file as it is" before "$(pm run --rm localhost/changing:2 cat /out 2>&1)"
+    pm rmi localhost/changing:1 localhost/changing:2 > /dev/null 2>&1
 }
 
 @test "symlinks and archives cannot lead COPY out of the context or the image" {
