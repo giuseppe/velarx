@@ -552,6 +552,57 @@ EOT
     check_match "...there is no source" "no such file or directory" "$out"
 }
 
+@test "build: RUN --mount shows nothing of what .dockerignore leaves out" {
+    local ctx=$WORKDIR/mictx other=$WORKDIR/miother
+    mkdir -p "$ctx/d" "$other"
+    echo s > "$ctx/secret"
+    echo s > "$ctx/d/hidden"
+    echo ok > "$ctx/d/ok"
+    printf 'secret\nd/hidden\n' > "$ctx/.dockerignore"
+    echo s > "$other/private"
+    echo ok > "$other/public"
+    echo private > "$other/.dockerignore"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE
+RUN --mount=type=bind,source=.,target=/m cd /m && find secret d -type f 2>/dev/null >/out; true
+RUN --mount=type=bind,source=d,target=/m ls /m >>/out
+EOT
+    # (a context sent as a tar has the ignored files)
+    tar -C "$ctx" -c . | sh_ image build -q -t localhost/e2e-mign:1 - > /dev/null
+    check "build of a tar" 0 $?
+    check "...sees what is not ignored" "d/ok ok" "$(sh_ run --rm localhost/e2e-mign:1 sh -c 'echo $(cat /out)')"
+    echo changed > "$ctx/secret"
+    out=$(tar -C "$ctx" -c . | sh_ image build -t localhost/e2e-mign:2 - 2>&1)
+    check_match "a change of an ignored file keeps the cache" "Using cache" "$out"
+    for src in secret d/hidden; do
+        printf 'FROM %s\nRUN --mount=type=bind,source=%s,target=/m cat /m\n' "$IMAGE" "$src" > "$ctx/Containerfile"
+        out=$(tar -C "$ctx" -c . | sh_ image build -q --no-cache - 2>&1)
+        check "a mount of the ignored $src" 125 $?
+        check_match "...finds nothing" "no such file or directory" "$out"
+    done
+    # (several steps mount one copy of what is filtered; a step sees no
+    # write of another to it)
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE
+RUN --mount=type=bind,target=/m,rw echo x >/m/d/written && cat /m/d/ok >/out
+RUN --mount=type=bind,target=/m ls /m/d >>/out
+RUN --mount=type=bind,target=/m ls /m/d >>/out && test ! -e /m/secret
+EOT
+    tar -C "$ctx" -c . | sh_ image build -q --no-cache -t localhost/e2e-mign:4 - > /dev/null
+    check "steps that share the filtered context" 0 $?
+    check "...see it" "ok ok ok" "$(sh_ run --rm localhost/e2e-mign:4 sh -c 'echo $(cat /out)')"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE
+RUN --mount=type=bind,from=other,target=/m ls /m >/out
+COPY --from=other . /copied/
+EOT
+    sh_ image build -q --no-cache --build-context other="$other" -t localhost/e2e-mign:3 "$ctx" > /dev/null
+    check "build with a named context" 0 $?
+    check "...its own ignore file applies" "public public" "$(sh_ run --rm localhost/e2e-mign:3 sh -c 'echo $(cat /out; ls /copied)')"
+    sh_ rmi localhost/e2e-mign:1 localhost/e2e-mign:2 localhost/e2e-mign:3 localhost/e2e-mign:4 > /dev/null 2>&1
+    sh_ system prune -f --build > /dev/null 2>&1
+}
+
 @test "build: .. in a COPY source stays in the context" {
     local ctx=$WORKDIR/uctx
     mkdir -p "$ctx/a"

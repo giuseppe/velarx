@@ -968,6 +968,23 @@ fn components(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// The components of an ignore pattern cleaned as Go's `filepath.Clean`
+/// does, which Docker applies to each: a `..` takes the component before it
+/// away, stays at the start of a relative pattern and is nothing at the root.
+fn pattern_components(pat: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in components(pat) {
+        match (c.as_str(), out.last().map(String::as_str)) {
+            ("..", Some(last)) if last != ".." => {
+                out.pop();
+            }
+            ("..", None) if pat.starts_with('/') => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Whether the pattern components `p` match all of `s`; `**` matches any
 /// number of components.  Bottom-up, so in O(|p| |s|): no backtracking.
 fn match_parts(p: &[String], s: &[&str]) -> bool {
@@ -1002,7 +1019,7 @@ impl Ignore {
                 Some(p) => (true, p.trim_matches(is_space)),
                 None => (false, line),
             };
-            let mut parts = components(pat);
+            let mut parts = pattern_components(pat);
             parts.dedup_by(|a, b| a == "**" && b == "**");
             if !parts.is_empty() {
                 patterns.push((parts, negated));
@@ -1077,6 +1094,14 @@ mod tests {
             ["-o", "pid comm", "$HOME", "a b"]
         );
         assert!(split_quoted("'open").is_err());
+    }
+
+    #[test]
+    fn ignore_patterns_are_cleaned() {
+        let lines = |p: &str| Ignore::parse(p).lines();
+        assert_eq!(lines("foo/../ok\n!./a//b/../c/"), ["ok", "!a/c"]);
+        assert_eq!(lines("/../x\n../x\na/.."), ["x", "../x"]);
+        assert!(Ignore::parse("foo/../ok").ignored("ok"));
     }
 
     #[test]

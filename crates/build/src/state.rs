@@ -65,6 +65,8 @@ pub(super) struct Build<'a> {
     pub(super) cached: std::collections::HashSet<String>,
     pub(super) step: usize,
     pub(super) work: tempfile::TempDir,
+    /// The copies of sources of mounts, shared by the stages.
+    pub(super) views: run::Views,
     pub(super) seq: usize,
     /// Keeps the intermediate images from a prune until the build ends.
     pub(super) hold: Option<BuildHold>,

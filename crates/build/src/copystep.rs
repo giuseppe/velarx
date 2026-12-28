@@ -479,7 +479,11 @@ impl<'a> Build<'a> {
                             items,
                             chown,
                             chmod,
-                            ignore: excludes.clone(),
+                            ignore: BuildContext::ignore_of_dir(dir)?
+                                .lines()
+                                .into_iter()
+                                .chain(excludes.clone())
+                                .collect(),
                             add,
                             limits: self.svc.limits,
                             ..CopyJob::new(Source::Context)

@@ -1432,16 +1432,16 @@ impl Digester<'_> {
 
 /// A path of a tree resolved in it, as the kernel does with
 /// `RESOLVE_IN_ROOT`.
-struct Resolved {
+pub(super) struct Resolved {
     /// The paths of the links on the way, those they point to and so on.
-    links: Vec<String>,
+    pub(super) links: Vec<String>,
     /// Where they all lead: a path without a link.
-    to: PathBuf,
+    pub(super) to: PathBuf,
     /// Nothing is there.
     missing: bool,
 }
 
-fn resolve(root: BorrowedFd<'_>, rel: &str) -> io::Result<Resolved> {
+pub(super) fn resolve(root: BorrowedFd<'_>, rel: &str) -> io::Result<Resolved> {
     let mut links = Vec::new();
     let (to, missing) = walk_in_root(root, rel, |comps, _, st| {
         if kind(st) == FileType::Symlink {

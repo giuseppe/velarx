@@ -2,6 +2,86 @@
 //! The build context: a directory held open, and the Containerfile.
 
 use super::*;
+use rustix::fd::BorrowedFd;
+use std::ffi::OsStr;
+use velarx_base::walk::{Visit, Walk};
+
+/// The ignore files of a context, the first there is applying.
+const IGNORE_FILES: [&str; 2] = [".containerignore", ".dockerignore"];
+
+/// Whether `ignore` leaves anything out of what `rel` of the tree `root`
+/// shows (`""`: all of it): the source, a link on the way to it or
+/// something below it.  A source with nothing left out is mounted where it
+/// is.  Only what is below the source is looked at; what may not be read
+/// there counts as left out, as it cannot be told that nothing is.
+pub(super) fn leaves_out(root: OwnedFd, rel: &str, ignore: &Ignore) -> std::io::Result<bool> {
+    struct Look<'a> {
+        ignore: &'a Ignore,
+        found: bool,
+    }
+    impl Visit for Look<'_> {
+        type Dir = String;
+
+        fn entry(
+            &mut self,
+            _: BorrowedFd<'_>,
+            name: &OsStr,
+            st: &rustix::fs::Stat,
+            _: usize,
+            parent: &mut String,
+        ) -> std::io::Result<Option<String>> {
+            // (a name that is not UTF-8 is matched as the copy would fail
+            // on it)
+            let path = format!("{parent}{}", name.to_string_lossy());
+            self.found = self.found || self.ignore.ignored(&path);
+            let dir =
+                rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Directory;
+            Ok((dir && !self.found).then(|| format!("{path}/")))
+        }
+    }
+    if ignore.is_empty() {
+        return Ok(false);
+    }
+    // (a source that does not resolve is for the mount to report)
+    let Ok(found) = super::copy::resolve(root.as_fd(), rel) else {
+        return Ok(false);
+    };
+    let to = found.to.to_string_lossy().into_owned();
+    if found.links.iter().any(|link| ignore.ignored(link)) || ignore.ignored(&to) {
+        return Ok(true);
+    }
+    let top = match velarx_sys::fs::openat_in_root(
+        root.as_fd(),
+        if to.is_empty() { "." } else { &to },
+        OFlags::RDONLY | OFlags::DIRECTORY,
+        ResolveFlags::empty(),
+    ) {
+        Ok(top) => top,
+        Err(rustix::io::Errno::ACCESS) => return Ok(true),
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let prefix = match to.is_empty() {
+        true => to,
+        false => to + "/",
+    };
+    let mut look = Look {
+        ignore,
+        found: false,
+    };
+    let walked = Walk {
+        max_depth: velarx_wire::cp::MAX_DEPTH,
+        sorted: false,
+        skip_gone: true,
+        lenient: false,
+    }
+    .run(top, prefix, &mut look);
+    match walked {
+        Ok(_) => Ok(look.found),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(true),
+        Err(e) => Err(e),
+    }
+}
 
 /// The build context: a directory, and the Containerfile.
 ///
@@ -9,15 +89,17 @@ use super::*;
 /// descriptor, never through a path: COPY and ADD and their digests (in the
 /// confined worker), the Containerfile and the ignore files, so what a
 /// context is does not change when the path it was opened by is renamed or
-/// replaced.  Nothing copies it: the build reads the tree as it is when a
-/// step reads it (a file that changes while the build runs is read as it is
-/// then).  The digest a COPY step is looked up in the cache by is taken
-/// before it copies: a copy that finds a node it copied changed since (its
-/// ctime, see `CopyJob::unchanged_since`) records the step under the digest
-/// of what it copied instead, and a RUN step whose mount source copied from
-/// the context changed so is not recorded in the cache.  The sources of the mounts of RUN and the SBOM scan are mounted
-/// where the engine has the directory (`path`), and copied for the step when
-/// it has none (see `run::DirRoot`).
+/// replaced.  COPY and ADD read the tree as it is when a step reads it (a
+/// file that changes while the build runs is read as it is then).  The
+/// digest a COPY step is looked up in the cache by is taken before it
+/// copies: a copy that finds a node it copied changed since (its ctime, see
+/// `CopyJob::unchanged_since`) records the step under the digest of what it
+/// copied instead, and a RUN step whose mount source copied from the context
+/// changed so is not recorded in the cache.  The sources of the mounts of
+/// RUN and the SBOM scan are mounted where the engine has the directory
+/// (`path`) when the ignore file leaves nothing out below them; otherwise
+/// one filtered copy of each source is made per build and every step and
+/// the SBOM scan mount it (see `run::DirRoot`).
 #[derive(Debug, Clone)]
 pub struct BuildContext {
     pub(super) root: Arc<OwnedFd>,
@@ -206,13 +288,55 @@ impl BuildContext {
         let names: Vec<String> = file
             .iter()
             .flat_map(|f| [format!("{f}.dockerignore"), format!("{f}.containerignore")])
-            .chain([".containerignore".to_string(), ".dockerignore".to_string()])
+            .chain(IGNORE_FILES.map(String::from))
             .collect();
-        for n in &names {
+        self.first_ignore(&names)
+    }
+
+    /// The ignore file of the named context at `dir`, as BuildKit reads the
+    /// one of each of its directory contexts.
+    pub(super) fn ignore_of_dir(dir: &Path) -> BuildResult<Ignore> {
+        Self::new(dir, None)?.first_ignore(&IGNORE_FILES.map(String::from))
+    }
+
+    /// The first of the files `names` there is, else no pattern.
+    fn first_ignore(&self, names: &[String]) -> BuildResult<Ignore> {
+        for n in names {
             if let Some(s) = self.read(Path::new(n), parse::MAX_FILE)? {
                 return Ok(Ignore::parse(&s));
             }
         }
         Ok(Ignore::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tree_is_looked_through_for_what_is_left_out() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("a/b")).unwrap();
+        std::fs::create_dir_all(d.path().join("c")).unwrap();
+        std::fs::write(d.path().join("a/b/secret"), "").unwrap();
+        std::os::unix::fs::symlink("../c", d.path().join("a/link")).unwrap();
+        let out = |rel: &str, patterns: &str| {
+            let root = open_path_dir(d.path()).unwrap();
+            leaves_out(root, rel, &Ignore::parse(patterns)).unwrap()
+        };
+        assert!(!out("", ""));
+        assert!(!out("", "secret\nb"));
+        assert!(out("", "a/b/secret"));
+        assert!(out("", "**/secret"));
+        assert!(out("", "a\n!a/b"));
+        // (only what the source shows matters)
+        assert!(!out("c", "a/b/secret"));
+        assert!(!out("a/b", "c"));
+        assert!(out("a/b", "a/b/secret"));
+        assert!(out("a/b/secret", "a/b/secret"));
+        assert!(out("a/link", "c"));
+        assert!(out("a/link", "a/link"));
+        assert!(!out("nothing", "a"));
     }
 }
