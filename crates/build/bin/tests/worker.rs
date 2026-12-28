@@ -563,3 +563,65 @@ async fn test_add_of_xz_and_bzip2_bombs_and_corrupt_archives() {
         );
     }
 }
+
+/// What is wrong past the end of the tar of a compressed archive is seen
+/// (the decompressor reads to its end), and zeros after it are no fault.
+#[tokio::test]
+async fn test_add_of_an_archive_corrupt_after_its_tar_ends_fails() {
+    // (more than a block of any of them before what is corrupted)
+    let mut x = 1u32;
+    let noise: Vec<u8> = (0..2 << 20)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (x >> 16) as u8
+        })
+        .collect();
+    let mut tar = small_tar();
+    tar.extend(&noise);
+    // (the check of each stream, from its end: the CRC of gzip, the magic of
+    // the footer of xz, the stream CRC of bzip2, the checksum of zstd)
+    for (program, from_end) in [("gzip", 5), ("xz", 1), ("bzip2", 3), ("zstd", 1)] {
+        let Some(good) = compressed_tar(program, &tar) else {
+            eprintln!("{program} is not installed: skipped");
+            continue;
+        };
+        let mut padded = good.clone();
+        padded.resize(good.len() + 4096, 0);
+        let mut bad = good.clone();
+        bad[good.len() - from_end] ^= 1;
+        for (name, data, ok) in [("padded", &padded, true), ("bad", &bad, false)] {
+            let d = tempfile::tempdir().unwrap();
+            let (ctx, out, out2) = (
+                d.path().join("ctx"),
+                d.path().join("out"),
+                d.path().join("out2"),
+            );
+            for p in [&ctx, &out, &out2] {
+                std::fs::create_dir(p).unwrap();
+            }
+            std::fs::write(ctx.join(name), data).unwrap();
+            let mut j = job(Source::Context, &[(name, "/x", false)]);
+            j.add = true;
+            let added = worker()
+                .run(
+                    j,
+                    &out,
+                    JobSource::Dir(ctx.clone()),
+                    &velarx_build::Cancel::default(),
+                )
+                .await;
+            assert_eq!(added.is_ok(), ok, "{program} {name}: {added:?}");
+            // and a context that arrives so
+            let stream = std::fs::File::open(ctx.join(name)).unwrap();
+            let unpacked = worker()
+                .run(
+                    job(Source::Unpack, &[]),
+                    &out2,
+                    JobSource::Stream(stream.into()),
+                    &velarx_build::Cancel::default(),
+                )
+                .await;
+            assert_eq!(unpacked.is_ok(), ok, "{program} {name}: {unpacked:?}");
+        }
+    }
+}

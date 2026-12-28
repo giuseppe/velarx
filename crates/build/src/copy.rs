@@ -1041,7 +1041,7 @@ fn extracted_as(open: &Opener<'_>, st: &Stat) -> io::Result<Option<&'static str>
     // (no magic: a tar of any format, V7 too, which only its first header
     // tells, by its checksum, as for Go's reader)
     let k = archive_kind(&head[..n]).unwrap_or("tar");
-    let first = tar::Archive::new(decompress(k, file)?)
+    let first = tar::Archive::new(decompress(k, Box::new(file))?)
         .entries()?
         .next()
         .is_some_and(|e| e.is_ok());
@@ -1063,13 +1063,15 @@ pub(super) fn archive_kind(head: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn decompress<'a>(kind: &str, r: impl Read + 'a) -> io::Result<Box<dyn Read + 'a>> {
-    use velarx_tarsplit::decompress::{Decoder, Kind};
+/// `r`, compressed as `kind` says, decompressed.  (A box, so that there is
+/// one decompressor of each kind whatever is read.)
+fn decompress<'a>(kind: &str, r: Box<dyn Read + 'a>) -> io::Result<Box<dyn Read + 'a>> {
+    use velarx_tarsplit::decompress::Padded;
     Ok(match kind {
         // the system programs (see `external`)
         "bzip2" | "xz" => return velarx_archive::external::decompress(kind, r),
-        "gzip" => Box::new(Decoder::new(Kind::Gzip, io::BufReader::new(r))?),
-        "zstd" => Box::new(Decoder::new(Kind::Zstd, io::BufReader::new(r))?),
+        "gzip" => Box::new(Padded::gzip(io::BufReader::new(r))),
+        "zstd" => Box::new(Padded::zstd(io::BufReader::new(r))?),
         _ => Box::new(io::BufReader::new(r)),
     })
 }
@@ -1088,6 +1090,35 @@ enum Placement<'a> {
 }
 
 impl Dest<'_> {
+    /// Extract the tar archive `file`, compressed as `kind` says
+    /// ([`archive_kind`]).  A compressed one is read to its end, past that
+    /// of the tar, at most what is left of `max_bytes`: only there does the
+    /// decompressor check the last of it, and a corrupt archive is no
+    /// archive to take a part of.  (BuildKit stops at the end of the tar.)
+    fn unpack(
+        &mut self,
+        kind: &str,
+        file: impl Read,
+        place: Placement<'_>,
+        keep_owners: bool,
+    ) -> io::Result<()> {
+        // (the input is stopped too: a decompressor may read much of it
+        // before it gives anything)
+        let mut r = decompress(kind, Box::new(self.cancel.io(file)))?;
+        self.extract(&mut r, place, keep_owners)?;
+        if kind == "tar" {
+            return Ok(());
+        }
+        let max = self.job.limits.max_bytes.saturating_sub(self.bytes);
+        let mut rest = self.cancel.io(r).take(max.saturating_add(1));
+        if io::copy(&mut rest, &mut io::sink())? > max {
+            return Err(invalid(format!(
+                "more than the {max} bytes left of the limit after the end of the archive: refused"
+            )));
+        }
+        Ok(())
+    }
+
     /// Extract a tar stream.  `keep_owners`: the owners of the archive,
     /// otherwise the worker's (or `--chown`).
     fn extract(&mut self, r: impl Read, place: Placement<'_>, keep_owners: bool) -> io::Result<()> {
@@ -1338,7 +1369,7 @@ fn run_dest(d: &mut Dest<'_>, source: OwnedFd) -> io::Result<()> {
             let kind = archive_kind(&head).filter(|k| *k != "tar");
             let stream = io::Cursor::new(head).chain(file);
             match kind {
-                Some(k) => d.extract(decompress(k, stream)?, Placement::AsIs, false),
+                Some(k) => d.unpack(k, stream, Placement::AsIs, false),
                 None => d.extract(stream, Placement::AsIs, false),
             }
         }
@@ -1796,7 +1827,7 @@ fn copy_source(
         if let Some(k) = extracted_as(&open, &st)? {
             let file = std::fs::File::from(open.open(&st)?);
             d.open_path(&item.dst)?;
-            d.extract(decompress(k, file)?, Placement::Under(&item.dst), true)?;
+            d.unpack(k, file, Placement::Under(&item.dst), true)?;
             return d.note_change(src.as_fd());
         }
     }
