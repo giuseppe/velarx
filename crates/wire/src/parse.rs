@@ -1066,6 +1066,11 @@ impl Ignore {
         })
     }
 
+    /// Whether there is a `!` pattern.
+    pub fn has_exceptions(&self) -> bool {
+        self.patterns.iter().any(|(_, negated)| *negated)
+    }
+
     /// Whether there is no pattern.
     pub fn is_empty(&self) -> bool {
         self.patterns.is_empty()

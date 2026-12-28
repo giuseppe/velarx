@@ -25,6 +25,7 @@ fn job(source: Source, items: &[(&str, &str, bool)]) -> CopyJob {
         chmod: None,
         parents: Vec::new(),
         ignore: Vec::new(),
+        exclude: Vec::new(),
         add: false,
         limits: Default::default(),
         digest: false,

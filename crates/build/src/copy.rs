@@ -115,6 +115,9 @@ pub struct CopyJob {
     pub parents: Vec<ParentDir>,
     /// The `.containerignore` patterns of the context.
     pub ignore: Vec<String>,
+    /// `--exclude`, patterns of paths below each source (with `--parents`,
+    /// below where the path kept of it starts).
+    pub exclude: Vec<String>,
     /// ADD: local archives are extracted.
     pub add: bool,
     pub limits: Limits,
@@ -136,6 +139,7 @@ impl CopyJob {
             chmod: None,
             parents: Vec::new(),
             ignore: Vec::new(),
+            exclude: Vec::new(),
             add: false,
             limits: Limits::default(),
             digest: false,
@@ -223,6 +227,7 @@ struct Dest<'a> {
     root: BorrowedFd<'a>,
     job: &'a CopyJob,
     ignore: Ignore,
+    exclude: Ignore,
     /// The directories of the image created on the way, whose times are
     /// set again at the end (what is written in them changes them).
     created: Vec<(String, i64)>,
@@ -550,7 +555,7 @@ impl Dest<'_> {
         match kind(st) {
             FileType::Directory => {
                 let (out, _) = self.open_dir(dst, name, 0o700)?;
-                self.copy_contents(src, st, rel, out.as_fd())?;
+                self.copy_contents(src, st, rel, "", out.as_fd())?;
                 self.finish(out.as_fd(), st, self.owner(st))?;
                 copy_xattrs(open_listing(src, st)?.as_fd(), out.as_fd())
             }
@@ -633,12 +638,14 @@ impl Dest<'_> {
 
     /// Copy what the directory `src` (opened with `O_PATH`, seen as `st`)
     /// holds into the directory `out`, and all below it: the walk of the
-    /// source, a [`Cursor`] on the destination.
+    /// source, a [`Cursor`] on the destination.  `rel` is its path in the
+    /// context and `below` the one `--exclude` knows it by.
     fn copy_contents(
         &mut self,
         src: &OwnedFd,
         st: &Stat,
         rel: Option<&str>,
+        below: &str,
         out: BorrowedFd<'_>,
     ) -> io::Result<()> {
         let mut w = CopyWalk {
@@ -647,6 +654,7 @@ impl Dest<'_> {
         };
         let state = CopyDir {
             rel: rel.map(str::to_string),
+            below: below.to_string(),
             st: *st,
             ignored: false,
             created: false,
@@ -667,6 +675,8 @@ impl Dest<'_> {
 struct CopyDir {
     /// its path in the context, for the ignore patterns
     rel: Option<String>,
+    /// its path as the `--exclude` patterns know it
+    below: String,
     st: Stat,
     /// An ignored directory that is walked for what a `!` pattern takes back
     /// from it, and whether the copy made it.
@@ -702,25 +712,23 @@ impl Visit for CopyWalk<'_, '_> {
         if d.job.source == Source::Image {
             d.spend(0, 1)?;
         }
-        let mut ignored = false;
-        let child_rel = match &parent.rel {
+        let (child_rel, below) = match &parent.rel {
             Some(r) => {
                 let n = child.to_str().ok_or_else(|| {
                     invalid(format!("`{r}/{}` is not UTF-8", child.to_string_lossy()))
                 })?;
-                let p = if r.is_empty() {
-                    n.to_string()
-                } else {
-                    format!("{r}/{n}")
-                };
-                ignored = d.ignore.ignored(&p);
-                Some(p)
+                (Some(join(r, n)), join(&parent.below, n))
             }
-            None => None,
+            None => (None, String::new()),
         };
-        if child_rel.is_some() && !ignored {
+        let left = child_rel
+            .as_deref()
+            .map(|p| LeftOut::of(&d.ignore, p, &d.exclude, &below))
+            .unwrap_or_default();
+        if child_rel.is_some() && !left.ignored {
             d.kept += 1;
         }
+        let ignored = left.out;
         let fd = openat(
             dir,
             child,
@@ -742,17 +750,14 @@ impl Visit for CopyWalk<'_, '_> {
         }
         // An ignored directory: what a `!` pattern takes back from it is
         // copied, the directory kept only if something is.
-        if !is_dir
-            || child_rel
-                .as_deref()
-                .is_some_and(|p| ignored && !d.ignore.may_take_back(p))
-        {
+        if !is_dir || (ignored && !left.entered) {
             return Ok(None);
         }
         let (sub, created) = d.open_dir(self.dst.fd(), child, 0o700)?;
         self.dst.adopt(child, sub)?;
         Ok(Some(CopyDir {
             rel: child_rel,
+            below,
             st: cst,
             ignored,
             created,
@@ -786,6 +791,34 @@ impl Visit for CopyWalk<'_, '_> {
         self.d
             .finish(sub.as_fd(), &state.st, self.d.owner(&state.st))?;
         copy_xattrs(dir.as_fd(), sub.as_fd())
+    }
+}
+
+/// What the ignore file and `--exclude` make of a path below a source.
+#[derive(Default)]
+struct LeftOut {
+    /// The ignore file leaves it out.
+    ignored: bool,
+    /// One of them leaves it out.
+    out: bool,
+    /// Left out, but a directory that `!` patterns may take something back
+    /// from.
+    entered: bool,
+}
+
+impl LeftOut {
+    /// Of the path `rel` of the context, `below` for the excludes.
+    fn of(ignore: &Ignore, rel: &str, exclude: &Ignore, below: &str) -> Self {
+        let ignored = ignore.ignored(rel);
+        let excluded = exclude.ignored(below);
+        LeftOut {
+            ignored,
+            out: ignored || excluded,
+            entered: (!ignored || ignore.may_take_back(rel))
+                // (BuildKit's copy looks into every excluded directory
+                // as soon as there is an exception)
+                && (!excluded || exclude.has_exceptions()),
+        }
     }
 }
 
@@ -1133,6 +1166,7 @@ pub fn run(
         root: dest,
         job,
         ignore: Ignore::parse(&job.ignore.join("\n")),
+        exclude: Ignore::parse(&job.exclude.join("\n")),
         created: Default::default(),
         bytes: Default::default(),
         entries: Default::default(),
@@ -1267,19 +1301,25 @@ pub fn digest(job: &CopyJob, source: OwnedFd) -> io::Result<String> {
         return Err(invalid("only the files of a context have a digest".into()));
     }
     let ignore = Ignore::parse(&job.ignore.join("\n"));
+    let exclude = Ignore::parse(&job.exclude.join("\n"));
     let mut h = Digester {
         hasher: Sha256::new(),
         ignore: &ignore,
+        exclude: &exclude,
+        source: String::new(),
+        below: String::new(),
         buf: vec![0u8; 256 * 1024],
     };
     let root = source.as_fd();
-    for (_, found) in context_matches(job, &ignore, root, &mut Vec::new())? {
+    for (item, found) in context_matches(job, &ignore, root, &mut Vec::new())? {
         h.field(&(found.len() as u64).to_le_bytes());
         for m in found {
             let src = m.open(root)?;
             let st = fstat(&src)?;
+            h.below = below_source(item, &m.rel);
             // (as text, for the patterns)
-            let to = m.to.to_string_lossy();
+            h.source = m.to.to_string_lossy().into_owned();
+            let to = h.source.clone();
             h.node(&src, &Opener::InRoot(root, &m.to), &st, &m.rel, &to)?;
         }
     }
@@ -1322,9 +1362,10 @@ impl Visit for Digester<'_> {
         let cst = fstat(&fd)?;
         // As a copy: an ignored path is left out, but for a directory a `!`
         // pattern may take something back from.
-        if self.ignore.ignored(&p)
-            && !(kind(&cst) == FileType::Directory && self.ignore.may_take_back(&p))
-        {
+        let below = p.strip_prefix(&self.source).unwrap_or(&p);
+        let below = join(&self.below, below.trim_start_matches('/'));
+        let left = LeftOut::of(self.ignore, &p, self.exclude, &below);
+        if left.out && !(kind(&cst) == FileType::Directory && left.entered) {
             return Ok(None);
         }
         self.head(&cst, &p);
@@ -1344,6 +1385,10 @@ impl Visit for Digester<'_> {
 struct Digester<'a> {
     hasher: sha2::Sha256,
     ignore: &'a Ignore,
+    exclude: &'a Ignore,
+    /// The source walked, as it is opened and as `--exclude` knows it.
+    source: String,
+    below: String,
     buf: Vec<u8>,
 }
 
@@ -1501,6 +1546,16 @@ fn in_context(root: BorrowedFd<'_>, ignore: &Ignore, rel: &str) -> io::Result<Op
     Ok(Some(m))
 }
 
+/// The path of the source `rel` as the `--exclude` patterns know it: none
+/// but with `--parents`, where they are below what the path kept of it
+/// starts from.
+fn below_source(item: &Item, rel: &str) -> String {
+    match item.pivot {
+        Some(pivot) => parts(rel).skip(pivot).collect::<Vec<_>>().join("/"),
+        None => String::new(),
+    }
+}
+
 fn copy_source(
     d: &mut Dest<'_>,
     root: BorrowedFd<'_>,
@@ -1528,6 +1583,15 @@ fn copy_source(
         d.spend(0, 1)?;
     }
     let mut dest_dir = item.dest_dir || several;
+    // (a source itself is excluded only as a part of the path `--parents`
+    // keeps)
+    let below = below_source(item, rel);
+    if !below.is_empty()
+        && d.exclude.ignored(&below)
+        && !(kind(&st) == FileType::Directory && d.exclude.has_exceptions())
+    {
+        return Ok(());
+    }
     // `COPY --parents`: the path of the source goes below the destination
     let placed;
     let item = match item.pivot {
@@ -1552,10 +1616,10 @@ fn copy_source(
         // the owner, mode and times of the source directory are not its,
         // as buildah's (`COPY dir /etc` left /etc with the mode of dir).
         if parts(&item.dst).next().is_none() {
-            return d.copy_contents(&src, &st, Some(&to), d.root);
+            return d.copy_contents(&src, &st, Some(&to), &below, d.root);
         }
         let out = d.open_path(&item.dst)?;
-        return d.copy_contents(&src, &st, Some(&to), out.as_fd());
+        return d.copy_contents(&src, &st, Some(&to), &below, out.as_fd());
     }
     if d.job.add && kind(&st) == FileType::RegularFile {
         let file = std::fs::File::from(open.open(&st)?);
@@ -1634,6 +1698,7 @@ mod tests {
             chmod: None,
             parents: Vec::new(),
             ignore: Vec::new(),
+            exclude: Vec::new(),
             add: false,
             limits: Default::default(),
             digest: false,
@@ -2209,6 +2274,49 @@ mod tests {
             (m.mode(), m.uid(), m.gid(), m.mtime(), m.mtime_nsec())
         };
         assert_eq!(of(s.out.join("t/top.txt")), of(s.ctx.join("top.txt")));
+    }
+
+    /// `--exclude` is asked about the paths below each source, with
+    /// `--parents` about those the copy keeps.
+    #[test]
+    fn excludes_are_below_each_source() {
+        let s = setup();
+        let excluding = |src: &str, pivot: Option<usize>, patterns: &[&str]| {
+            let mut j = job(&[(src, "/x", true)]);
+            j.items[0].pivot = pivot;
+            j.exclude = patterns.iter().map(|p| p.to_string()).collect();
+            j
+        };
+        for (src, pivot, patterns, want) in [
+            ("a", None, &["*.txt"][..], &["rel", "sub/two.log"][..]),
+            ("a", None, &["a", "sub"], &["one.txt", "rel"]),
+            ("a/one.txt", None, &["*.txt"], &["one.txt"]),
+            (
+                "a",
+                None,
+                &["sub", "!sub/two.log", "rel", "*.txt"],
+                &["sub/two.log"],
+            ),
+            (
+                "a",
+                Some(0),
+                &["*.txt"],
+                &["a/one.txt", "a/rel", "a/sub/two.log"],
+            ),
+            ("a", Some(0), &["a/*.txt", "a/sub"], &["a/rel"]),
+            (
+                "a",
+                None,
+                &["sub", "!**/two.log"],
+                &["one.txt", "rel", "sub/two.log"],
+            ),
+        ] {
+            let j = excluding(src, pivot, patterns);
+            digest_of(&s, &j).unwrap();
+            run_job(&s, &j).unwrap();
+            assert_eq!(files(&s.out.join("x")), want, "{src} {patterns:?}");
+            std::fs::remove_dir_all(s.out.join("x")).unwrap();
+        }
     }
 
     /// An ignored directory is a source for what a `!` pattern takes back

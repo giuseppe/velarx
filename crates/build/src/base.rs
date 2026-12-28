@@ -158,7 +158,7 @@ impl<'a> Build<'a> {
             items,
             chown,
             chmod,
-            ignore: excludes.to_vec(),
+            exclude: excludes.to_vec(),
             limits: self.svc.limits,
             ..CopyJob::new(Source::Image)
         };

@@ -447,12 +447,8 @@ impl<'a> Build<'a> {
                         items,
                         chown,
                         chmod,
-                        ignore: self
-                            .ignore
-                            .lines()
-                            .into_iter()
-                            .chain(excludes.clone())
-                            .collect(),
+                        ignore: self.ignore.lines(),
+                        exclude: excludes.clone(),
                         add,
                         limits: self.svc.limits,
                         ..CopyJob::new(Source::Context)
@@ -479,11 +475,8 @@ impl<'a> Build<'a> {
                             items,
                             chown,
                             chmod,
-                            ignore: BuildContext::ignore_of_dir(dir)?
-                                .lines()
-                                .into_iter()
-                                .chain(excludes.clone())
-                                .collect(),
+                            ignore: BuildContext::ignore_of_dir(dir)?.lines(),
+                            exclude: excludes.clone(),
                             add,
                             limits: self.svc.limits,
                             ..CopyJob::new(Source::Context)
