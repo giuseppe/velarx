@@ -698,7 +698,7 @@ impl Build<'_> {
         if let Some(path) = &root.path {
             return resolve_in(path, source, false).map_err(|e| step(&e));
         }
-        let rel = context_relative(source).map_err(|e| step(&e))?;
+        let rel = context_relative(source);
         let dir = self.new_dir("mount")?;
         mounts.scratch.push(dir.clone());
         let space = mounts

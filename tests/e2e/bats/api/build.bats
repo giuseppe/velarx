@@ -214,7 +214,7 @@ FROM $IMG
 COPY ../../etc/passwd /x
 EOT
     out=$("$CLI" image build -q --tls-verify=false -t built:esc4 "$esc" 2>&1)
-    check_match "COPY of a path above the context" "outside of the build context" "$out"
+    check_match "a COPY source cannot go above the context" "etc/passwd.*no such file" "$out"
     # A context archive that writes through a link it carries.
     printf 'FROM %s\n' "$IMG" > "$bw/Containerfile.tar"
     python3 -I - "$bw" <<'PY'

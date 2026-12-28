@@ -552,6 +552,16 @@ EOT
     check_match "...there is no source" "no such file or directory" "$out"
 }
 
+@test "build: .. in a COPY source stays in the context" {
+    local ctx=$WORKDIR/uctx
+    mkdir -p "$ctx/a"
+    touch "$ctx/top.txt"
+    printf 'FROM scratch\nCOPY ../top.txt /plain\nCOPY a/../../*.txt /glob/\n' > "$ctx/Containerfile"
+    sh_ image build -q --no-cache -o "$WORKDIR/uout" "$ctx" > /dev/null
+    check "build" 0 $?
+    check "the files" "glob/top.txt plain" "$(cd "$WORKDIR/uout" && echo $(find . -type f -printf '%P\n' | sort))"
+}
+
 @test "build: a WORKDIR the image lacks is made, owned by the USER" {
     local ctx=$WORKDIR/wctx
     mkdir -p "$ctx"

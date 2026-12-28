@@ -36,7 +36,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use velarx_base::walk::{Cursor, Visit, Walk};
 use velarx_sys::fs::{openat2_retry, openat_in_root};
-use velarx_wire::cp::{open_resolved, walk_in_root, MAX_DEPTH};
+use velarx_wire::cp::{clean_path, open_resolved, walk_in_root, MAX_DEPTH};
 use velarx_wire::parse::{fnmatch, has_glob, Ignore};
 
 const BENEATH: ResolveFlags = ResolveFlags::BENEATH
@@ -60,7 +60,7 @@ pub enum Source {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
-    /// A path in the source tree, maybe a glob.
+    /// A path in the source tree, maybe a glob, without `..`.
     pub src: String,
     /// The destination, absolute in the image and clean.
     pub dst: String,
@@ -796,7 +796,7 @@ impl Visit for CopyWalk<'_, '_> {
 /// without the next name, or one the process is refused, gives nothing; the
 /// worker keeps `CAP_DAC_OVERRIDE`, so it reads the directories whatever
 /// their modes, as podman does).  A link on the way is resolved in the tree,
-/// never out of it.  The directories looked in
+/// never out of it, and `..` stays at its root.  The directories looked in
 /// go to `listed`: a name added to or removed from one of them changes what
 /// the pattern matches.
 fn expand_glob(
@@ -806,10 +806,7 @@ fn expand_glob(
 ) -> io::Result<Vec<String>> {
     let mut found = vec![String::new()];
     let mut globbed = false;
-    for c in parts(pattern) {
-        if c == ".." {
-            return Err(invalid(format!("`{pattern}` goes up")));
-        }
+    for c in parts(&clean_path(pattern)) {
         let glob = has_glob(c);
         globbed |= glob;
         // (the path up to the first glob is opened by what follows)
@@ -2265,10 +2262,12 @@ mod tests {
         assert_eq!(m.permissions().mode() & 0o7777, 0o750);
     }
 
-    /// A glob passes over what may not be read.
+    /// `..` stays at the root, and a glob passes over what may not be read.
     #[test]
-    fn a_glob_passes_over_the_unreadable() {
+    fn a_glob_stays_in_its_tree_and_passes_over_the_unreadable() {
         let s = setup();
+        assert_eq!(glob(&s, "../*.txt"), ["top.txt"]);
+        assert_eq!(glob(&s, "a/../../t*"), ["top.txt"]);
         std::fs::create_dir(s.ctx.join("locked")).unwrap();
         std::fs::set_permissions(s.ctx.join("locked"), std::fs::Permissions::from_mode(0o0))
             .unwrap();

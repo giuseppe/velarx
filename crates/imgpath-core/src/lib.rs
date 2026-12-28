@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The path of a file in the image of a base: the walk that follows the
 //! links of the image and never leaves its root, the destination of a COPY,
-//! and the source of a COPY as a path of the build context.  The links
+//! and the mark of `--parents` in a source of COPY.  The links
 //! come from images nobody vouched for, so what a walk may do is decided
 //! here, once, on bytes, and is proved in Lean (tools/verify/imgpath-core).
 //!
@@ -27,7 +27,7 @@ mod copy;
 #[cfg(test)]
 mod tests;
 
-pub use copy::{context_relative, dest, pivot, Dest, Last};
+pub use copy::{dest, pivot, Dest, Last};
 
 /// The most links a walk follows (as the kernel's 40).
 pub const MAX_LINKS: usize = 40;

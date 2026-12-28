@@ -27,9 +27,6 @@ example : ImgpathCore.TheReferenceIsOneRun := ImgpathCore.the_reference_is_one_r
 example : ImgpathCore.TheWalkEnds := ImgpathCore.the_walk_ends
 example : ImgpathCore.ADestinationFollowsALinkOnlyToADirectory :=
   ImgpathCore.a_destination_follows_a_link_only_to_a_directory
-example : ImgpathCore.ContextRelativeKeepsTheKeptComponents :=
-  ImgpathCore.context_relative_keeps_the_kept_components
-example : ImgpathCore.ContextRelativeStaysInside := ImgpathCore.context_relative_stays_inside
 example : ImgpathCore.ThePivotIsAtMostTheComponents := ImgpathCore.the_pivot_is_at_most_the_components
 
 #proved ImgpathCore.every_call_keeps_the_walk_sound
@@ -43,6 +40,4 @@ example : ImgpathCore.ThePivotIsAtMostTheComponents := ImgpathCore.the_pivot_is_
 #proved ImgpathCore.the_reference_is_one_run
 #proved ImgpathCore.the_walk_ends
 #proved ImgpathCore.a_destination_follows_a_link_only_to_a_directory
-#proved ImgpathCore.context_relative_keeps_the_kept_components
-#proved ImgpathCore.context_relative_stays_inside
 #proved ImgpathCore.the_pivot_is_at_most_the_components

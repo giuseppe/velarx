@@ -113,40 +113,6 @@ theorem the_walk_ends : TheWalkEnds := fun T small => walk_ends T small
 theorem a_destination_follows_a_link_only_to_a_directory : ADestinationFollowsALinkOnlyToADirectory :=
   dest_spec
 
-theorem context_relative_keeps_the_kept_components : ContextRelativeKeepsTheKeptComponents :=
-  context_relative_spec
-
-theorem context_relative_stays_inside : ContextRelativeStaysInside := by
-  intro s small
-  refine Std.WP.spec_mono (context_relative_spec s small) ?_
-  intro r hr out hout
-  obtain ⟨cs, hcs⟩ := cuts_exist (Bytes s.val)
-  obtain ⟨_, hk⟩ := hr cs hcs
-  have hb : Bytes out.val = Relative cs := hk out hout
-  have nos := cuts_no_slash hcs
-  have comp : ∀ c ∈ cs.filter (fun c => decide (Kept c)), IsComponent c := by
-    intro c hc
-    obtain ⟨hcm, hkp⟩ := List.mem_filter.mp hc
-    have hk' : Kept c := by simpa using hkp
-    exact ⟨hk'.1, nos c hcm, hk'.2.1, hk'.2.2⟩
-  refine ⟨?_, cs.filter (fun c => decide (Kept c)), comp, hb⟩
-  rw [hb]
-  unfold Relative
-  generalize hks : cs.filter (fun c => decide (Kept c)) = ks at comp
-  cases ks with
-  | nil => simp [List.intercalate]
-  | cons k rest =>
-    have hk0 := comp k (by simp)
-    obtain ⟨c0, l', hk', hc0⟩ : ∃ c0 l', k = c0 :: l' ∧ c0 ≠ 47 := by
-      obtain ⟨c0, l', h⟩ := List.exists_cons_of_ne_nil hk0.1
-      exact ⟨c0, l', h, fun e => hk0.2.1 (by rw [h, e]; simp)⟩
-    subst hk'
-    cases rest with
-    | nil => simp [List.intercalate, hc0]
-    | cons k2 rest2 =>
-      simp only [List.intercalate_cons_cons]
-      simp [hc0]
-
 theorem the_pivot_is_at_most_the_components : ThePivotIsAtMostTheComponents := pivot_spec
 
 theorem new_agrees (path : Slice Std.U8) (root : Std.Usize) (spath : Small path.length) {w : Walk}

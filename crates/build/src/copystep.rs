@@ -426,7 +426,7 @@ impl<'a> Build<'a> {
                         ));
                     }
                     items.push(Item {
-                        src: context_relative(s).map_err(|e| step_error(i, e))?,
+                        src: context_relative(s),
                         dst: dst.clone(),
                         dest_dir,
                         pivot: pivot_of(s),
@@ -469,7 +469,7 @@ impl<'a> Build<'a> {
                         let mut items = Vec::new();
                         for s in sources {
                             items.push(Item {
-                                src: context_relative(s).map_err(|e| step_error(i, e))?,
+                                src: context_relative(s),
                                 dst: dst.clone(),
                                 dest_dir,
                                 pivot: pivot_of(s),
@@ -675,18 +675,26 @@ pub(super) fn item_paths(job: &CopyJob) -> Vec<String> {
         .collect()
 }
 
-/// `COPY --parents`: the number of components of the source before its
-/// first `/./` (the path is kept from there), none when it has no mark.
+/// `COPY --parents`: the number of components of the source as it is
+/// cleaned that come before its first `/./` (the path is kept from there),
+/// none when it has no mark: those of the part before the mark, cleaned by
+/// itself, as BuildKit's.
 pub(super) fn pivot(source: &str) -> usize {
-    velarx_imgpath_core::pivot(source.as_bytes())
+    let before: Vec<&str> = source
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .take(velarx_imgpath_core::pivot(source.as_bytes()))
+        .collect();
+    velarx_wire::cp::clean_path(&before.join("/"))
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .count()
 }
 
-/// A source of COPY as a path of its context, never above it.
-pub(super) fn context_relative(s: &str) -> Result<String, String> {
-    match velarx_imgpath_core::context_relative(s.as_bytes()) {
-        Some(rel) => Ok(String::from_utf8_lossy(&rel).into_owned()),
-        None => Err(format!("`{s}` is outside of the build context")),
-    }
+/// A source of COPY as a path of its context: `..` stays at its root, as
+/// BuildKit cleans it.
+pub(super) fn context_relative(s: &str) -> String {
+    velarx_wire::cp::clean_path(s).split_off(1)
 }
 
 /// A source of ADD to download.
@@ -832,6 +840,22 @@ fn cleanup_copy(upper: &Path, downloads: Option<&Path>, clones: &[PathBuf]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parents_start_where_the_mark_is_once_cleaned() {
+        for (source, want) in [
+            ("a/b", 0),
+            ("./a/b", 0),
+            ("a/./b", 1),
+            ("x/../a/b/./c/d", 2),
+            ("../a/./b", 1),
+            ("a/../b/./../c", 1),
+        ] {
+            assert_eq!(pivot(source), want, "{source}");
+        }
+        assert_eq!(context_relative("x/../../a//./b/"), "a/b");
+        assert_eq!(context_relative("/"), "");
+    }
 
     #[test]
     fn test_the_file_name_of_a_url() {
