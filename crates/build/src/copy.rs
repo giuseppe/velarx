@@ -62,6 +62,9 @@ pub enum Source {
 pub struct Item {
     /// A path in the source tree, maybe a glob, without `..`.
     pub src: String,
+    /// `src` is a name, whatever characters it has: the source of a mount,
+    /// which BuildKit never matches as a pattern.
+    pub literal: bool,
     /// The destination, absolute in the image and clean.
     pub dst: String,
     /// The destination is a directory to copy into (`/dst/`, several
@@ -1360,7 +1363,7 @@ fn context_matches<'a>(
 ) -> io::Result<Vec<(&'a Item, Vec<Match>)>> {
     let mut matches = Vec::new();
     for item in &job.items {
-        let found = if has_glob(&item.src) {
+        let found = if !item.literal && has_glob(&item.src) {
             expand_glob(root, &item.src, listed)?
         } else {
             vec![parts(&item.src).collect::<Vec<_>>().join("/")]
@@ -2207,6 +2210,19 @@ mod tests {
         digest_of(&s, &j).unwrap();
         run_job(&s, &j).unwrap();
         assert_eq!(std::fs::read_to_string(s.out.join("x")).unwrap(), "bytes");
+    }
+
+    /// A literal source is the file of that name, pattern or not.
+    #[test]
+    fn a_literal_source_is_no_pattern() {
+        let s = setup();
+        for name in ["f1", "f[1]"] {
+            std::fs::write(s.ctx.join(name), name).unwrap();
+        }
+        let mut j = job(&[("f[1]", "/x", false)]);
+        j.items[0].literal = true;
+        run_job(&s, &j).unwrap();
+        assert_eq!(std::fs::read_to_string(s.out.join("x")).unwrap(), "f[1]");
     }
 
     /// The answer of a job fits in what is read of it, whatever the names

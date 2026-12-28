@@ -25,6 +25,8 @@ pub(super) struct ImageDest<'a> {
     pub(super) parents: bool,
     /// `--exclude`
     pub(super) excludes: &'a [String],
+    /// The sources are names, not patterns (those of a mount).
+    pub(super) literal: bool,
 }
 
 /// The time from which a copy notices a change of a file of a context
@@ -458,6 +460,7 @@ impl<'a> Build<'a> {
                         dst: dst.clone(),
                         dest_dir,
                         pivot: pivot_of(s),
+                        ..Default::default()
                     });
                 }
                 if let Some(dir) = &heredoc_dir {
@@ -497,6 +500,7 @@ impl<'a> Build<'a> {
                                 dst: dst.clone(),
                                 dest_dir,
                                 pivot: pivot_of(s),
+                                ..Default::default()
                             });
                         }
                         let job = CopyJob {
@@ -602,6 +606,7 @@ impl<'a> Build<'a> {
                         chmod,
                         parents,
                         excludes: &excludes,
+                        literal: false,
                     },
                 )
                 .await

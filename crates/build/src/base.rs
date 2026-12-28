@@ -143,6 +143,7 @@ impl<'a> Build<'a> {
             chmod,
             parents,
             excludes,
+            literal,
         } = dest;
         let files = self.svc.backend.image_files(Some(image)).await?;
         let items = sources
@@ -152,6 +153,7 @@ impl<'a> Build<'a> {
                 dst: dst.to_string(),
                 dest_dir,
                 pivot: parents.then(|| pivot(s)),
+                literal,
             })
             .collect();
         let job = CopyJob {

@@ -640,6 +640,24 @@ EOT
     sh_ system prune -f --build > /dev/null 2>&1
 }
 
+@test "build: the source of a RUN mount is a name, never a pattern" {
+    local ctx=$WORKDIR/lctx
+    mkdir -p "$ctx"
+    echo pattern > "$ctx/f1"
+    echo name > "$ctx/f[1]"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE AS s
+RUN echo name > '/f[1]' && echo pattern > /f1
+FROM $IMAGE
+RUN --mount=type=bind,source=f[1],target=/m,rw cat /m > /context
+RUN --mount=type=bind,from=s,source=f[1],target=/m cat /m > /stage
+EOT
+    sh_ image build -q --no-cache -t localhost/e2e-literal:1 "$ctx" > /dev/null
+    check "build" 0 $?
+    check "what the steps saw" "name name" "$(sh_ run --rm localhost/e2e-literal:1 sh -c 'echo $(cat /context /stage)')"
+    sh_ rmi localhost/e2e-literal:1 > /dev/null 2>&1
+}
+
 @test "build: a RUN mount of a fifo to write to is refused" {
     local ctx=$WORKDIR/pipectx
     mkdir -p "$ctx"

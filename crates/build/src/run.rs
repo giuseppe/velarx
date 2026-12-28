@@ -534,6 +534,7 @@ impl Build<'_> {
                     chmod: None,
                     parents: false,
                     excludes: &[],
+                    literal: true,
                 },
             )
             .await?;
@@ -596,6 +597,7 @@ impl Build<'_> {
                         } else {
                             m.source.clone()
                         },
+                        literal: true,
                         dst: "/".into(),
                         dest_dir: true,
                         ..Default::default()
@@ -1001,6 +1003,7 @@ impl Build<'_> {
                     rel.into()
                 },
                 dst: if is_dir { "/".into() } else { "/file".into() },
+                literal: true,
                 dest_dir: is_dir,
                 ..Default::default()
             }],
