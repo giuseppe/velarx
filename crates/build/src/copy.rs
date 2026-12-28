@@ -2,18 +2,24 @@
 //! The files of a COPY or ADD step, written to a new directory that
 //! becomes the layer of the step; and the extraction of a build context.
 //!
-//! This runs in a confined worker (see `worker`): the sources are the
-//! build context, a tar stream of the paths of an image (`COPY --from`),
-//! or the context archive a client sent.  Nothing is followed out of a
-//! root: a source is resolved with `RESOLVE_IN_ROOT` in the context, and
-//! below it every entry is opened relative to its directory with
-//! `O_NOFOLLOW`, its type checked before it is opened for reading.  The
+//! This runs in a confined worker (see `worker`): the sources are in a
+//! directory held open, the build context or the root of an image
+//! (`COPY --from`, `RUN --mount from=`), or are the archive of a context a
+//! client sent.  Nothing is followed out of a root: a source is resolved
+//! with `RESOLVE_IN_ROOT` in it, and below it every entry is opened
+//! relative to its directory with `O_NOFOLLOW`, its type checked before it
+//! is opened for reading.  The
 //! destination is a directory the build created empty: its directories
 //! are created one component at a time, a link or a file in the way is
 //! replaced (never followed), files are created `O_EXCL`.  Copies keep
 //! the modes and times of the sources; the owner is the root of the image
 //! unless `--chown` says otherwise, and archives and the files of another
 //! stage or image (`COPY --from`) keep theirs.
+//!
+//! The wildcards of a source match as Go's `filepath.Glob` does for
+//! buildah and podman: a component at a time, through the links to
+//! directories (BuildKit walks the tree below the first wildcard and does
+//! not descend through a link).
 
 use crate::Cancel;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -44,16 +50,16 @@ const MAX_MATCHES: usize = 100_000;
 pub enum Source {
     /// The build context, a directory.
     Context,
-    /// A tar stream whose first path component is the index of the item
-    /// it is for (`COPY --from`).
-    Tar,
     /// A tar stream extracted as it is: a build context sent by a client.
     Unpack,
+    /// The root of a mounted image: copied from as a context is, the
+    /// owners kept.
+    Image,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
-    /// Context: a path relative to the context, maybe a glob.  Tar: unused.
+    /// A path in the source tree, maybe a glob.
     pub src: String,
     /// The destination, absolute in the image and clean.
     pub dst: String,
@@ -63,12 +69,7 @@ pub struct Item {
     /// `COPY --parents`: what a source gives is placed in the destination
     /// with its path from this component on (the number of components of
     /// the source before the `/./` that marks the start, else all).
-    #[serde(default)]
     pub pivot: Option<usize>,
-    /// Tar: the path in the image of the source of the item, for the
-    /// patterns that leave files out.
-    #[serde(default)]
-    pub origin: String,
 }
 
 /// The attributes the image has for a directory: the directories the step
@@ -115,16 +116,13 @@ pub struct CopyJob {
     pub ignore: Vec<String>,
     /// ADD: local archives are extracted.
     pub add: bool,
-    #[serde(default)]
     pub limits: Limits,
     /// Nothing is copied: the job answers the digest of what it would copy
     /// from the context (see [`digest`]).
-    #[serde(default)]
     pub digest: bool,
     /// A copy from a context answers that a node it copied had its status
     /// changed (its ctime) at or after this time (seconds, nanoseconds): what
     /// it copied may then not be what a digest taken from then on read.
-    #[serde(default)]
     pub unchanged_since: Option<(i64, i64)>,
 }
 
@@ -428,6 +426,12 @@ impl Dest<'_> {
         Ok(cur)
     }
 
+    /// The owner a copy keeps of the source node `st`: an image's, none of
+    /// a context's.
+    fn owner(&self, st: &Stat) -> Option<(u32, u32)> {
+        (self.job.source == Source::Image).then_some((st.st_uid, st.st_gid))
+    }
+
     /// The owner, mode and times of a node created by a copy.
     fn finish(&self, fd: BorrowedFd<'_>, st: &Stat, owner: Option<(u32, u32)>) -> io::Result<()> {
         if let Some((uid, gid)) = self.job.chown.or(owner) {
@@ -558,7 +562,7 @@ impl Dest<'_> {
             FileType::Directory => {
                 let (out, _) = self.open_dir(dst, name, 0o700)?;
                 self.copy_contents(src, st, rel, out.as_fd())?;
-                self.finish(out.as_fd(), st, None)?;
+                self.finish(out.as_fd(), st, self.owner(st))?;
                 copy_xattrs(open_listing(src, st)?.as_fd(), out.as_fd())
             }
             _ => self.copy_leaf(Node { src, open, st, rel }, dst, name),
@@ -612,7 +616,7 @@ impl Dest<'_> {
                     st.st_size.max(0) as u64,
                     || self.cancel.check(),
                 )?;
-                self.finish(out.as_fd(), st, None)?;
+                self.finish(out.as_fd(), st, self.owner(st))?;
                 copy_xattrs(attrs.as_fd(), out.as_fd())?;
                 if st.st_nlink > 1 {
                     let dir = rustix::io::fcntl_dupfd_cloexec(dst, 0)?;
@@ -625,12 +629,12 @@ impl Dest<'_> {
                 remove_tree(dst, name)?;
                 let target = readlinkat(src, "", Vec::new())?;
                 symlinkat(target.as_c_str(), dst, name)?;
-                self.finish_named(dst, name, st, None, false)
+                self.finish_named(dst, name, st, self.owner(st), false)
             }
             FileType::Fifo => {
                 remove_tree(dst, name)?;
                 make_fifo(dst, name)?;
-                self.finish_named(dst, name, st, None, true)
+                self.finish_named(dst, name, st, self.owner(st), true)
             }
             // Devices are not created (the worker cannot: see the worker),
             // sockets are not copied.
@@ -705,6 +709,10 @@ impl Visit for CopyWalk<'_, '_> {
             )));
         }
         let d = &mut *self.d;
+        // (an image is bounded in its entries, as an archive is)
+        if d.job.source == Source::Image {
+            d.spend(0, 1)?;
+        }
         let mut ignored = false;
         let child_rel = match &parent.rel {
             Some(r) => {
@@ -774,23 +782,25 @@ impl Visit for CopyWalk<'_, '_> {
                 drop(sub);
                 unlinkat(self.dst.fd(), name, AtFlags::REMOVEDIR)?;
             } else {
-                self.d.finish(sub.as_fd(), &state.st, None)?;
+                self.d
+                    .finish(sub.as_fd(), &state.st, self.d.owner(&state.st))?;
             }
             return Ok(());
         }
-        self.d.finish(sub.as_fd(), &state.st, None)?;
+        self.d
+            .finish(sub.as_fd(), &state.st, self.d.owner(&state.st))?;
         copy_xattrs(dir.as_fd(), sub.as_fd())
     }
 }
 
-/// The paths of the context that `pattern` matches, sorted, as Go's
-/// `filepath.Glob` matches them for BuildKit and buildah: a glob component
-/// is matched against the names of the directories matched so far, and
-/// what follows the first one must exist in them (a match that is a file,
-/// a directory without the next name, or one the process is refused, gives
-/// nothing; the worker keeps `CAP_DAC_OVERRIDE`, so it reads the
-/// directories whatever their modes, as podman does).  A link on the way
-/// is resolved in the context, never out of it.  The directories looked in
+/// The paths of the tree that `pattern` matches, sorted, as Go's
+/// `filepath.Glob` matches them for buildah: a glob component is matched
+/// against the names of the directories matched so far, and what follows
+/// the first one must exist in them (a match that is a file, a directory
+/// without the next name, or one the process is refused, gives nothing; the
+/// worker keeps `CAP_DAC_OVERRIDE`, so it reads the directories whatever
+/// their modes, as podman does).  A link on the way is resolved in the tree,
+/// never out of it.  The directories looked in
 /// go to `listed`: a name added to or removed from one of them changes what
 /// the pattern matches.
 fn expand_glob(
@@ -914,9 +924,6 @@ enum Placement<'a> {
     AsIs,
     /// Below the directory `dst` (absolute in the image).
     Under(&'a str),
-    /// The first component is the index of the item whose destination
-    /// replaces it.
-    Indexed(&'a [Item]),
 }
 
 impl Dest<'_> {
@@ -947,34 +954,11 @@ impl Dest<'_> {
                     }
                 }
             }
-            // (the directory an item's source names: its destination)
-            let mut item_root = false;
             let path = match &place {
                 Placement::AsIs => comps.join("/"),
                 Placement::Under(dst) => {
                     let mut p: Vec<&str> = parts(dst).collect();
                     p.extend(comps.iter().map(String::as_str));
-                    p.join("/")
-                }
-                Placement::Indexed(items) => {
-                    let Some((first, rest)) = comps.split_first() else {
-                        continue;
-                    };
-                    let item = first
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|i| items.get(i))
-                        .ok_or_else(|| invalid(format!("unexpected entry `{}`", raw.display())))?;
-                    if !self.ignore.is_empty() {
-                        let mut origin: Vec<&str> = parts(&item.origin).collect();
-                        origin.extend(rest.iter().map(String::as_str));
-                        if self.ignore.ignored(&origin.join("/")) {
-                            continue;
-                        }
-                    }
-                    item_root = rest.is_empty();
-                    let mut p: Vec<&str> = parts(&item.dst).collect();
-                    p.extend(rest.iter().map(String::as_str));
                     p.join("/")
                 }
             };
@@ -993,13 +977,6 @@ impl Dest<'_> {
             };
             self.spend(size, 1)?;
             let h = entry.header();
-            // (a directory copied is its content: the directory it goes to
-            // keeps what the image has for it, else is made as a missing
-            // parent is, as for a directory of the context)
-            if item_root && h.entry_type().is_dir() {
-                self.open_path(&path)?;
-                continue;
-            }
             let owner = keep_owners
                 .then(|| Some((h.uid().ok()? as u32, h.gid().ok()? as u32)))
                 .flatten();
@@ -1114,18 +1091,6 @@ impl Dest<'_> {
         let path = match place {
             Placement::AsIs => comps.join("/"),
             Placement::Under(dst) => format!("{}/{}", dst.trim_start_matches('/'), comps.join("/")),
-            Placement::Indexed(items) => {
-                let item = comps
-                    .first()
-                    .and_then(|f| f.parse::<usize>().ok())
-                    .and_then(|i| items.get(i))
-                    .ok_or_else(|| {
-                        invalid(format!("invalid link target `{}`", target.display()))
-                    })?;
-                let mut p: Vec<&str> = parts(&item.dst).collect();
-                p.extend(comps[1..].iter().map(String::as_str));
-                p.join("/")
-            }
         };
         let (parent, base) = match path.trim_start_matches('/').rsplit_once('/') {
             Some((p, b)) => (p.to_string(), b.to_string()),
@@ -1162,8 +1127,8 @@ fn fake_stat(mode: u32, mtime: i64) -> Stat {
     st
 }
 
-/// Run a job: `dest` is the new directory, `source` the context directory
-/// or the tar stream.  Whether a node of the context it copied changed since
+/// Run a job: `dest` is the new directory, `source` the context or image
+/// directory, or the archive to extract.  Whether a node of the context it copied changed since
 /// `job.unchanged_since`.
 pub fn run(
     job: &CopyJob,
@@ -1212,20 +1177,7 @@ fn run_dest(d: &mut Dest<'_>, source: OwnedFd) -> io::Result<()> {
                 None => d.extract(stream, Placement::AsIs, false),
             }
         }
-        Source::Tar => {
-            for item in &job.items {
-                let parent = item.dst.rsplit_once('/').map_or("", |(p, _)| p);
-                d.open_path(parent)?;
-            }
-            // (the files of another stage or image keep their owners, as
-            // buildah's and BuildKit's `COPY --from`)
-            d.extract(
-                std::fs::File::from(source),
-                Placement::Indexed(&job.items),
-                true,
-            )
-        }
-        Source::Context => {
+        Source::Context | Source::Image => {
             let mut listed = Vec::new();
             let matches = context_matches(job, &d.ignore, source.as_fd(), &mut listed)?;
             let several = matches.iter().map(|(_, f)| f.len()).sum::<usize>() > 1;
@@ -1513,6 +1465,10 @@ fn copy_source(
     let st = fstat(&src)?;
     d.note_links(root, rel)?;
     let open = Opener::InRoot(root, rel);
+    // (an image is bounded in its entries, as an archive is)
+    if d.job.source == Source::Image {
+        d.spend(0, 1)?;
+    }
     let mut dest_dir = item.dest_dir || several;
     // `COPY --parents`: the path of the source goes below the destination
     let placed;
@@ -1576,7 +1532,6 @@ fn copy_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
     #[test]
@@ -1790,52 +1745,13 @@ mod tests {
     }
 
     #[test]
-    fn test_parents_keep_the_path_of_the_source_from_the_mark() {
+    fn test_excluded_files_of_an_image_are_left_out() {
         let s = setup();
-        let mut j = job(&[
-            ("a/sub/two.log", "/p1", true),
-            ("a/sub/two.log", "/p2", true),
-            ("a/*.txt", "/p3", true),
-        ]);
-        j.items[0].pivot = Some(0);
-        j.items[1].pivot = Some(1);
-        j.items[2].pivot = Some(1);
+        let mut j = job(&[("/a", "/t", false)]);
+        j.source = Source::Image;
+        j.ignore = vec!["a/sub/*.log".into(), "a/rel".into()];
         run_job(&s, &j).unwrap();
-        assert!(s.out.join("p1/a/sub/two.log").exists());
-        assert!(s.out.join("p2/sub/two.log").exists());
-        assert!(s.out.join("p3/one.txt").exists());
-        let mut j = job(&[("a", "/d", true)]);
-        j.items[0].pivot = Some(0);
-        run_job(&s, &j).unwrap();
-        assert!(s.out.join("d/a/sub/two.log").exists());
-    }
-
-    #[test]
-    fn test_excluded_files_of_an_archive_are_left_out() {
-        let s = setup();
-        let mut tar = tar::Builder::new(Vec::new());
-        for (path, data) in [
-            ("0/one.txt", "1"),
-            ("0/sub/two.log", "2"),
-            ("0/sub/x.txt", "3"),
-        ] {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(data.len() as u64);
-            h.set_mode(0o644);
-            tar.append_data(&mut h, path, data.as_bytes()).unwrap();
-        }
-        let bytes = tar.into_inner().unwrap();
-        let mut j = job(&[("", "/t", false)]);
-        j.source = Source::Tar;
-        j.items[0].origin = "src/dir".into();
-        j.ignore = vec!["src/dir/sub/*.log".into(), "src/dir/one.txt".into()];
-        let out = open(&s.out);
-        let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
-        std::fs::File::from(w).write_all(&bytes).unwrap();
-        run(&j, out.as_fd(), r, &Cancel::default()).unwrap();
-        assert!(!s.out.join("t/one.txt").exists());
-        assert!(!s.out.join("t/sub/two.log").exists());
-        assert!(s.out.join("t/sub/x.txt").exists());
+        assert_eq!(files(&s.out.join("t")), ["one.txt"]);
     }
 
     #[test]
@@ -1887,7 +1803,7 @@ mod tests {
     }
 
     #[test]
-    fn test_add_extracts_archives_and_tar_streams_are_confined() {
+    fn test_add_extracts_archives_and_streams_are_confined() {
         let s = setup();
         let tar = tar_of(&[
             ("d/", tar::EntryType::Directory, b"", None),
@@ -1915,34 +1831,20 @@ mod tests {
             0o640
         );
 
-        // A tar stream: the index names the destination.  A link planted
-        // by an entry is not written through, `..` is refused.
+        // A link planted by an entry is not written through, `..` is
+        // refused.
         let out2 = tempfile::tempdir().unwrap();
         let tar = tar_of(&[
             (
-                "0",
+                "esc",
                 tar::EntryType::Symlink,
                 b"",
                 Some(s.outside.to_str().unwrap()),
             ),
-            ("1/f", tar::EntryType::Regular, b"x", None),
+            ("esc/f", tar::EntryType::Regular, b"x", None),
         ]);
         let j = CopyJob {
-            source: Source::Tar,
-            items: vec![
-                Item {
-                    src: String::new(),
-                    dst: "/esc".into(),
-                    dest_dir: false,
-                    ..Default::default()
-                },
-                Item {
-                    src: String::new(),
-                    dst: "/esc".into(),
-                    dest_dir: false,
-                    ..Default::default()
-                },
-            ],
+            source: Source::Unpack,
             ..job(&[])
         };
         run(
@@ -2208,6 +2110,29 @@ mod tests {
         j.items[0].pivot = Some(0);
         run_job(&s, &j).unwrap();
         assert_eq!(files(&s.out.join("p")), ["ab/b1/c", "ac/b2/c"]);
+    }
+
+    /// A copy from an image takes what its globs match as one from a
+    /// context does, and keeps the modes and the owners; a link of the
+    /// image is resolved in it.
+    #[test]
+    fn a_copy_from_an_image_keeps_what_its_files_have() {
+        use std::os::unix::fs::MetadataExt;
+        let s = setup();
+        symlink("/a", s.ctx.join("to_a")).unwrap();
+        let mut j = job(&[("*/sub/?wo.log", "/found", true), ("/top.txt", "/t", false)]);
+        j.items[0].pivot = Some(0);
+        j.source = Source::Image;
+        run_job(&s, &j).unwrap();
+        assert_eq!(
+            files(&s.out),
+            ["found/a/sub/two.log", "found/to_a/sub/two.log", "t/top.txt"]
+        );
+        let of = |p: std::path::PathBuf| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.mode(), m.uid(), m.gid(), m.mtime(), m.mtime_nsec())
+        };
+        assert_eq!(of(s.out.join("t/top.txt")), of(s.ctx.join("top.txt")));
     }
 
     /// A glob passes over what may not be read.

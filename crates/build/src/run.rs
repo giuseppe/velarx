@@ -367,19 +367,20 @@ impl Build<'_> {
         let dir = self.new_dir("mount")?;
         mounts.scratch.push(dir.clone());
         let src = format!("/{source}");
-        let (job, from, end) = self
+        // (a directory's content goes to `dir/file`, a file is `dir/file`: no
+        // name of the image decides what is mounted)
+        let (job, files) = self
             .image_sources(
                 id,
                 std::slice::from_ref(&src),
                 ImageDest {
-                    dst: "/",
-                    dest_dir: true,
+                    dst: "/file",
+                    dest_dir: false,
                     chown: None,
                     chmod: None,
                     parents: false,
                     excludes: &[],
                 },
-                i,
             )
             .await?;
         let space = mounts
@@ -391,18 +392,11 @@ impl Build<'_> {
         };
         self.svc
             .runner
-            .run(job, &dir, from, &self.cancel)
+            .run(job, &dir, JobSource::Fd(files.root_fd()?), &self.cancel)
             .await
             .map_err(|e| self.failed(i, e))?;
-        end.check(i)?;
         space.set(disk_usage(&dir)?)?;
-        let base = source.rsplit('/').next().unwrap_or_default();
-        let file = dir.join(base);
-        Ok(if !source.is_empty() && !file.is_dir() && file.exists() {
-            file
-        } else {
-            dir
-        })
+        Ok(dir.join("file"))
     }
 
     /// What a mount adds to the key of the step: never the value of a

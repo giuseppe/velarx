@@ -119,15 +119,6 @@ impl Held {
     }
 }
 
-/// `STATX_ATTR_MOUNT_ROOT`: the file is the root of its mount.
-fn is_mount_root(st: &rustix::fs::Statx) -> bool {
-    st.stx_attributes_mask
-        .contains(rustix::fs::StatxAttributes::MOUNT_ROOT)
-        && st
-            .stx_attributes
-            .contains(rustix::fs::StatxAttributes::MOUNT_ROOT)
-}
-
 /// The descriptor is a directory that is the root of a detached mount, and
 /// not the host's `/` itself: the mount that `open_tree(OPEN_TREE_CLONE)`
 /// or `fsmount` made, not a directory of this namespace.  Whatever passes
@@ -143,17 +134,15 @@ fn check_detached(fd: &OwnedFd) -> io::Result<()> {
             "it is not a directory: the root file system is the root of a mount",
         ));
     }
-    if !is_mount_root(&st) {
-        return Err(io_err(
-            "it is not the root of a mount (a directory of a file system, as a descriptor of `open` gives): \
-             the driver hands over a mount made with open_tree(OPEN_TREE_CLONE) or fsmount",
-        ));
-    }
-    // (a detached mount is in no table: its id is found only for a mount of
-    // the namespace of this thread)
-    let id = statmount::id_of_fd(fd.as_fd()).map_err(|e| io_err(format!("statmount: {e}")))?;
-    match statmount::of_id(id) {
-        Ok(m) => {
+    match statmount::root_of_mount(fd.as_fd()).map_err(|e| io_err(format!("statmount: {e}")))? {
+        statmount::Root::Detached => {}
+        statmount::Root::Inside => {
+            return Err(io_err(
+                "it is not the root of a mount (a directory of a file system, as a descriptor of `open` gives): \
+                 the driver hands over a mount made with open_tree(OPEN_TREE_CLONE) or fsmount",
+            ));
+        }
+        statmount::Root::Attached(m) => {
             // (a mount of the namespace out of reach of the root of this
             // process has no point to name: it is refused as well)
             let at = m
@@ -164,8 +153,6 @@ fn check_detached(fd: &OwnedFd) -> io::Result<()> {
                  attaching it would take that mount from where it is"
             )));
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io_err(format!("statmount: {e}"))),
     }
     // the host's `/` itself, whatever the way it was reached
     let me = rustix::fs::fstat(fd).map_err(|e| io_err(format!("fstat: {e}")))?;

@@ -7,7 +7,6 @@
 //! can make as well.
 
 use super::{BuildResult, Cancel, CreateContainerRequest, TransferProgress};
-use std::io::Write;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 use velarx_archive::dirtar;
@@ -184,16 +183,12 @@ pub trait ImageTree: Send + Sync {
 pub trait ImageFiles: Send {
     fn tree(&self) -> &dyn ImageTree;
 
-    /// Whether `path` (links followed inside the image) is a directory.
-    fn is_dir(&self, path: &str) -> std::io::Result<bool>;
+    /// A descriptor of the root of the mount of the image.
+    fn root_fd(&self) -> std::io::Result<std::os::fd::OwnedFd>;
 
     /// The file `path` (links followed inside the image), at most `limit`
     /// bytes of it.
     fn read_file(&self, path: &str, limit: u64) -> std::io::Result<String>;
-
-    /// A tar of `paths` (links followed inside the image), the n-th under
-    /// the name `n`, written to `out`.
-    fn archive(&self, paths: &[String], out: &mut dyn Write) -> std::io::Result<()>;
 }
 
 /// What a build asks of the engine.

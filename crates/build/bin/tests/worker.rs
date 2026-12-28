@@ -235,8 +235,8 @@ async fn test_fifos_and_xattrs_are_copied() {
         );
     }
 
-    // From a tar (COPY --from, ADD of an archive): a fifo, the xattrs of
-    // the PAX records, not the ones a copy does not keep.
+    // From a tar (a context sent as one): a fifo, the xattrs of the PAX
+    // records, not the ones a copy does not keep, and no device.
     let mut b = tar::Builder::new(Vec::new());
     b.append_pax_extensions([
         ("SCHILY.xattr.user.k", &b"v"[..]),
@@ -247,26 +247,26 @@ async fn test_fifos_and_xattrs_are_copied() {
     h.set_entry_type(tar::EntryType::Regular);
     h.set_size(1);
     h.set_mode(0o644);
-    b.append_data(&mut h, "0/file", &b"y"[..]).unwrap();
+    b.append_data(&mut h, "t/file", &b"y"[..]).unwrap();
     let mut h = tar::Header::new_gnu();
     h.set_entry_type(tar::EntryType::Fifo);
     h.set_size(0);
     h.set_mode(0o600);
-    b.append_data(&mut h, "0/fifo", std::io::empty()).unwrap();
+    b.append_data(&mut h, "t/fifo", std::io::empty()).unwrap();
     let mut h = tar::Header::new_gnu();
     h.set_entry_type(tar::EntryType::Char);
     h.set_size(0);
     h.set_mode(0o666);
     h.set_device_major(1).unwrap();
     h.set_device_minor(3).unwrap();
-    b.append_data(&mut h, "0/null", std::io::empty()).unwrap();
+    b.append_data(&mut h, "t/null", std::io::empty()).unwrap();
     let archive = d.path().join("from.tar");
     std::fs::write(&archive, b.into_inner().unwrap()).unwrap();
     let out2 = d.path().join("out2");
     std::fs::create_dir(&out2).unwrap();
     worker()
         .run(
-            job(Source::Tar, &[("", "/t", false)]),
+            job(Source::Unpack, &[]),
             &out2,
             JobSource::Stream(std::fs::File::open(&archive).unwrap().into()),
             &velarx_build::Cancel::default(),

@@ -4,23 +4,6 @@
 
 use super::*;
 
-/// The end of the thread that archives sources of an image: its error after
-/// the item list was sent.
-pub(super) struct ArchiveEnd(pub(super) std::sync::mpsc::Receiver<std::io::Result<Vec<Item>>>);
-
-impl ArchiveEnd {
-    /// Fails the step when the archive stopped on an error: the worker saw
-    /// a tar that ended cleanly, without the sources that were left.  (A
-    /// write the closed pipe refused is not one: the worker stops reading
-    /// at the end of the tar, before the rest of its end block.)
-    pub(super) fn check(self, i: &Instr) -> BuildResult<()> {
-        match self.0.recv() {
-            Ok(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(step_error(i, e)),
-            _ => Ok(()),
-        }
-    }
-}
-
 /// The walk of a layer of files put on `image`: it has the root of the
 /// image when that is not a plain one, as a layer without one would give
 /// the image a plain root.
@@ -447,7 +430,6 @@ impl<'a> Build<'a> {
                         dst: dst.clone(),
                         dest_dir,
                         pivot: pivot_of(s),
-                        ..Default::default()
                     });
                 }
                 if let Some(dir) = &heredoc_dir {
@@ -491,7 +473,6 @@ impl<'a> Build<'a> {
                                 dst: dst.clone(),
                                 dest_dir,
                                 pivot: pivot_of(s),
-                                ..Default::default()
                             });
                         }
                         let job = CopyJob {
@@ -582,9 +563,10 @@ impl<'a> Build<'a> {
             }
             key = Some(k);
         }
-        let mut archive_end = None;
+        // (kept until the copy is done: its job reads their root)
+        let mut image_files = None;
         if let Some(image) = &from_image {
-            match self
+            let found = self
                 .image_sources(
                     image,
                     sources,
@@ -596,13 +578,16 @@ impl<'a> Build<'a> {
                         parents,
                         excludes: &excludes,
                     },
-                    i,
                 )
                 .await
-            {
-                Ok((job, source, end)) => {
+                .and_then(|(job, files)| {
+                    let source = JobSource::Fd(files.root_fd()?);
+                    Ok((job, source, files))
+                });
+            match found {
+                Ok((job, source, files)) => {
                     jobs.push((job, source));
-                    archive_end = Some(end);
+                    image_files = Some(files);
                 }
                 Err(e) => {
                     cleanup_copy(&upper, downloads.as_deref(), &clones);
@@ -617,7 +602,8 @@ impl<'a> Build<'a> {
             let job = CopyJob {
                 parents: Self::parents(tree, &paths),
                 limits: self.svc.job_limits(&mut space)?,
-                unchanged_since: key.is_some().then_some(since),
+                // (an image does not change)
+                unchanged_since: (key.is_some() && job.source == Source::Context).then_some(since),
                 ..job
             };
             ran = match self.svc.runner.run(job, &upper, source, &self.cancel).await {
@@ -645,10 +631,8 @@ impl<'a> Build<'a> {
         for d in &clones {
             remove_dir(d);
         }
-        let ran = ran
-            .map_err(|e| self.failed(i, e))
-            .and_then(|()| archive_end.map_or(Ok(()), |end| end.check(i)));
-        let r = match ran {
+        drop(image_files);
+        let r = match ran.map_err(|e| self.failed(i, e)) {
             Ok(()) => {
                 space.set(disk_usage(&upper)?)?;
                 let r = self.commit_copy(st, i, &upper, key).await;

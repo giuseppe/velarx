@@ -7,7 +7,7 @@ use super::{FileEntry, FileKind, ImageFiles, ImageTree};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{fstat, openat, readlinkat, FileType, Mode, OFlags, Stat};
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Mutex;
 use velarx_base::sync::Locked;
@@ -83,12 +83,6 @@ impl MountedImage {
         nodes.paths.push(path.clone());
         nodes.numbers.insert(path, n);
         n
-    }
-
-    /// The node at `path` (no link followed), opened with `O_PATH`, links
-    /// followed inside the image (`follow`: the last one too).
-    fn open(&self, path: &str, flags: OFlags) -> io::Result<OwnedFd> {
-        velarx_wire::cp::open_in_root(self.root.as_fd(), path, flags, true)
     }
 }
 
@@ -168,35 +162,17 @@ impl ImageFiles for MountedImage {
         self
     }
 
-    fn is_dir(&self, path: &str) -> io::Result<bool> {
-        let fd = self.open(path, OFlags::PATH)?;
-        Ok(FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) == FileType::Directory)
+    fn root_fd(&self) -> io::Result<OwnedFd> {
+        self.root.try_clone()
     }
 
     fn read_file(&self, path: &str, limit: u64) -> io::Result<String> {
-        let fd = self.open(path, OFlags::RDONLY)?;
+        let fd = velarx_wire::cp::open_in_root(self.root.as_fd(), path, OFlags::RDONLY, true)?;
         let mut text = String::new();
         std::fs::File::from(fd)
             .take(limit)
             .read_to_string(&mut text)?;
         Ok(text)
-    }
-
-    fn archive(&self, paths: &[String], out: &mut dyn Write) -> io::Result<()> {
-        let mut b = tar::Builder::new(out);
-        {
-            let mut w = velarx_wire::cp::TreeWriter {
-                builder: &mut b,
-                ids: None,
-                links: Default::default(),
-            };
-            for (n, path) in paths.iter().enumerate() {
-                let fd = self.open(path, OFlags::PATH)?;
-                w.add_tree(fd, Path::new(&n.to_string()), false)?;
-            }
-        }
-        b.into_inner()?;
-        Ok(())
     }
 }
 
@@ -247,31 +223,9 @@ mod tests {
             (FileKind::Symlink, Some("/app"))
         );
         assert_eq!(img.lookup(img.root(), ".."), None);
-        assert!(img.is_dir("/link").unwrap());
         assert_eq!(img.read_file("/link/a.txt", 3).unwrap(), "hel");
         // (resolved in the image: its root, which has no /etc/passwd)
         assert!(img.read_file("/app/out", 10).is_err());
-    }
-
-    /// The archive of paths names the n-th `n`, a directory with what is
-    /// in it.
-    #[test]
-    fn an_archive_of_an_image_names_its_paths_by_number() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(d.path().join("app")).unwrap();
-        std::fs::write(d.path().join("app/a.txt"), "hello").unwrap();
-        std::fs::write(d.path().join("top"), "t").unwrap();
-        let img = image(d.path());
-        let mut tar = Vec::new();
-        img.archive(&["/app".into(), "/top".into()], &mut tar)
-            .unwrap();
-        let mut names: Vec<String> = tar::Archive::new(&tar[..])
-            .entries()
-            .unwrap()
-            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["0", "0/a.txt", "1"]);
     }
 
     #[test]

@@ -469,10 +469,41 @@ EOT
     sh_ image build -q --no-cache -o "$WORKDIR/gout" "$ctx" > /dev/null
     check "build" 0 $?
     check "the file is copied" dir/file "$(cd "$WORKDIR/gout" && find . -type f -printf '%P\n')"
+    printf 'FROM scratch AS s\nCOPY . /src/\nFROM scratch\nCOPY --from=s /src/*/file /dir/\n' > "$ctx/Dockerfile"
+    sh_ image build -q --no-cache -o "$WORKDIR/gfrom" "$ctx" > /dev/null
+    check "build --from" 0 $?
+    check "the file of the stage is copied" dir/file "$(cd "$WORKDIR/gfrom" && find . -type f -printf '%P\n')"
     printf 'FROM scratch\nCOPY */none /dir/\n' > "$ctx/Dockerfile"
     out=$(sh_ image build -q --no-cache "$ctx" 2>&1)
     check "a pattern that matches nothing fails" 125 $?
     check_match "...and says so" "no such file or directory" "$out"
+}
+
+@test "build: COPY --from keeps what the files of the image have" {
+    local ctx=$WORKDIR/fctx
+    mkdir -p "$ctx"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE AS s
+RUN mkdir -p /src/a/sub /src/b && echo one > /src/a/sub/f && echo two > /src/b/f && chown -R 7:8 /src/a && chmod 2750 /src/a/sub && chmod 4711 /src/a/sub/f && ln /src/b/f /src/b/g && ln -s a /src/l && mkfifo /src/b/p
+FROM $IMAGE
+COPY --from=s /src /whole
+COPY --from=s /src/*/f /globbed/
+COPY --from=s --parents /src/./a/sub/f /parents/
+COPY --from=s /src/l/sub/f /linked
+EOT
+    out=$(sh_ image build -q --no-cache -t localhost/e2e-from:1 "$ctx" 2>&1)
+    check "build ($out)" 0 $?
+    check "owners and modes" "7:8 2750 7:8 4711" \
+        "$(sh_ run --rm localhost/e2e-from:1 sh -c 'echo $(stat -c "%u:%g %a" /whole/a/sub /whole/a/sub/f)')"
+    check "a hard link, a link and a fifo" "1 a fifo" \
+        "$(sh_ run --rm localhost/e2e-from:1 sh -c 'echo $(stat -c %i /whole/b/f /whole/b/g | sort -u | wc -l) $(readlink /whole/l) $(stat -c %F /whole/b/p)')"
+    check "the glob, --parents and the linked path" "two one 7:8 one 4711" \
+        "$(sh_ run --rm localhost/e2e-from:1 sh -c 'echo $(cat /globbed/f /parents/a/sub/f) $(stat -c %u:%g /parents/a/sub/f) $(cat /linked) $(stat -c %a /linked)')"
+    printf 'FROM %s\nCOPY --from=%s /etc/none /x\n' "$IMAGE" "$IMAGE" > "$ctx/Containerfile"
+    out=$(sh_ image build -q --no-cache "$ctx" 2>&1)
+    check "a missing source" 125 $?
+    check_match "...is named" "/etc/none.*no such file or directory" "$out"
+    sh_ rmi localhost/e2e-from:1 > /dev/null 2>&1
 }
 
 @test "build: a WORKDIR the image lacks is made, owned by the USER" {
