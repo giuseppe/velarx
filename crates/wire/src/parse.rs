@@ -8,9 +8,10 @@
 //! continued instruction, a byte order mark at the start is ignored, `$NAME`,
 //! `${NAME}`, `${NAME:-word}`, `${NAME:+word}`, `${NAME:?word}`, `${NAME#pat}`,
 //! `${NAME##pat}`, `${NAME%pat}`, `${NAME%%pat}` and `${NAME/pat/word}` (also
-//! `//`, `/#` and `/%`) are expanded outside single quotes (any other form
-//! is an error), and the exec form of RUN, CMD, ENTRYPOINT, SHELL, COPY, ADD and
-//! VOLUME is a JSON array of strings.  RUN, COPY and ADD take
+//! `//`, `/#` and `/%`; a `pat` has `*` and `?`, no classes) are expanded
+//! outside single quotes (any other form is an error), and the exec form of
+//! RUN, CMD, ENTRYPOINT, SHELL, COPY, ADD and VOLUME is a JSON array of
+//! strings.  RUN, COPY and ADD take
 //! here-documents (`<<EOF`, `<<-EOF`, `<<"EOF"`, several on a line): their
 //! lines follow the instruction, verbatim, up to the line of the delimiter.
 
@@ -728,7 +729,7 @@ impl<'a> Expand<'a> {
                 let cuts = boundaries(&value);
                 let kept = if op == '#' {
                     // (the longest prefix when greedy: the cuts from the end)
-                    let matches = |&&i: &&usize| fnmatch(&pat, &value[..i]);
+                    let matches = |&&i: &&usize| shell_match(&pat, &value[..i]);
                     let cut = if greedy {
                         cuts.iter().rev().find(matches)
                     } else {
@@ -736,7 +737,7 @@ impl<'a> Expand<'a> {
                     };
                     cut.map_or(&value[..], |&i| &value[i..])
                 } else {
-                    let matches = |&&i: &&usize| fnmatch(&pat, &value[i..]);
+                    let matches = |&&i: &&usize| shell_match(&pat, &value[i..]);
                     let cut = if greedy {
                         cuts.iter().find(matches)
                     } else {
@@ -773,7 +774,7 @@ impl<'a> Expand<'a> {
                         .iter()
                         .rev()
                         .filter(|&&j| j > at && (mode != '%' || j == value.len()))
-                        .find(|&&j| fnmatch(&pat, &value[at..j]));
+                        .find(|&&j| shell_match(&pat, &value[at..j]));
                     match hit {
                         Some(&j) => {
                             result.push_str(&rep);
@@ -880,73 +881,28 @@ pub fn expand(s: &str, escape: char, lookup: Lookup<'_>) -> Result<String, Strin
         .unwrap_or_default())
 }
 
-/// Whether the shell pattern `pat` matches all of `name` (`*`, `?`,
-/// `[a-z]`, `[!a]`, `\x`).  `/` is not special: the callers match one
-/// component at a time.
+/// Whether the pattern `pat` matches all of `name` (`*`, `?`, `[a-z]`,
+/// `[^a]`, `\x`), as Go's `filepath.Match`, which BuildKit, podman,
+/// containerd and CRI-O use: a `!` in a class is itself.  `/` is not
+/// special: the callers match one component at a time.
 pub fn fnmatch(pat: &str, name: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    let n: Vec<char> = name.chars().collect();
-    // The positions to go back to after a `*`.
-    let (mut pi, mut ni) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while ni < n.len() {
-        let step = match p.get(pi) {
-            Some('*') => {
-                star = Some((pi, ni));
-                pi += 1;
-                continue;
-            }
-            Some('?') => Some(1),
-            Some('[') => class(&p[pi..], n[ni])
-                .filter(|(m, _)| *m)
-                .map(|(_, len)| len),
-            Some('\\') if pi + 1 < p.len() => (p[pi + 1] == n[ni]).then_some(2),
-            Some(c) => (*c == n[ni]).then_some(1),
-            None => None,
-        };
-        match step {
-            Some(len) => {
-                pi += len;
-                ni += 1;
-            }
-            None => match star {
-                Some((sp, sn)) => {
-                    pi = sp + 1;
-                    ni = sn + 1;
-                    star = Some((sp, sn + 1));
-                }
-                None => return false,
-            },
-        }
-    }
-    p[pi..].iter().all(|c| *c == '*')
+    glob(pat, name, true)
 }
 
-/// Match `c` against the class at the start of `p`: whether it matches
-/// and the length of the class.  `None` if it is not a class.
-fn class(p: &[char], c: char) -> Option<(bool, usize)> {
-    let mut i = 1;
-    let negate = matches!(p.get(i), Some('!') | Some('^'));
-    if negate {
-        i += 1;
-    }
-    let mut matched = false;
-    let mut first = true;
-    loop {
-        let lo = *p.get(i)?;
-        if lo == ']' && !first {
-            return Some((matched != negate, i + 1));
-        }
-        first = false;
-        if p.get(i + 1) == Some(&'-') && p.get(i + 2).is_some_and(|h| *h != ']') {
-            let hi = p[i + 2];
-            matched |= lo <= c && c <= hi;
-            i += 3;
-        } else {
-            matched |= lo == c;
-            i += 1;
-        }
-    }
+/// Whether the pattern `pat` of `${NAME#pat}` and the like matches all of
+/// `value`, as BuildKit's: `*` (also a `/`), `?` and `\x`, and no classes,
+/// a `[` is itself.
+fn shell_match(pat: &str, value: &str) -> bool {
+    glob(pat, value, false)
+}
+
+fn glob(pat: &str, name: &str, classes: bool) -> bool {
+    velarx_glob_core::glob(&code_points(pat), &code_points(name), classes)
+}
+
+/// The characters of `s`, as the patterns are matched.
+fn code_points(s: &str) -> Vec<u32> {
+    s.chars().map(u32::from).collect()
 }
 
 /// Whether a path component has glob characters.
@@ -958,36 +914,12 @@ pub fn has_glob(s: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ignore {
     /// The components of the pattern and whether it is negated (`!`).
-    patterns: Vec<(Vec<String>, bool)>,
+    patterns: Vec<(Vec<Vec<u32>>, bool)>,
 }
 
-fn components(s: &str) -> Vec<String> {
-    s.split('/')
-        .filter(|c| !c.is_empty() && *c != ".")
-        .map(str::to_string)
-        .collect()
-}
-
-/// Whether the pattern components `p` match all of `s`; `**` matches any
-/// number of components.  Bottom-up, so in O(|p| |s|): no backtracking.
-fn match_parts(p: &[String], s: &[&str]) -> bool {
-    let ns = s.len();
-    // `next[j]`: the rest of the pattern after the current component
-    // matches `s[j..]`.
-    let mut next = vec![false; ns + 1];
-    next[ns] = true;
-    for comp in p.iter().rev() {
-        let mut cur = vec![false; ns + 1];
-        for j in (0..=ns).rev() {
-            cur[j] = if comp == "**" {
-                next[j] || (j < ns && cur[j + 1])
-            } else {
-                j < ns && next[j + 1] && fnmatch(comp, s[j])
-            };
-        }
-        next = cur;
-    }
-    next[0]
+/// The components of a path relative to the context.
+fn components(path: &str) -> Vec<Vec<u32>> {
+    velarx_glob_core::components(&code_points(path))
 }
 
 impl Ignore {
@@ -1002,8 +934,8 @@ impl Ignore {
                 Some(p) => (true, p.trim_matches(is_space)),
                 None => (false, line),
             };
-            let mut parts = components(pat);
-            parts.dedup_by(|a, b| a == "**" && b == "**");
+            let mut parts = velarx_glob_core::pattern_components(&code_points(pat));
+            parts.dedup_by(|a, b| velarx_glob_core::is_any(a) && velarx_glob_core::is_any(b));
             if !parts.is_empty() {
                 patterns.push((parts, negated));
             }
@@ -1017,14 +949,16 @@ impl Ignore {
     }
 
     /// Whether a `!` pattern can take back something the ignored
-    /// directory `dir` holds: as Docker's and buildah's, one that names a
-    /// path in it (`!dir/keep*`); `!*/keep` does not reach into an ignored
-    /// directory.
+    /// directory `dir` holds, as BuildKit decides what to look into: one
+    /// that names a path in it (`!dir/keep`), or any with a wildcard before
+    /// a trailing `/*` or `/**`, which makes it look into every one.
     pub fn may_take_back(&self, dir: &str) -> bool {
-        let dir = components(dir).join("/") + "/";
-        self.patterns
-            .iter()
-            .any(|(pat, negated)| *negated && (pat.join("/") + "/").starts_with(&dir))
+        velarx_glob_core::may_take_back(&self.patterns, &components(dir))
+    }
+
+    /// Whether there is a `!` pattern.
+    pub fn has_exceptions(&self) -> bool {
+        self.patterns.iter().any(|(_, negated)| *negated)
     }
 
     /// Whether there is no pattern.
@@ -1035,24 +969,19 @@ impl Ignore {
     /// Whether `path` (relative to the context) is left out: the last
     /// pattern that matches it or one of its parents decides.
     pub fn ignored(&self, path: &str) -> bool {
-        let parts: Vec<&str> = path
-            .split('/')
-            .filter(|c| !c.is_empty() && *c != ".")
-            .collect();
-        let mut ignored = false;
-        for (pat, negated) in &self.patterns {
-            if (1..=parts.len()).any(|k| match_parts(pat, &parts[..k])) {
-                ignored = !negated;
-            }
-        }
-        ignored
+        velarx_glob_core::ignored(&self.patterns, &components(path))
     }
 
     /// The patterns as lines, for a worker.
     pub fn lines(&self) -> Vec<String> {
+        let text =
+            |c: &Vec<u32>| -> String { c.iter().filter_map(|c| char::from_u32(*c)).collect() };
         self.patterns
             .iter()
-            .map(|(p, n)| format!("{}{}", if *n { "!" } else { "" }, p.join("/")))
+            .map(|(p, n)| {
+                let parts: Vec<String> = p.iter().map(text).collect();
+                format!("{}{}", if *n { "!" } else { "" }, parts.join("/"))
+            })
             .collect()
     }
 }
@@ -1068,6 +997,14 @@ mod tests {
             ["-o", "pid comm", "$HOME", "a b"]
         );
         assert!(split_quoted("'open").is_err());
+    }
+
+    #[test]
+    fn ignore_patterns_are_cleaned() {
+        let lines = |p: &str| Ignore::parse(p).lines();
+        assert_eq!(lines("foo/../ok\n!./a//b/../c/"), ["ok", "!a/c"]);
+        assert_eq!(lines("/../x\n../x\na/.."), ["x", "../x"]);
+        assert!(Ignore::parse("foo/../ok").ignored("ok"));
     }
 
     #[test]
@@ -1180,9 +1117,11 @@ mod tests {
         assert_eq!(ok("${V##*}"), "");
         assert_eq!(ok("${V%*}"), "hello.tar.gz");
         assert_eq!(ok("${V#hello.tar.g}"), "z");
-        // escapes, quotes and classes in the patterns and the words
+        // escapes and quotes in the patterns and the words
         assert_eq!(ok("${P//\\//_}"), "a_b_c");
-        assert_eq!(ok("${V//[.]/-}"), "hello-tar-gz");
+        // (no classes, as BuildKit: a `[` is itself)
+        assert_eq!(ok("${V//[.]/-}"), "hello.tar.gz");
+        assert_eq!(ok("${U:-a[.]b}"), "a[.]b");
         assert_eq!(ok("${V/t?r/X}"), "hello.X.gz");
         assert_eq!(ok("${V//\\*/x}"), "hello.tar.gz");
         assert_eq!(ok("${U:-'a}b'}"), "a}b");
@@ -1433,7 +1372,8 @@ mod tests {
         assert!(fnmatch("secret?", "secret1"));
         assert!(!fnmatch("secret?", "secret12"));
         assert!(fnmatch("[a-c]x", "bx"));
-        assert!(!fnmatch("[!a-c]x", "bx"));
+        assert!(!fnmatch("[^a-c]x", "bx"));
+        assert!(fnmatch("[!a]", "!") && fnmatch("[!a]", "a") && !fnmatch("[!a]", "b"));
         assert!(fnmatch("[]]", "]"));
         assert!(fnmatch("a*b*c", "aXXbYYc"));
         assert!(fnmatch("\\*", "*"));
@@ -1477,9 +1417,15 @@ mod tests {
         assert!(!ig.ignored(&path));
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
         assert!(Ignore::parse("**/**/**/b").ignored("a/a/b"));
-        let ignore = Ignore::parse("dir\nother\n!dir/keep*\n!*/sub1*");
+        let ignore = Ignore::parse("dir\nother\n!dir/keep");
         assert!(ignore.may_take_back("dir"));
         assert!(!ignore.may_take_back("other"));
         assert!(!ignore.may_take_back("di"));
+        let ignore = Ignore::parse("dir\n!dir/*\n!a/b/**");
+        assert!(ignore.may_take_back("dir") && ignore.may_take_back("a"));
+        assert!(!ignore.may_take_back("other"));
+        // (a wildcard anywhere else: every directory is looked into)
+        assert!(Ignore::parse("other\n!*/keep").may_take_back("other"));
+        assert!(Ignore::parse("other\n!dir/keep*").may_take_back("other"));
     }
 }

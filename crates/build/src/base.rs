@@ -127,17 +127,15 @@ impl<'a> Build<'a> {
         }
     }
 
-    /// The tar stream of the sources in the image `image`, for the worker.
-    /// The error of the archive after its item list is told by the third
-    /// value, which the caller asks once the worker is done: the stream
-    /// alone ends as a clean one.
+    /// The job that copies the sources in the image `image`, for the
+    /// worker, which alone reads them, and the files of the image: the job's
+    /// source is their root, and they are kept until it is done.
     pub(super) async fn image_sources(
         &self,
         image: &str,
         sources: &[String],
         dest: ImageDest<'_>,
-        i: &Instr,
-    ) -> BuildResult<(CopyJob, JobSource, ArchiveEnd)> {
+    ) -> BuildResult<(CopyJob, Box<dyn ImageFiles>)> {
         let ImageDest {
             dst,
             dest_dir,
@@ -145,93 +143,28 @@ impl<'a> Build<'a> {
             chmod,
             parents,
             excludes,
+            literal,
         } = dest;
         let files = self.svc.backend.image_files(Some(image)).await?;
-        let patterns: Vec<String> = sources.to_vec();
-        let pivots: Vec<usize> = patterns.iter().map(|p| pivot(p)).collect();
-        // Check the sources first: a missing one is an error of the step.
-        let (tx_items, rx_items) = std::sync::mpsc::channel::<std::io::Result<Vec<Item>>>();
-        let (reader, writer) = std::io::pipe()?;
-        let dst = dst.to_string();
-        std::thread::Builder::new()
-            .name("build-from".into())
-            .spawn(move || {
-                let r = (|| {
-                    let tree = files.tree();
-                    // The globs, matched in the image.
-                    let mut sources = Vec::new();
-                    let mut source_pivots = Vec::new();
-                    for (p, pivot) in patterns.iter().zip(&pivots) {
-                        if !parse::has_glob(p) {
-                            sources.push(velarx_wire::cp::clean_path(p));
-                            source_pivots.push(*pivot);
-                            continue;
-                        }
-                        let found = glob_in_tree(tree, p).map_err(std::io::Error::other)?;
-                        if found.is_empty() {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::NotFound,
-                                format!("`{p}`: no such file or directory"),
-                            ));
-                        }
-                        source_pivots.extend(std::iter::repeat_n(*pivot, found.len()));
-                        sources.extend(found);
-                    }
-                    let several = sources.len() > 1;
-                    let mut items = Vec::new();
-                    for (s, pivot) in sources.iter().zip(&source_pivots) {
-                        let is_dir = files
-                            .is_dir(s)
-                            .map_err(|e| std::io::Error::new(e.kind(), format!("`{s}`: {e}")))?;
-                        let base = s
-                            .trim_end_matches('/')
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or_default();
-                        let kept: Vec<&str> = s
-                            .split('/')
-                            .filter(|c| !c.is_empty())
-                            .skip(*pivot)
-                            .collect();
-                        let target = if parents && !kept.is_empty() {
-                            velarx_wire::cp::clean_path(&format!("{dst}/{}", kept.join("/")))
-                        } else if is_dir || !(dest_dir || several) {
-                            dst.clone()
-                        } else {
-                            velarx_wire::cp::clean_path(&format!("{dst}/{base}"))
-                        };
-                        items.push(Item {
-                            src: s.clone(),
-                            dst: target,
-                            dest_dir: false,
-                            origin: s.trim_start_matches('/').to_string(),
-                            ..Default::default()
-                        });
-                    }
-                    let _ = tx_items.send(Ok(items));
-                    files.archive(&sources, &mut std::io::BufWriter::new(writer))
-                })();
-                if let Err(e) = r {
-                    let _ = tx_items.send(Err(e));
-                }
-            })?;
-        let items = rx_items
-            .recv()
-            .map_err(|_| step_error(i, "the sources could not be read"))?
-            .map_err(|e| step_error(i, e))?;
+        let items = sources
+            .iter()
+            .map(|s| Item {
+                src: velarx_wire::cp::clean_path(s),
+                dst: dst.to_string(),
+                dest_dir,
+                pivot: parents.then(|| pivot(s)),
+                literal,
+            })
+            .collect();
         let job = CopyJob {
             items,
             chown,
             chmod,
-            ignore: excludes.to_vec(),
+            exclude: excludes.to_vec(),
             limits: self.svc.limits,
-            ..CopyJob::new(Source::Tar)
+            ..CopyJob::new(Source::Image)
         };
-        Ok((
-            job,
-            JobSource::Stream(OwnedFd::from(reader)),
-            ArchiveEnd(rx_items),
-        ))
+        Ok((job, files))
     }
 }
 

@@ -21,6 +21,7 @@ doctest = false
 velarx-base = { path = "../base" }
 velarx-path = { path = "../path" }
 velarx-health-core = { path = "../health-core" }
+velarx-glob-core = { path = "../glob-core" }
 velarx-sys = { path = "../sys" }
 velarx-registry = { path = "../registry" }
 velarx-overlay-core = { path = "../overlay-core" }

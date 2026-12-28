@@ -85,7 +85,7 @@ const RESERVED_ANNOTATIONS: [&str; 3] = ["run.oci.", "io.velarx.", "org.criu."];
 /// The annotations of a pod that `--allowed-annotation` lets into the
 /// annotations of its containers (the OCI runtime and its handlers read
 /// them: `module.wasm.image/variant`, gVisor's, ...): the keys that match a
-/// pattern (`fnmatch`), but never one of the reserved prefixes.
+/// pattern (Go's `filepath.Match`, see `fnmatch`), but never one of the reserved prefixes.
 pub fn allowed_pod_annotations(
     pod: &BTreeMap<String, String>,
     patterns: &[String],
@@ -1558,7 +1558,8 @@ pub fn auth_of(a: &cri::AuthConfig) -> Result<Option<RegistryAccess>> {
 /// The images the kubelet's garbage collection leaves: the infra image of
 /// the sandboxes (`--sandbox-image`, empty: the engine's), as containerd and
 /// CRI-O pin their pause image, and the images whose name or id matches a
-/// pattern of `--pinned-image` (`*`, `?` and `[a-z]` match, as `fnmatch`).
+/// pattern of `--pinned-image` (`*`, `?`, `[a-z]` and `[^a-z]` match, see
+/// `fnmatch`).
 #[derive(Default)]
 pub struct Pinned {
     pub infra: String,

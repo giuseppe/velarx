@@ -452,6 +452,9 @@ impl BuildService {
             .iter()
             .map(|s| 1 + s.instrs.len())
             .sum();
+        let work = tempfile::Builder::new()
+            .prefix("build-")
+            .tempdir_in(&self.work_dir)?;
         let mut b = Build {
             svc: self,
             ctx,
@@ -466,9 +469,8 @@ impl BuildService {
             intermediates: Vec::new(),
             cached: Default::default(),
             step: 0,
-            work: tempfile::Builder::new()
-                .prefix("build-")
-                .tempdir_in(&self.work_dir)?,
+            views: run::Views::new(work.path()),
+            work,
             seq: 0,
             hold_name: hold.name().to_string(),
             hold: Some(hold),

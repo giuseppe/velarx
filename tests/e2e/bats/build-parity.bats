@@ -450,7 +450,7 @@ EOT
     kill "$(cat "$WORKDIR/registry.pid")" 2> /dev/null
 }
 
-@test "build: a ! pattern takes back from an ignored directory only where it names it" {
+@test "build: a ! pattern takes back from an ignored directory where it names it, or everywhere with a wildcard" {
     local ctx=$WORKDIR/ictx
     mkdir -p "$ctx/subdir1" "$ctx/subdir2"
     touch "$ctx/subdir1/sub1" "$ctx/subdir1/sub2" "$ctx/subdir2/sub1"
@@ -458,7 +458,235 @@ EOT
     printf 'subdir1\nsubdir2\n!subdir1/sub1*\n!*/sub1*\n' > "$ctx/.dockerignore"
     sh_ image build -q -o "$WORKDIR/iout" "$ctx" > /dev/null
     check "build" 0 $?
-    check "the files kept" "d/subdir1/sub1" "$(cd "$WORKDIR/iout" && find d/subdir1 d/subdir2 -type f | sort)"
+    check "a wildcard looks everywhere" "d/subdir1/sub1 d/subdir2/sub1" "$(cd "$WORKDIR/iout" && echo $(find d/subdir1 d/subdir2 -type f | sort))"
+    printf 'subdir1\nsubdir2\n!subdir1/sub1\n' > "$ctx/.dockerignore"
+    sh_ image build -q --no-cache -o "$WORKDIR/iout2" "$ctx" > /dev/null
+    check "build" 0 $?
+    check "a name looks there only" "d/subdir1/sub1" "$(cd "$WORKDIR/iout2" && echo $(find d -path 'd/subdir*' -type f))"
+}
+
+@test "build: a wildcard in any component of a COPY source matches as buildah's" {
+    local ctx=$WORKDIR/gctx
+    mkdir -p "$ctx/a" "$ctx/b"
+    touch "$ctx/a/file" "$ctx/b/other"
+    printf 'FROM scratch\nCOPY */file /dir/\n' > "$ctx/Dockerfile"
+    sh_ image build -q --no-cache -o "$WORKDIR/gout" "$ctx" > /dev/null
+    check "build" 0 $?
+    check "the file is copied" dir/file "$(cd "$WORKDIR/gout" && find . -type f -printf '%P\n')"
+    printf 'FROM scratch AS s\nCOPY . /src/\nFROM scratch\nCOPY --from=s /src/*/file /dir/\n' > "$ctx/Dockerfile"
+    sh_ image build -q --no-cache -o "$WORKDIR/gfrom" "$ctx" > /dev/null
+    check "build --from" 0 $?
+    check "the file of the stage is copied" dir/file "$(cd "$WORKDIR/gfrom" && find . -type f -printf '%P\n')"
+    printf 'FROM scratch\nCOPY */none /dir/\n' > "$ctx/Dockerfile"
+    out=$(sh_ image build -q --no-cache "$ctx" 2>&1)
+    check "a pattern that matches nothing fails" 125 $?
+    check_match "...and says so" "no such file or directory" "$out"
+}
+
+@test "build: COPY --from keeps what the files of the image have" {
+    local ctx=$WORKDIR/fctx
+    mkdir -p "$ctx"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE AS s
+RUN mkdir -p /src/a/sub /src/b && echo one > /src/a/sub/f && echo two > /src/b/f && chown -R 7:8 /src/a && chmod 2750 /src/a/sub && chmod 4711 /src/a/sub/f && ln /src/b/f /src/b/g && ln -s a /src/l && mkfifo /src/b/p
+FROM $IMAGE
+COPY --from=s /src /whole
+COPY --from=s /src/*/f /globbed/
+COPY --from=s --parents /src/./a/sub/f /parents/
+COPY --from=s /src/l/sub/f /linked
+EOT
+    out=$(sh_ image build -q --no-cache -t localhost/e2e-from:1 "$ctx" 2>&1)
+    check "build ($out)" 0 $?
+    check "owners and modes" "7:8 2750 7:8 4711" \
+        "$(sh_ run --rm localhost/e2e-from:1 sh -c 'echo $(stat -c "%u:%g %a" /whole/a/sub /whole/a/sub/f)')"
+    check "a hard link, a link and a fifo" "1 a fifo" \
+        "$(sh_ run --rm localhost/e2e-from:1 sh -c 'echo $(stat -c %i /whole/b/f /whole/b/g | sort -u | wc -l) $(readlink /whole/l) $(stat -c %F /whole/b/p)')"
+    check "the glob, --parents and the linked path" "two one 7:8 one 4711" \
+        "$(sh_ run --rm localhost/e2e-from:1 sh -c 'echo $(cat /globbed/f /parents/a/sub/f) $(stat -c %u:%g /parents/a/sub/f) $(cat /linked) $(stat -c %a /linked)')"
+    printf 'FROM %s\nCOPY --from=%s /etc/none /x\n' "$IMAGE" "$IMAGE" > "$ctx/Containerfile"
+    out=$(sh_ image build -q --no-cache "$ctx" 2>&1)
+    check "a missing source" 125 $?
+    check_match "...is named" "/etc/none.*no such file or directory" "$out"
+    sh_ rmi localhost/e2e-from:1 > /dev/null 2>&1
+}
+
+@test "build: a link into what .dockerignore leaves out leads nowhere" {
+    local ctx=$WORKDIR/ictx src
+    mkdir -p "$ctx/ign" "$ctx/open"
+    echo secret > "$ctx/ign/secret"
+    echo ok > "$ctx/open/ok"
+    ln -s ign "$ctx/todir"
+    ln -s ign/secret "$ctx/tofile"
+    echo ign > "$ctx/.dockerignore"
+    for src in todir/secret tofile; do
+        printf 'FROM %s\nCOPY %s /x\n' "$IMAGE" "$src" > "$ctx/Containerfile"
+        # (a context sent as a tar has the ignored files)
+        out=$(tar -C "$ctx" -c . | sh_ image build -q --no-cache -t localhost/e2e-ignored:1 - 2>&1)
+        check "COPY $src" 125 $?
+        check_match "...finds nothing" "no such file or directory" "$out"
+    done
+    printf 'FROM %s\nCOPY open/ok /x\n' "$IMAGE" > "$ctx/Containerfile"
+    tar -C "$ctx" -c . | sh_ image build -q --no-cache -t localhost/e2e-ignored:1 - > /dev/null
+    check "a context sent as a tar" 0 $?
+    sh_ rmi localhost/e2e-ignored:1 > /dev/null 2>&1
+}
+
+@test "build: a ! pattern takes back from an ignored directory that is a COPY source" {
+    local ctx=$WORKDIR/nctx how
+    mkdir -p "$ctx/d/sub"
+    touch "$ctx/d/keep" "$ctx/d/other" "$ctx/d/sub/other"
+    printf 'd\n!d/keep\n' > "$ctx/.dockerignore"
+    printf 'FROM scratch\nCOPY d /x/\n' > "$ctx/Containerfile"
+    for how in dir tar; do
+        if [ "$how" = dir ]; then
+            sh_ image build -q --no-cache -o "$WORKDIR/n$how" "$ctx" > /dev/null
+        else
+            tar -C "$ctx" -c . | sh_ image build -q --no-cache -o "$WORKDIR/n$how" - > /dev/null
+        fi
+        check "build of a $how" 0 $?
+        check "...only what is taken back" x/keep "$(cd "$WORKDIR/n$how" && find . -type f -printf '%P\n')"
+    done
+    printf 'd\n!d/none\n' > "$ctx/.dockerignore"
+    out=$(sh_ image build -q --no-cache "$ctx" 2>&1)
+    check "with nothing to take back" 125 $?
+    check_match "...there is no source" "no such file or directory" "$out"
+}
+
+@test "build: RUN --mount shows nothing of what .dockerignore leaves out" {
+    local ctx=$WORKDIR/mictx other=$WORKDIR/miother
+    mkdir -p "$ctx/d" "$other"
+    echo s > "$ctx/secret"
+    echo s > "$ctx/d/hidden"
+    echo ok > "$ctx/d/ok"
+    printf 'secret\nd/hidden\n' > "$ctx/.dockerignore"
+    echo s > "$other/private"
+    echo ok > "$other/public"
+    echo private > "$other/.dockerignore"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE
+RUN --mount=type=bind,source=.,target=/m cd /m && find secret d -type f 2>/dev/null >/out; true
+RUN --mount=type=bind,source=d,target=/m ls /m >>/out
+EOT
+    # (a context sent as a tar has the ignored files)
+    tar -C "$ctx" -c . | sh_ image build -q -t localhost/e2e-mign:1 - > /dev/null
+    check "build of a tar" 0 $?
+    check "...sees what is not ignored" "d/ok ok" "$(sh_ run --rm localhost/e2e-mign:1 sh -c 'echo $(cat /out)')"
+    echo changed > "$ctx/secret"
+    out=$(tar -C "$ctx" -c . | sh_ image build -t localhost/e2e-mign:2 - 2>&1)
+    check_match "a change of an ignored file keeps the cache" "Using cache" "$out"
+    for src in secret d/hidden; do
+        printf 'FROM %s\nRUN --mount=type=bind,source=%s,target=/m cat /m\n' "$IMAGE" "$src" > "$ctx/Containerfile"
+        out=$(tar -C "$ctx" -c . | sh_ image build -q --no-cache - 2>&1)
+        check "a mount of the ignored $src" 125 $?
+        check_match "...finds nothing" "no such file or directory" "$out"
+    done
+    # (several steps mount one copy of what is filtered; a step sees no
+    # write of another to it)
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE
+RUN --mount=type=bind,target=/m,rw echo x >/m/d/written && cat /m/d/ok >/out
+RUN --mount=type=bind,target=/m ls /m/d >>/out
+RUN --mount=type=bind,target=/m ls /m/d >>/out && test ! -e /m/secret
+EOT
+    tar -C "$ctx" -c . | sh_ image build -q --no-cache -t localhost/e2e-mign:4 - > /dev/null
+    check "steps that share the filtered context" 0 $?
+    check "...see it" "ok ok ok" "$(sh_ run --rm localhost/e2e-mign:4 sh -c 'echo $(cat /out)')"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE
+RUN --mount=type=bind,from=other,target=/m ls /m >/out
+COPY --from=other . /copied/
+EOT
+    sh_ image build -q --no-cache --build-context other="$other" -t localhost/e2e-mign:3 "$ctx" > /dev/null
+    check "build with a named context" 0 $?
+    check "...its own ignore file applies" "public public" "$(sh_ run --rm localhost/e2e-mign:3 sh -c 'echo $(cat /out; ls /copied)')"
+    sh_ rmi localhost/e2e-mign:1 localhost/e2e-mign:2 localhost/e2e-mign:3 localhost/e2e-mign:4 > /dev/null 2>&1
+    sh_ system prune -f --build > /dev/null 2>&1
+}
+
+@test "build: .. in a COPY source stays in the context" {
+    local ctx=$WORKDIR/uctx
+    mkdir -p "$ctx/a"
+    touch "$ctx/top.txt"
+    printf 'FROM scratch\nCOPY ../top.txt /plain\nCOPY a/../../*.txt /glob/\n' > "$ctx/Containerfile"
+    sh_ image build -q --no-cache -o "$WORKDIR/uout" "$ctx" > /dev/null
+    check "build" 0 $?
+    check "the files" "glob/top.txt plain" "$(cd "$WORKDIR/uout" && echo $(find . -type f -printf '%P\n' | sort))"
+}
+
+@test "build: RUN --mount of a sub path of a directory, read and written, of a file and of a cache" {
+    local ctx=$WORKDIR/mctx other=$WORKDIR/mother
+    mkdir -p "$ctx/sub/dir" "$other/sub"
+    echo one > "$ctx/sub/dir/f"
+    echo two > "$other/sub/f"
+    ln -s sub/dir "$ctx/link"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE
+RUN --mount=type=bind,source=sub/dir,target=/m cat /m/f > /ro
+RUN --mount=type=bind,source=link,target=/m cat /m/f > /linked
+RUN --mount=type=bind,source=sub,target=/m,rw echo new > /m/dir/f && cat /m/dir/f > /rw
+RUN --mount=type=bind,source=sub/dir/f,target=/m cat /m > /file
+RUN --mount=type=bind,source=sub/dir/f,target=/m,rw echo new > /m && cat /m > /rwfile
+RUN --mount=type=bind,from=other,source=sub,target=/m cat /m/f > /shared
+RUN --mount=type=bind,from=other,source=sub/f,target=/m cat /m > /private
+RUN --mount=type=cache,id=e2e-sub-$$,source=a/b,target=/m echo cached > /m/f
+RUN --mount=type=cache,id=e2e-sub-$$,source=a,target=/m cat /m/b/f > /cache
+EOT
+    sh_ image build -q --no-cache --build-context other="$other" -t localhost/e2e-submount:1 "$ctx" > /dev/null
+    check "build" 0 $?
+    check "what the steps saw" "one one new one new two two cached" \
+        "$(sh_ run --rm localhost/e2e-submount:1 sh -c 'echo $(cat /ro /linked /rw /file /rwfile /shared /private /cache)')"
+    check "the context is as it was" one "$(cat "$ctx/sub/dir/f")"
+    sh_ rmi localhost/e2e-submount:1 > /dev/null 2>&1
+    sh_ system prune -f --build > /dev/null 2>&1
+}
+
+@test "build: the source of a RUN mount is a name, never a pattern" {
+    local ctx=$WORKDIR/lctx
+    mkdir -p "$ctx"
+    echo pattern > "$ctx/f1"
+    echo name > "$ctx/f[1]"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE AS s
+RUN echo name > '/f[1]' && echo pattern > /f1
+FROM $IMAGE
+RUN --mount=type=bind,source=f[1],target=/m,rw cat /m > /context
+RUN --mount=type=bind,from=s,source=f[1],target=/m cat /m > /stage
+EOT
+    sh_ image build -q --no-cache -t localhost/e2e-literal:1 "$ctx" > /dev/null
+    check "build" 0 $?
+    check "what the steps saw" "name name" "$(sh_ run --rm localhost/e2e-literal:1 sh -c 'echo $(cat /context /stage)')"
+    sh_ rmi localhost/e2e-literal:1 > /dev/null 2>&1
+}
+
+@test "build: a RUN mount of a fifo to write to is refused" {
+    local ctx=$WORKDIR/pipectx
+    mkdir -p "$ctx"
+    mkfifo "$ctx/pipe"
+    printf 'FROM %s\nRUN --mount=type=bind,source=pipe,target=/p,rw true\n' "$IMAGE" > "$ctx/Containerfile"
+    out=$(timeout 120 "$SH" image build --no-cache "$ctx" 2>&1 3>&-)
+    check "build" 125 $?
+    check_match "...because of what the source is" "not a regular file" "$out"
+}
+
+@test "build: RUN --mount with z or Z, under SELinux" {
+    [ "$(getenforce 2> /dev/null)" = Enforcing ] || skip "SELinux is not enforcing"
+    local ctx=$WORKDIR/zctx
+    mkdir -p "$ctx/sub"
+    echo one > "$ctx/sub/f"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE
+RUN --mount=type=bind,source=sub,target=/m,z cat /m/f > /dir
+RUN --mount=type=bind,source=sub/f,target=/m,Z cat /m > /file
+RUN --mount=type=bind,source=sub,target=/m,rw,relabel=private echo two > /m/f && cat /m/f > /rw
+RUN --mount=type=bind,from=$IMAGE,source=etc/alpine-release,target=/m,z,rw test -s /m && echo image > /image
+RUN --mount=type=cache,id=e2e-z-$$,target=/m,Z echo three > /m/f && cat /m/f > /cache
+EOT
+    out=$(sh_ image build -q --no-cache -t localhost/e2e-zmount:1 "$ctx" 2>&1)
+    check "build ($out)" 0 $?
+    check "what the steps saw" "one one two image three" \
+        "$(sh_ run --rm localhost/e2e-zmount:1 sh -c 'echo $(cat /dir /file /rw /image /cache)')"
+    sh_ rmi localhost/e2e-zmount:1 > /dev/null 2>&1
+    sh_ system prune -f --build > /dev/null 2>&1
 }
 
 @test "build: a WORKDIR the image lacks is made, owned by the USER" {
@@ -515,4 +743,27 @@ ID" "$(printf '%s\n' "$out" | tail -n 5 | sed -E 's/^[0-9a-f]{64}$/ID/; s/^--> [
     check "build" 0 $?
     check "one inode" 1 "$(sh_ run --rm localhost/e2e-hardlinks:1 stat -c %i /test/Containerfile /test/hardlink1 /test/sub/hardlink2 /test/sub/subsub/hardlink3 | sort -u | wc -l)"
     sh_ rmi localhost/e2e-hardlinks:1 > /dev/null 2>&1
+}
+
+@test "build: COPY --from says which devices it passes over" {
+    local ctx=$WORKDIR/sctx
+    [ "$(id -u)" = 0 ] || skip "a device in an image needs root"
+    mkdir -p "$ctx"
+    python3 -I - "$ctx/dev.tar" <<'PY'
+import sys, tarfile
+t = tarfile.open(sys.argv[1], "w")
+f = tarfile.TarInfo("in/f")
+t.addfile(f)
+d = tarfile.TarInfo("in/null")
+d.type, d.devmajor, d.devminor = tarfile.CHRTYPE, 1, 3
+t.addfile(d)
+t.close()
+PY
+    sh_ import "$ctx/dev.tar" localhost/e2e-dev:1 > /dev/null
+    printf 'FROM scratch\nCOPY --from=localhost/e2e-dev:1 /in /x/\n' > "$ctx/Containerfile"
+    out=$(sh_ image build --no-cache -o "$WORKDIR/sout" "$ctx" 2>&1)
+    check "build" 0 $?
+    check_match "the device is named" "WARNING: devices and sockets are not copied, 1 passed over: in/null" "$out"
+    check "the rest is copied" x/f "$(cd "$WORKDIR/sout" && find . ! -type d -printf '%P\n')"
+    sh_ rmi localhost/e2e-dev:1 > /dev/null 2>&1
 }

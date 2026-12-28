@@ -14,17 +14,9 @@ pub(crate) enum MountType {
     Image,
 }
 
-/// `z` (shared) or `Z` (private)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SelinuxRelabel {
-    Shared,
-    Private,
-}
-
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VolumeMountOptions {
     pub read_only: bool,
-    pub selinux_relabel: Option<SelinuxRelabel>,
     /// The word of the propagation (none: `rprivate`)
     pub propagation: Option<String>,
     /// `O`: an overlay with the source as its lower layer, its changes
@@ -32,7 +24,7 @@ pub(crate) struct VolumeMountOptions {
     pub overlay: bool,
     /// The options of the mount kept as given (`nosuid`...)
     pub extra: Vec<String>,
-    /// Only this directory of the image
+    /// Only this path of the source: of an image, or of a bind
     pub subpath: Option<String>,
     /// `bind`, not `rbind`
     pub non_recursive: bool,
@@ -113,13 +105,10 @@ impl MountSpec {
             mount_type: Some(mount_type.to_string()),
             options,
             image,
-            relabel: o.selinux_relabel.map(|r| {
-                match r {
-                    SelinuxRelabel::Shared => "z",
-                    SelinuxRelabel::Private => "Z",
-                }
-                .to_string()
-            }),
+            // (of a bind: the engine looks it up beneath the source)
+            subpath: (self.mount_type == MountType::Bind)
+                .then(|| o.subpath.clone())
+                .flatten(),
             overlay: o.overlay.then(OverlayMountConfig::default),
             ..Default::default()
         }

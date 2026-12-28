@@ -25,6 +25,7 @@ fn job(source: Source, items: &[(&str, &str, bool)]) -> CopyJob {
         chmod: None,
         parents: Vec::new(),
         ignore: Vec::new(),
+        exclude: Vec::new(),
         add: false,
         limits: Default::default(),
         digest: false,
@@ -235,8 +236,8 @@ async fn test_fifos_and_xattrs_are_copied() {
         );
     }
 
-    // From a tar (COPY --from, ADD of an archive): a fifo, the xattrs of
-    // the PAX records, not the ones a copy does not keep.
+    // From a tar (a context sent as one): a fifo, the xattrs of the PAX
+    // records, not the ones a copy does not keep, and no device.
     let mut b = tar::Builder::new(Vec::new());
     b.append_pax_extensions([
         ("SCHILY.xattr.user.k", &b"v"[..]),
@@ -247,26 +248,26 @@ async fn test_fifos_and_xattrs_are_copied() {
     h.set_entry_type(tar::EntryType::Regular);
     h.set_size(1);
     h.set_mode(0o644);
-    b.append_data(&mut h, "0/file", &b"y"[..]).unwrap();
+    b.append_data(&mut h, "t/file", &b"y"[..]).unwrap();
     let mut h = tar::Header::new_gnu();
     h.set_entry_type(tar::EntryType::Fifo);
     h.set_size(0);
     h.set_mode(0o600);
-    b.append_data(&mut h, "0/fifo", std::io::empty()).unwrap();
+    b.append_data(&mut h, "t/fifo", std::io::empty()).unwrap();
     let mut h = tar::Header::new_gnu();
     h.set_entry_type(tar::EntryType::Char);
     h.set_size(0);
     h.set_mode(0o666);
     h.set_device_major(1).unwrap();
     h.set_device_minor(3).unwrap();
-    b.append_data(&mut h, "0/null", std::io::empty()).unwrap();
+    b.append_data(&mut h, "t/null", std::io::empty()).unwrap();
     let archive = d.path().join("from.tar");
     std::fs::write(&archive, b.into_inner().unwrap()).unwrap();
     let out2 = d.path().join("out2");
     std::fs::create_dir(&out2).unwrap();
     worker()
         .run(
-            job(Source::Tar, &[("", "/t", false)]),
+            job(Source::Unpack, &[]),
             &out2,
             JobSource::Stream(std::fs::File::open(&archive).unwrap().into()),
             &velarx_build::Cancel::default(),
@@ -523,14 +524,30 @@ async fn test_add_of_xz_and_bzip2_bombs_and_corrupt_archives() {
             "{program}: {err}"
         );
 
-        let mut bad = compressed_tar(program, &small_tar()).unwrap();
+        // (cut past its first entry: a file whose first entry cannot be
+        // read is no archive, and is copied as it is)
+        let mut x = 1u32;
+        let noise: Vec<u8> = (0..2 << 20)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (x >> 16) as u8
+            })
+            .collect();
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, data) in [("first", &noise[..5]), ("noise", &noise)] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, name, data).unwrap();
+        }
+        let mut bad = compressed_tar(program, &b.into_inner().unwrap()).unwrap();
         let n = bad.len();
-        bad[n / 2] ^= 0xff;
-        bad[n / 2 + 1] ^= 0xff;
+        bad.truncate(n - n / 8);
         let name = format!("bad.tar.{ext}");
         std::fs::write(ctx.join(&name), &bad).unwrap();
         let mut j = job(Source::Context, &[(&name, "/y", false)]);
         j.add = true;
+        j.limits.max_bytes = 16 << 20;
         let err = worker()
             .run(
                 j,
@@ -544,5 +561,67 @@ async fn test_add_of_xz_and_bzip2_bombs_and_corrupt_archives() {
             err.to_string().contains(&format!("{program} -dc")),
             "{program}: {err}"
         );
+    }
+}
+
+/// What is wrong past the end of the tar of a compressed archive is seen
+/// (the decompressor reads to its end), and zeros after it are no fault.
+#[tokio::test]
+async fn test_add_of_an_archive_corrupt_after_its_tar_ends_fails() {
+    // (more than a block of any of them before what is corrupted)
+    let mut x = 1u32;
+    let noise: Vec<u8> = (0..2 << 20)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (x >> 16) as u8
+        })
+        .collect();
+    let mut tar = small_tar();
+    tar.extend(&noise);
+    // (the check of each stream, from its end: the CRC of gzip, the magic of
+    // the footer of xz, the stream CRC of bzip2, the checksum of zstd)
+    for (program, from_end) in [("gzip", 5), ("xz", 1), ("bzip2", 3), ("zstd", 1)] {
+        let Some(good) = compressed_tar(program, &tar) else {
+            eprintln!("{program} is not installed: skipped");
+            continue;
+        };
+        let mut padded = good.clone();
+        padded.resize(good.len() + 4096, 0);
+        let mut bad = good.clone();
+        bad[good.len() - from_end] ^= 1;
+        for (name, data, ok) in [("padded", &padded, true), ("bad", &bad, false)] {
+            let d = tempfile::tempdir().unwrap();
+            let (ctx, out, out2) = (
+                d.path().join("ctx"),
+                d.path().join("out"),
+                d.path().join("out2"),
+            );
+            for p in [&ctx, &out, &out2] {
+                std::fs::create_dir(p).unwrap();
+            }
+            std::fs::write(ctx.join(name), data).unwrap();
+            let mut j = job(Source::Context, &[(name, "/x", false)]);
+            j.add = true;
+            let added = worker()
+                .run(
+                    j,
+                    &out,
+                    JobSource::Dir(ctx.clone()),
+                    &velarx_build::Cancel::default(),
+                )
+                .await;
+            assert_eq!(added.is_ok(), ok, "{program} {name}: {added:?}");
+            // and a context that arrives so
+            let stream = std::fs::File::open(ctx.join(name)).unwrap();
+            let unpacked = worker()
+                .run(
+                    job(Source::Unpack, &[]),
+                    &out2,
+                    JobSource::Stream(stream.into()),
+                    &velarx_build::Cancel::default(),
+                )
+                .await;
+            assert_eq!(unpacked.is_ok(), ok, "{program} {name}: {unpacked:?}");
+        }
     }
 }

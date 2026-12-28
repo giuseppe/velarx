@@ -40,13 +40,7 @@ pub fn open_path_in_root(root: BorrowedFd<'_>, path: &str) -> io::Result<Option<
 fn open_in_root(root: BorrowedFd<'_>, path: &str, flags: OFlags) -> io::Result<Option<OwnedFd>> {
     let rel = path.trim_start_matches('/');
     let rel = if rel.is_empty() { "." } else { rel };
-    match velarx_sys::fs::openat2_retry(
-        root,
-        rel,
-        flags,
-        Mode::empty(),
-        fs::ResolveFlags::IN_ROOT | fs::ResolveFlags::NO_MAGICLINKS,
-    ) {
+    match velarx_sys::fs::openat_in_root(root, rel, flags, fs::ResolveFlags::empty()) {
         Ok(fd) => Ok(Some(fd)),
         Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
         Err(e) => Err(io::Error::from(e)),

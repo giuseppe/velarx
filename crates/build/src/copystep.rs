@@ -4,23 +4,6 @@
 
 use super::*;
 
-/// The end of the thread that archives sources of an image: its error after
-/// the item list was sent.
-pub(super) struct ArchiveEnd(pub(super) std::sync::mpsc::Receiver<std::io::Result<Vec<Item>>>);
-
-impl ArchiveEnd {
-    /// Fails the step when the archive stopped on an error: the worker saw
-    /// a tar that ended cleanly, without the sources that were left.  (A
-    /// write the closed pipe refused is not one: the worker stops reading
-    /// at the end of the tar, before the rest of its end block.)
-    pub(super) fn check(self, i: &Instr) -> BuildResult<()> {
-        match self.0.recv() {
-            Ok(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(step_error(i, e)),
-            _ => Ok(()),
-        }
-    }
-}
-
 /// The walk of a layer of files put on `image`: it has the root of the
 /// image when that is not a plain one, as a layer without one would give
 /// the image a plain root.
@@ -42,6 +25,8 @@ pub(super) struct ImageDest<'a> {
     pub(super) parents: bool,
     /// `--exclude`
     pub(super) excludes: &'a [String],
+    /// The sources are names, not patterns (those of a mount).
+    pub(super) literal: bool,
 }
 
 /// The time from which a copy notices a change of a file of a context
@@ -179,35 +164,63 @@ impl<'a> Build<'a> {
     }
 
     /// The attributes the current image has for the directories on the way
-    /// to `paths`.
+    /// to `paths`, a component of which may be a pattern (every directory it
+    /// matches).
     pub(super) fn parents(tree: &dyn ImageTree, paths: &[String]) -> Vec<ParentDir> {
         let mut out: Vec<ParentDir> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for p in paths {
-            let mut node = tree.root();
-            let mut so_far = String::new();
+            let mut found = vec![(String::new(), tree.root())];
             for c in p.split('/').filter(|c| !c.is_empty()) {
-                let Some(n) = tree.lookup(node, c) else { break };
-                let Some(e) = tree.entry(n) else {
-                    break;
-                };
-                if e.kind != FileKind::Dir {
-                    break;
+                let mut next = Vec::new();
+                for (path, node) in found {
+                    let mut names = vec![c.to_string()];
+                    if parse::has_glob(c) {
+                        let matched = tree.names(node).into_iter();
+                        names.extend(matched.filter(|n| n != c && parse::fnmatch(c, n)));
+                    }
+                    for name in names {
+                        let Some(n) = tree.lookup(node, &name) else {
+                            continue;
+                        };
+                        let Some(e) = tree.entry(n).filter(|e| e.kind == FileKind::Dir) else {
+                            continue;
+                        };
+                        let so_far = format!("{path}/{name}");
+                        if seen.insert(so_far.clone()) {
+                            out.push(ParentDir {
+                                path: so_far.clone(),
+                                mode: e.mode & 0o7777,
+                                uid: e.uid,
+                                gid: e.gid,
+                                mtime: e.mtime,
+                            });
+                        }
+                        next.push((so_far, n));
+                    }
                 }
-                so_far.push('/');
-                so_far.push_str(c);
-                if !out.iter().any(|d| d.path == so_far) {
-                    out.push(ParentDir {
-                        path: so_far.clone(),
-                        mode: e.mode & 0o7777,
-                        uid: e.uid,
-                        gid: e.gid,
-                        mtime: e.mtime,
-                    });
-                }
-                node = n;
+                found = next;
             }
         }
         out
+    }
+
+    /// Warn of the devices and sockets a copy passed over.
+    async fn say_skipped(&mut self, copied: &copy::Copied) {
+        let mut names: Vec<String> = copied
+            .skipped_names
+            .iter()
+            .map(|n| n.escape_debug().to_string())
+            .collect();
+        if copied.skipped > names.len() as u64 {
+            names.push("...".into());
+        }
+        self.say(format!(
+            "WARNING: devices and sockets are not copied, {} passed over: {}\n",
+            copied.skipped,
+            names.join(", ")
+        ))
+        .await;
     }
 
     pub(super) async fn copy_step(&mut self, st: &mut StageState, i: &Instr) -> BuildResult<()> {
@@ -443,7 +456,7 @@ impl<'a> Build<'a> {
                         ));
                     }
                     items.push(Item {
-                        src: context_relative(s).map_err(|e| step_error(i, e))?,
+                        src: context_relative(s),
                         dst: dst.clone(),
                         dest_dir,
                         pivot: pivot_of(s),
@@ -465,12 +478,8 @@ impl<'a> Build<'a> {
                         items,
                         chown,
                         chmod,
-                        ignore: self
-                            .ignore
-                            .lines()
-                            .into_iter()
-                            .chain(excludes.clone())
-                            .collect(),
+                        ignore: self.ignore.lines(),
+                        exclude: excludes.clone(),
                         add,
                         limits: self.svc.limits,
                         ..CopyJob::new(Source::Context)
@@ -487,7 +496,7 @@ impl<'a> Build<'a> {
                         let mut items = Vec::new();
                         for s in sources {
                             items.push(Item {
-                                src: context_relative(s).map_err(|e| step_error(i, e))?,
+                                src: context_relative(s),
                                 dst: dst.clone(),
                                 dest_dir,
                                 pivot: pivot_of(s),
@@ -498,7 +507,8 @@ impl<'a> Build<'a> {
                             items,
                             chown,
                             chmod,
-                            ignore: excludes.clone(),
+                            ignore: BuildContext::ignore_of_dir(dir)?.lines(),
+                            exclude: excludes.clone(),
                             add,
                             limits: self.svc.limits,
                             ..CopyJob::new(Source::Context)
@@ -582,9 +592,10 @@ impl<'a> Build<'a> {
             }
             key = Some(k);
         }
-        let mut archive_end = None;
+        // (kept until the copy is done: its job reads their root)
+        let mut image_files = None;
         if let Some(image) = &from_image {
-            match self
+            let found = self
                 .image_sources(
                     image,
                     sources,
@@ -595,14 +606,18 @@ impl<'a> Build<'a> {
                         chmod,
                         parents,
                         excludes: &excludes,
+                        literal: false,
                     },
-                    i,
                 )
                 .await
-            {
-                Ok((job, source, end)) => {
+                .and_then(|(job, files)| {
+                    let source = JobSource::Fd(files.root_fd()?);
+                    Ok((job, source, files))
+                });
+            match found {
+                Ok((job, source, files)) => {
                     jobs.push((job, source));
-                    archive_end = Some(end);
+                    image_files = Some(files);
                 }
                 Err(e) => {
                     cleanup_copy(&upper, downloads.as_deref(), &clones);
@@ -617,18 +632,23 @@ impl<'a> Build<'a> {
             let job = CopyJob {
                 parents: Self::parents(tree, &paths),
                 limits: self.svc.job_limits(&mut space)?,
-                unchanged_since: key.is_some().then_some(since),
+                // (an image does not change)
+                unchanged_since: (key.is_some() && job.source == Source::Context).then_some(since),
                 ..job
             };
             ran = match self.svc.runner.run(job, &upper, source, &self.cancel).await {
-                // A file of the context changed between its digest and its
-                // copy: what was copied is not what the key says, and is
-                // recorded under the digest of what it is.
-                Ok(true) => {
-                    key = None;
+                Ok(copied) => {
+                    // A file of the context changed between its digest and
+                    // its copy: what was copied is not what the key says,
+                    // and is recorded under the digest of what it is.
+                    if copied.changed {
+                        key = None;
+                    }
+                    if copied.skipped > 0 {
+                        self.say_skipped(&copied).await;
+                    }
                     Ok(())
                 }
-                Ok(false) => Ok(()),
                 Err(e) => Err(e),
             };
             space.set(disk_usage(&upper)?)?;
@@ -645,10 +665,8 @@ impl<'a> Build<'a> {
         for d in &clones {
             remove_dir(d);
         }
-        let ran = ran
-            .map_err(|e| self.failed(i, e))
-            .and_then(|()| archive_end.map_or(Ok(()), |end| end.check(i)));
-        let r = match ran {
+        drop(image_files);
+        let r = match ran.map_err(|e| self.failed(i, e)) {
             Ok(()) => {
                 space.set(disk_usage(&upper)?)?;
                 let r = self.commit_copy(st, i, &upper, key).await;
@@ -669,9 +687,9 @@ impl<'a> Build<'a> {
     }
 }
 
-/// The destinations of the items of a job, and for `--parents` the leading
-/// components of their sources that no glob changes: the directories the
-/// copy may have to make.
+/// The destinations of the items of a job, and for `--parents` what is
+/// kept of their sources below them (patterns included): the directories
+/// the copy may have to make.
 pub(super) fn item_paths(job: &CopyJob) -> Vec<String> {
     job.items
         .iter()
@@ -682,7 +700,6 @@ pub(super) fn item_paths(job: &CopyJob) -> Vec<String> {
                     .split('/')
                     .filter(|c| !c.is_empty())
                     .skip(pivot)
-                    .take_while(|c| !parse::has_glob(c))
                     .collect();
                 velarx_wire::cp::clean_path(&format!("{}/{}", i.dst, kept.join("/")))
             }
@@ -691,18 +708,26 @@ pub(super) fn item_paths(job: &CopyJob) -> Vec<String> {
         .collect()
 }
 
-/// `COPY --parents`: the number of components of the source before its
-/// first `/./` (the path is kept from there), none when it has no mark.
+/// `COPY --parents`: the number of components of the source as it is
+/// cleaned that come before its first `/./` (the path is kept from there),
+/// none when it has no mark: those of the part before the mark, cleaned by
+/// itself, as BuildKit's.
 pub(super) fn pivot(source: &str) -> usize {
-    velarx_imgpath_core::pivot(source.as_bytes())
+    let before: Vec<&str> = source
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .take(velarx_imgpath_core::pivot(source.as_bytes()))
+        .collect();
+    velarx_wire::cp::clean_path(&before.join("/"))
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .count()
 }
 
-/// A source of COPY as a path of its context, never above it.
-pub(super) fn context_relative(s: &str) -> Result<String, String> {
-    match velarx_imgpath_core::context_relative(s.as_bytes()) {
-        Some(rel) => Ok(String::from_utf8_lossy(&rel).into_owned()),
-        None => Err(format!("`{s}` is outside of the build context")),
-    }
+/// A source of COPY as a path of its context: `..` stays at its root, as
+/// BuildKit cleans it.
+pub(super) fn context_relative(s: &str) -> String {
+    velarx_wire::cp::clean_path(s).split_off(1)
 }
 
 /// A source of ADD to download.
@@ -710,11 +735,10 @@ fn is_url(s: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }
 
-/// The name of the file a URL gives (the last component of its path, without
-/// the query and the fragment, percent-decoded).  The engine derives it
-/// itself: it is a name in the build's directory, and what the fetcher sends
-/// is not trusted for that.  An error for an empty one, `.`, `..`, or one
-/// with a `/` or a NUL.
+/// The name of the file a URL gives, as BuildKit's: the last component of
+/// its path, percent-decoded, without the slashes that end it, else
+/// `__unnamed__`.  The engine derives it itself: it is a name in the build's
+/// directory, and what the fetcher sends is not trusted for that.
 fn url_file_name(url: &str) -> Result<String, String> {
     let rest = url
         .strip_prefix("http://")
@@ -722,18 +746,18 @@ fn url_file_name(url: &str) -> Result<String, String> {
         .ok_or_else(|| format!("unsupported URL `{}`", redact::urls(url)))?;
     let rest = rest.split(['#', '?']).next().unwrap_or_default();
     let path = rest.find('/').map_or("", |i| &rest[i..]);
-    let last = path.rsplit('/').next().unwrap_or_default();
-    let name = percent_encoding::percent_decode_str(last)
+    let path = percent_encoding::percent_decode_str(path)
         .decode_utf8()
-        .map_err(|e| format!("invalid file name in {}: {e}", redact::urls(url)))?
-        .into_owned();
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
-        return Err(format!(
-            "cannot determine a file name from {}",
-            redact::urls(url)
-        ));
+        .map_err(|e| format!("invalid file name in {}: {e}", redact::urls(url)))?;
+    let last = path.trim_end_matches('/').rsplit('/').next();
+    let name = match last.unwrap_or_default() {
+        "" | "." | ".." => "__unnamed__",
+        name => name,
+    };
+    if name.contains('\0') {
+        return Err(format!("invalid file name in {}", redact::urls(url)));
     }
-    Ok(name)
+    Ok(name.to_string())
 }
 
 /// The digest of the files below `dir` as a layer has them (names, types,
@@ -850,6 +874,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parents_start_where_the_mark_is_once_cleaned() {
+        for (source, want) in [
+            ("a/b", 0),
+            ("./a/b", 0),
+            ("a/./b", 1),
+            ("x/../a/b/./c/d", 2),
+            ("../a/./b", 1),
+            ("a/../b/./../c", 1),
+        ] {
+            assert_eq!(pivot(source), want, "{source}");
+        }
+        assert_eq!(context_relative("x/../../a//./b/"), "a/b");
+        assert_eq!(context_relative("/"), "");
+    }
+
+    #[test]
     fn test_the_file_name_of_a_url() {
         assert_eq!(
             url_file_name("http://h/a/b.tar.gz?x=1").unwrap(),
@@ -865,24 +905,25 @@ mod tests {
             "passwd"
         );
         assert_eq!(url_file_name("http://h:80/x?a=/b/c").unwrap(), "x");
+        for (url, name) in [
+            ("http://h/a/", "a"),
+            ("http://h/v2/", "v2"),
+            ("http://h/a%2Fb", "b"),
+            ("http://h/a%2F..%2F..%2Fx", "x"),
+            ("http://h/", "__unnamed__"),
+            ("http://h", "__unnamed__"),
+            ("http://h?x=/y/z", "__unnamed__"),
+            ("http://h/?name=x", "__unnamed__"),
+            ("http://h/#/x", "__unnamed__"),
+            ("http://h/..", "__unnamed__"),
+            ("http://h/a/%2e%2e%2f", "__unnamed__"),
+            ("http://h/.", "__unnamed__"),
+        ] {
+            assert_eq!(url_file_name(url).unwrap(), name, "{url}");
+        }
         for bad in [
-            "http://h/",
-            "http://h",
-            "http://h/a/",
-            "http://h/a%2Fb",
-            "http://h/a/%2e%2e%2f",
-            "http://h/%2e%2e%2f",
-            "http://h/%2E%2E%2F%2E%2E%2Fx",
-            "http://h/a%2F..%2F..%2Fx",
-            "http://h/..",
-            "http://h/a/..",
-            "http://h/%2e%2e",
-            "http://h/.",
             "http://h/a%00b",
             "http://h/%ff",
-            "http://h?x=/y/z",
-            "http://h/?name=x",
-            "http://h/#/x",
             "ftp://h/x",
             "file:///etc/passwd",
         ] {

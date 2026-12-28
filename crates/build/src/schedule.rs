@@ -73,6 +73,7 @@ impl<'a> Build<'a> {
             work: tempfile::Builder::new()
                 .prefix("stage-")
                 .tempdir_in(self.work.path())?,
+            views: self.views.clone(),
             seq: 0,
             hold: None,
             hold_name: self.hold_name.clone(),

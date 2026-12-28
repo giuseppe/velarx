@@ -1,53 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Paths in the tree of an image: links followed inside the image and never
-//! above its root, globs, and the destination of a COPY.
+//! above its root, and the destination of a COPY.
 
 use super::*;
 use velarx_imgpath_core::{dest, Dest, Last, Step, Walk};
-
-/// The paths of the image `pattern` matches, sorted: its glob components
-/// are matched against the names of the directories, resolved in the image
-/// (links followed in it).
-pub(super) fn glob_in_tree(tree: &dyn ImageTree, pattern: &str) -> Result<Vec<String>, String> {
-    const MAX_MATCHES: usize = 100_000;
-    let mut found = vec![String::new()];
-    for c in pattern.split('/').filter(|c| !c.is_empty() && *c != ".") {
-        if c == ".." {
-            return Err(format!("`{pattern}` goes up"));
-        }
-        if !parse::has_glob(c) {
-            for p in &mut found {
-                p.push('/');
-                p.push_str(c);
-            }
-            continue;
-        }
-        let mut next = Vec::new();
-        for p in &found {
-            let path = if p.is_empty() { "/" } else { p.as_str() };
-            let Ok((_, Some(node))) = resolve_in_tree(tree, path) else {
-                continue;
-            };
-            let Some(e) = tree.entry(node) else { continue };
-            if e.kind != FileKind::Dir {
-                continue;
-            }
-            for name in tree
-                .names(node)
-                .iter()
-                .filter(|name| parse::fnmatch(c, name))
-            {
-                next.push(format!("{p}/{name}"));
-                if next.len() > MAX_MATCHES {
-                    return Err(format!("`{pattern}` matches too many files"));
-                }
-            }
-        }
-        found = next;
-    }
-    found.sort();
-    Ok(found)
-}
 
 /// The node of a clean absolute path in the image, links followed
 /// (absolute ones from the root of the image, `..` stopping there), and
@@ -182,32 +138,6 @@ mod tests {
             t.0[parent].1.insert(last.to_string(), n);
         }
         t
-    }
-
-    #[test]
-    fn test_globs_in_an_image() {
-        let t = tree(&[
-            ("app", None),
-            ("app/a.txt", None),
-            ("app/b.txt", None),
-            ("app/sub", None),
-            ("app/sub/c.txt", None),
-            ("link", Some("/app")),
-            ("top.txt", None),
-        ]);
-        assert_eq!(
-            glob_in_tree(&t, "app/*.txt").unwrap(),
-            ["/app/a.txt", "/app/b.txt"]
-        );
-        assert_eq!(
-            glob_in_tree(&t, "/*/sub/?.txt").unwrap(),
-            ["/app/sub/c.txt", "/link/sub/c.txt"]
-        );
-        // A link to a directory is followed in the image.
-        assert_eq!(glob_in_tree(&t, "link/[b]*").unwrap(), ["/link/b.txt"]);
-        assert_eq!(glob_in_tree(&t, "*.txt").unwrap(), ["/top.txt"]);
-        assert!(glob_in_tree(&t, "app/*.none").unwrap().is_empty());
-        assert!(glob_in_tree(&t, "../*").is_err());
     }
 
     #[test]

@@ -320,6 +320,36 @@ pub fn id_of_fd(fd: BorrowedFd<'_>) -> io::Result<u64> {
     statx_mount(fd, c"", libc::AT_EMPTY_PATH).map(|f| f.mount)
 }
 
+/// What the file of a descriptor is of its mount, as this mount namespace
+/// sees it.
+#[derive(Debug)]
+pub enum Root {
+    /// Not the root of its mount.
+    Inside,
+    /// The root of a mount of this namespace.
+    Attached(Mount),
+    /// The root of a mount that is not of this namespace, as `open_tree`
+    /// with `OPEN_TREE_CLONE` and `fsmount` make them.
+    Detached,
+}
+
+/// Whether the file `fd` is the root of a mount, and of which kind.
+pub fn root_of_mount(fd: BorrowedFd<'_>) -> io::Result<Root> {
+    use rustix::fs::{statx, AtFlags, StatxAttributes, StatxFlags};
+    let st = statx(fd, c"", AtFlags::EMPTY_PATH, StatxFlags::TYPE)?;
+    let mount_root = StatxAttributes::MOUNT_ROOT;
+    if !st.stx_attributes_mask.contains(mount_root) || !st.stx_attributes.contains(mount_root) {
+        return Ok(Root::Inside);
+    }
+    // (`statmount` finds the mounts of this namespace: a detached one is in
+    // none, or in one of its own)
+    match id_of_fd(fd).and_then(of_id) {
+        Ok(m) => Ok(Root::Attached(m)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Root::Detached),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether `path` (a link at its end is not followed) is the root of its
 /// mount: a mount point.  A path that cannot be looked up is an error
 /// (`ENOENT` for one that is not there), never "no".

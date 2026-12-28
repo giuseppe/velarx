@@ -232,18 +232,6 @@ fn an_absolute_link_starts_at_the_root_and_dot_dot_of_it_stays() {
 }
 
 #[test]
-fn context_paths() {
-    let r = |s: &str| context_relative(s.as_bytes()).map(|v| String::from_utf8(v).unwrap());
-    assert_eq!(r("a/b"), Some("a/b".into()));
-    assert_eq!(r("/a//./b/"), Some("a/b".into()));
-    assert_eq!(r(""), Some(String::new()));
-    assert_eq!(r("."), Some(String::new()));
-    assert_eq!(r("a/../b"), None);
-    assert_eq!(r(".."), None);
-    assert_eq!(r("a/..b/.c"), Some("a/..b/.c".into()));
-}
-
-#[test]
 fn the_pivot() {
     let p = |s: &str| pivot(s.as_bytes());
     assert_eq!(p("a/b/c"), 0);

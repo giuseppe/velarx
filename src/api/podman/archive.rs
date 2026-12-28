@@ -422,7 +422,7 @@ impl<'r> Resolved<'r> {
         match root {
             Root::Process(fd) => {
                 let path = cp::resolve_in_root(fd.as_fd(), inside)?;
-                let node = cp::open_resolved(fd.as_fd(), &path, OFlags::PATH)?;
+                let node = cp::open_resolved(fd.as_fd(), Path::new(&path), OFlags::PATH)?;
                 let st = fstat(&node)?;
                 Ok(Resolved {
                     path,

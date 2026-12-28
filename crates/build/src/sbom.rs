@@ -52,52 +52,43 @@ impl Build<'_> {
             &out_dir,
             std::os::unix::fs::PermissionsExt::from_mode(0o777),
         )?;
-        // (the context where the engine has it, else a copy of it, which the
-        // scan removes with its output: a descriptor a client sent is not
-        // mounted, see `run::DirRoot`)
-        let mut space = self.svc.scratch.reservation();
-        let copy = match &self.ctx.path {
-            Some(_) => None,
-            None => Some(self.new_dir("sbom-context")?),
-        };
-        let result = self
-            .scan_with(scan, image, &scanner, &out_dir, copy.as_deref(), &mut space)
-            .await;
+        let result = self.scan_with(scan, image, &scanner, &out_dir).await;
         remove_dir(&out_dir);
-        if let Some(copy) = &copy {
-            remove_dir(copy);
-        }
         result
     }
 
-    /// The scan, its output in `out_dir`, the context copied into `copy`
-    /// when it is given.
+    /// The context as the scanner is given it: as a `RUN` would mount it.
+    async fn scanned_context(&self) -> BuildResult<PathBuf> {
+        let root = self.context_root()?;
+        match &self.ctx.path {
+            Some(path) if !self.needs_copy(&root, "", false).await? => Ok(path.clone()),
+            _ => {
+                let since = Some(copystep::change_horizon());
+                let copy = self.view_copy(&root, "", since).await.map_err(|e| {
+                    BuildError::StepFailed(format!("the copy of the context for the scan: {e}"))
+                })?;
+                Ok(copy.0)
+            }
+        }
+    }
+
+    /// The scan, its output in `out_dir`.
     async fn scan_with(
         &mut self,
         scan: &Scan,
         image: &str,
         scanner: &str,
         out_dir: &Path,
-        copy: Option<&Path>,
-        space: &mut Reservation,
     ) -> BuildResult<(Vec<u8>, Vec<u8>)> {
         const ROOTFS: &str = "/.rootfs";
         const SCANS: &str = "/.scans";
         const CONTEXT: &str = "/.context0";
-        let context = match (copy, &self.ctx.path) {
-            (Some(dir), _) => {
-                let root = self.ctx.fd()?;
-                self.copy_from_dir(&root, "", dir, None, space)
-                    .await
-                    .map_err(|e| {
-                        BuildError::StepFailed(format!("the copy of the context for the scan: {e}"))
-                    })?
-                    .0
-            }
-            (None, Some(path)) => path.clone(),
-            (None, None) => return Err(BuildError::StepFailed("no context to scan".into())),
-        };
-        self.label_dirs(&[out_dir, &context])?;
+        let context = self.scanned_context().await?;
+        run::place(out_dir)
+            .and_then(|out| self.label_sources(&[out, run::place(&context)?]))
+            .map_err(|e| {
+                BuildError::StepFailed(format!("cannot relabel what the scanner is given: {e}"))
+            })?;
         let mounts = vec![
             run::mount_config(run::bind_of(out_dir, SCANS, true, None))?,
             run::mount_config(run::bind_of(&context, CONTEXT, false, None))?,
@@ -162,26 +153,6 @@ impl Build<'_> {
             );
         }
         merge(scan.merge, &docs).map_err(BuildError::StepFailed)
-    }
-
-    /// Under SELinux, the directories the build made for the scanner get
-    /// the label containers share (as for a RUN step), those of the user
-    /// are left alone.
-    fn label_dirs(&self, dirs: &[&Path]) -> BuildResult<()> {
-        use crate::selinux;
-        if !selinux::enabled() {
-            return Ok(());
-        }
-        let c = selinux::Contexts::host();
-        let label = format!("{}:{}:{}:s0", c.file_user, c.file_role, c.file_type);
-        for dir in dirs {
-            if dir.starts_with(&self.svc.work_dir) {
-                selinux::relabel_path(dir, &label).map_err(|e| {
-                    BuildError::StepFailed(format!("cannot relabel {}: {e}", dir.display()))
-                })?;
-            }
-        }
-        Ok(())
     }
 
     /// A layer on the image `id` with `files` (path in the image and

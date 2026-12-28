@@ -1,36 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The paths of a COPY: its source as a path of the build context, the
-//! mark of `--parents`, and which path a destination is.
+//! The paths of a COPY: the mark of `--parents` in its source, and which
+//! path a destination is.
 
-use super::{append_span, find, is_dot, is_dotdot, Span};
-
-/// A source of COPY as a path of its context: the components of `s`
-/// (cut at `/`) but the empty ones and `.`, joined by `/`; none when one
-/// is `..` (a path above the context).
-pub fn context_relative(s: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut above = false;
-    let mut i = 0;
-    while i <= s.len() {
-        let end = find(s, i, s.len(), b'/');
-        let part = Span { start: i, end };
-        if part.start >= part.end || is_dot(s, part) {
-        } else if is_dotdot(s, part) {
-            above = true;
-        } else {
-            if !out.is_empty() {
-                out.push(b'/');
-            }
-            append_span(&mut out, s, part);
-        }
-        i = end + 1;
-    }
-    if above {
-        None
-    } else {
-        Some(out)
-    }
-}
+use super::{find, is_dot, Span};
 
 /// `COPY --parents`: the number of components of the source before its
 /// first `/./` (the path is kept from there); 0 when it has no mark.  The

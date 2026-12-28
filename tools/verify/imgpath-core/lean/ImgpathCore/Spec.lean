@@ -51,10 +51,6 @@
 --   The destination and the paths of a COPY
 --     ADestinationFollowsALinkOnlyToADirectory  `dest`: a link in the last component is followed only
 --                                        to a directory; to a file or to nothing it is replaced
---     ContextRelativeKeepsTheKeptComponents  `context_relative` answers none exactly when a component
---                                        is `..`, else the components not empty and not `.`, joined by `/`
---     ContextRelativeStaysInside         what it answers is never absolute and has no empty, `.` or
---                                        `..` component
 --     ThePivotIsAtMostTheComponents      `pivot` counts at most the components that are not empty
 --
 --   Trusted: Charon and Aeneas (../../pins) and the models Aeneas has of the library; Lean itself.
@@ -83,22 +79,21 @@
 --     claimed of the list itself; `resolve_dest` takes its literal path from `clean_path`
 --     (crates/path), which is not part of this crate;
 --   - the other resolutions of paths of an image, outside the core (not escapes, pre-existing):
---     `COPY --from=<image>` sources (`StoppedView::stat` and `archive`, and `velarx_wire::cp::walk`, of
---     crates/graph/src/cpview.rs, over the in-memory tree and an empty upper directory) and
---     `RUN --mount from=<image>` (`image_dir`, `MergedTree::resolve`, which follows no link: a directory
---     becomes an image mount with a sub path resolved elsewhere, anything else goes to `cp::walk`);
---   - what the copy does with the paths: `parts` (crates/core/src/services/build/copy.rs) drops the empty
---     and `.` components but not `..`, so the containment of a copy below its upper directory rests on every
---     destination being clean (the walk, `clean_path`, `context_relative` for --parents); `open_path`
---     refuses a `..` as a second guard, tested, not proved;
+--     `COPY --from=<image>` sources (matched and copied in the build worker, beneath the root of the
+--     mount of the image, crates/build/src/copy.rs) and `RUN --mount from=<image>` (`image_dir`,
+--     `MergedTree::resolve`, which follows no link: a directory becomes an image mount with a sub path
+--     resolved elsewhere, anything else is copied by the build worker);
+--   - what the copy does with the paths: `parts` (crates/build/src/copy.rs) drops the empty and `.`
+--     components but not `..`, so the containment of a copy below its upper directory rests on every
+--     destination being clean (the walk, `clean_path`); `open_path` refuses a `..` as a second guard,
+--     tested, not proved;
 --   - `url_file_name` (it is made safe by its last check, whatever the decoding does);
 --   - the UTF-8 of the names: the shell reads them as it can, a name it cannot read is missing.
 --
 -- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   `Bytes l` the numbers (0 to 255) of a list of bytes; `Piece text a b` the bytes of `text` from
 --   the place `a` to the place `b`; `CutsAt p cs` says `cs` are the components of the text `p`, cut
---   at its `/`; `Joined cs` the components each written after a `/`; `Relative cs` the components
---   that are kept (`Kept`: not empty, not `.`, not `..`) written with a `/` between them;
+--   at its `/`; `Joined cs` the components each written after a `/`;
 --   `Sound w` what a walk keeps (below); `Turn T w' w` and `Drive T w w'`, the turns of a shell that
 --   drives a walk over the tree `T`; `Reach T path root w` the states that driving reaches;
 --   `Acc (Turn T) w` says that every run of turns that starts at `w` ends.
@@ -180,14 +175,6 @@ inductive CutsAtAll : List Nat → List (List Nat) → Prop
   | nil : CutsAtAll [] []
   | cons {c rest : List Nat} {cs : List (List Nat)} : 47 ∉ c → CutsAtAll rest cs →
       CutsAtAll (c ++ 47 :: rest) (c :: cs)
-
-/-- The components a COPY keeps of a source: not empty, not `.`, not `..`. -/
-def Kept (c : List Nat) : Prop := c ≠ [] ∧ c ≠ [46] ∧ c ≠ [46, 46]
-
-instance : DecidablePred Kept := fun c => inferInstanceAs (Decidable (c ≠ [] ∧ c ≠ [46] ∧ c ≠ [46, 46]))
-
-/-- The components kept, written with a `/` between them. -/
-def Relative (cs : List (List Nat)) : List Nat := List.intercalate [47] (cs.filter (fun c => decide (Kept c)))
 
 /-- What a shell may answer when the walk asks about a name in the directory of a node. -/
 inductive Ans where
@@ -440,26 +427,6 @@ def ADestinationFollowsALinkOnlyToADirectory : Prop :=
       match r with
       | copy.Dest.Target => last = copy.Last.Link ∧ td = true
       | copy.Dest.Literal d => (d = true ↔ last = copy.Last.Dir) ∧ ¬ (last = copy.Last.Link ∧ td = true) ⦄
-
-/-- **A source of COPY as a path of the context.**  For a source (`Small`) cut at its `/` into `cs`
-(`CutsAt`), `context_relative` answers `none` exactly when one component is `..`, and else the
-components that are not empty and not `.` written with a `/` between them.
-
-NOT said: that the context is read with this path (the shell opens it). -/
-def ContextRelativeKeepsTheKeptComponents : Prop :=
-  ∀ s : Slice Std.U8, s.length + 2 ≤ Std.Usize.max / 2 →
-    copy.context_relative s ⦃ r =>
-      ∀ cs, CutsAt (Bytes s.val) cs →
-        (r = none ↔ [46, 46] ∈ cs) ∧ (∀ out, r = some out → Bytes out.val = Relative cs) ⦄
-
-/-- **A source of COPY never goes above its context.**  What `context_relative` answers is never
-absolute (it does not begin with `/`) and has no component that is empty, `.` or `..`. -/
-def ContextRelativeStaysInside : Prop :=
-  ∀ s : Slice Std.U8, s.length + 2 ≤ Std.Usize.max / 2 →
-    copy.context_relative s ⦃ r =>
-      ∀ out, r = some out →
-        (Bytes out.val).head? ≠ some 47 ∧
-        ∃ ks : List (List Nat), (∀ c ∈ ks, IsComponent c) ∧ Bytes out.val = List.intercalate [47] ks ⦄
 
 /-- **The mark of `--parents`.**  `pivot` returns, and counts at most the components of the source
 that are not empty.

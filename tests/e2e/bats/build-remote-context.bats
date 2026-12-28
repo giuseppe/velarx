@@ -171,3 +171,25 @@ content () {
     check "the file of the repository" "one" "$(content localhost/rc:named /named.txt)"
     sc rmi -f localhost/rc:named > /dev/null 2>&1
 }
+
+@test "ADD: a compressed file that is no tar, and a URL that names no file" {
+    local ctx=$WORKDIR/actx
+    mkdir -p "$ctx"
+    echo text > "$ctx/t"
+    gzip -c "$ctx/t" > "$ctx/plain.gz"
+    bzip2 -c "$ctx/t" > "$ctx/plain.bz2"
+    cp "$ctx/plain.gz" "$WORKDIR/srvdata/static/index.html"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMG
+ADD plain.gz plain.bz2 /files/
+ADD $su /url/named
+ADD $su /url/dir/
+ADD $su/tree/ /url/last/
+EOT
+    sc build --no-cache -t localhost/rc:add "$ctx" > /dev/null 2>&1
+    check "build" 0 $?
+    check "the files are copied as they are, the URLs named as BuildKit names them" \
+        "/files/plain.bz2 /files/plain.gz /url/dir/__unnamed__ /url/last/tree /url/named" \
+        "$(sc run --rm localhost/rc:add sh -c 'echo /files/* /url/dir/* /url/last/* /url/n*')"
+    sc rmi localhost/rc:add > /dev/null 2>&1
+}

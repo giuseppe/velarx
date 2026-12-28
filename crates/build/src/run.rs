@@ -15,7 +15,9 @@
 
 use super::runmount::{Kind, RunMount, Sharing};
 use super::*;
-use crate::mounts::{MountSpec, MountType, SelinuxRelabel, VolumeMountOptions};
+use crate::mounts::{MountSpec, MountType, VolumeMountOptions};
+use rustix::fd::BorrowedFd;
+use std::collections::HashMap;
 use velarx_proto::request::MountConfig;
 
 /// What the mounts of a RUN step hold until it ends.
@@ -26,9 +28,12 @@ struct StepMounts {
     env: Vec<String>,
     /// The variables of secrets (`env=`): never in a key or a log.
     secret_env: Vec<String>,
-    /// Files and directories to give to these ids of the container once
-    /// its mappings are known.
-    owners: Vec<(PathBuf, u32, u32)>,
+    /// Files and directories (held open) to give to these ids of the
+    /// container once its mappings are known.
+    owners: Vec<(OwnedFd, u32, u32)>,
+    /// The files and directories bind mounted, held open: those of them the
+    /// build made are labeled (see [`Build::label_sources`]).
+    bound: Vec<OwnedFd>,
     /// Removed after the step.
     scratch: Vec<PathBuf>,
     /// The locks of the cache directories.
@@ -40,9 +45,37 @@ struct StepMounts {
     /// When the step began to read its sources (see
     /// `CopyJob::unchanged_since`).
     since: Option<(i64, i64)>,
-    /// A source copied for the step changed since: the step is not recorded
-    /// under the key its digests made.
+    /// The bind sources mounted where they are that may change meanwhile:
+    /// looked at once the step is over.
+    in_place: Vec<(OwnedFd, CopyJob)>,
+    /// A source changed since `since`: the step is not recorded under the
+    /// key its digests made.
     changed: bool,
+}
+
+impl StepMounts {
+    /// `fd`, which is bind mounted, is to be given to `uid:gid`.
+    fn give(&mut self, fd: OwnedFd, uid: u32, gid: u32) -> std::io::Result<()> {
+        self.owners.push((fd.try_clone()?, uid, gid));
+        self.bound.push(fd);
+        Ok(())
+    }
+
+    /// What `job` reads of the directory `root` is mounted where it is: to
+    /// be looked at once the step is over, in one job for all of a directory
+    /// (a worker is started for each).
+    fn watch(&mut self, root: &OwnedFd, job: CopyJob) -> std::io::Result<()> {
+        let node = |fd: &OwnedFd| rustix::fs::fstat(fd).map(|s| (s.st_dev, s.st_ino));
+        let id = node(root)?;
+        for (fd, held) in &mut self.in_place {
+            if held.ignore == job.ignore && node(fd)? == id {
+                held.items.extend(job.items);
+                return Ok(());
+            }
+        }
+        self.in_place.push((root.try_clone()?, job));
+        Ok(())
+    }
 }
 
 impl Drop for StepMounts {
@@ -88,12 +121,12 @@ enum Root {
 }
 
 /// A directory the sources of mounts are looked up in.
-struct DirRoot {
+pub(super) struct DirRoot {
     /// The directory, held open.
-    fd: OwnedFd,
-    /// It is the context of the build (its ignore file applies to the
-    /// mounts).
-    context: bool,
+    pub(super) fd: OwnedFd,
+    /// The patterns of its ignore file: what they leave out is not in it,
+    /// for the mounts as for COPY.
+    pub(super) ignore: Ignore,
     /// Where the engine has it, when it opened it by name (an extracted,
     /// cloned or downloaded context, a named directory, podman's `local_dir`):
     /// a source below it is mounted where it is.  None for a directory a
@@ -101,60 +134,133 @@ struct DirRoot {
     /// mount namespace: the kernel does not clone that for the runtime (a
     /// `/proc/self/fd/N` source fails the same way), so a source below it is
     /// copied for the step, as a directory of an image is.
-    path: Option<PathBuf>,
+    pub(super) path: Option<PathBuf>,
+    /// A mount of it is of a copy the build makes, not of the tree where it
+    /// is (see [`Build::needs_copy`]).
+    pub(super) copied: bool,
 }
 
-/// `rel` inside `root`, no link followed out of it: the path it is (no
-/// link in it).  `create`: the directories that are missing are made.
-fn resolve_in(root: &Path, rel: &str, create: bool) -> std::io::Result<PathBuf> {
-    let root_fd = open_path_dir(root)?;
-    let root_real = std::fs::read_link(velarx_sys::fd::proc_path(&root_fd))?;
-    let open = |p: &Path| {
-        velarx_sys::fs::openat2_retry(
-            root_fd.as_fd(),
-            p,
-            OFlags::PATH | OFlags::CLOEXEC,
-            Mode::empty(),
-            IN_ROOT,
-        )
-    };
-    // the path so far, relative to the root, without links
-    let mut so_far = PathBuf::new();
-    let mut fd = open(Path::new("."))?;
-    for c in rel.split('/').filter(|c| !c.is_empty() && *c != ".") {
-        let next = so_far.join(c);
-        fd = match open(&next) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) if create => {
-                let dir = velarx_sys::fs::openat2_retry(
-                    root_fd.as_fd(),
-                    so_far.as_path().join(".").as_path(),
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                    IN_ROOT,
-                )?;
-                match rustix::fs::mkdirat(&dir, c, Mode::from_raw_mode(0o755)) {
-                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-                    Err(e) => return Err(e.into()),
-                }
-                // (a link to nowhere is still nowhere)
-                open(&next)?
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let real = std::fs::read_link(velarx_sys::fd::proc_path(&fd))?;
-        so_far = real
-            .strip_prefix(&root_real)
-            .map_err(|_| std::io::Error::other(format!("`{rel}` is not inside its root")))?
-            .to_path_buf();
+/// What the sources of mounts that are not mounted where they are were
+/// copied to: one copy of each, made once in a build and mounted by every
+/// step that names it.
+#[derive(Clone)]
+pub(super) struct Views {
+    /// The directory of the build, which the copies are made in.
+    dir: PathBuf,
+    of: Arc<tokio::sync::Mutex<HashMap<ViewKey, Arc<tokio::sync::Mutex<View>>>>>,
+}
+
+/// The directory (device, inode), the source in it and the patterns that
+/// leave out of it.
+type ViewKey = (u64, u64, String, Vec<String>);
+
+pub(super) struct View {
+    dir: PathBuf,
+    /// See `CopyJob::unchanged_since`: taken before the digest.
+    since: Option<(i64, i64)>,
+    /// The digest of the source, as the steps that mount the copy have it in
+    /// their keys.
+    digest: Option<String>,
+    /// Where the copy is, and whether the source changed while it was made.
+    copy: Option<(PathBuf, bool)>,
+    space: Reservation,
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        if self.dir.exists() {
+            remove_dir(&self.dir);
+        }
     }
-    let real = std::fs::read_link(velarx_sys::fd::proc_path(&fd))?;
-    if !real.starts_with(&root_real) {
-        return Err(std::io::Error::other(format!(
-            "`{rel}` is not inside its root"
-        )));
+}
+
+impl Views {
+    pub(super) fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            of: Default::default(),
+        }
     }
-    Ok(real)
+}
+
+/// The source of a mount below a directory, as it was looked up.
+struct Looked {
+    /// What the engine is given: a directory it looks `subpath` up in (by
+    /// the name the kernel has for the held one: the engine keeps a path, to
+    /// mount it at each start), or a copy of the build's own.
+    base: PathBuf,
+    /// Looked up beneath `base` when it is mounted, never joined to it.
+    subpath: Option<String>,
+    /// What was found (`O_PATH`), and whether it is a directory.
+    fd: OwnedFd,
+    is_dir: bool,
+}
+
+impl Looked {
+    /// The bind mount of it at `target`, and the descriptor of what is
+    /// mounted.
+    fn bind(self, target: &str, rw: bool, m: &RunMount) -> (MountSpec, OwnedFd) {
+        let mut spec = bind_of(&self.base, target, rw, Some(m));
+        spec.options.subpath = self.subpath;
+        (spec, self.fd)
+    }
+}
+
+/// The job that reads what the source `source` of a mount shows, the
+/// `ignore` patterns left out.
+fn mount_job(source: &str, ignore: Vec<String>) -> CopyJob {
+    CopyJob {
+        items: vec![Item {
+            src: source.into(),
+            literal: true,
+            dst: "/".into(),
+            dest_dir: true,
+            ..Default::default()
+        }],
+        ignore,
+        ..CopyJob::new(Source::Context)
+    }
+}
+
+/// Whether the mount `m` writes a file of its source, which is of `kind`: it
+/// has a copy of its own.  (What does not resolve is no file: it is reported
+/// when it is looked up.)
+fn written_file(m: &RunMount, kind: Option<rustix::fs::FileType>) -> bool {
+    m.rw && kind.is_some_and(|k| k != rustix::fs::FileType::Directory)
+}
+
+/// `rel` of the directory `root` (`""`: itself), links resolved inside it,
+/// as a place (`O_PATH`).
+fn place_in(root: BorrowedFd<'_>, rel: &str) -> rustix::io::Result<OwnedFd> {
+    velarx_sys::fs::openat_in_root(
+        root,
+        if rel.is_empty() { "." } else { rel },
+        OFlags::PATH,
+        ResolveFlags::empty(),
+    )
+}
+
+/// What `rel` of the directory `root` is, as [`place_in`] finds it, and its
+/// type.
+fn node_in(root: BorrowedFd<'_>, rel: &str) -> std::io::Result<(OwnedFd, rustix::fs::FileType)> {
+    let fd = place_in(root, rel)?;
+    let st = rustix::fs::fstat(&fd)?;
+    Ok((fd, rustix::fs::FileType::from_raw_mode(st.st_mode)))
+}
+
+/// The file or directory at `path`, one the build made, held open.
+pub(super) fn place(path: &Path) -> std::io::Result<OwnedFd> {
+    Ok(rustix::fs::openat(
+        rustix::fs::CWD,
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+fn is_dir(fd: &OwnedFd) -> std::io::Result<bool> {
+    let st = rustix::fs::fstat(fd)?;
+    Ok(rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Directory)
 }
 
 /// The mount the container service makes of `spec`.
@@ -189,6 +295,11 @@ fn agent_listener(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
     tokio::net::UnixListener::from_std(listener)
 }
 
+/// The bind mount of `source` at `target`.  `z` and `Z` are not asked of
+/// the engine, which relabels nothing below its own directories: a mount
+/// that has one is of files the build made (a copy when the source is the
+/// user's, see `source_in`), which the build labels itself.  Shared or
+/// private is the same for them: only their step mounts them.
 pub(super) fn bind_of(source: &Path, target: &str, rw: bool, m: Option<&RunMount>) -> MountSpec {
     let mut options = VolumeMountOptions {
         read_only: !rw,
@@ -202,11 +313,6 @@ pub(super) fn bind_of(source: &Path, target: &str, rw: bool, m: Option<&RunMount
                 o => options.extra.push(o.to_string()),
             }
         }
-        options.selinux_relabel = match m.relabel.as_deref() {
-            Some("z") => Some(SelinuxRelabel::Shared),
-            Some("Z") => Some(SelinuxRelabel::Private),
-            _ => None,
-        };
     }
     MountSpec {
         mount_type: MountType::Bind,
@@ -216,10 +322,10 @@ pub(super) fn bind_of(source: &Path, target: &str, rw: bool, m: Option<&RunMount
     }
 }
 
-/// Give `path` to the ids `uid:gid` of a container with these mappings
-/// (none: the ids of the engine's namespace).
+/// Give the file `fd` to the ids `uid:gid` of a container with these
+/// mappings (none: the ids of the engine's namespace).
 fn give_to(
-    path: &Path,
+    fd: BorrowedFd<'_>,
     uid: u32,
     gid: u32,
     uid_maps: &[velarx_proto::pod::IdMapping],
@@ -236,11 +342,11 @@ fn give_to(
         })
     };
     rustix::fs::chownat(
-        rustix::fs::CWD,
-        path,
+        fd,
+        "",
         Some(rustix::fs::Uid::from_raw(host(uid_maps, uid, "uid")?)),
         Some(rustix::fs::Gid::from_raw(host(gid_maps, gid, "gid")?)),
-        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        rustix::fs::AtFlags::EMPTY_PATH,
     )?;
     Ok(())
 }
@@ -276,31 +382,98 @@ async fn serve_agent(listener: tokio::net::UnixListener, agents: Arc<dyn AgentSo
 }
 
 impl Build<'_> {
-    /// Under SELinux, give the files the build made for the mounts of a
-    /// RUN step (its secrets, agent sockets, copies, caches and the context
-    /// it received) the label containers share, as buildah's are, so that
-    /// the step can read them.  A source that `z` or `Z` names is
-    /// relabeled when the container is made, one of the user's never.
-    fn label_sources(&self, configs: &[MountConfig], i: &Instr) -> BuildResult<()> {
+    /// Whether a mount of `rel` of `root` has to be of a copy: the engine
+    /// has no path of the directory, the ignore file leaves something out of
+    /// what the mount would show, or the step would need a label (`relabel`)
+    /// on files of the user's.
+    pub(super) async fn needs_copy(
+        &self,
+        root: &DirRoot,
+        rel: &str,
+        relabel: bool,
+    ) -> std::io::Result<bool> {
+        if root.path.is_none()
+            || (relabel && crate::selinux::enabled() && !self.owns(root.fd.as_fd())?)
+        {
+            return Ok(true);
+        }
+        let (fd, rel, ignore) = (root.fd.try_clone()?, rel.to_string(), root.ignore.clone());
+        crate::off_thread(move || context::leaves_out(fd, &rel, &ignore)).await
+    }
+
+    /// The one copy of `rel` of `root` that the build makes, made or not.
+    async fn view(
+        &self,
+        root: &DirRoot,
+        rel: &str,
+        since: Option<(i64, i64)>,
+    ) -> std::io::Result<Arc<tokio::sync::Mutex<View>>> {
+        let st = rustix::fs::fstat(&root.fd)?;
+        let key = (st.st_dev, st.st_ino, rel.to_string(), root.ignore.lines());
+        let mut views = self.views.of.lock().await;
+        let n = views.len();
+        Ok(views
+            .entry(key)
+            .or_insert_with(|| {
+                Arc::new(tokio::sync::Mutex::new(View {
+                    dir: self.views.dir.join(format!("view-{n}")),
+                    since,
+                    digest: None,
+                    copy: None,
+                    space: self.svc.scratch.reservation(),
+                }))
+            })
+            .clone())
+    }
+
+    /// Where the copy of `rel` of `root` is (a directory, or the file), made
+    /// now if it was not, and whether the source changed while it was made.
+    pub(super) async fn view_copy(
+        &self,
+        root: &DirRoot,
+        rel: &str,
+        since: Option<(i64, i64)>,
+    ) -> BuildResult<(PathBuf, bool)> {
+        let view = self.view(root, rel, since).await?;
+        let view = &mut *view.lock().await;
+        if let Some(copy) = &view.copy {
+            return Ok(copy.clone());
+        }
+        std::fs::create_dir(&view.dir)?;
+        let copy = self
+            .copy_from_dir(root, rel, &view.dir, view.since, &mut view.space)
+            .await?;
+        view.copy = Some(copy.clone());
+        Ok(copy)
+    }
+
+    /// Whether what `fd` is open on is in a directory of the build's own.
+    fn owns(&self, fd: BorrowedFd<'_>) -> std::io::Result<bool> {
+        let at = std::fs::read_link(velarx_sys::fd::proc_path(&fd))?;
+        let run = self.svc.backend.run_dir();
+        let own = [&self.svc.work_dir, &self.svc.cache_dir, &run];
+        let within = |d: &PathBuf| std::fs::canonicalize(d).is_ok_and(|d| at.starts_with(d));
+        let owned = own.into_iter().any(within);
+        Ok(owned)
+    }
+
+    /// Under SELinux, give what the build made of the files a RUN step or the
+    /// SBOM scanner mounts (secrets, agent sockets, copies, caches and the context it
+    /// received) the label containers share, as buildah's are, so that the
+    /// step can read them: what is mounted and no more, through the
+    /// descriptors the mounts were looked up with.  A file of the user's is
+    /// never relabeled.
+    pub(super) fn label_sources(&self, bound: &[OwnedFd]) -> std::io::Result<()> {
         use crate::selinux;
         if !selinux::enabled() {
             return Ok(());
         }
         let c = selinux::Contexts::host();
         let label = format!("{}:{}:{}:s0", c.file_user, c.file_role, c.file_type);
-        let run = self.svc.backend.run_dir();
-        let own = [
-            self.svc.work_dir.as_path(),
-            self.svc.cache_dir.as_path(),
-            run.as_path(),
-        ];
-        for m in configs {
-            let src = Path::new(&m.source);
-            if m.relabel.is_some() || m.image.is_some() || !own.iter().any(|d| src.starts_with(d)) {
-                continue;
+        for fd in bound {
+            if self.owns(fd.as_fd())? {
+                selinux::relabel(fd.as_fd(), &label)?;
             }
-            selinux::relabel_path(src, &label)
-                .map_err(|e| step_error(i, format!("cannot relabel {}: {e}", m.source)))?;
         }
         Ok(())
     }
@@ -320,21 +493,29 @@ impl Build<'_> {
             .unwrap_or_default())
     }
 
+    /// The build context as a directory the sources of mounts are looked up
+    /// in.
+    pub(super) fn context_root(&self) -> BuildResult<DirRoot> {
+        Ok(DirRoot {
+            fd: self.ctx.fd()?,
+            ignore: self.ignore.clone(),
+            path: self.ctx.path.clone(),
+            copied: false,
+        })
+    }
+
     /// Where the source of `from` is: a named context, a stage, an image.
     async fn root_of(&self, st: &StageState, from: Option<&str>) -> BuildResult<Root> {
         let Some(from) = from else {
-            return Ok(Root::Dir(DirRoot {
-                fd: self.ctx.fd()?,
-                context: true,
-                path: self.ctx.path.clone(),
-            }));
+            return Ok(Root::Dir(self.context_root()?));
         };
         let image = match self.opts.contexts.get(from) {
             Some(NamedContext::Dir(d)) => {
                 return Ok(Root::Dir(DirRoot {
                     fd: open_path_dir(d)?,
-                    context: false,
+                    ignore: BuildContext::ignore_of_dir(d)?,
                     path: Some(d.clone()),
+                    copied: false,
                 }))
             }
             Some(NamedContext::Image(i)) => i,
@@ -362,8 +543,9 @@ impl Build<'_> {
             .is_some_and(|e| e.kind == FileKind::Dir))
     }
 
-    /// A copy of `source` of the image `id` in a scratch directory: the
-    /// path of the copy (the directory, or the file in it).
+    /// A copy of `source` of the image `id` in a scratch directory, which is
+    /// to be bind mounted: the path of the copy (the directory, or the file
+    /// in it).
     async fn copy_of_image(
         &mut self,
         id: &str,
@@ -374,19 +556,21 @@ impl Build<'_> {
         let dir = self.new_dir("mount")?;
         mounts.scratch.push(dir.clone());
         let src = format!("/{source}");
-        let (job, from, end) = self
+        // (a directory's content goes to `dir/file`, a file is `dir/file`: no
+        // name of the image decides what is mounted)
+        let (job, files) = self
             .image_sources(
                 id,
                 std::slice::from_ref(&src),
                 ImageDest {
-                    dst: "/",
-                    dest_dir: true,
+                    dst: "/file",
+                    dest_dir: false,
                     chown: None,
                     chmod: None,
                     parents: false,
                     excludes: &[],
+                    literal: true,
                 },
-                i,
             )
             .await?;
         let space = mounts
@@ -396,56 +580,58 @@ impl Build<'_> {
             limits: self.svc.job_limits(space)?,
             ..job
         };
-        self.svc
+        let copied = self
+            .svc
             .runner
-            .run(job, &dir, from, &self.cancel)
+            .run(job, &dir, JobSource::Fd(files.root_fd()?), &self.cancel)
             .await
             .map_err(|e| self.failed(i, e))?;
-        end.check(i)?;
         space.set(disk_usage(&dir)?)?;
-        let base = source.rsplit('/').next().unwrap_or_default();
-        let file = dir.join(base);
-        Ok(if !source.is_empty() && !file.is_dir() && file.exists() {
-            file
-        } else {
-            dir
-        })
+        if copied.skipped > 0 && !dir.join("file").exists() {
+            return Err(step_error(
+                i,
+                format!("the mount of {source}: a device or a socket is not mounted"),
+            ));
+        }
+        let file = dir.join("file");
+        mounts.bound.push(place(&file)?);
+        Ok(file)
     }
 
     /// What a mount adds to the key of the step: never the value of a
     /// secret or what an agent holds.
-    async fn mount_key(&self, m: &RunMount, root: Option<&Root>) -> BuildResult<Value> {
+    async fn mount_key(
+        &self,
+        m: &RunMount,
+        root: Option<&Root>,
+        since: Option<(i64, i64)>,
+    ) -> BuildResult<Value> {
         let mut key = serde_json::to_value(m)?;
         match (m.kind, root) {
             (Kind::Bind, Some(Root::Dir(root))) => {
-                // the files the step sees, as COPY digests them
-                let ignore = if root.context {
-                    self.ignore.lines()
-                } else {
-                    Vec::new()
+                // the files the step sees, as COPY digests them: once for
+                // those of a copy the build makes, which stays as it is
+                let rel = context_relative(&m.source);
+                let kind = node_in(root.fd.as_fd(), &rel).ok().map(|(_, k)| k);
+                let view = match root.copied && !written_file(m, kind) {
+                    true => Some(self.view(root, &rel, since).await?),
+                    false => None,
                 };
-                let job = CopyJob {
-                    items: vec![Item {
-                        src: if m.source.is_empty() {
-                            ".".into()
-                        } else {
-                            m.source.clone()
-                        },
-                        dst: "/".into(),
-                        dest_dir: true,
-                        ..Default::default()
-                    }],
-                    ignore,
-                    ..CopyJob::new(Source::Context)
+                let mut view = match &view {
+                    Some(v) => Some(v.lock().await),
+                    None => None,
                 };
-                let scratch = self.work.path().join("digest");
-                let _ = std::fs::create_dir(&scratch);
+                if let Some(digest) = view.as_ref().and_then(|v| v.digest.as_ref()) {
+                    key["files"] = json!(digest);
+                    return Ok(key);
+                }
+                let job = mount_job(&rel, root.ignore.lines());
                 let digest = self
                     .svc
                     .runner
                     .digest(
                         job,
-                        &scratch,
+                        &self.digest_dir(),
                         JobSource::Fd(root.fd.try_clone()?),
                         &self.cancel,
                     )
@@ -457,6 +643,9 @@ impl Build<'_> {
                         ))
                     })?;
                 key["files"] = json!(digest);
+                if let Some(view) = view.as_mut() {
+                    view.digest = Some(digest.to_string());
+                }
             }
             (_, Some(Root::Image(id))) => key["image"] = json!(id),
             (Kind::Secret, _) => {
@@ -477,6 +666,38 @@ impl Build<'_> {
         Ok(key)
     }
 
+    /// The empty directory a job that copies nothing is given.
+    fn digest_dir(&self) -> PathBuf {
+        let dir = self.work.path().join("digest");
+        let _ = std::fs::create_dir(&dir);
+        dir
+    }
+
+    /// Whether a source mounted where it is changed since the step began to
+    /// read its sources: it may not be what its digest, in the key, was
+    /// taken of, or show what the ignore file leaves out, which was not
+    /// there when the step decided to mount it so.  What cannot be looked at
+    /// (it is gone) changed.
+    async fn in_place_changed(&self, mounts: &StepMounts) -> bool {
+        for (root, job) in &mounts.in_place {
+            let job = CopyJob {
+                unchanged_since: mounts.since,
+                ..job.clone()
+            };
+            let changed = match root.try_clone() {
+                Ok(fd) => {
+                    let (dir, fd) = (self.digest_dir(), JobSource::Fd(fd));
+                    self.svc.runner.changed(job, &dir, fd, &self.cancel).await
+                }
+                Err(e) => Err(e),
+            };
+            if changed.unwrap_or(true) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Make the mount `m` (its source `root`) for the step.
     async fn add_mount(
         &mut self,
@@ -492,23 +713,12 @@ impl Build<'_> {
             Kind::Bind => {
                 let spec = match root {
                     Some(Root::Dir(dir)) => {
-                        let src = self.source_in(&dir, &m.source, i, mounts).await?;
-                        if m.rw && src.is_dir() {
-                            let mut spec = bind_of(&src, &m.target, true, Some(m));
-                            spec.options.overlay = true;
-                            spec
-                        } else if m.rw {
-                            let copy = self.new_dir("mount")?;
-                            mounts.scratch.push(copy.clone());
-                            let file = copy.join("file");
-                            let (from, to) = (src.clone(), file.clone());
-                            crate::off_thread(move || velarx_files::sparse::copy_path(&from, &to))
-                                .await
-                                .map_err(|e| step(&e))?;
-                            bind_of(&file, &m.target, true, Some(m))
-                        } else {
-                            bind_of(&src, &m.target, false, Some(m))
-                        }
+                        let src = self.source_in(&dir, m, i, mounts).await?;
+                        let overlay = m.rw && src.is_dir;
+                        let (mut spec, fd) = src.bind(&m.target, m.rw, m);
+                        spec.options.overlay = overlay;
+                        mounts.bound.push(fd);
+                        spec
                     }
                     Some(Root::Image(id)) => {
                         if !m.rw && self.image_dir(&id, &m.source).await? {
@@ -531,13 +741,24 @@ impl Build<'_> {
                 mounts.configs.push(mount_config(spec)?);
             }
             Kind::Cache => {
-                let source = match root {
+                match root {
                     // seeded from a stage or a context: a copy, discarded
-                    Some(Root::Image(id)) => self.copy_of_image(&id, &m.source, i, mounts).await?,
+                    Some(Root::Image(id)) => {
+                        let copy = self.copy_of_image(&id, &m.source, i, mounts).await?;
+                        mounts.configs.push(mount_config(bind_of(
+                            &copy,
+                            &m.target,
+                            m.rw,
+                            Some(m),
+                        ))?);
+                        return Ok(());
+                    }
                     Some(Root::Dir(dir)) => {
-                        let src = self.source_in(&dir, &m.source, i, mounts).await?;
-                        let mut spec = bind_of(&src, &m.target, m.rw, Some(m));
-                        spec.options.overlay = src.is_dir();
+                        let src = self.source_in(&dir, m, i, mounts).await?;
+                        let overlay = src.is_dir;
+                        let (mut spec, fd) = src.bind(&m.target, m.rw, m);
+                        spec.options.overlay = overlay;
+                        mounts.bound.push(fd);
                         mounts.configs.push(mount_config(spec)?);
                         return Ok(());
                     }
@@ -546,10 +767,10 @@ impl Build<'_> {
                         private_dir(&parent)?;
                         let name = m.cache_name();
                         let lock = parent.join(format!("{name}.lock"));
-                        // (a `source` in the directory is resolved here and
-                        // mounted by its path by the runtime: no other step
-                        // may change the directory in between, so it is held
-                        // alone)
+                        // (a `source` in the directory is looked up here to
+                        // be made and given its owner, and again when it is
+                        // mounted: no other step may change the directory in
+                        // between, so it is held alone)
                         let (exclusive, wait) = match m.sharing {
                             Sharing::Shared if m.source.is_empty() => (false, true),
                             Sharing::Shared | Sharing::Locked => (true, true),
@@ -580,18 +801,29 @@ impl Build<'_> {
                                 &dir,
                                 std::fs::Permissions::from_mode(m.mode.unwrap_or(0o755)),
                             )?;
-                            mounts.owners.push((dir.clone(), m.uid, m.gid));
+                            mounts
+                                .owners
+                                .push((place(&dir).map_err(|e| step(&e))?, m.uid, m.gid));
                         }
-                        let src = resolve_in(&dir, &m.source, true).map_err(|e| step(&e))?;
-                        if src != dir && !m.source.is_empty() {
-                            mounts.owners.push((src.clone(), m.uid, m.gid));
+                        let mut spec = bind_of(&dir, &m.target, m.rw, Some(m));
+                        let root = open_path_dir(&dir)?;
+                        if m.source.is_empty() {
+                            mounts.bound.push(root);
+                        } else {
+                            let fd = match place_in(root.as_fd(), &m.source) {
+                                Err(rustix::io::Errno::NOENT) => {
+                                    velarx_base::volroot::make_dir_below(root.as_fd(), &m.source)
+                                }
+                                found => found.map_err(std::io::Error::from),
+                            }
+                            .map_err(|e| step(&e))?;
+                            mounts.give(fd, m.uid, m.gid)?;
+                            spec.options.subpath = Some(m.source.clone());
                         }
-                        src
+                        mounts.configs.push(mount_config(spec)?);
+                        return Ok(());
                     }
                 };
-                mounts
-                    .configs
-                    .push(mount_config(bind_of(&source, &m.target, m.rw, Some(m)))?);
             }
             Kind::Tmpfs => {
                 let mut options = VolumeMountOptions::default();
@@ -651,7 +883,9 @@ impl Build<'_> {
                     &file,
                     std::fs::Permissions::from_mode(m.mode.unwrap_or(0o400)),
                 )?;
-                mounts.owners.push((file.clone(), m.uid, m.gid));
+                place(&file)
+                    .and_then(|fd| mounts.give(fd, m.uid, m.gid))
+                    .map_err(|e| step(&e))?;
                 mounts
                     .configs
                     .push(mount_config(bind_of(&file, &m.target, false, None))?);
@@ -678,7 +912,9 @@ impl Build<'_> {
                     &sock,
                     std::fs::Permissions::from_mode(m.mode.unwrap_or(0o600)),
                 )?;
-                mounts.owners.push((sock.clone(), m.uid, m.gid));
+                place(&sock)
+                    .and_then(|fd| mounts.give(fd, m.uid, m.gid))
+                    .map_err(|e| step(&e))?;
                 mounts
                     .agents
                     .push(tokio::spawn(serve_agent(listener, agents, id)));
@@ -694,35 +930,86 @@ impl Build<'_> {
         Ok(())
     }
 
-    /// The source `source` of a mount below the directory `root`, links
-    /// resolved inside it, none followed out of it: where it is when the
-    /// engine opened the directory by name, else a copy of it made for the
-    /// step by the confined worker (what the step sees is what the tree has
-    /// when the step starts, and the copy is removed after it: the client's
-    /// tree is never written, and holds no mount of the step).
+    /// The source of the mount `m` below the directory `root`, links
+    /// resolved inside it, none followed out of it.  It is mounted where it
+    /// is when the engine opened the directory by name (it looks the source
+    /// up beneath it again, as a `subpath`) and nothing of it is left out;
+    /// else from a copy made by the confined worker, once in a build for all
+    /// the steps that name it ([`Views`]): the client's tree is never
+    /// written, and holds no mount of a step.  A source that `z` or `Z`
+    /// names under SELinux in a directory of the user's is such a copy too:
+    /// the copy is relabeled, the user's files never.  A file mounted to be
+    /// written, which an overlay cannot be put on, is a copy of the step's
+    /// own.
     async fn source_in(
         &mut self,
         root: &DirRoot,
-        source: &str,
+        m: &RunMount,
         i: &Instr,
         mounts: &mut StepMounts,
-    ) -> BuildResult<PathBuf> {
+    ) -> BuildResult<Looked> {
+        let source = &m.source;
         let step = |e: &dyn std::fmt::Display| step_error(i, format!("the mount of {source}: {e}"));
-        if let Some(path) = &root.path {
-            return resolve_in(path, source, false).map_err(|e| step(&e));
+        let rel = context_relative(source);
+        let node = node_in(root.fd.as_fd(), &rel);
+        let kind = node.as_ref().ok().map(|(_, kind)| *kind);
+        // (neither is copied, and a device is no file of a context)
+        {
+            use rustix::fs::FileType::{BlockDevice, CharacterDevice, Socket};
+            if matches!(kind, Some(CharacterDevice | BlockDevice | Socket)) {
+                return Err(step(&"a device or a socket is not mounted"));
+            }
         }
-        let rel = context_relative(source).map_err(|e| step(&e))?;
+        if !written_file(m, kind) {
+            if root.copied {
+                let (src, changed) = self
+                    .view_copy(root, &rel, mounts.since)
+                    .await
+                    .map_err(|e| step(&e))?;
+                mounts.changed |= changed;
+                let fd = place(&src).map_err(|e| step(&e))?;
+                return Ok(Looked {
+                    is_dir: is_dir(&fd).map_err(|e| step(&e))?,
+                    base: src,
+                    subpath: None,
+                    fd,
+                });
+            }
+            let (fd, kind) = node.map_err(|e| step(&e))?;
+            // (what a cache mount is seeded with is in no key; nothing
+            // writes a context the build made)
+            if m.kind == Kind::Bind && !self.owns(root.fd.as_fd())? {
+                mounts.watch(&root.fd, mount_job(&rel, root.ignore.lines()))?;
+            }
+            return Ok(Looked {
+                base: std::fs::read_link(velarx_sys::fd::proc_path(&root.fd))
+                    .map_err(|e| step(&e))?,
+                is_dir: kind == rustix::fs::FileType::Directory,
+                subpath: (!rel.is_empty()).then_some(rel),
+                fd,
+            });
+        }
+        // (what is written is a file: a fifo would be copied as one)
+        if kind != Some(rustix::fs::FileType::RegularFile) {
+            return Err(step(&"not a regular file"));
+        }
         let dir = self.new_dir("mount")?;
         mounts.scratch.push(dir.clone());
         let space = mounts
             .space
             .get_or_insert_with(|| self.svc.scratch.reservation());
         let (src, changed) = self
-            .copy_from_dir(&root.fd, &rel, &dir, mounts.since, space)
+            .copy_from_dir(root, &rel, &dir, mounts.since, space)
             .await
             .map_err(|e| step(&e))?;
         mounts.changed |= changed;
-        Ok(src)
+        let fd = place(&src).map_err(|e| step(&e))?;
+        Ok(Looked {
+            is_dir: is_dir(&fd).map_err(|e| step(&e))?,
+            base: src,
+            subpath: None,
+            fd,
+        })
     }
 
     /// Copy `rel` of the directory `root` (a path in it, links resolved
@@ -733,20 +1020,27 @@ impl Build<'_> {
     /// changed since `since` (see `CopyJob::unchanged_since`).
     pub(super) async fn copy_from_dir(
         &self,
-        root: &OwnedFd,
+        DirRoot {
+            fd: root, ignore, ..
+        }: &DirRoot,
         rel: &str,
         dir: &Path,
         since: Option<(i64, i64)>,
         space: &mut Reservation,
     ) -> BuildResult<(PathBuf, bool)> {
-        use rustix::fs::{FileType, Mode, OFlags};
+        use rustix::fs::{FileType, OFlags};
+        // (nothing writes a context the build made: one just extracted is
+        // not one that changes)
+        let since = match self.owns(root.as_fd())? {
+            true => None,
+            false => since,
+        };
         let is_dir = rel.is_empty() || {
-            let node = velarx_sys::fs::openat2_retry(
+            let node = velarx_sys::fs::openat_in_root(
                 root.as_fd(),
                 rel,
-                OFlags::PATH | OFlags::CLOEXEC,
-                Mode::empty(),
-                IN_ROOT,
+                OFlags::PATH,
+                ResolveFlags::empty(),
             )
             .map_err(std::io::Error::from)?;
             FileType::from_raw_mode(
@@ -757,26 +1051,21 @@ impl Build<'_> {
         };
         // (a directory's content goes to `dir`, a file is `dir/file`: no
         // name of the tree decides what is mounted)
-        let job = CopyJob {
-            items: vec![Item {
-                src: if rel.is_empty() {
-                    ".".into()
-                } else {
-                    rel.into()
-                },
-                dst: if is_dir { "/".into() } else { "/file".into() },
-                dest_dir: is_dir,
-                ..Default::default()
-            }],
+        let mut job = CopyJob {
             limits: self.svc.job_limits(space)?,
             unchanged_since: since,
-            ..CopyJob::new(Source::Context)
+            ..mount_job(rel, ignore.lines())
         };
+        if !is_dir {
+            job.items[0].dst = "/file".into();
+            job.items[0].dest_dir = false;
+        }
         let changed = self
             .svc
             .runner
             .run(job, dir, JobSource::Fd(root.try_clone()?), &self.cancel)
-            .await?;
+            .await?
+            .changed;
         space.set(disk_usage(dir)?)?;
         Ok((
             if is_dir {
@@ -814,6 +1103,7 @@ impl Build<'_> {
             std::fs::write(dir.join(&name), content.as_bytes())?;
             std::fs::set_permissions(dir.join(&name), std::fs::Permissions::from_mode(0o755))?;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+            mounts.bound.push(place(&dir)?);
             mounts
                 .configs
                 .push(mount_config(bind_of(&dir, "/dev/pipes", false, None))?);
@@ -911,10 +1201,19 @@ impl Build<'_> {
             .map(|(k, v)| format!("{k}={}", v.as_deref().unwrap_or_default()))
             .collect();
         env.extend(st.env.iter().map(|(k, v)| format!("{k}={v}")));
+        for (m, root) in &mut specs {
+            if let Some(Root::Dir(root)) = root {
+                let rel = context_relative(&m.source);
+                root.copied = self
+                    .needs_copy(root, &rel, m.relabel.is_some())
+                    .await
+                    .map_err(|e| step_error(i, format!("the mount of {}: {e}", m.source)))?;
+            }
+        }
         let mut mount_keys = Vec::new();
         if self.caching(st) {
             for (m, root) in &specs {
-                mount_keys.push(self.mount_key(m, root.as_ref()).await?);
+                mount_keys.push(self.mount_key(m, root.as_ref(), mounts.since).await?);
             }
         }
         let key = self.cache_key(
@@ -969,7 +1268,8 @@ impl Build<'_> {
         env.extend(mounts.secret_env.iter().cloned());
         // (known to the build before the container exists: a prune of the
         // build containers leaves it)
-        self.label_sources(&mounts.configs, i)?;
+        self.label_sources(&mounts.bound)
+            .map_err(|e| step_error(i, format!("cannot relabel the source of a mount: {e}")))?;
         let volumes = self.opts.run.volumes.clone();
         let mut volume_mounts = Vec::new();
         if self.opts.flags.compat_volumes {
@@ -1053,6 +1353,9 @@ impl Build<'_> {
         };
         let committed = match result {
             Ok(0) => {
+                if self.caching(st) && !mounts.changed {
+                    mounts.changed = self.in_place_changed(&mounts).await;
+                }
                 let walk = Walk {
                     exclude: targets,
                     root: WalkRoot::Changed,
@@ -1100,8 +1403,8 @@ impl Build<'_> {
             return Ok(());
         }
         let (uids, gids) = self.svc.backend.container_id_maps(id).await?;
-        for (path, uid, gid) in &mounts.owners {
-            give_to(path, *uid, *gid, &uids, &gids)?;
+        for (fd, uid, gid) in &mounts.owners {
+            give_to(fd.as_fd(), *uid, *gid, &uids, &gids)?;
         }
         Ok(())
     }
@@ -1115,31 +1418,5 @@ fn stage_volume(path: &str) -> velarx_proto::request::VolumeMountRequest {
         name: String::new(),
         target: path.to_string(),
         options: Vec::new(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sources_are_resolved_inside_their_root() {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().join("root");
-        std::fs::create_dir_all(root.join("a/b")).unwrap();
-        std::os::unix::fs::symlink("/etc", root.join("out")).unwrap();
-        std::os::unix::fs::symlink("../../..", root.join("a/up")).unwrap();
-        let real = root.canonicalize().unwrap();
-        assert_eq!(resolve_in(&root, "a/b", false).unwrap(), real.join("a/b"));
-        assert_eq!(resolve_in(&root, "", false).unwrap(), real);
-        // links resolve inside the root
-        assert_eq!(resolve_in(&root, "a/up", false).unwrap(), real);
-        assert!(resolve_in(&root, "out", false).is_err());
-        assert!(resolve_in(&root, "nope", false).is_err());
-        assert_eq!(
-            resolve_in(&root, "a/up/new/dir", true).unwrap(),
-            real.join("new/dir")
-        );
-        assert!(real.join("new/dir").is_dir());
     }
 }

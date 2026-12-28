@@ -322,7 +322,13 @@ impl<'a> EntryFields<'a> {
         }
     }
 
+    /// The data of a header that describes a later member (a long name, PAX
+    /// records), which is kept in memory: at most 1 MiB of it, as Go's
+    /// reader takes.
     pub fn read_all(&mut self) -> io::Result<Vec<u8>> {
+        if self.size > 1 << 20 {
+            return Err(other("a long name or PAX header of more than 1 MiB"));
+        }
         // Preallocate some data but don't let ourselves get too crazy now.
         let cap = cmp::min(self.size, 128 * 1024);
         let mut v = Vec::with_capacity(cap as usize);

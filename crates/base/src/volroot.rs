@@ -11,6 +11,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 
 /// The most links followed on the way to a data directory.
@@ -106,7 +107,17 @@ pub enum Make {
 /// is already at the end must be of the kind asked for.  The path from `root`
 /// of what is there when it is done (no link in it) is the answer.
 pub fn make_in_root(root: &Path, rel: &str, make: Make) -> io::Result<Vec<String>> {
-    Ok(make_below(root, rel, make)?.1)
+    make_below(open_root(root)?.as_fd(), rel, make)
+}
+
+fn open_root(root: &Path) -> io::Result<OwnedFd> {
+    use rustix::fs::{openat, Mode, OFlags, CWD};
+    Ok(openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
 }
 
 /// `phys` as a path below the root: `.` for the root itself.
@@ -118,23 +129,14 @@ fn at(phys: &[String]) -> String {
     }
 }
 
-/// [`make_in_root`], with the descriptor of `root` it opened.
-fn make_below(
-    root: &Path,
-    rel: &str,
-    make: Make,
-) -> io::Result<(std::os::fd::OwnedFd, Vec<String>)> {
-    use rustix::fs::{mkdirat, openat, openat2, FileType, Mode, OFlags, ResolveFlags, CWD};
+/// [`make_in_root`] below the directory `dir`.
+fn make_below(dir: BorrowedFd<'_>, rel: &str, make: Make) -> io::Result<Vec<String>> {
+    use rustix::fs::{mkdirat, openat, FileType, Mode, OFlags, ResolveFlags};
     use rustix::io::Errno;
-    let dir = openat(
-        CWD,
-        root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let beneath = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
-    let real_of = |fd: &std::os::fd::OwnedFd| std::fs::read_link(velarx_sys::fd::proc_path(fd));
-    let root_real = real_of(&dir)?;
+    let open_in =
+        |path: &str, flags| velarx_sys::fs::openat_in_root(dir, path, flags, ResolveFlags::empty());
+    let real_of = |fd: &OwnedFd| std::fs::read_link(velarx_sys::fd::proc_path(fd));
+    let root_real = std::fs::read_link(velarx_sys::fd::proc_path(&dir))?;
     let parts: Vec<&str> = rel
         .split('/')
         .filter(|c| !c.is_empty() && *c != ".")
@@ -155,18 +157,12 @@ fn make_below(
         } else {
             format!("{}/{name}", phys.join("/"))
         };
-        match openat2(
-            &dir,
-            &want,
-            OFlags::PATH | OFlags::CLOEXEC,
-            Mode::empty(),
-            beneath,
-        ) {
+        match open_in(&want, OFlags::PATH) {
             Ok(fd) => {
                 // (what is there, where it really is)
                 let real = real_of(&fd)?;
                 let under = real.strip_prefix(&root_real).map_err(|_| {
-                    io::Error::other(format!("{rel} is not inside {}", root.display()))
+                    io::Error::other(format!("{rel} is not inside {}", root_real.display()))
                 })?;
                 phys = under
                     .components()
@@ -174,13 +170,7 @@ fn make_below(
                     .collect();
             }
             Err(Errno::NOENT) => {
-                let parent = openat2(
-                    &dir,
-                    at(&phys),
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                    beneath,
-                )?;
+                let parent = open_in(&at(&phys), OFlags::RDONLY | OFlags::DIRECTORY)?;
                 let made = if last && make == Make::File {
                     openat(
                         &parent,
@@ -205,13 +195,7 @@ fn make_below(
             Err(e) => return Err(e.into()),
         }
         if last {
-            let found = openat2(
-                &dir,
-                at(&phys),
-                OFlags::PATH | OFlags::CLOEXEC,
-                Mode::empty(),
-                beneath,
-            )?;
+            let found = open_in(&at(&phys), OFlags::PATH)?;
             let kind = FileType::from_raw_mode(rustix::fs::fstat(&found)?.st_mode);
             let (ok, what) = match make {
                 Make::Dir => (kind == FileType::Directory, "a directory"),
@@ -222,20 +206,24 @@ fn make_below(
             }
         }
     }
-    Ok((dir, phys))
+    Ok(phys)
 }
 
 /// [`make_in_root`] of a directory, opened: a descriptor that names it
 /// (`O_PATH`), looked up inside `root` as well.
-pub fn make_dir_in_root(root: &Path, rel: &str) -> io::Result<std::os::fd::OwnedFd> {
-    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
-    let (dir, phys) = make_below(root, rel, Make::Dir)?;
-    Ok(openat2(
-        &dir,
-        at(&phys),
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+pub fn make_dir_in_root(root: &Path, rel: &str) -> io::Result<OwnedFd> {
+    make_dir_below(open_root(root)?.as_fd(), rel)
+}
+
+/// [`make_dir_in_root`] below the directory `dir`.
+pub fn make_dir_below(dir: BorrowedFd<'_>, rel: &str) -> io::Result<OwnedFd> {
+    use rustix::fs::{OFlags, ResolveFlags};
+    let phys = make_below(dir, rel, Make::Dir)?;
+    Ok(velarx_sys::fs::openat_in_root(
+        dir,
+        &*at(&phys),
+        OFlags::PATH | OFlags::DIRECTORY,
+        ResolveFlags::empty(),
     )?)
 }
 

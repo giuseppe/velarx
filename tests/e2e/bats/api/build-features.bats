@@ -636,7 +636,7 @@ EOT
     pm rmi -f localhost/bm:cache3 localhost/bm:cache4 > /dev/null 2>&1
 }
 
-@test "COPY --parents and COPY/ADD --exclude, as buildah" {
+@test "COPY --parents, and COPY/ADD --exclude below each source" {
     local c=$WORKDIR/parents out
     mkdir -p "$c/sub/deep"
     for f in a.txt a.log sub/b.txt sub/b.log sub/deep/c.txt sub/deep/c.log; do echo "$f" > "$c/$f"; done
@@ -645,15 +645,15 @@ FROM $IMG AS s
 COPY . /src/
 FROM $IMG
 COPY --exclude=*.log . /t1/
-COPY --exclude=sub/*.log sub /t2/
+COPY --exclude=*.log sub /t2/
 COPY --exclude=**/*.log sub /t3/
-ADD --exclude=sub/deep sub /t4/
+ADD --exclude=deep sub /t4/
 COPY --parents sub/deep/c.txt /p1/
 COPY --parents sub/./deep/c.txt /p2/
 COPY --parents --exclude=**/*.log sub/ /p3/
 COPY --parents a.* sub/b.* /p4/
 COPY --from=s --parents /src/sub/./deep/c.txt /p5/
-COPY --from=s --exclude=src/sub/*.log /src/sub /p6
+COPY --from=s --exclude=*.log /src/sub /p6
 COPY --parents --chown=1:2 sub/./deep/c.txt /p7/x/
 RUN stat -c %u:%g /p7 /p7/x /p7/x/deep > /owners && cd / && find t1 t2 t3 t4 p1 p2 p3 p4 p5 p6 -type f | sort > /found
 EOT

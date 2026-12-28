@@ -5,18 +5,17 @@
 //! before it reads them.
 //!
 //! The daemon gives it the job on its standard input, the directory to
-//! fill as descriptor 3 and the source (the context directory, or a pipe
-//! that carries a tar stream) as descriptor 4; it answers on its standard
-//! output, nothing when the job is done (the digest for a job that asks
-//! for it, `changed` when a node it copied from a context changed since the
-//! job's `unchanged_since`), why it failed otherwise.
+//! fill as descriptor 3 and the source (the context directory, the root of
+//! an image, or a pipe that carries an archive) as descriptor 4; it answers
+//! on its standard output, what it says of a copy done ([`copy::Copied`],
+//! in JSON) or the digest for a job that asks for it, why it failed
+//! otherwise.
 //!
 //! The confinement that is required: the worker has a mount namespace of
 //! its own (and a user namespace of its own when it was started without
 //! the right to make one) whose root is an empty tmpfs that holds the
-//! destination and, read-only, the source; nothing else is reachable by a
-//! path or by a descriptor, so the owners, modes, times and xattrs it may
-//! set are those of the destination only.  It keeps the capabilities that
+//! destination and, read-only, the source directory; no path leads to
+//! anything else.  It keeps the capabilities that
 //! set them (CHOWN, DAC_OVERRIDE, FOWNER, FSETID, SETFCAP for the file
 //! capabilities of the files copied) and no other, its files are at most
 //! `max_bytes` long, and a seccomp allow-list lets it make the calls a copy
@@ -27,16 +26,29 @@
 //! signals to itself only.  A worker that cannot
 //! set all of this up exits with an error.
 //!
+//! An image is not in that root: it is a detached mount, which has no path
+//! to be bound from, and the worker reads it through its descriptor.  It
+//! reaches what is below that descriptor, the image's files, and no more:
+//! the worker checks that it is the root of a mount which is its own parent
+//! and no mount of its namespace (`statmount`), so `..` stays on it, and
+//! makes it read-only once in a mount namespace of its own; the filter has
+//! no `chroot`, `fchdir`, `open_tree`, `move_mount` or `open_by_handle_at`;
+//! there is no `/proc` whose links lead elsewhere; and the sources are
+//! opened below it with `RESOLVE_IN_ROOT` or `O_NOFOLLOW`.  The mount is
+//! made read-only with all that is mounted below it (the engine makes it of
+//! one mount).
+//!
 //! Landlock (read below the source, write below the destination) is a
-//! second wall where the kernel has it, not a requirement: the pivoted
-//! root already leaves nothing else to reach.
+//! second wall where the kernel has it, not a requirement: with it or not,
+//! the worker writes to nothing but the destination, the other mounts it
+//! has being read-only.
 //!
 //! In the user namespace of the fallback the worker maps its own ids only:
 //! `--chown` and the owners of an archive other than the daemon's user
 //! fail there.  A daemon that runs as root, or in the user namespace of a
 //! rootless setup, never takes the fallback.
 
-use super::copy::{self, CopyJob};
+use super::copy::{self, Copied, CopyJob, Source};
 use super::helper;
 use crate::Cancel;
 use landlock::{
@@ -120,9 +132,24 @@ fn open_dir(path: &Path, flags: rustix::fs::OFlags) -> io::Result<OwnedFd> {
 }
 
 impl Runner {
-    /// Run `job`, filling the directory `dest`: whether a node it copied
-    /// from a context changed since `job.unchanged_since`.
+    /// Run `job`, filling the directory `dest`.
     pub async fn run(
+        &self,
+        job: CopyJob,
+        dest: &Path,
+        source: JobSource,
+        cancel: &Cancel,
+    ) -> io::Result<Copied> {
+        let job = CopyJob {
+            digest: false,
+            ..job
+        };
+        self.copied(job, dest, source, cancel).await
+    }
+
+    /// Whether what [`Runner::digest`] of `job` reads changed since
+    /// `job.unchanged_since`, which is set (see [`copy::changed`]).
+    pub async fn changed(
         &self,
         job: CopyJob,
         dest: &Path,
@@ -130,14 +157,22 @@ impl Runner {
         cancel: &Cancel,
     ) -> io::Result<bool> {
         let job = CopyJob {
-            digest: false,
+            digest: true,
             ..job
         };
-        match self.start(job, dest, source, cancel).await?.as_str() {
-            "" => Ok(false),
-            CHANGED => Ok(true),
-            answer => Err(io::Error::other(answer.to_string())),
-        }
+        Ok(self.copied(job, dest, source, cancel).await?.changed)
+    }
+
+    /// Run a job that answers what it did.
+    async fn copied(
+        &self,
+        job: CopyJob,
+        dest: &Path,
+        source: JobSource,
+        cancel: &Cancel,
+    ) -> io::Result<Copied> {
+        let answer = self.start(job, dest, source, cancel).await?;
+        serde_json::from_str(&answer).map_err(io::Error::other)
     }
 
     /// The digest of what `job` would copy from the context directory
@@ -195,10 +230,6 @@ impl Runner {
     }
 }
 
-/// The answer of a copy that saw a source change (see
-/// `CopyJob::unchanged_since`); a copy that did not answers nothing.
-const CHANGED: &str = "changed";
-
 /// Run a job in this process: its answer, as a worker's.
 fn run_here(
     job: &CopyJob,
@@ -206,12 +237,18 @@ fn run_here(
     source: OwnedFd,
     cancel: &Cancel,
 ) -> io::Result<String> {
-    if job.digest {
-        copy::digest(job, source)
-    } else {
-        copy::run(job, dest, source, cancel)
-            .map(|changed| if changed { CHANGED } else { "" }.to_string())
+    if job.digest && job.unchanged_since.is_none() {
+        return copy::digest(job, source);
     }
+    let copied = if job.digest {
+        Copied {
+            changed: copy::changed(job, source)?,
+            ..Copied::default()
+        }
+    } else {
+        copy::run(job, dest, source, cancel)?
+    };
+    serde_json::to_string(&copied).map_err(io::Error::other)
 }
 
 /// A stream as a pipe: a file given to the worker is a node it could change
@@ -328,15 +365,50 @@ fn fd_path(fd: BorrowedFd<'_>) -> Result<std::ffi::CString, String> {
         .map_err(|e| e.to_string())
 }
 
-/// A new mount namespace whose root holds the destination as `/dest` and
-/// the source directory as `/src` (read-only), and nothing else; the
-/// destination and the source directory are opened again in it, and
-/// returned (the source only when it is a directory).
+/// Check that `root` is what a detached mount of an image is: the root of
+/// a mount that is its own parent, so that the descriptor leads to nothing
+/// else, and that is no mount of this namespace.  Nothing is changed.
+fn detached_image(root: BorrowedFd<'_>) -> Result<(), String> {
+    use rustix::fs::{statx, AtFlags, StatxFlags};
+    use velarx_sys::statmount::{root_of_mount, Root};
+    let want = StatxFlags::MNT_ID | StatxFlags::INO;
+    let stat = |path| rc(statx(root, path, AtFlags::EMPTY_PATH, want), "statx");
+    let (here, up) = (stat("")?, stat("..")?);
+    let detached = matches!(
+        root_of_mount(root).map_err(|e| format!("statmount of the image: {e}"))?,
+        Root::Detached
+    );
+    if !detached
+        || !StatxFlags::from_bits_retain(here.stx_mask).contains(want)
+        || (here.stx_mnt_id, here.stx_ino) != (up.stx_mnt_id, up.stx_ino)
+    {
+        return Err("the image is not a detached mount".into());
+    }
+    Ok(())
+}
+
+/// How the job's source is made part of the worker's mounts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceMount {
+    /// A stream: nothing is mounted.
+    None,
+    /// A directory, bound read-only.
+    Bind,
+    /// A detached mount of an image (see [`detached_image`]), made read-only
+    /// where it is.
+    Image,
+}
+
+/// A new mount namespace whose root holds the destination as `/dest` and,
+/// for a source to bind, the source directory as `/src` (read-only), and
+/// nothing else; the destination and the source directory are opened again
+/// in it, and returned (the source only when it was bound).
 fn isolate(
     dest: BorrowedFd<'_>,
     source: BorrowedFd<'_>,
-    source_is_dir: bool,
+    how: SourceMount,
 ) -> Result<(OwnedFd, Option<OwnedFd>), String> {
+    let bind_source = how == SourceMount::Bind;
     use rustix::fs::{mkdir, open, Mode, OFlags};
     use rustix::mount::{mount, mount_bind, mount_change, MountFlags, MountPropagationFlags};
     use rustix::thread::UnshareFlags;
@@ -362,7 +434,7 @@ fn isolate(
         rustix::process::getgid().as_raw(),
     );
     let dest_path = fd_path(dest)?;
-    let src_path = if source_is_dir {
+    let src_path = if bind_source {
         Some(fd_path(source)?)
     } else {
         None
@@ -377,6 +449,20 @@ fn isolate(
         write_proc(c"/proc/self/setgroups", "deny")?;
         write_proc(c"/proc/self/uid_map", &format!("0 {uid} 1"))?;
         write_proc(c"/proc/self/gid_map", &format!("0 {gid} 1"))?;
+    }
+    // In this namespace of its own: the kernel changes nothing of a mount
+    // that another namespace has, only of a detached one.
+    if how == SourceMount::Image {
+        rc(
+            velarx_sys::mount::setattr_fd_recursive(
+                source,
+                &MountAttr {
+                    attr_set: RDONLY,
+                    ..Default::default()
+                },
+            ),
+            "make the image read-only",
+        )?;
     }
     rc(
         mount_change(
@@ -433,7 +519,7 @@ fn isolate(
         ),
         "open /dest",
     )?;
-    let src = if source_is_dir {
+    let src = if bind_source {
         Some(rc(
             open(
                 "/src",
@@ -664,6 +750,7 @@ fn confine(
     startup: &velarx_sys::fd::Startup,
     max_bytes: u64,
     decompressors: bool,
+    image: bool,
 ) -> Result<(OwnedFd, OwnedFd), String> {
     // Standard error to the answer: no descriptor of a host file.
     rc(
@@ -688,7 +775,15 @@ fn confine(
         .unwrap_or(false);
     // (the descriptors of the old root lead to it: those opened again in
     // the new one replace them, and they are closed before the limits)
-    let (dest, new_source) = isolate(given_dest.as_fd(), given_source.as_fd(), source_is_dir)?;
+    if image {
+        detached_image(given_source.as_fd())?;
+    }
+    let how = match (image, source_is_dir) {
+        (true, _) => SourceMount::Image,
+        (false, true) => SourceMount::Bind,
+        (false, false) => SourceMount::None,
+    };
+    let (dest, new_source) = isolate(given_dest.as_fd(), given_source.as_fd(), how)?;
     drop(given_dest);
     let source = new_source.unwrap_or(given_source);
     rc(
@@ -877,7 +972,8 @@ pub fn main(startup: &velarx_sys::fd::Startup) -> anyhow::Result<()> {
         let decompressors = job
             .as_ref()
             .is_none_or(|j| j.add || matches!(j.source, copy::Source::Unpack));
-        let (dest, source) = confine(startup, max_bytes, decompressors)
+        let image = job.as_ref().is_some_and(|j| j.source == Source::Image);
+        let (dest, source) = confine(startup, max_bytes, decompressors, image)
             .map_err(|e| format!("the build worker cannot confine itself: {e}"))?;
         let Some(job) = job else {
             let report = serde_json::to_string(&probes(dest.as_fd())).map_err(|e| e.to_string())?;
@@ -896,5 +992,70 @@ pub fn main(startup: &velarx_sys::fd::Startup) -> anyhow::Result<()> {
             let _ = out.flush();
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use rustix::mount::{
+        mount, mount_change, FsMountFlags, FsOpenFlags, MountAttrFlags, MountFlags,
+        MountPropagationFlags,
+    };
+
+    fn directory(path: &Path) -> OwnedFd {
+        open(path, OFlags::PATH | OFlags::DIRECTORY, Mode::empty()).unwrap()
+    }
+
+    /// A mount of this namespace is not taken for an image; a detached
+    /// mount is.
+    #[test]
+    fn only_a_detached_mount_is_an_image() {
+        const NO_NAMESPACE: i32 = 77;
+        let dir = tempfile::tempdir().unwrap();
+        let code = velarx_sys::process::fork_status(|| {
+            if velarx_sys::namespace::unshare_user_mapped_to_root(
+                rustix::thread::UnshareFlags::NEWNS,
+            )
+            .is_err()
+            {
+                return NO_NAMESPACE;
+            }
+            mount_change(
+                "/",
+                MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
+            )
+            .unwrap();
+            mount("t", dir.path(), "tmpfs", MountFlags::NODEV, None).unwrap();
+            if detached_image(directory(Path::new("/")).as_fd()).is_ok() {
+                return 1;
+            }
+            if detached_image(directory(dir.path()).as_fd()).is_ok() {
+                return 2;
+            }
+            let fs = rustix::mount::fsopen("tmpfs", FsOpenFlags::FSOPEN_CLOEXEC).unwrap();
+            rustix::mount::fsconfig_create(fs.as_fd()).unwrap();
+            let detached = rustix::mount::fsmount(
+                fs.as_fd(),
+                FsMountFlags::FSMOUNT_CLOEXEC,
+                MountAttrFlags::empty(),
+            )
+            .unwrap();
+            let root = openat(&detached, ".", OFlags::PATH, Mode::empty()).unwrap();
+            match detached_image(root.as_fd()) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("{e}");
+                    3
+                }
+            }
+        })
+        .unwrap();
+        if code == NO_NAMESPACE {
+            eprintln!("skipped: no user and mount namespace of its own");
+            return;
+        }
+        assert_eq!(code, 0);
     }
 }
