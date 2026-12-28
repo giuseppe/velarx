@@ -30,8 +30,10 @@ peer-to-peer service, the REST API frontend and the CRI frontend are built
 by `make build-p2p`, `make build-api` and `make build-cri`.
 
 `make setup-env` is optional: it writes a git-ignored `.velarx-dev.mk` that
-uses the `mold` linker when it is installed.  Builds go through the `kache`
-cache when it is installed.
+links with `wild` when it is installed (`make setup-env INSTALL_WILD=1`
+installs it with `cargo binstall`), else with `mold`; a release build
+prefers `mold`, which merges identical functions.  Builds go through the
+`kache` cache when it is installed.
 
 ### With Nix
 
