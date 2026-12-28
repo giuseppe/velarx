@@ -726,3 +726,26 @@ ID" "$(printf '%s\n' "$out" | tail -n 5 | sed -E 's/^[0-9a-f]{64}$/ID/; s/^--> [
     check "one inode" 1 "$(sh_ run --rm localhost/e2e-hardlinks:1 stat -c %i /test/Containerfile /test/hardlink1 /test/sub/hardlink2 /test/sub/subsub/hardlink3 | sort -u | wc -l)"
     sh_ rmi localhost/e2e-hardlinks:1 > /dev/null 2>&1
 }
+
+@test "build: COPY --from says which devices it passes over" {
+    local ctx=$WORKDIR/sctx
+    [ "$(id -u)" = 0 ] || skip "a device in an image needs root"
+    mkdir -p "$ctx"
+    python3 -I - "$ctx/dev.tar" <<'PY'
+import sys, tarfile
+t = tarfile.open(sys.argv[1], "w")
+f = tarfile.TarInfo("in/f")
+t.addfile(f)
+d = tarfile.TarInfo("in/null")
+d.type, d.devmajor, d.devminor = tarfile.CHRTYPE, 1, 3
+t.addfile(d)
+t.close()
+PY
+    sh_ import "$ctx/dev.tar" localhost/e2e-dev:1 > /dev/null
+    printf 'FROM scratch\nCOPY --from=localhost/e2e-dev:1 /in /x/\n' > "$ctx/Containerfile"
+    out=$(sh_ image build --no-cache -o "$WORKDIR/sout" "$ctx" 2>&1)
+    check "build" 0 $?
+    check_match "the device is named" "WARNING: devices and sockets are not copied, 1 passed over: in/null" "$out"
+    check "the rest is copied" x/f "$(cd "$WORKDIR/sout" && find . ! -type d -printf '%P\n')"
+    sh_ rmi localhost/e2e-dev:1 > /dev/null 2>&1
+}

@@ -7,9 +7,9 @@
 //! The daemon gives it the job on its standard input, the directory to
 //! fill as descriptor 3 and the source (the context directory, the root of
 //! an image, or a pipe that carries an archive) as descriptor 4; it answers
-//! on its standard output, nothing when the job is done (the digest for a
-//! job that asks for it, `changed` when a node it copied from a context
-//! changed since the job's `unchanged_since`), why it failed otherwise.
+//! on its standard output, what it says of a copy done ([`copy::Copied`],
+//! in JSON) or the digest for a job that asks for it, why it failed
+//! otherwise.
 //!
 //! The confinement that is required: the worker has a mount namespace of
 //! its own (and a user namespace of its own when it was started without
@@ -48,7 +48,7 @@
 //! fail there.  A daemon that runs as root, or in the user namespace of a
 //! rootless setup, never takes the fallback.
 
-use super::copy::{self, CopyJob, Source};
+use super::copy::{self, Copied, CopyJob, Source};
 use super::helper;
 use crate::Cancel;
 use landlock::{
@@ -132,24 +132,20 @@ fn open_dir(path: &Path, flags: rustix::fs::OFlags) -> io::Result<OwnedFd> {
 }
 
 impl Runner {
-    /// Run `job`, filling the directory `dest`: whether a node it copied
-    /// from a context changed since `job.unchanged_since`.
+    /// Run `job`, filling the directory `dest`.
     pub async fn run(
         &self,
         job: CopyJob,
         dest: &Path,
         source: JobSource,
         cancel: &Cancel,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Copied> {
         let job = CopyJob {
             digest: false,
             ..job
         };
-        match self.start(job, dest, source, cancel).await?.as_str() {
-            "" => Ok(false),
-            CHANGED => Ok(true),
-            answer => Err(io::Error::other(answer.to_string())),
-        }
+        let answer = self.start(job, dest, source, cancel).await?;
+        serde_json::from_str(&answer).map_err(io::Error::other)
     }
 
     /// The digest of what `job` would copy from the context directory
@@ -207,10 +203,6 @@ impl Runner {
     }
 }
 
-/// The answer of a copy that saw a source change (see
-/// `CopyJob::unchanged_since`); a copy that did not answers nothing.
-const CHANGED: &str = "changed";
-
 /// Run a job in this process: its answer, as a worker's.
 fn run_here(
     job: &CopyJob,
@@ -221,8 +213,8 @@ fn run_here(
     if job.digest {
         copy::digest(job, source)
     } else {
-        copy::run(job, dest, source, cancel)
-            .map(|changed| if changed { CHANGED } else { "" }.to_string())
+        let copied = copy::run(job, dest, source, cancel)?;
+        serde_json::to_string(&copied).map_err(io::Error::other)
     }
 }
 

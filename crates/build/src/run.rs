@@ -544,12 +544,19 @@ impl Build<'_> {
             limits: self.svc.job_limits(space)?,
             ..job
         };
-        self.svc
+        let copied = self
+            .svc
             .runner
             .run(job, &dir, JobSource::Fd(files.root_fd()?), &self.cancel)
             .await
             .map_err(|e| self.failed(i, e))?;
         space.set(disk_usage(&dir)?)?;
+        if copied.skipped > 0 && !dir.join("file").exists() {
+            return Err(step_error(
+                i,
+                format!("the mount of {source}: a device or a socket is not mounted"),
+            ));
+        }
         let file = dir.join("file");
         mounts.bound.push(place(&file)?);
         Ok(file)
@@ -893,6 +900,13 @@ impl Build<'_> {
         let rel = context_relative(source);
         let node = node_in(root.fd.as_fd(), &rel);
         let kind = node.as_ref().ok().map(|(_, kind)| *kind);
+        // (neither is copied, and a device is no file of a context)
+        {
+            use rustix::fs::FileType::{BlockDevice, CharacterDevice, Socket};
+            if matches!(kind, Some(CharacterDevice | BlockDevice | Socket)) {
+                return Err(step(&"a device or a socket is not mounted"));
+            }
+        }
         if !written_file(m, kind) {
             if root.copied {
                 let (src, changed) = self
@@ -999,7 +1013,8 @@ impl Build<'_> {
             .svc
             .runner
             .run(job, dir, JobSource::Fd(root.try_clone()?), &self.cancel)
-            .await?;
+            .await?
+            .changed;
         space.set(disk_usage(dir)?)?;
         Ok((
             if is_dir {

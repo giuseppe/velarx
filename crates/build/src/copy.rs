@@ -148,6 +148,40 @@ impl CopyJob {
     }
 }
 
+/// What a job that copies says of what it did.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Copied {
+    /// A node copied from a context changed at or after
+    /// `CopyJob::unchanged_since`.
+    pub changed: bool,
+    /// The devices and sockets passed over: how many, and the paths of the
+    /// first of them in the source or the archive, each cut to
+    /// `NAME_SHOWN` bytes.
+    pub skipped: u64,
+    pub skipped_names: Vec<String>,
+}
+
+/// The paths of what was passed over that a job answers with.
+const SKIPPED_NAMED: usize = 5;
+/// The most of each of them: what a job answers is read up to a bound
+/// (`helper::MAX_ANSWER`), which these stay far below.
+const NAME_SHOWN: usize = 256;
+
+impl Copied {
+    /// A device or a socket at `path` is passed over.
+    fn skip(&mut self, path: &str) {
+        self.skipped += 1;
+        if self.skipped_names.len() < SKIPPED_NAMED {
+            let mut name = path.to_string();
+            if name.len() > NAME_SHOWN {
+                name.truncate(name.floor_char_boundary(NAME_SHOWN));
+                name.push('…');
+            }
+            self.skipped_names.push(name);
+        }
+    }
+}
+
 fn invalid(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
@@ -240,8 +274,8 @@ struct Dest<'a> {
     entries: u64,
     /// The job stops with an error once this is asked
     cancel: &'a Cancel,
-    /// A node copied changed at or after `job.unchanged_since`.
-    changed: bool,
+    /// What the job answers.
+    copied: Copied,
     /// The entries met in the source trees that the ignore file keeps.
     kept: u64,
     /// The regular files with other links copied so far, by the node of
@@ -542,9 +576,9 @@ impl Dest<'_> {
     /// listing was read) changed since `job.unchanged_since`: looked at
     /// once it is copied, so a change during the copy is seen too.
     fn note_change(&mut self, fd: BorrowedFd<'_>) -> io::Result<()> {
-        if let (Some((sec, nsec)), false) = (self.job.unchanged_since, self.changed) {
+        if let (Some((sec, nsec)), false) = (self.job.unchanged_since, self.copied.changed) {
             let st = fstat(fd)?;
-            self.changed = (st.st_ctime, st.st_ctime_nsec as i64) >= (sec, nsec);
+            self.copied.changed = (st.st_ctime, st.st_ctime_nsec as i64) >= (sec, nsec);
         }
         Ok(())
     }
@@ -554,7 +588,7 @@ impl Dest<'_> {
     /// a retargeted link changes what the path names, whatever the times of
     /// what it names.
     fn note_path(&mut self, root: BorrowedFd<'_>, rel: &str) -> io::Result<()> {
-        if self.job.unchanged_since.is_none() || self.changed {
+        if self.job.unchanged_since.is_none() || self.copied.changed {
             return Ok(());
         }
         let mut noted = Ok(());
@@ -567,8 +601,10 @@ impl Dest<'_> {
             Ok((_, false)) => {}
             // (a path that resolved when it was first opened and no longer
             // does changed meanwhile)
-            Ok(_) => self.changed = true,
-            Err(e) if missing(&e) || e.raw_os_error() == Some(libc::ELOOP) => self.changed = true,
+            Ok(_) => self.copied.changed = true,
+            Err(e) if missing(&e) || e.raw_os_error() == Some(libc::ELOOP) => {
+                self.copied.changed = true
+            }
             Err(e) => return Err(e),
         }
         noted
@@ -611,7 +647,7 @@ impl Dest<'_> {
         dst: BorrowedFd<'_>,
         name: &OsStr,
     ) -> io::Result<()> {
-        let Node { src, open, st, .. } = node;
+        let Node { src, open, st, rel } = node;
         match kind(st) {
             FileType::RegularFile => {
                 let source = (st.st_dev, st.st_ino);
@@ -666,8 +702,14 @@ impl Dest<'_> {
                 self.finish_named(dst, name, st, self.owner(st), true)
             }
             // Devices are not created (the worker cannot: see the worker),
-            // sockets are not copied.
-            _ => Ok(()),
+            // sockets are not copied: the step says which.
+            _ => {
+                match rel {
+                    Some(rel) => self.copied.skip(rel),
+                    None => self.copied.skip(&name.to_string_lossy()),
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1123,7 +1165,9 @@ impl Dest<'_> {
                     make_fifo(dir.as_fd(), name)?;
                     self.finish_named(dir.as_fd(), name, &st, owner, true)?;
                 }
-                // Devices are not created (see the worker).
+                // Devices are not created (see the worker): the step says
+                // which.
+                tar::EntryType::Char | tar::EntryType::Block => self.copied.skip(&path),
                 _ => {}
             }
         }
@@ -1206,14 +1250,13 @@ fn fake_stat(mode: u32, mtime: i64) -> Stat {
 }
 
 /// Run a job: `dest` is the new directory, `source` the context or image
-/// directory, or the archive to extract.  Whether a node of the context it copied changed since
-/// `job.unchanged_since`.
+/// directory, or the archive to extract.
 pub fn run(
     job: &CopyJob,
     dest: BorrowedFd<'_>,
     source: OwnedFd,
     cancel: &Cancel,
-) -> io::Result<bool> {
+) -> io::Result<Copied> {
     let mut d = Dest {
         root: dest,
         job,
@@ -1224,7 +1267,7 @@ pub fn run(
         bytes: Default::default(),
         entries: Default::default(),
         cancel,
-        changed: false,
+        copied: Default::default(),
         kept: 0,
         linked: Default::default(),
     };
@@ -1239,7 +1282,7 @@ pub fn run(
         )?;
         futimens(&fd, &stamp(*mtime, 0))?;
     }
-    Ok(d.changed)
+    Ok(d.copied)
 }
 
 fn run_dest(d: &mut Dest<'_>, source: OwnedFd) -> io::Result<()> {
@@ -1737,6 +1780,7 @@ fn copy_source(
 
 #[cfg(test)]
 mod tests {
+    use super::super::helper;
     use super::*;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
@@ -2165,6 +2209,55 @@ mod tests {
         assert_eq!(std::fs::read_to_string(s.out.join("x")).unwrap(), "bytes");
     }
 
+    /// The answer of a job fits in what is read of it, whatever the names
+    /// of what it passed over, and a device of an archive is one of them.
+    #[test]
+    fn what_is_passed_over_is_named_shortly() {
+        let mut copied = Copied {
+            changed: true,
+            ..Default::default()
+        };
+        for _ in 0..SKIPPED_NAMED + 1 {
+            copied.skip(&"\u{1}".repeat(8192));
+        }
+        copied.skipped = u64::MAX;
+        let answer = serde_json::to_string(&copied).unwrap();
+        assert!((answer.len() as u64) < helper::MAX_ANSWER / 4);
+        let mut copied = Copied::default();
+        copied.skip(&"é".repeat(NAME_SHOWN));
+        assert_eq!(copied.skipped_names, ["é".repeat(NAME_SHOWN / 2) + "…"]);
+
+        let s = setup();
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Char);
+        h.set_size(0);
+        tar.append_data(&mut h, "dev/nil", io::empty()).unwrap();
+        std::fs::write(s.ctx.join("dev.tar"), tar.into_inner().unwrap()).unwrap();
+        let mut j = job(&[("dev.tar", "/x", true)]);
+        j.add = true;
+        let copied = run(&j, open(&s.out).as_fd(), open(&s.ctx), &Cancel::default()).unwrap();
+        assert_eq!(
+            (copied.skipped, &copied.skipped_names[..]),
+            (1, &["x/dev/nil".to_string()][..])
+        );
+    }
+
+    /// A copy names the sockets it passes over, the first few of them.
+    #[test]
+    fn a_copy_says_what_it_passes_over() {
+        let s = setup();
+        for n in 0..7 {
+            std::os::unix::net::UnixListener::bind(s.ctx.join(format!("a/sub/s{n}"))).unwrap();
+        }
+        let out = open(&s.out);
+        let j = job(&[("a", "/x", true)]);
+        let copied = run(&j, out.as_fd(), open(&s.ctx), &Cancel::default()).unwrap();
+        assert_eq!(copied.skipped, 7);
+        assert_eq!(copied.skipped_names[0], "a/sub/s0");
+        assert_eq!(copied.skipped_names.len(), SKIPPED_NAMED);
+    }
+
     /// A copy says whether a node it copied (a file, a link, a directory's
     /// listing) had its status changed at or after `unchanged_since`.
     #[test]
@@ -2187,6 +2280,7 @@ mod tests {
                 &Cancel::default(),
             )
             .unwrap()
+            .changed
         };
         let newest = ["a", "a/sub", "a/one.txt", "a/sub/two.log", "a/rel"]
             .map(ctime)
@@ -2247,6 +2341,7 @@ mod tests {
                 &Cancel::default(),
             )
             .unwrap()
+            .changed
         };
         assert!(copy(newest, "d/l1"));
         assert!(!copy((newest.0 + 1, 0), "d/l1"));
@@ -2550,7 +2645,8 @@ mod tests {
         std::fs::remove_file(s.ctx.join("b/one.txt")).unwrap();
         let m = std::fs::metadata(s.ctx.join("b")).unwrap();
         j.unchanged_since = Some((m.ctime(), m.ctime_nsec()));
-        assert!(run(&j, open(&s.out).as_fd(), open(&s.ctx), &Cancel::default()).unwrap());
+        let copied = run(&j, open(&s.out).as_fd(), open(&s.ctx), &Cancel::default());
+        assert!(copied.unwrap().changed);
     }
 
     /// The digest is what the copy reads: the same files (whatever their

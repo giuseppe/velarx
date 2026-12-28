@@ -203,6 +203,24 @@ impl<'a> Build<'a> {
         out
     }
 
+    /// Warn of the devices and sockets a copy passed over.
+    async fn say_skipped(&mut self, copied: &copy::Copied) {
+        let mut names: Vec<String> = copied
+            .skipped_names
+            .iter()
+            .map(|n| n.escape_debug().to_string())
+            .collect();
+        if copied.skipped > names.len() as u64 {
+            names.push("...".into());
+        }
+        self.say(format!(
+            "WARNING: devices and sockets are not copied, {} passed over: {}\n",
+            copied.skipped,
+            names.join(", ")
+        ))
+        .await;
+    }
+
     pub(super) async fn copy_step(&mut self, st: &mut StageState, i: &Instr) -> BuildResult<()> {
         let add = i.keyword == "ADD";
         if add
@@ -614,14 +632,18 @@ impl<'a> Build<'a> {
                 ..job
             };
             ran = match self.svc.runner.run(job, &upper, source, &self.cancel).await {
-                // A file of the context changed between its digest and its
-                // copy: what was copied is not what the key says, and is
-                // recorded under the digest of what it is.
-                Ok(true) => {
-                    key = None;
+                Ok(copied) => {
+                    // A file of the context changed between its digest and
+                    // its copy: what was copied is not what the key says,
+                    // and is recorded under the digest of what it is.
+                    if copied.changed {
+                        key = None;
+                    }
+                    if copied.skipped > 0 {
+                        self.say_skipped(&copied).await;
+                    }
                     Ok(())
                 }
-                Ok(false) => Ok(()),
                 Err(e) => Err(e),
             };
             space.set(disk_usage(&upper)?)?;

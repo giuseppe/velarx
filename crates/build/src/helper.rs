@@ -9,7 +9,7 @@ use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
 /// The most of the answer that is read.
-const MAX_ANSWER: u64 = 64 * 1024;
+pub(super) const MAX_ANSWER: u64 = 64 * 1024;
 
 /// How the talk ended.
 pub(super) enum Talked {
