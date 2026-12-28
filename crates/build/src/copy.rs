@@ -282,9 +282,10 @@ struct Dest<'a> {
     /// The entries met in the source trees that the ignore file keeps.
     kept: u64,
     /// The regular files with other links copied so far, by the node of
-    /// the source: their copy (its directory, name and node), which a copy
-    /// of another link of the source becomes a link of.
-    linked: std::collections::HashMap<(u64, u64), (OwnedFd, OsString, u64)>,
+    /// the source: their copy (its directory below the destination, name and
+    /// node), which a copy of another link of the source becomes a link of.
+    /// No descriptor: there may be very many.
+    linked: std::collections::HashMap<(u64, u64), (PathBuf, OsString, u64)>,
 }
 
 /// A node to copy: opened with `O_PATH` (`open` opens it for reading), its
@@ -623,24 +624,37 @@ impl Dest<'_> {
         self.note_path(root, rel)
     }
 
-    /// Copy the node `node` to `name` in `dst`.
-    fn copy_node(&mut self, node: Node<'_>, dst: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
+    /// Copy the node `node` to `name` in `dst`, the directory `at` of the
+    /// destination.
+    fn copy_node(
+        &mut self,
+        node: Node<'_>,
+        dst: BorrowedFd<'_>,
+        at: &Path,
+        name: &OsStr,
+    ) -> io::Result<()> {
         let Node { src, open, st, rel } = node;
         match kind(st) {
             FileType::Directory => {
                 let (out, _) = self.open_dir(dst, name, 0o700)?;
-                self.copy_contents(src, st, rel, "", out.as_fd())?;
+                self.copy_contents(src, st, rel, "", out.as_fd(), &at.join(name))?;
                 self.finish(out.as_fd(), st, self.owner(st))?;
                 copy_xattrs(open_listing(src, st)?.as_fd(), out.as_fd())
             }
-            _ => self.copy_leaf(Node { src, open, st, rel }, dst, name),
+            _ => self.copy_leaf(Node { src, open, st, rel }, dst, at, name),
         }
     }
 
     /// Copy a node that is not a directory to `name` in `dst`.
-    fn copy_leaf(&mut self, node: Node<'_>, dst: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
+    fn copy_leaf(
+        &mut self,
+        node: Node<'_>,
+        dst: BorrowedFd<'_>,
+        at: &Path,
+        name: &OsStr,
+    ) -> io::Result<()> {
         let src = node.src;
-        self.copy_leaf_node(node, dst, name)?;
+        self.copy_leaf_node(node, dst, at, name)?;
         self.note_change(src.as_fd())
     }
 
@@ -648,6 +662,7 @@ impl Dest<'_> {
         &mut self,
         node: Node<'_>,
         dst: BorrowedFd<'_>,
+        at: &Path,
         name: &OsStr,
     ) -> io::Result<()> {
         let Node { src, open, st, rel } = node;
@@ -655,12 +670,27 @@ impl Dest<'_> {
             FileType::RegularFile => {
                 let source = (st.st_dev, st.st_ino);
                 if let Some((dir, first, ino)) = self.linked.get(&source) {
-                    // (unless its copy was replaced since)
-                    if statat(dir, first.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
-                        .is_ok_and(|now| now.st_ino == *ino)
-                    {
-                        remove_tree(dst, name)?;
-                        return Ok(linkat(dir, first.as_os_str(), dst, name, AtFlags::empty())?);
+                    // (unless its copy, or a directory to it, was replaced
+                    // since)
+                    let dir = openat2_retry(
+                        self.root,
+                        if dir.as_os_str().is_empty() {
+                            Path::new(".")
+                        } else {
+                            dir
+                        },
+                        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                        Mode::empty(),
+                        BENEATH,
+                    );
+                    if let Ok(dir) = dir {
+                        if statat(&dir, first.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
+                            .is_ok_and(|now| now.st_ino == *ino)
+                        {
+                            remove_tree(dst, name)?;
+                            let first = first.as_os_str();
+                            return Ok(linkat(&dir, first, dst, name, AtFlags::empty())?);
+                        }
                     }
                 }
                 self.spend(st.st_size.max(0) as u64, 0)?;
@@ -687,8 +717,7 @@ impl Dest<'_> {
                 self.finish(out.as_fd(), st, self.owner(st))?;
                 copy_xattrs(attrs.as_fd(), out.as_fd())?;
                 if st.st_nlink > 1 {
-                    let dir = rustix::io::fcntl_dupfd_cloexec(dst, 0)?;
-                    let copy = (dir, name.to_owned(), fstat(&out)?.st_ino);
+                    let copy = (at.to_path_buf(), name.to_owned(), fstat(&out)?.st_ino);
                     self.linked.insert(source, copy);
                 }
                 Ok(())
@@ -727,10 +756,12 @@ impl Dest<'_> {
         rel: Option<&str>,
         below: &str,
         out: BorrowedFd<'_>,
+        at: &Path,
     ) -> io::Result<()> {
         let mut w = CopyWalk {
             d: &mut *self,
             dst: Cursor::new(rustix::io::fcntl_dupfd_cloexec(out, 0)?)?,
+            at: at.to_path_buf(),
         };
         let state = CopyDir {
             rel: rel.map(str::to_string),
@@ -769,6 +800,8 @@ struct CopyDir {
 struct CopyWalk<'d, 'a> {
     d: &'d mut Dest<'a>,
     dst: Cursor,
+    /// Where the destination of the walk is in the destination.
+    at: PathBuf,
 }
 
 impl Visit for CopyWalk<'_, '_> {
@@ -825,7 +858,12 @@ impl Visit for CopyWalk<'_, '_> {
                 st: &cst,
                 rel: child_rel.as_deref(),
             };
-            d.copy_leaf(node, self.dst.fd(), child)?;
+            // (only a file with other links is remembered by where it is)
+            let at = match cst.st_nlink > 1 {
+                true => self.at.join(self.dst.path().iter().collect::<PathBuf>()),
+                false => PathBuf::new(),
+            };
+            d.copy_leaf(node, self.dst.fd(), &at, child)?;
             return Ok(None);
         }
         // An ignored directory: what a `!` pattern takes back from it is
@@ -1748,10 +1786,11 @@ fn copy_source(
         // the owner, mode and times of the source directory are not its,
         // as buildah's (`COPY dir /etc` left /etc with the mode of dir).
         if parts(&item.dst).next().is_none() {
-            return d.copy_contents(&src, &st, Some(&to), &below, d.root);
+            return d.copy_contents(&src, &st, Some(&to), &below, d.root, Path::new(""));
         }
         let out = d.open_path(&item.dst)?;
-        return d.copy_contents(&src, &st, Some(&to), &below, out.as_fd());
+        let at = Path::new(item.dst.trim_start_matches('/'));
+        return d.copy_contents(&src, &st, Some(&to), &below, out.as_fd(), at);
     }
     if d.job.add && kind(&st) == FileType::RegularFile {
         if let Some(k) = extracted_as(&open, &st)? {
@@ -1778,7 +1817,8 @@ fn copy_source(
         st: &st,
         rel: Some(rel),
     };
-    d.copy_node(node, out.as_fd(), OsStr::new(name))
+    let at = Path::new(parent.trim_start_matches('/'));
+    d.copy_node(node, out.as_fd(), at, OsStr::new(name))
 }
 
 #[cfg(test)]
