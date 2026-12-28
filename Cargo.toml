@@ -473,7 +473,10 @@ workspace = true
 # size its header says (src/builder.rs), and a file that shrank since is an
 # error, so the next header follows the data of a file that changed;
 # the times of an unpacked entry are set with std (`File::set_times`,
-# `fs::set_times_nofollow`; src/entry.rs), not the filetime crate.
+# `fs::set_times_nofollow`; src/entry.rs), not the filetime crate; the data
+# of a long name or PAX header is at most 1 MiB, as Go's reader takes (it was
+# read whole into memory, whatever the header said, before the caller saw the
+# entry; src/entry.rs `read_all`).
 # composefs 0.9.4 hashes with the sha2 crate instead of openssl
 # (vendor/composefs/src/digest.rs): the processes that read layer images and
 # make no request (velarx-monitor, the frontends' closures) link no TLS

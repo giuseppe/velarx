@@ -2225,6 +2225,32 @@ mod tests {
         assert_eq!(std::fs::read_to_string(s.out.join("x")).unwrap(), "f[1]");
     }
 
+    /// A long name is kept in memory to read the entry after it: one said
+    /// to be of gigabytes is refused before any of it is read.
+    #[test]
+    fn a_long_name_of_gigabytes_is_not_read() {
+        let s = setup();
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::GNULongName);
+        h.set_size(8 << 30);
+        h.set_cksum();
+        let mut bytes = h.as_bytes().to_vec();
+        bytes.resize(2048, b'a');
+        let e = tar::Archive::new(&bytes[..])
+            .entries()
+            .unwrap()
+            .next()
+            .unwrap()
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("more than 1 MiB"), "{e}");
+        std::fs::write(s.ctx.join("long.tar"), &bytes).unwrap();
+        let mut j = job(&[("long.tar", "/x", true)]);
+        j.add = true;
+        run_job(&s, &j).unwrap();
+        assert_eq!(files(&s.out.join("x")), ["long.tar"]);
+    }
+
     /// The answer of a job fits in what is read of it, whatever the names
     /// of what it passed over, and a device of an archive is one of them.
     #[test]
