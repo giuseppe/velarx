@@ -28,11 +28,10 @@ use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path};
 use velarx_base::walk::{Cursor, Visit, Walk};
-use velarx_sys::fs::openat2_retry;
+use velarx_sys::fs::{openat2_retry, openat_in_root};
 use velarx_wire::cp::MAX_DEPTH;
 use velarx_wire::parse::{fnmatch, has_glob, Ignore};
 
-const IN_ROOT: ResolveFlags = ResolveFlags::IN_ROOT.union(ResolveFlags::NO_MAGICLINKS);
 const BENEATH: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_MAGICLINKS);
@@ -264,12 +263,11 @@ impl Opener<'_> {
         let flags = OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let fd = match self {
             Opener::At(dir, name) => openat(dir, *name, flags | OFlags::NOFOLLOW, Mode::empty())?,
-            Opener::InRoot(root, rel) => openat2_retry(
+            Opener::InRoot(root, rel) => openat_in_root(
                 *root,
                 if rel.is_empty() { "." } else { rel },
                 flags,
-                Mode::empty(),
-                IN_ROOT,
+                ResolveFlags::empty(),
             )?,
         };
         same_node(&fd, st)?;
@@ -538,12 +536,11 @@ impl Dest<'_> {
         if self.job.unchanged_since.is_none() || self.changed {
             return Ok(());
         }
-        match openat2_retry(
+        match openat_in_root(
             root,
             if rel.is_empty() { "." } else { rel },
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            IN_ROOT,
+            OFlags::PATH | OFlags::DIRECTORY,
+            ResolveFlags::empty(),
         ) {
             Ok(dir) => self.note_change(dir.as_fd())?,
             Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
@@ -820,12 +817,11 @@ fn expand_glob(
         for p in found {
             // (to look a name up takes no permission to list)
             let access = if glob { OFlags::RDONLY } else { OFlags::PATH };
-            let dir = match openat2_retry(
+            let dir = match openat_in_root(
                 root,
                 if p.is_empty() { "." } else { p.as_str() },
-                access | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-                IN_ROOT,
+                access | OFlags::DIRECTORY,
+                ResolveFlags::empty(),
             ) {
                 Ok(d) => d,
                 Err(
@@ -1299,12 +1295,11 @@ pub fn digest(job: &CopyJob, source: OwnedFd) -> io::Result<String> {
     for (_, found) in context_matches(job, &ignore, root, &mut Vec::new())? {
         h.field(&(found.len() as u64).to_le_bytes());
         for rel in found {
-            let src = openat2_retry(
+            let src = openat_in_root(
                 root,
                 if rel.is_empty() { "." } else { rel.as_str() },
-                OFlags::PATH | OFlags::CLOEXEC,
-                Mode::empty(),
-                IN_ROOT,
+                OFlags::PATH,
+                ResolveFlags::empty(),
             )?;
             let st = fstat(&src)?;
             h.node(&src, &Opener::InRoot(root, &rel), &st, &rel)?;
@@ -1462,12 +1457,11 @@ fn links_on_path(root: BorrowedFd<'_>, rel: &str) -> rustix::io::Result<Vec<Owne
     let mut at = std::path::PathBuf::new();
     while let Some(c) = rest.pop() {
         let next = at.join(&c);
-        let fd = openat2_retry(
+        let fd = openat_in_root(
             root,
             next.as_path(),
-            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-            IN_ROOT,
+            OFlags::PATH | OFlags::NOFOLLOW,
+            ResolveFlags::empty(),
         )?;
         if kind(&fstat(&fd)?) != FileType::Symlink {
             at = next;
@@ -1506,12 +1500,11 @@ fn copy_source(
         dst: clean,
         ..item.clone()
     };
-    let src = openat2_retry(
+    let src = openat_in_root(
         root,
         if rel.is_empty() { "." } else { rel },
-        OFlags::PATH | OFlags::CLOEXEC,
-        Mode::empty(),
-        IN_ROOT,
+        OFlags::PATH,
+        ResolveFlags::empty(),
     )
     .map_err(|e| match e {
         rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR => not_found(&item.src),

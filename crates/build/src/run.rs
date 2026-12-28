@@ -110,13 +110,7 @@ fn resolve_in(root: &Path, rel: &str, create: bool) -> std::io::Result<PathBuf> 
     let root_fd = open_path_dir(root)?;
     let root_real = std::fs::read_link(velarx_sys::fd::proc_path(&root_fd))?;
     let open = |p: &Path| {
-        velarx_sys::fs::openat2_retry(
-            root_fd.as_fd(),
-            p,
-            OFlags::PATH | OFlags::CLOEXEC,
-            Mode::empty(),
-            IN_ROOT,
-        )
+        velarx_sys::fs::openat_in_root(root_fd.as_fd(), p, OFlags::PATH, ResolveFlags::empty())
     };
     // the path so far, relative to the root, without links
     let mut so_far = PathBuf::new();
@@ -126,12 +120,11 @@ fn resolve_in(root: &Path, rel: &str, create: bool) -> std::io::Result<PathBuf> 
         fd = match open(&next) {
             Ok(fd) => fd,
             Err(rustix::io::Errno::NOENT) if create => {
-                let dir = velarx_sys::fs::openat2_retry(
+                let dir = velarx_sys::fs::openat_in_root(
                     root_fd.as_fd(),
                     so_far.as_path().join(".").as_path(),
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                    IN_ROOT,
+                    OFlags::RDONLY | OFlags::DIRECTORY,
+                    ResolveFlags::empty(),
                 )?;
                 match rustix::fs::mkdirat(&dir, c, Mode::from_raw_mode(0o755)) {
                     Ok(()) | Err(rustix::io::Errno::EXIST) => {}
@@ -739,14 +732,13 @@ impl Build<'_> {
         since: Option<(i64, i64)>,
         space: &mut Reservation,
     ) -> BuildResult<(PathBuf, bool)> {
-        use rustix::fs::{FileType, Mode, OFlags};
+        use rustix::fs::{FileType, OFlags};
         let is_dir = rel.is_empty() || {
-            let node = velarx_sys::fs::openat2_retry(
+            let node = velarx_sys::fs::openat_in_root(
                 root.as_fd(),
                 rel,
-                OFlags::PATH | OFlags::CLOEXEC,
-                Mode::empty(),
-                IN_ROOT,
+                OFlags::PATH,
+                ResolveFlags::empty(),
             )
             .map_err(std::io::Error::from)?;
             FileType::from_raw_mode(

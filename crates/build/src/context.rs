@@ -38,8 +38,6 @@ pub struct BuildContext {
     ignore_text: Option<String>,
 }
 
-pub(super) const IN_ROOT: ResolveFlags = ResolveFlags::IN_ROOT.union(ResolveFlags::NO_MAGICLINKS);
-
 impl BuildContext {
     /// The directory `dir` of the engine's host, opened now.
     pub fn new(dir: &Path, containerfile: Option<&Path>) -> BuildResult<Self> {

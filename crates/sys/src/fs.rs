@@ -249,23 +249,47 @@ pub fn openat2_retry<P: rustix::path::Arg + Copy>(
     }
 }
 
-/// Open the file `rel` read-only as it is in the file system whose root is
-/// `root`: links are followed but stay inside it (`RESOLVE_IN_ROOT`, no
-/// magic links, `extra` more), a leading `/` is the root (the kernel starts
-/// an absolute path at `root` with `RESOLVE_IN_ROOT`).  It does not block on
-/// a fifo in the way (`O_NONBLOCK`) and tries again on `EAGAIN`.
+/// Open `rel` as it is in the file system whose root is `root`: the way to
+/// resolve a path whose links are followed.  They stay inside `root`, as
+/// `..` does (`RESOLVE_IN_ROOT`, no magic links, `extra` more), and a
+/// leading `/` is the root.  `O_CLOEXEC` is added to `flags`, and `EAGAIN`
+/// tried again.  It needs `openat2`: there is no other way without it.  It
+/// opens what is there and creates nothing: `O_CREAT` and `O_TMPFILE` are
+/// refused (there is no mode to give the file).  `extra` of
+/// `RESOLVE_NO_SYMLINKS` asks for a path that has no link.
+pub fn openat_in_root<P: rustix::path::Arg + Copy>(
+    root: BorrowedFd<'_>,
+    rel: P,
+    flags: rustix::fs::OFlags,
+    extra: rustix::fs::ResolveFlags,
+) -> rustix::io::Result<OwnedFd> {
+    use rustix::fs::{OFlags, ResolveFlags};
+    if flags.contains(OFlags::CREATE) || flags.contains(OFlags::TMPFILE) {
+        return Err(rustix::io::Errno::INVAL);
+    }
+    openat2_retry(
+        root,
+        rel,
+        flags | OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS | extra,
+    )
+}
+
+/// The file `rel` of the file system whose root is `root` opened for reading
+/// (see [`openat_in_root`]).  It does not block on a fifo in the way
+/// (`O_NONBLOCK`).
 pub fn open_in_root<P: rustix::path::Arg + Copy>(
     root: BorrowedFd<'_>,
     rel: P,
     extra: rustix::fs::ResolveFlags,
 ) -> rustix::io::Result<OwnedFd> {
-    use rustix::fs::{OFlags, ResolveFlags};
-    openat2_retry(
+    use rustix::fs::OFlags;
+    openat_in_root(
         root,
         rel,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS | extra,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY,
+        extra,
     )
 }
 
@@ -390,7 +414,7 @@ pub fn make_dir_beneath(dir: BorrowedFd<'_>, name: &str) -> std::io::Result<(Own
 
 #[cfg(test)]
 mod tests {
-    use super::{make_dir_beneath, open_beneath, Beneath, BeneathError};
+    use super::{make_dir_beneath, open_beneath, openat_in_root, Beneath, BeneathError};
     use rustix::io::Errno;
     use std::os::fd::AsFd;
     use std::path::Path;
@@ -583,6 +607,62 @@ mod tests {
         let f = std::fs::File::open("/proc/self/ns/user").unwrap();
         // (what the kernel says is not ours to test: it must not fail badly)
         let _ = super::handle_of(std::os::fd::AsFd::as_fd(&f));
+    }
+
+    /// A link, absolute or going up, names what the root has there: what is
+    /// outside of it is never opened.
+    #[test]
+    fn a_link_resolves_in_the_root_and_never_out_of_it() {
+        let (tmp, d) = layout();
+        let root = tmp.path().join("d");
+        let outside = tmp.path().join("outside");
+        for (name, target) in [
+            ("abs", outside.to_str().unwrap()),
+            ("up", "../outside"),
+            ("far", "../../../../../../etc/passwd"),
+            ("dir_abs", tmp.path().to_str().unwrap()),
+            ("dir_up", ".."),
+            ("sub/back", "/file"),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(name)).unwrap();
+        }
+        for name in ["abs", "up", "far", "dir_abs/outside", "dir_up/outside"] {
+            assert_eq!(in_root(&d, name).unwrap_err(), Errno::NOENT, "{name}");
+        }
+        // The same names, of what the root holds.
+        std::fs::write(root.join("outside"), b"inside").unwrap();
+        for name in ["up", "dir_up/outside"] {
+            assert_eq!(in_root(&d, name).unwrap(), "inside", "{name}");
+        }
+        assert_eq!(in_root(&d, "sub/back").unwrap(), "in");
+    }
+
+    /// `..` and a leading `/` stop at the root.
+    #[test]
+    fn dot_dot_never_leaves_the_root() {
+        let (tmp, d) = layout();
+        for name in ["../outside", "sub/../../outside", "/../../outside"] {
+            assert_eq!(in_root(&d, name).unwrap_err(), Errno::NOENT, "{name}");
+        }
+        let absolute = tmp.path().join("outside");
+        assert_eq!(
+            in_root(&d, absolute.to_str().unwrap()).unwrap_err(),
+            Errno::NOENT
+        );
+        for name in ["../../file", "/file", "sub/../../file"] {
+            assert_eq!(in_root(&d, name).unwrap(), "in", "{name}");
+        }
+    }
+
+    /// What `openat_in_root` reads of `name`.
+    fn in_root(d: &std::fs::File, name: &str) -> Result<String, Errno> {
+        let fd = openat_in_root(
+            d.as_fd(),
+            name,
+            rustix::fs::OFlags::RDONLY,
+            rustix::fs::ResolveFlags::empty(),
+        )?;
+        Ok(std::io::read_to_string(std::fs::File::from(fd)).unwrap())
     }
 
     /// A directory is made below the descriptor and opened as a place; one

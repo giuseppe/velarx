@@ -291,13 +291,12 @@ pub fn overlay_flags(userxattr: bool, volatile: bool) -> Vec<&'static str> {
 /// link to `/proc/mounts`, which `mount` in the container reads, owned
 /// as `/etc` is.  A root without `/etc` is left as it is.
 pub fn mtab_link(root: std::os::fd::BorrowedFd<'_>) -> rustix::io::Result<()> {
-    use rustix::fs::{AtFlags, Gid, Mode, OFlags, ResolveFlags, Uid};
-    let etc = match velarx_sys::fs::openat2_retry(
+    use rustix::fs::{AtFlags, Gid, OFlags, ResolveFlags, Uid};
+    let etc = match velarx_sys::fs::openat_in_root(
         root,
         "etc",
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::IN_ROOT,
+        OFlags::PATH | OFlags::DIRECTORY,
+        ResolveFlags::empty(),
     ) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(()),

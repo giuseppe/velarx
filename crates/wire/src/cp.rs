@@ -27,7 +27,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use velarx_base::walk::{Visit, Walk};
 use velarx_overlay_core::{class, Class};
-use velarx_sys::fs::{open_beneath, openat2_retry, Beneath};
+use velarx_sys::fs::{open_beneath, openat_in_root, Beneath};
 
 /// The deepest directory tree archived or extracted.
 pub const MAX_DEPTH: usize = 4096;
@@ -65,11 +65,6 @@ pub fn split_path(clean: &str) -> (String, String) {
     }
 }
 
-/// What a resolved path is opened with: in the root, no link at all.
-const RESOLVED: ResolveFlags = ResolveFlags::IN_ROOT
-    .union(ResolveFlags::NO_SYMLINKS)
-    .union(ResolveFlags::NO_MAGICLINKS);
-
 /// Open `path` resolved in `root` as its root directory (links are followed
 /// but never lead out of it); `follow_last` false keeps a link in the last
 /// component.
@@ -104,8 +99,9 @@ pub fn open_in_root(
 pub fn open_resolved(root: BorrowedFd<'_>, path: &str, flags: OFlags) -> io::Result<OwnedFd> {
     let rel = path.trim_start_matches('/');
     let rel = if rel.is_empty() { "." } else { rel };
-    let flags = flags | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    openat2_retry(root, rel, flags, Mode::empty(), RESOLVED).map_err(io::Error::from)
+    let flags = flags | OFlags::NOFOLLOW;
+    // (no link at all: the path has none)
+    openat_in_root(root, rel, flags, ResolveFlags::NO_SYMLINKS).map_err(io::Error::from)
 }
 
 /// The path `path` designates in `root`, every link resolved as the
