@@ -336,6 +336,27 @@ opt-level = 3
 [profile.dev.package.velarx-toc-core]
 opt-level = 3
 
+[profile.dev.package.velarx-mcs-core]
+opt-level = 3
+
+[profile.dev.package.velarx-reconcile-core]
+opt-level = 3
+
+[profile.dev.package.velarx-idmap-core]
+opt-level = 3
+
+[profile.dev.package.velarx-policy-core]
+opt-level = 3
+
+[profile.dev.package.velarx-plan-core]
+opt-level = 3
+
+[profile.dev.package.velarx-lazy-core]
+opt-level = 3
+
+[profile.dev.package.velarx-dns-core]
+opt-level = 3
+
 # Size first: the crates on the hot paths of a pull (hashing, inflate, the
 # QUIC transport of the peers and its runtime, the unpacking of a layer, its
 # files and its tar-split) keep opt-level 3: at "z" a `Vec::resize` of bytes
