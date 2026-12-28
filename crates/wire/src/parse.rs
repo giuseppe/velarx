@@ -8,9 +8,10 @@
 //! continued instruction, a byte order mark at the start is ignored, `$NAME`,
 //! `${NAME}`, `${NAME:-word}`, `${NAME:+word}`, `${NAME:?word}`, `${NAME#pat}`,
 //! `${NAME##pat}`, `${NAME%pat}`, `${NAME%%pat}` and `${NAME/pat/word}` (also
-//! `//`, `/#` and `/%`) are expanded outside single quotes (any other form
-//! is an error), and the exec form of RUN, CMD, ENTRYPOINT, SHELL, COPY, ADD and
-//! VOLUME is a JSON array of strings.  RUN, COPY and ADD take
+//! `//`, `/#` and `/%`; a `pat` has `*` and `?`, no classes) are expanded
+//! outside single quotes (any other form is an error), and the exec form of
+//! RUN, CMD, ENTRYPOINT, SHELL, COPY, ADD and VOLUME is a JSON array of
+//! strings.  RUN, COPY and ADD take
 //! here-documents (`<<EOF`, `<<-EOF`, `<<"EOF"`, several on a line): their
 //! lines follow the instruction, verbatim, up to the line of the delimiter.
 
@@ -728,7 +729,7 @@ impl<'a> Expand<'a> {
                 let cuts = boundaries(&value);
                 let kept = if op == '#' {
                     // (the longest prefix when greedy: the cuts from the end)
-                    let matches = |&&i: &&usize| fnmatch(&pat, &value[..i]);
+                    let matches = |&&i: &&usize| shell_match(&pat, &value[..i]);
                     let cut = if greedy {
                         cuts.iter().rev().find(matches)
                     } else {
@@ -736,7 +737,7 @@ impl<'a> Expand<'a> {
                     };
                     cut.map_or(&value[..], |&i| &value[i..])
                 } else {
-                    let matches = |&&i: &&usize| fnmatch(&pat, &value[i..]);
+                    let matches = |&&i: &&usize| shell_match(&pat, &value[i..]);
                     let cut = if greedy {
                         cuts.iter().find(matches)
                     } else {
@@ -773,7 +774,7 @@ impl<'a> Expand<'a> {
                         .iter()
                         .rev()
                         .filter(|&&j| j > at && (mode != '%' || j == value.len()))
-                        .find(|&&j| fnmatch(&pat, &value[at..j]));
+                        .find(|&&j| shell_match(&pat, &value[at..j]));
                     match hit {
                         Some(&j) => {
                             result.push_str(&rep);
@@ -880,10 +881,22 @@ pub fn expand(s: &str, escape: char, lookup: Lookup<'_>) -> Result<String, Strin
         .unwrap_or_default())
 }
 
-/// Whether the shell pattern `pat` matches all of `name` (`*`, `?`,
-/// `[a-z]`, `[!a]`, `\x`).  `/` is not special: the callers match one
-/// component at a time.
+/// Whether the pattern `pat` matches all of `name` (`*`, `?`, `[a-z]`,
+/// `[^a]`, `\x`), as Go's `filepath.Match`, which BuildKit, podman,
+/// containerd and CRI-O use: a `!` in a class is itself.  `/` is not
+/// special: the callers match one component at a time.
 pub fn fnmatch(pat: &str, name: &str) -> bool {
+    glob(pat, name, true)
+}
+
+/// Whether the pattern `pat` of `${NAME#pat}` and the like matches all of
+/// `value`, as BuildKit's: `*` (also a `/`), `?` and `\x`, and no classes,
+/// a `[` is itself.
+fn shell_match(pat: &str, value: &str) -> bool {
+    glob(pat, value, false)
+}
+
+fn glob(pat: &str, name: &str, classes: bool) -> bool {
     let p: Vec<char> = pat.chars().collect();
     let n: Vec<char> = name.chars().collect();
     // The positions to go back to after a `*`.
@@ -897,7 +910,7 @@ pub fn fnmatch(pat: &str, name: &str) -> bool {
                 continue;
             }
             Some('?') => Some(1),
-            Some('[') => class(&p[pi..], n[ni])
+            Some('[') if classes => class(&p[pi..], n[ni])
                 .filter(|(m, _)| *m)
                 .map(|(_, len)| len),
             Some('\\') if pi + 1 < p.len() => (p[pi + 1] == n[ni]).then_some(2),
@@ -926,7 +939,7 @@ pub fn fnmatch(pat: &str, name: &str) -> bool {
 /// and the length of the class.  `None` if it is not a class.
 fn class(p: &[char], c: char) -> Option<(bool, usize)> {
     let mut i = 1;
-    let negate = matches!(p.get(i), Some('!') | Some('^'));
+    let negate = p.get(i) == Some(&'^');
     if negate {
         i += 1;
     }
@@ -1214,9 +1227,11 @@ mod tests {
         assert_eq!(ok("${V##*}"), "");
         assert_eq!(ok("${V%*}"), "hello.tar.gz");
         assert_eq!(ok("${V#hello.tar.g}"), "z");
-        // escapes, quotes and classes in the patterns and the words
+        // escapes and quotes in the patterns and the words
         assert_eq!(ok("${P//\\//_}"), "a_b_c");
-        assert_eq!(ok("${V//[.]/-}"), "hello-tar-gz");
+        // (no classes, as BuildKit: a `[` is itself)
+        assert_eq!(ok("${V//[.]/-}"), "hello.tar.gz");
+        assert_eq!(ok("${U:-a[.]b}"), "a[.]b");
         assert_eq!(ok("${V/t?r/X}"), "hello.X.gz");
         assert_eq!(ok("${V//\\*/x}"), "hello.tar.gz");
         assert_eq!(ok("${U:-'a}b'}"), "a}b");
@@ -1467,7 +1482,8 @@ mod tests {
         assert!(fnmatch("secret?", "secret1"));
         assert!(!fnmatch("secret?", "secret12"));
         assert!(fnmatch("[a-c]x", "bx"));
-        assert!(!fnmatch("[!a-c]x", "bx"));
+        assert!(!fnmatch("[^a-c]x", "bx"));
+        assert!(fnmatch("[!a]", "!") && fnmatch("[!a]", "a") && !fnmatch("[!a]", "b"));
         assert!(fnmatch("[]]", "]"));
         assert!(fnmatch("a*b*c", "aXXbYYc"));
         assert!(fnmatch("\\*", "*"));

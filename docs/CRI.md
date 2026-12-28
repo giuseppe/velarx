@@ -108,7 +108,7 @@ The keys, their defaults and what they are of CRI-O's are in
   is the engine's `infra_image`.
 * `pinned_images` (or `--pinned-image PATTERN`, repeated, which takes their
   place) is CRI-O's `pinned_images`: an image whose name, digest or id
-  matches a pattern (`*`, `?`, `[a-z]`; a name is matched whole, so
+  matches a pattern (`*`, `?`, `[a-z]`, `[^a-z]`; a name is matched whole, so
   `registry.k8s.io/*` or `*pause*`) is reported as pinned and the kubelet's
   image garbage collection leaves it.
 * `default_capabilities` is CRI-O's (pkg/config/config.go:478, the same
