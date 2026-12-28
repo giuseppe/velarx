@@ -438,7 +438,13 @@ async fn a_repair_and_a_collection_never_take_what_a_starting_pull_uses() {
     let id = s.e.pull().await.unwrap().id;
     let churn = s.other("churn", None);
     assert_eq!(churn.says().await, "round");
-    for i in 0..300 {
+    // (each pull is a chance to meet the churn: many only in a slow run)
+    let pulls = if std::env::var_os("VELARX_SLOW_TESTS").is_some() {
+        300
+    } else {
+        30
+    };
+    for i in 0..pulls {
         // (stored, and no image uses it)
         s.e.db.delete_image(&id).await.unwrap();
         let pulled =
