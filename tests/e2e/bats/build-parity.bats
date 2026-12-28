@@ -450,7 +450,7 @@ EOT
     kill "$(cat "$WORKDIR/registry.pid")" 2> /dev/null
 }
 
-@test "build: a ! pattern takes back from an ignored directory only where it names it" {
+@test "build: a ! pattern takes back from an ignored directory where it names it, or everywhere with a wildcard" {
     local ctx=$WORKDIR/ictx
     mkdir -p "$ctx/subdir1" "$ctx/subdir2"
     touch "$ctx/subdir1/sub1" "$ctx/subdir1/sub2" "$ctx/subdir2/sub1"
@@ -458,7 +458,11 @@ EOT
     printf 'subdir1\nsubdir2\n!subdir1/sub1*\n!*/sub1*\n' > "$ctx/.dockerignore"
     sh_ image build -q -o "$WORKDIR/iout" "$ctx" > /dev/null
     check "build" 0 $?
-    check "the files kept" "d/subdir1/sub1" "$(cd "$WORKDIR/iout" && find d/subdir1 d/subdir2 -type f | sort)"
+    check "a wildcard looks everywhere" "d/subdir1/sub1 d/subdir2/sub1" "$(cd "$WORKDIR/iout" && echo $(find d/subdir1 d/subdir2 -type f | sort))"
+    printf 'subdir1\nsubdir2\n!subdir1/sub1\n' > "$ctx/.dockerignore"
+    sh_ image build -q --no-cache -o "$WORKDIR/iout2" "$ctx" > /dev/null
+    check "build" 0 $?
+    check "a name looks there only" "d/subdir1/sub1" "$(cd "$WORKDIR/iout2" && echo $(find d -path 'd/subdir*' -type f))"
 }
 
 @test "build: a wildcard in any component of a COPY source matches as buildah's" {
@@ -525,6 +529,27 @@ EOT
     tar -C "$ctx" -c . | sh_ image build -q --no-cache -t localhost/e2e-ignored:1 - > /dev/null
     check "a context sent as a tar" 0 $?
     sh_ rmi localhost/e2e-ignored:1 > /dev/null 2>&1
+}
+
+@test "build: a ! pattern takes back from an ignored directory that is a COPY source" {
+    local ctx=$WORKDIR/nctx how
+    mkdir -p "$ctx/d/sub"
+    touch "$ctx/d/keep" "$ctx/d/other" "$ctx/d/sub/other"
+    printf 'd\n!d/keep\n' > "$ctx/.dockerignore"
+    printf 'FROM scratch\nCOPY d /x/\n' > "$ctx/Containerfile"
+    for how in dir tar; do
+        if [ "$how" = dir ]; then
+            sh_ image build -q --no-cache -o "$WORKDIR/n$how" "$ctx" > /dev/null
+        else
+            tar -C "$ctx" -c . | sh_ image build -q --no-cache -o "$WORKDIR/n$how" - > /dev/null
+        fi
+        check "build of a $how" 0 $?
+        check "...only what is taken back" x/keep "$(cd "$WORKDIR/n$how" && find . -type f -printf '%P\n')"
+    done
+    printf 'd\n!d/none\n' > "$ctx/.dockerignore"
+    out=$(sh_ image build -q --no-cache "$ctx" 2>&1)
+    check "with nothing to take back" 125 $?
+    check_match "...there is no source" "no such file or directory" "$out"
 }
 
 @test "build: a WORKDIR the image lacks is made, owned by the USER" {

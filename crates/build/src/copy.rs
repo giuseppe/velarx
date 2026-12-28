@@ -233,6 +233,8 @@ struct Dest<'a> {
     cancel: &'a Cancel,
     /// A node copied changed at or after `job.unchanged_since`.
     changed: bool,
+    /// The entries met in the source trees that the ignore file keeps.
+    kept: u64,
     /// The regular files with other links copied so far, by the node of
     /// the source: their copy (its directory, name and node), which a copy
     /// of another link of the source becomes a link of.
@@ -716,6 +718,9 @@ impl Visit for CopyWalk<'_, '_> {
             }
             None => None,
         };
+        if child_rel.is_some() && !ignored {
+            d.kept += 1;
+        }
         let fd = openat(
             dir,
             child,
@@ -765,7 +770,11 @@ impl Visit for CopyWalk<'_, '_> {
         let (_, sub) = self.dst.ascend()?;
         self.d.note_change(dir.as_fd())?;
         if state.ignored {
-            if state.created && list(sub.as_fd())?.is_empty() {
+            // (one that was there is left as it is, as BuildKit leaves it)
+            if !state.created {
+                return Ok(());
+            }
+            if list(sub.as_fd())?.is_empty() {
                 drop(sub);
                 unlinkat(self.dst.fd(), name, AtFlags::REMOVEDIR)?;
             } else {
@@ -1132,6 +1141,7 @@ pub fn run(
         entries: Default::default(),
         cancel,
         changed: false,
+        kept: 0,
         linked: Default::default(),
     };
     run_dest(&mut d, source)?;
@@ -1169,8 +1179,15 @@ fn run_dest(d: &mut Dest<'_>, source: OwnedFd) -> io::Result<()> {
             let matches = context_matches(job, &d.ignore, source.as_fd(), &mut listed)?;
             let several = matches.iter().map(|(_, f)| f.len()).sum::<usize>() > 1;
             for (item, found) in matches {
+                // (with nothing taken back from the directories the ignore
+                // file leaves out, there is no source)
+                let taken_back = found.iter().all(|m| m.taken_back);
+                let kept = d.kept;
                 for found in found {
                     copy_source(d, source.as_fd(), item, &found, several)?;
+                }
+                if taken_back && d.kept == kept {
+                    return Err(not_found(&item.src));
                 }
             }
             // (a match of a glob removed since the digest is not copied:
@@ -1190,13 +1207,20 @@ struct Match {
     /// Where its links lead, a path without any: what the ignore patterns
     /// were asked about, and what is opened.
     to: PathBuf,
+    /// The ignore file leaves this directory out, but for what a `!`
+    /// pattern takes back from it.
+    taken_back: bool,
 }
 
 impl Match {
     /// What was matched, opened: no link is followed, so it is what is at
     /// the path the patterns allowed.
     fn open(&self, root: BorrowedFd<'_>) -> io::Result<OwnedFd> {
-        open_resolved(root, &self.to, OFlags::PATH)
+        let mut flags = OFlags::PATH;
+        if self.taken_back {
+            flags |= OFlags::DIRECTORY;
+        }
+        open_resolved(root, &self.to, flags)
     }
 }
 
@@ -1446,7 +1470,9 @@ fn missing(e: &io::Error) -> bool {
 
 /// What the path `rel` of the tree names, or `None` when the ignore file
 /// leaves it out: what it leaves out is not in the context, so a link to it
-/// leads nowhere, as with BuildKit, which is not sent it.  An error
+/// leads nowhere, as with BuildKit, which is not sent it.  A directory it
+/// leaves out is there for what a `!` pattern may take back from it, which
+/// the patterns alone say (the copy tells whether anything was).  An error
 /// [`missing`] when nothing is at `rel`.
 fn in_context(root: BorrowedFd<'_>, ignore: &Ignore, rel: &str) -> io::Result<Option<Match>> {
     let left_out = |p: &str| !p.is_empty() && ignore.ignored(p);
@@ -1460,13 +1486,22 @@ fn in_context(root: BorrowedFd<'_>, ignore: &Ignore, rel: &str) -> io::Result<Op
         Err(e) if missing(&e) => return gone(),
         Err(e) => return Err(e),
     };
-    if left_out(&found.to.to_string_lossy()) || found.links.iter().any(|p| left_out(p)) {
+    if found.links.iter().any(|p| left_out(p)) {
         return Ok(None);
     }
-    Ok(Some(Match {
+    let mut m = Match {
         rel: rel.to_string(),
         to: found.to,
-    }))
+        taken_back: false,
+    };
+    let to = m.to.to_string_lossy();
+    if left_out(&to) {
+        if !ignore.may_take_back(&to) {
+            return Ok(None);
+        }
+        m.taken_back = true;
+    }
+    Ok(Some(m))
 }
 
 fn copy_source(
@@ -2177,6 +2212,57 @@ mod tests {
             (m.mode(), m.uid(), m.gid(), m.mtime(), m.mtime_nsec())
         };
         assert_eq!(of(s.out.join("t/top.txt")), of(s.ctx.join("top.txt")));
+    }
+
+    /// An ignored directory is a source for what a `!` pattern takes back
+    /// from it, and only when that is something.
+    #[test]
+    fn an_ignored_directory_with_exceptions_is_copied() {
+        let s = setup();
+        let ignoring = |src: &str, patterns: &[&str]| {
+            let mut j = job(&[(src, "/x", true)]);
+            j.ignore = patterns.iter().map(|p| p.to_string()).collect();
+            j
+        };
+        for patterns in [
+            &["a", "!a/nothing"][..],
+            &["a", "!a/sub/nothing"],
+            &["a", "!*/nothing"],
+        ] {
+            let e = run_job(&s, &ignoring("a", patterns)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{patterns:?}");
+        }
+        // (a wildcard in an exception looks into every directory, as
+        // BuildKit does)
+        run_job(&s, &ignoring("a", &["a", "!*/one.txt"])).unwrap();
+        assert_eq!(files(&s.out.join("x")), ["one.txt"]);
+        std::fs::remove_dir_all(s.out.join("x")).unwrap();
+        for src in ["a", "?"] {
+            let j = ignoring(src, &["a", "!a/sub/two.log"]);
+            let d = digest_of(&s, &j).unwrap();
+            run_job(&s, &j).unwrap();
+            assert_eq!(files(&s.out.join("x")), ["sub/two.log"], "{src}");
+            std::fs::write(s.ctx.join("a/one.txt"), "changed").unwrap();
+            assert_eq!(digest_of(&s, &j).unwrap(), d, "{src}");
+            std::fs::remove_dir_all(s.out.join("x")).unwrap();
+        }
+    }
+
+    /// A directory that was there is not given the mode of an ignored one.
+    #[test]
+    fn an_ignored_directory_leaves_the_one_that_was_there() {
+        let s = setup();
+        for (dir, mode) in [("p/d", 0o750), ("q/d", 0o700)] {
+            std::fs::create_dir_all(s.ctx.join(dir)).unwrap();
+            std::fs::set_permissions(s.ctx.join(dir), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+        std::fs::write(s.ctx.join("q/d/hidden"), "").unwrap();
+        let mut j = job(&[("p", "/x", true), ("q", "/x", true)]);
+        j.ignore = vec!["q/d".into(), "!q/d/nothing".into()];
+        run_job(&s, &j).unwrap();
+        let m = std::fs::metadata(s.out.join("x/d")).unwrap();
+        assert_eq!(m.permissions().mode() & 0o7777, 0o750);
     }
 
     /// A glob passes over what may not be read.

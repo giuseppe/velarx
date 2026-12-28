@@ -1017,14 +1017,23 @@ impl Ignore {
     }
 
     /// Whether a `!` pattern can take back something the ignored
-    /// directory `dir` holds: as Docker's and buildah's, one that names a
-    /// path in it (`!dir/keep*`); `!*/keep` does not reach into an ignored
-    /// directory.
+    /// directory `dir` holds, as BuildKit decides what to look into: one
+    /// that names a path in it (`!dir/keep`), or any with a wildcard before
+    /// a trailing `/*` or `/**`, which makes it look into every one.
     pub fn may_take_back(&self, dir: &str) -> bool {
         let dir = components(dir).join("/") + "/";
-        self.patterns
-            .iter()
-            .any(|(pat, negated)| *negated && (pat.join("/") + "/").starts_with(&dir))
+        self.patterns.iter().filter(|(_, n)| *n).any(|(pat, _)| {
+            let mut pat = &pat[..];
+            for trailing in ["**", "*"] {
+                if let [head @ .., last] = pat {
+                    if last == trailing && !head.is_empty() {
+                        pat = head;
+                    }
+                }
+            }
+            let pat = pat.join("/");
+            pat.contains(['*', '?', '[', ']', '^', '\\']) || (pat + "/").starts_with(&dir)
+        })
     }
 
     /// Whether there is no pattern.
@@ -1477,9 +1486,15 @@ mod tests {
         assert!(!ig.ignored(&path));
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
         assert!(Ignore::parse("**/**/**/b").ignored("a/a/b"));
-        let ignore = Ignore::parse("dir\nother\n!dir/keep*\n!*/sub1*");
+        let ignore = Ignore::parse("dir\nother\n!dir/keep");
         assert!(ignore.may_take_back("dir"));
         assert!(!ignore.may_take_back("other"));
         assert!(!ignore.may_take_back("di"));
+        let ignore = Ignore::parse("dir\n!dir/*\n!a/b/**");
+        assert!(ignore.may_take_back("dir") && ignore.may_take_back("a"));
+        assert!(!ignore.may_take_back("other"));
+        // (a wildcard anywhere else: every directory is looked into)
+        assert!(Ignore::parse("other\n!*/keep").may_take_back("other"));
+        assert!(Ignore::parse("other\n!dir/keep*").may_take_back("other"));
     }
 }
