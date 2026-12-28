@@ -708,11 +708,10 @@ fn is_url(s: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }
 
-/// The name of the file a URL gives (the last component of its path, without
-/// the query and the fragment, percent-decoded).  The engine derives it
-/// itself: it is a name in the build's directory, and what the fetcher sends
-/// is not trusted for that.  An error for an empty one, `.`, `..`, or one
-/// with a `/` or a NUL.
+/// The name of the file a URL gives, as BuildKit's: the last component of
+/// its path, percent-decoded, without the slashes that end it, else
+/// `__unnamed__`.  The engine derives it itself: it is a name in the build's
+/// directory, and what the fetcher sends is not trusted for that.
 fn url_file_name(url: &str) -> Result<String, String> {
     let rest = url
         .strip_prefix("http://")
@@ -720,18 +719,18 @@ fn url_file_name(url: &str) -> Result<String, String> {
         .ok_or_else(|| format!("unsupported URL `{}`", redact::urls(url)))?;
     let rest = rest.split(['#', '?']).next().unwrap_or_default();
     let path = rest.find('/').map_or("", |i| &rest[i..]);
-    let last = path.rsplit('/').next().unwrap_or_default();
-    let name = percent_encoding::percent_decode_str(last)
+    let path = percent_encoding::percent_decode_str(path)
         .decode_utf8()
-        .map_err(|e| format!("invalid file name in {}: {e}", redact::urls(url)))?
-        .into_owned();
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
-        return Err(format!(
-            "cannot determine a file name from {}",
-            redact::urls(url)
-        ));
+        .map_err(|e| format!("invalid file name in {}: {e}", redact::urls(url)))?;
+    let last = path.trim_end_matches('/').rsplit('/').next();
+    let name = match last.unwrap_or_default() {
+        "" | "." | ".." => "__unnamed__",
+        name => name,
+    };
+    if name.contains('\0') {
+        return Err(format!("invalid file name in {}", redact::urls(url)));
     }
-    Ok(name)
+    Ok(name.to_string())
 }
 
 /// The digest of the files below `dir` as a layer has them (names, types,
@@ -879,24 +878,25 @@ mod tests {
             "passwd"
         );
         assert_eq!(url_file_name("http://h:80/x?a=/b/c").unwrap(), "x");
+        for (url, name) in [
+            ("http://h/a/", "a"),
+            ("http://h/v2/", "v2"),
+            ("http://h/a%2Fb", "b"),
+            ("http://h/a%2F..%2F..%2Fx", "x"),
+            ("http://h/", "__unnamed__"),
+            ("http://h", "__unnamed__"),
+            ("http://h?x=/y/z", "__unnamed__"),
+            ("http://h/?name=x", "__unnamed__"),
+            ("http://h/#/x", "__unnamed__"),
+            ("http://h/..", "__unnamed__"),
+            ("http://h/a/%2e%2e%2f", "__unnamed__"),
+            ("http://h/.", "__unnamed__"),
+        ] {
+            assert_eq!(url_file_name(url).unwrap(), name, "{url}");
+        }
         for bad in [
-            "http://h/",
-            "http://h",
-            "http://h/a/",
-            "http://h/a%2Fb",
-            "http://h/a/%2e%2e%2f",
-            "http://h/%2e%2e%2f",
-            "http://h/%2E%2E%2F%2E%2E%2Fx",
-            "http://h/a%2F..%2F..%2Fx",
-            "http://h/..",
-            "http://h/a/..",
-            "http://h/%2e%2e",
-            "http://h/.",
             "http://h/a%00b",
             "http://h/%ff",
-            "http://h?x=/y/z",
-            "http://h/?name=x",
-            "http://h/#/x",
             "ftp://h/x",
             "file:///etc/passwd",
         ] {

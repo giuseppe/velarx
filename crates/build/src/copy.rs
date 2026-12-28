@@ -948,6 +948,23 @@ fn make_fifo(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+/// How ADD reads the file to extract it, `None` for one it copies as it is:
+/// only a tar, compressed or not, is extracted, which, as BuildKit, is what
+/// gives a first entry once decompressed.
+fn extracted_as(open: &Opener<'_>, st: &Stat) -> io::Result<Option<&'static str>> {
+    let file = std::fs::File::from(open.open(st)?);
+    let mut head = [0u8; 512];
+    let n = std::os::unix::fs::FileExt::read_at(&file, &mut head, 0)?;
+    // (no magic: a tar of any format, V7 too, which only its first header
+    // tells, by its checksum, as for Go's reader)
+    let k = archive_kind(&head[..n]).unwrap_or("tar");
+    let first = tar::Archive::new(decompress(k, file)?)
+        .entries()?
+        .next()
+        .is_some_and(|e| e.is_ok());
+    Ok(first.then_some(k))
+}
+
 /// Whether the first bytes are those of an archive ADD extracts.
 pub(super) fn archive_kind(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(&[0x1f, 0x8b]) {
@@ -1691,10 +1708,8 @@ fn copy_source(
         return d.copy_contents(&src, &st, Some(&to), &below, out.as_fd());
     }
     if d.job.add && kind(&st) == FileType::RegularFile {
-        let file = std::fs::File::from(open.open(&st)?);
-        let mut head = [0u8; 512];
-        let n = std::os::unix::fs::FileExt::read_at(&file, &mut head, 0)?;
-        if let Some(k) = archive_kind(&head[..n]) {
+        if let Some(k) = extracted_as(&open, &st)? {
+            let file = std::fs::File::from(open.open(&st)?);
             d.open_path(&item.dst)?;
             d.extract(decompress(k, file)?, Placement::Under(&item.dst), true)?;
             return d.note_change(src.as_fd());
@@ -2343,6 +2358,51 @@ mod tests {
             (m.mode(), m.uid(), m.gid(), m.mtime(), m.mtime_nsec())
         };
         assert_eq!(of(s.out.join("t/top.txt")), of(s.ctx.join("top.txt")));
+    }
+
+    /// ADD copies a compressed file that is no tar as it is.
+    #[test]
+    fn add_extracts_only_what_is_a_tar() {
+        use std::io::Write;
+        let s = setup();
+        let gzip = |data: &[u8]| {
+            let mut z = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+            z.write_all(data).unwrap();
+            z.finish().unwrap()
+        };
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append_path_with_name(s.ctx.join("top.txt"), "in-tar")
+            .unwrap();
+        // (a V7 tar has no magic)
+        let mut v7 = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_old();
+        h.set_size(1);
+        h.set_mode(0o644);
+        v7.append_data(&mut h, "in-v7", &b"1"[..]).unwrap();
+        for (name, data) in [
+            ("v7.tar", v7.into_inner().unwrap()),
+            ("zeros", vec![0; 2048]),
+            ("text", vec![b'x'; 2048]),
+            ("short.gz", gzip(b"text")),
+            ("long.gz", gzip(&[b'x'; 2048])),
+            ("empty.gz", gzip(b"")),
+            ("a.tgz", gzip(&tar.into_inner().unwrap())),
+        ] {
+            std::fs::write(s.ctx.join(name), &data).unwrap();
+            let mut j = job(&[(name, "/x", true)]);
+            j.add = true;
+            run_job(&s, &j).unwrap();
+            let want = match name {
+                "a.tgz" => "in-tar",
+                "v7.tar" => "in-v7",
+                _ => name,
+            };
+            assert_eq!(files(&s.out.join("x")), [want]);
+            if want == name {
+                assert_eq!(std::fs::read(s.out.join("x").join(name)).unwrap(), data);
+            }
+            std::fs::remove_dir_all(s.out.join("x")).unwrap();
+        }
     }
 
     /// The directories `--parents` creates have the mode of the sources',

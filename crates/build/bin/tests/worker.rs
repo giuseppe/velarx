@@ -524,14 +524,30 @@ async fn test_add_of_xz_and_bzip2_bombs_and_corrupt_archives() {
             "{program}: {err}"
         );
 
-        let mut bad = compressed_tar(program, &small_tar()).unwrap();
+        // (cut past its first entry: a file whose first entry cannot be
+        // read is no archive, and is copied as it is)
+        let mut x = 1u32;
+        let noise: Vec<u8> = (0..2 << 20)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (x >> 16) as u8
+            })
+            .collect();
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, data) in [("first", &noise[..5]), ("noise", &noise)] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, name, data).unwrap();
+        }
+        let mut bad = compressed_tar(program, &b.into_inner().unwrap()).unwrap();
         let n = bad.len();
-        bad[n / 2] ^= 0xff;
-        bad[n / 2 + 1] ^= 0xff;
+        bad.truncate(n - n / 8);
         let name = format!("bad.tar.{ext}");
         std::fs::write(ctx.join(&name), &bad).unwrap();
         let mut j = job(Source::Context, &[(&name, "/y", false)]);
         j.add = true;
+        j.limits.max_bytes = 16 << 20;
         let err = worker()
             .run(
                 j,
