@@ -599,6 +599,27 @@ EOT
     check_match "...because of what the source is" "not a regular file" "$out"
 }
 
+@test "build: RUN --mount with z or Z, under SELinux" {
+    [ "$(getenforce 2> /dev/null)" = Enforcing ] || skip "SELinux is not enforcing"
+    local ctx=$WORKDIR/zctx
+    mkdir -p "$ctx/sub"
+    echo one > "$ctx/sub/f"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE
+RUN --mount=type=bind,source=sub,target=/m,z cat /m/f > /dir
+RUN --mount=type=bind,source=sub/f,target=/m,Z cat /m > /file
+RUN --mount=type=bind,source=sub,target=/m,rw,relabel=private echo two > /m/f && cat /m/f > /rw
+RUN --mount=type=bind,from=$IMAGE,source=etc/alpine-release,target=/m,z,rw test -s /m && echo image > /image
+RUN --mount=type=cache,id=e2e-z-$$,target=/m,Z echo three > /m/f && cat /m/f > /cache
+EOT
+    out=$(sh_ image build -q --no-cache -t localhost/e2e-zmount:1 "$ctx" 2>&1)
+    check "build ($out)" 0 $?
+    check "what the steps saw" "one one two image three" \
+        "$(sh_ run --rm localhost/e2e-zmount:1 sh -c 'echo $(cat /dir /file /rw /image /cache)')"
+    sh_ rmi localhost/e2e-zmount:1 > /dev/null 2>&1
+    sh_ system prune -f --build > /dev/null 2>&1
+}
+
 @test "build: a WORKDIR the image lacks is made, owned by the USER" {
     local ctx=$WORKDIR/wctx
     mkdir -p "$ctx"

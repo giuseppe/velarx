@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What a build asks of SELinux: the contexts of the container policy, and
-//! the label the files it made for a step get (its own directories only:
-//! a source of the user's is relabeled by the engine when a mount says `z`
-//! or `Z`, never here).
+//! the label the files it made for a step get.  Only those are relabeled: a
+//! source of the user's that a mount names with `z` or `Z` is copied for the
+//! step, and the copy is.
 
 use rustix::fd::BorrowedFd;
 use std::ffi::OsStr;

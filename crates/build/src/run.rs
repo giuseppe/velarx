@@ -15,7 +15,7 @@
 
 use super::runmount::{Kind, RunMount, Sharing};
 use super::*;
-use crate::mounts::{MountSpec, MountType, SelinuxRelabel, VolumeMountOptions};
+use crate::mounts::{MountSpec, MountType, VolumeMountOptions};
 use rustix::fd::BorrowedFd;
 use velarx_proto::request::MountConfig;
 
@@ -206,6 +206,11 @@ fn agent_listener(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
     tokio::net::UnixListener::from_std(listener)
 }
 
+/// The bind mount of `source` at `target`.  `z` and `Z` are not asked of
+/// the engine, which relabels nothing below its own directories: a mount
+/// that has one is of files the build made (a copy when the source is the
+/// user's, see `source_in`), which the build labels itself.  Shared or
+/// private is the same for them: only their step mounts them.
 pub(super) fn bind_of(source: &Path, target: &str, rw: bool, m: Option<&RunMount>) -> MountSpec {
     let mut options = VolumeMountOptions {
         read_only: !rw,
@@ -219,11 +224,6 @@ pub(super) fn bind_of(source: &Path, target: &str, rw: bool, m: Option<&RunMount
                 o => options.extra.push(o.to_string()),
             }
         }
-        options.selinux_relabel = match m.relabel.as_deref() {
-            Some("z") => Some(SelinuxRelabel::Shared),
-            Some("Z") => Some(SelinuxRelabel::Private),
-            _ => None,
-        };
     }
     MountSpec {
         mount_type: MountType::Bind,
@@ -308,7 +308,7 @@ impl Build<'_> {
     /// received) the label containers share, as buildah's are, so that the
     /// step can read them: what is mounted and no more, through the
     /// descriptors the mounts were looked up with.  A file of the user's is
-    /// relabeled only when `z` or `Z` names it, when the container is made.
+    /// never relabeled.
     pub(super) fn label_sources(&self, bound: &[OwnedFd]) -> std::io::Result<()> {
         use crate::selinux;
         if !selinux::enabled() {
@@ -732,7 +732,9 @@ impl Build<'_> {
     /// confined worker, as is a file mounted to be written (what the step
     /// sees is what the tree has when the
     /// step starts, and the copy is removed after it: the client's tree is
-    /// never written, and holds no mount of the step).
+    /// never written, and holds no mount of the step).  So is a source that
+    /// `z` or `Z` names under SELinux in a directory of the user's: the copy
+    /// is relabeled, the user's files never.
     async fn source_in(
         &mut self,
         root: &DirRoot,
@@ -743,11 +745,13 @@ impl Build<'_> {
         let source = &m.source;
         let step = |e: &dyn std::fmt::Display| step_error(i, format!("the mount of {source}: {e}"));
         let rel = context_relative(source);
+        let relabel = m.relabel.is_some() && crate::selinux::enabled();
         let node = node_in(root.fd.as_fd(), &rel);
         let kind = node.as_ref().ok().map(|(_, kind)| *kind);
         let dir_source = kind == Some(rustix::fs::FileType::Directory);
         // (a file the step writes is not the tree's: a copy of it)
-        if root.path.is_some() && (dir_source || !m.rw) {
+        if root.path.is_some() && (!relabel || self.owns(root.fd.as_fd())?) && (dir_source || !m.rw)
+        {
             let (fd, _) = node.map_err(|e| step(&e))?;
             return Ok(Looked {
                 base: std::fs::read_link(velarx_sys::fd::proc_path(&root.fd))
