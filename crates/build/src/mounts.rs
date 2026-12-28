@@ -32,7 +32,7 @@ pub(crate) struct VolumeMountOptions {
     pub overlay: bool,
     /// The options of the mount kept as given (`nosuid`...)
     pub extra: Vec<String>,
-    /// Only this directory of the image
+    /// Only this path of the source: of an image, or of a bind
     pub subpath: Option<String>,
     /// `bind`, not `rbind`
     pub non_recursive: bool,
@@ -113,6 +113,10 @@ impl MountSpec {
             mount_type: Some(mount_type.to_string()),
             options,
             image,
+            // (of a bind: the engine looks it up beneath the source)
+            subpath: (self.mount_type == MountType::Bind)
+                .then(|| o.subpath.clone())
+                .flatten(),
             relabel: o.selinux_relabel.map(|r| {
                 match r {
                     SelinuxRelabel::Shared => "z",

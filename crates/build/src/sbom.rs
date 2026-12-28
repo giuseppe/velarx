@@ -97,7 +97,11 @@ impl Build<'_> {
             (None, Some(path)) => path.clone(),
             (None, None) => return Err(BuildError::StepFailed("no context to scan".into())),
         };
-        self.label_dirs(&[out_dir, &context])?;
+        run::place(out_dir)
+            .and_then(|out| self.label_sources(&[out, run::place(&context)?]))
+            .map_err(|e| {
+                BuildError::StepFailed(format!("cannot relabel what the scanner is given: {e}"))
+            })?;
         let mounts = vec![
             run::mount_config(run::bind_of(out_dir, SCANS, true, None))?,
             run::mount_config(run::bind_of(&context, CONTEXT, false, None))?,
@@ -162,26 +166,6 @@ impl Build<'_> {
             );
         }
         merge(scan.merge, &docs).map_err(BuildError::StepFailed)
-    }
-
-    /// Under SELinux, the directories the build made for the scanner get
-    /// the label containers share (as for a RUN step), those of the user
-    /// are left alone.
-    fn label_dirs(&self, dirs: &[&Path]) -> BuildResult<()> {
-        use crate::selinux;
-        if !selinux::enabled() {
-            return Ok(());
-        }
-        let c = selinux::Contexts::host();
-        let label = format!("{}:{}:{}:s0", c.file_user, c.file_role, c.file_type);
-        for dir in dirs {
-            if dir.starts_with(&self.svc.work_dir) {
-                selinux::relabel_path(dir, &label).map_err(|e| {
-                    BuildError::StepFailed(format!("cannot relabel {}: {e}", dir.display()))
-                })?;
-            }
-        }
-        Ok(())
     }
 
     /// A layer on the image `id` with `files` (path in the image and

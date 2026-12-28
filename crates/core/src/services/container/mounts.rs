@@ -661,11 +661,34 @@ impl ContainerService {
                     .map_err(|e| io_err(format!("the owner of the secret {}: {e}", m.target)))?;
                     continue;
                 }
-                if let Some(ov) = m.overlay.as_mut() {
+                if let Some(mut ov) = m.overlay.take() {
                     // The monitor mounts the overlay at `bundle/ovol/N` when
                     // the container starts: that is the source of the mount.
-                    let lower = PathBuf::from(&m.source);
-                    if !lower.is_dir() {
+                    let mut lower = PathBuf::from(&m.source);
+                    // (a lower layer that is a sub path of the source is
+                    // looked up beneath it by the monitor, as one in a
+                    // volume is)
+                    let below = match m.subpath {
+                        None => None,
+                        Some(_) => {
+                            host_subpath(m, &roots)?;
+                            let at = m.subpath_root.take().zip(m.subpath_in_root());
+                            (m.subpath, m.subpath_via) = (None, None);
+                            at.map(|(root, path)| velarx_wire::request::InVolume { root, path })
+                        }
+                    };
+                    let is_dir = match &below {
+                        Some(at) => {
+                            lower = Path::new(&at.root).join(&at.path);
+                            volcopy::open_dir_in_root(
+                                volcopy::open_dir(Path::new(&at.root))?.as_fd(),
+                                &at.path,
+                            )?
+                            .is_some()
+                        }
+                        None => lower.is_dir(),
+                    };
+                    if !is_dir {
                         return Err(io_err(format!(
                             "the lower directory {} of the overlay volume is not a directory",
                             lower.display()
@@ -675,7 +698,7 @@ impl ContainerService {
                         uid: host_of(&config.uid_mappings, 0, "uid")?,
                         gid: host_of(&config.gid_mappings, 0, "gid")?,
                     });
-                    ov.lower = Some(m.source.clone());
+                    ov.lower = Some(lower.to_string_lossy().into_owned());
                     // (a place inside a volume is looked up in it by the monitor,
                     // the lower, the upper and the work directory alike)
                     let to = |p: &str| -> ContainerResult<Option<velarx_wire::request::InVolume>> {
@@ -684,12 +707,16 @@ impl ContainerService {
                             path,
                         }))
                     };
-                    ov.lower_in = to(&m.source)?;
+                    ov.lower_in = match below {
+                        Some(at) => Some(at),
+                        None => to(&m.source)?,
+                    };
                     ov.upper_in = ov.upperdir.as_deref().map(to).transpose()?.flatten();
                     ov.work_in = ov.workdir.as_deref().map(to).transpose()?.flatten();
                     let merged = bundle.join("ovol").join(overlay_index.to_string());
                     fs::create_dir_all(&merged)?;
                     m.source = merged.to_string_lossy().into_owned();
+                    m.overlay = Some(ov);
                     overlay_index += 1;
                     continue;
                 }

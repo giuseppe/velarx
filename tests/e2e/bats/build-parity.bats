@@ -562,6 +562,43 @@ EOT
     check "the files" "glob/top.txt plain" "$(cd "$WORKDIR/uout" && echo $(find . -type f -printf '%P\n' | sort))"
 }
 
+@test "build: RUN --mount of a sub path of a directory, read and written, of a file and of a cache" {
+    local ctx=$WORKDIR/mctx other=$WORKDIR/mother
+    mkdir -p "$ctx/sub/dir" "$other/sub"
+    echo one > "$ctx/sub/dir/f"
+    echo two > "$other/sub/f"
+    ln -s sub/dir "$ctx/link"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE
+RUN --mount=type=bind,source=sub/dir,target=/m cat /m/f > /ro
+RUN --mount=type=bind,source=link,target=/m cat /m/f > /linked
+RUN --mount=type=bind,source=sub,target=/m,rw echo new > /m/dir/f && cat /m/dir/f > /rw
+RUN --mount=type=bind,source=sub/dir/f,target=/m cat /m > /file
+RUN --mount=type=bind,source=sub/dir/f,target=/m,rw echo new > /m && cat /m > /rwfile
+RUN --mount=type=bind,from=other,source=sub,target=/m cat /m/f > /shared
+RUN --mount=type=bind,from=other,source=sub/f,target=/m cat /m > /private
+RUN --mount=type=cache,id=e2e-sub-$$,source=a/b,target=/m echo cached > /m/f
+RUN --mount=type=cache,id=e2e-sub-$$,source=a,target=/m cat /m/b/f > /cache
+EOT
+    sh_ image build -q --no-cache --build-context other="$other" -t localhost/e2e-submount:1 "$ctx" > /dev/null
+    check "build" 0 $?
+    check "what the steps saw" "one one new one new two two cached" \
+        "$(sh_ run --rm localhost/e2e-submount:1 sh -c 'echo $(cat /ro /linked /rw /file /rwfile /shared /private /cache)')"
+    check "the context is as it was" one "$(cat "$ctx/sub/dir/f")"
+    sh_ rmi localhost/e2e-submount:1 > /dev/null 2>&1
+    sh_ system prune -f --build > /dev/null 2>&1
+}
+
+@test "build: a RUN mount of a fifo to write to is refused" {
+    local ctx=$WORKDIR/pipectx
+    mkdir -p "$ctx"
+    mkfifo "$ctx/pipe"
+    printf 'FROM %s\nRUN --mount=type=bind,source=pipe,target=/p,rw true\n' "$IMAGE" > "$ctx/Containerfile"
+    out=$(timeout 120 "$SH" image build --no-cache "$ctx" 2>&1 3>&-)
+    check "build" 125 $?
+    check_match "...because of what the source is" "not a regular file" "$out"
+}
+
 @test "build: a WORKDIR the image lacks is made, owned by the USER" {
     local ctx=$WORKDIR/wctx
     mkdir -p "$ctx"
