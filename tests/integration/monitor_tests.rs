@@ -1104,7 +1104,14 @@ fn an_output_closed_by_its_reader_leaves_the_command_and_its_status() {
 #[test]
 fn a_quick_command_ends_with_its_status_whatever_the_client_sends() {
     let (fx, m) = running_fixture();
-    for i in 0..300 {
+    // (each command is a chance for the client's packet to come late: many
+    // only in a slow run; 40 go through the delays below twice)
+    let commands = if std::env::var_os("VELARX_SLOW_TESTS").is_some() {
+        300
+    } else {
+        40
+    };
+    for i in 0..commands {
         let mut conn = open_exec(&fx, &exec_request(&["echo", "quick"])).unwrap();
         // (about when the command ends)
         std::thread::sleep(std::time::Duration::from_micros(200 * (i % 20)));
