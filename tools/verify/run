@@ -58,7 +58,9 @@
 # Charon and Aeneas options of the crate in options.  The run ends on
 # lean/Theorems.lean, which names what is proved: a line `#proved T` for
 # each claim of the Spec.lean of the crate (Proved.lean; ProvedTest.lean
-# checks its refusals first).  For each theorem it prints the claim it
+# checks its refusals first, once in a run: it is the same for every
+# crate, so of a run of several crates only the first one started checks
+# it).  For each theorem it prints the claim it
 # proves and what it rests on, and fails on a sorry or an axiom of the
 # proofs.  Then Lean reads `#all_claims_proved` after Theorems.lean (in
 # AllClaims.lean, which the run writes): it lists the claims from what
@@ -201,6 +203,9 @@ if [ ${#crates[@]} != 1 ]; then
     trap 'interrupt 143' TERM
     trap 'rm -rf "$results"' EXIT
     failed='' next=0 count=0
+    # (the test of the checker: the first crate started runs it, and a run
+    # passes only when every crate does)
+    unset VERIFY_CHECKER_TESTED
     finish() {
         local pid=$1 rc=$2 crate=${running[$1]}
         unset "running[$pid]"
@@ -229,6 +234,7 @@ if [ ${#crates[@]} != 1 ]; then
                 setsid "$0" "$crate" > "$results/$crate.log" 2>&1 &
             fi
             running[$!]=$crate
+            export VERIFY_CHECKER_TESTED=1
             count=$((count + 1))
         elif [ "$count" -gt 0 ]; then
             rc=0
@@ -341,7 +347,7 @@ $runtime container run --rm --userns=keep-id --security-opt label=disable \
     -e XDG_CACHE_HOME=/xdg -e CHARON_CACHE_DIR=/xdg/charon \
     -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
     -e CRATE=$crate -e SPEC=$spec -e AENEAS=$AENEAS -e LEAN=$LEAN \
-    -e MODEL_ONLY=$MODEL_ONLY \
+    -e MODEL_ONLY=$MODEL_ONLY -e CHECKER_TESTED="${VERIFY_CHECKER_TESTED-}" \
     -e CHARON_FLAGS="$CHARON_FLAGS" -e AENEAS_FLAGS="$AENEAS_FLAGS" \
     -w /src/$source "$image" bash -euc '
         # (the time of each phase, in ms since the epoch, for the host)
@@ -388,11 +394,13 @@ $runtime container run --rm --userns=keep-id --security-opt label=disable \
         ph build
         # (Theorems.lean, ProvedTest/*.lean are modules others import)
         lib=.lake/build/lib/lean
-        mkdir -p $lib/ProvedTest
-        for m in Spec Fake; do
-            lake env lean -o $lib/ProvedTest/$m.olean ProvedTest/$m.lean
-        done
-        lake env lean ProvedTest.lean
+        if [ -z "$CHECKER_TESTED" ]; then
+            mkdir -p $lib/ProvedTest
+            for m in Spec Fake; do
+                lake env lean -o $lib/ProvedTest/$m.olean ProvedTest/$m.lean
+            done
+            lake env lean ProvedTest.lean
+        fi
         rm -f $lib/Theorems.olean
         lake env lean -E hasSorry -o $lib/Theorems.olean Theorems.lean
         printf "import Theorems\n#all_claims_proved %s\n" $SPEC > AllClaims.lean
