@@ -107,6 +107,7 @@ CALLERS=(
     "crates/xchg-core/:velarx-registry-lib"
     "crates/imgpath-core/:velarx-core"
     "crates/glob-core/:velarx-wire velarx-build velarx-core velarx-cri"
+    "crates/copykey-core/:velarx-build"
     "crates/mount-core/:velarx-core"
     "crates/quadlet-core/:velarx-quadlet"
     "crates/fetchwalk-core/:velarx-content"

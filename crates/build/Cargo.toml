@@ -31,6 +31,7 @@ buildkit = ["dep:velarx-buildkit"]
 velarx-base = { path = "../base" }
 velarx-buildkit = { path = "../buildkit", optional = true }
 velarx-config = { path = "../config" }
+velarx-copykey-core = { path = "../copykey-core" }
 velarx-activation = { path = "../activation" }
 velarx-archive = { path = "../archive" }
 velarx-files = { path = "../files" }

@@ -175,9 +175,9 @@ impl Runner {
         serde_json::from_str(&answer).map_err(io::Error::other)
     }
 
-    /// The digest of what `job` would copy from the context directory
-    /// `source` (see [`copy::digest`]); `dest` is an empty directory the
-    /// worker is given.
+    /// The digest of what `job` reads of `source`, a context directory or
+    /// the root of an image (see [`copy::digest`]); `dest` is an empty
+    /// directory the worker is given.
     pub async fn digest(
         &self,
         job: CopyJob,
@@ -615,6 +615,9 @@ fn allowed_syscalls() -> Vec<i64> {
         libc::SYS_flistxattr,
         libc::SYS_fgetxattr,
         libc::SYS_fsetxattr,
+        // the xattrs of what a mount shows and cannot be opened to be read
+        velarx_sys::fs::SYS_GETXATTRAT,
+        velarx_sys::fs::SYS_LISTXATTRAT,
         libc::SYS_dup,
         libc::SYS_dup3,
         libc::SYS_copy_file_range,

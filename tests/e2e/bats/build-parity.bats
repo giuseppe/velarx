@@ -767,3 +767,56 @@ PY
     check "the rest is copied" x/f "$(cd "$WORKDIR/sout" && find . ! -type d -printf '%P\n')"
     sh_ rmi localhost/e2e-dev:1 > /dev/null 2>&1
 }
+
+@test "build: COPY --from and RUN --mount from a stage or an image are keyed on the files" {
+    local ctx=$WORKDIR/kctx first
+    differ () { [ "$1" != "$2" ] && echo differs || echo same; }
+    mkdir -p "$ctx"
+    cat > "$ctx/Containerfile" <<EOT
+FROM $IMAGE AS gen
+WORKDIR /w
+COPY . .
+RUN mkdir /out && cat stable > /out/r && chmod "\$(cat mode)" /out/r
+RUN ln -s r /out/l && ln /out/l /out/l2 && mkfifo /out/p && truncate -s 67108864 /out/s && echo end >> /out/s
+
+FROM $IMAGE
+COPY --from=gen /out/r /r
+RUN echo expensive-step
+RUN --mount=type=bind,from=gen,source=/out,target=/m cat /m/r > /dir
+RUN --mount=type=bind,from=gen,source=/out/r,target=/m cat /m > /file
+EOT
+    echo constant > "$ctx/stable"
+    echo 644 > "$ctx/mode"
+    build () { sh_ image build -q --layers -t localhost/e2e-fromkey:1 "$ctx" | tail -n 1; }
+    seen () { sh_ run --rm localhost/e2e-fromkey:1 sh -c 'echo $(cat /r /dir /file) $(stat -c %a /r)'; }
+    echo 1 > "$ctx/noise"
+    first=$(build)
+    check "build" 0 $?
+    echo 2 > "$ctx/noise"
+    check "the stage built again with the same files: every step from the cache" "$first" "$(build)"
+    echo changed > "$ctx/stable"
+    check "a changed file is not from the cache" differs "$(differ "$first" "$(build)")"
+    check "...and is copied and mounted" "changed changed changed 644" "$(seen)"
+    echo constant > "$ctx/stable"
+    check "the first files again" "$first" "$(build)"
+    echo 755 > "$ctx/mode"
+    check "a changed mode is not from the cache" differs "$(differ "$first" "$(build)")"
+    check "...and is copied" "constant constant constant 755" "$(seen)"
+
+    # the files of an image, another one with the same files
+    printf 'FROM scratch\nARG N\nCOPY stable /d/r\nLABEL n=$N\n' > "$ctx/Containerfile.src"
+    printf 'FROM %s\nCOPY --from=localhost/e2e-fromsrc:1 /d /d\nRUN echo expensive-step\nRUN --mount=type=bind,from=localhost/e2e-fromsrc:1,target=/m cat /m/d/r > /got\n' \
+        "$IMAGE" > "$ctx/Containerfile.use"
+    src () { sh_ image build -q --build-arg N="$1" -f "$ctx/Containerfile.src" -t localhost/e2e-fromsrc:1 "$ctx"; }
+    use () { sh_ image build -q --layers -f "$ctx/Containerfile.use" -t localhost/e2e-fromkey:2 "$ctx" | tail -n 1; }
+    local image
+    image=$(src 1)
+    first=$(use)
+    check "build from an image" 0 $?
+    check "another image" differs "$(differ "$image" "$(src 2)")"
+    check "...with the same files: every step from the cache" "$first" "$(use)"
+    echo other > "$ctx/stable"
+    src 3 > /dev/null
+    check "...with another file" differs "$(differ "$first" "$(use)")"
+    sh_ rmi localhost/e2e-fromkey:1 localhost/e2e-fromkey:2 localhost/e2e-fromsrc:1 > /dev/null 2>&1
+}

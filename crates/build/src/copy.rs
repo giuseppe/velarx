@@ -30,12 +30,15 @@ use rustix::fs::{
     Timespec, Timestamps, Uid,
 };
 use serde::{Deserialize, Serialize};
-use std::ffi::{OsStr, OsString};
+use std::borrow::Cow;
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use velarx_base::walk::{Cursor, Visit, Walk};
-use velarx_sys::fs::{openat2_retry, openat_in_root};
+use velarx_copykey_core as key;
+use velarx_files::sparse;
+use velarx_sys::fs::{get_xattr_at, list_xattrs_at, openat2_retry, openat_in_root};
 use velarx_wire::cp::{clean_path, open_resolved, walk_in_root, MAX_DEPTH};
 use velarx_wire::parse::{fnmatch, has_glob, Ignore};
 
@@ -124,8 +127,11 @@ pub struct CopyJob {
     /// ADD: local archives are extracted.
     pub add: bool,
     pub limits: Limits,
+    /// The sources are mounted: the digest has the attributes of a source
+    /// that is a directory, which a copy gives to nothing.
+    pub mounted: bool,
     /// Nothing is copied: the job answers the digest of what it would copy
-    /// from the context (see [`digest`]); with `unchanged_since`, only
+    /// (see [`digest`]); with `unchanged_since`, only
     /// whether something of it changed since (see [`changed`]).
     pub digest: bool,
     /// A copy from a context answers that a node it copied had its status
@@ -146,6 +152,7 @@ impl CopyJob {
             exclude: Vec::new(),
             add: false,
             limits: Limits::default(),
+            mounted: false,
             digest: false,
             unchanged_since: None,
         }
@@ -339,6 +346,12 @@ fn copied_xattr(name: &[u8]) -> bool {
         || name == b"security.capability"
 }
 
+/// The xattrs a mount shows of the files: all but the SELinux label, which
+/// is the host's.
+fn shown_xattr(name: &[u8]) -> bool {
+    name != b"security.selinux"
+}
+
 const MAX_XATTR_LIST: usize = 64 * 1024;
 const MAX_XATTR_VALUE: usize = 64 * 1024;
 
@@ -354,25 +367,60 @@ fn copy_xattrs(from: BorrowedFd<'_>, to: BorrowedFd<'_>) -> io::Result<()> {
 
 /// The xattrs a copy keeps of `from`, in the order of their names.
 fn kept_xattrs(from: BorrowedFd<'_>) -> io::Result<Xattrs> {
-    use rustix::fs::{fgetxattr, flistxattr};
+    xattrs_where(Xattred::Open(from), copied_xattr)
+}
+
+/// What has the xattrs to read.
+#[derive(Clone, Copy)]
+enum Xattred<'a> {
+    /// A file or a directory, opened to be read.
+    Open(BorrowedFd<'a>),
+    /// The node of that name in a directory, not opened: a link, a fifo, a
+    /// device or a socket.
+    Named(BorrowedFd<'a>, &'a CStr),
+}
+
+impl Xattred<'_> {
+    fn list(self, list: &mut [u8]) -> rustix::io::Result<usize> {
+        match self {
+            Self::Open(fd) => rustix::fs::flistxattr(fd, list),
+            Self::Named(dir, name) => list_xattrs_at(dir, name, list),
+        }
+    }
+
+    fn get(self, attr: &CStr, value: &mut [u8]) -> rustix::io::Result<usize> {
+        match self {
+            Self::Open(fd) => rustix::fs::fgetxattr(fd, attr, value),
+            Self::Named(dir, name) => get_xattr_at(dir, name, attr, value),
+        }
+    }
+}
+
+/// The xattrs of `from` whose name `keep` takes, in the order of their names.
+fn xattrs_where(from: Xattred<'_>, keep: impl Fn(&[u8]) -> bool) -> io::Result<Xattrs> {
     let mut list = vec![0u8; 1024];
     let len = loop {
-        match flistxattr(from, &mut list) {
+        match from.list(&mut list) {
             Ok(n) => break n,
             Err(rustix::io::Errno::RANGE) if list.len() < MAX_XATTR_LIST => {
                 list.resize((list.len() * 8).min(MAX_XATTR_LIST), 0)
             }
-            Err(rustix::io::Errno::NOTSUP) => return Ok(Vec::new()),
+            // (NOSYS: before Linux 6.13 what is not opened cannot be asked,
+            // as a worker has no /proc)
+            Err(rustix::io::Errno::NOTSUP | rustix::io::Errno::NOSYS) => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         }
     };
     let mut kept = Vec::new();
-    for name in list[..len].split(|b| *b == 0).filter(|n| copied_xattr(n)) {
+    for name in list[..len]
+        .split(|b| *b == 0)
+        .filter(|n| !n.is_empty() && keep(n))
+    {
         let cname =
             std::ffi::CString::new(name).map_err(|_| invalid("an xattr name has a NUL".into()))?;
         let mut value = vec![0u8; 256];
         let n = loop {
-            match fgetxattr(from, &cname, &mut value) {
+            match from.get(&cname, &mut value) {
                 Ok(n) => break Some(n),
                 Err(rustix::io::Errno::RANGE) if value.len() < MAX_XATTR_VALUE => {
                     value.resize((value.len() * 8).min(MAX_XATTR_VALUE), 0)
@@ -713,7 +761,7 @@ impl Dest<'_> {
                 )?;
                 let attrs = input.try_clone()?;
                 // (the holes of the file stay holes)
-                velarx_files::sparse::copy_file(
+                sparse::copy_file(
                     &std::fs::File::from(input),
                     &std::fs::File::from(out.try_clone()?),
                     st.st_size.max(0) as u64,
@@ -1459,15 +1507,17 @@ fn context_matches<'a>(
     Ok(matches)
 }
 
-/// The digest of what a job copies from the context, before it is copied:
-/// the paths each item matches and, for every node a copy reads, its path,
-/// type, mode, xattrs and content or target.  What a copy leaves out (the
-/// ignored paths) is not read; what it may take back from an ignored
-/// directory (a `!` pattern) is, whole.  Equal digests and equal jobs make
-/// copies that differ in their times at most (the owners are the job's,
-/// not the context's): the build cache does not tell them apart, as it
-/// does not for a copy's tree, and the context a client sends is a new
-/// directory each time.
+/// The key of what a job copies, before it is copied: the digest of the
+/// bytes `velarx_copykey_core` makes of the job's parameters and of a record
+/// of each node the copy reads, in the order of the walk: the paths each
+/// item matches and, for every node, its name, type, the owner, mode and
+/// xattrs the copy gives it (a mount: all it shows), the content or target,
+/// and the hard links.  What a copy leaves out (the ignored and excluded
+/// paths, the devices and sockets) is not read; what it may take back from an ignored directory (a
+/// `!` pattern) is.  Not the times: as with BuildKit, a step the cache has
+/// keeps the layer it has, whatever the times of the sources are now.
+/// Equal digests make copies that differ in their times at most, whether
+/// the sources are a context or the files of a stage or an image.
 pub fn digest(job: &CopyJob, source: OwnedFd) -> io::Result<String> {
     use sha2::Digest;
     let (hasher, _) = digest_walk(job, source, None)?;
@@ -1484,6 +1534,47 @@ pub fn changed(job: &CopyJob, source: OwnedFd) -> io::Result<bool> {
     Ok(digest_walk(job, source, job.unchanged_since)?.1)
 }
 
+fn owner_of((uid, gid): (u32, u32)) -> key::Owner {
+    key::Owner { uid, gid }
+}
+
+/// The parameters of `job` as the key has them.  Not the limits, which say
+/// only whether a job fails.
+fn params(job: &CopyJob) -> key::Params {
+    let texts = |t: &[String]| t.iter().map(|s| s.as_bytes().to_vec()).collect();
+    key::Params {
+        image: job.source == Source::Image,
+        add: job.add,
+        mounted: job.mounted,
+        chown: job.chown.map(owner_of),
+        chmod: job.chmod,
+        items: job
+            .items
+            .iter()
+            .map(|i| key::Item {
+                src: i.src.as_bytes().to_vec(),
+                literal: i.literal,
+                dst: i.dst.as_bytes().to_vec(),
+                dest_dir: i.dest_dir,
+                pivot: i.pivot.map(|p| p as u64),
+            })
+            .collect(),
+        parents: job
+            .parents
+            .iter()
+            .map(|p| key::ParentDir {
+                path: p.path.as_bytes().to_vec(),
+                mode: p.mode,
+                uid: p.uid,
+                gid: p.gid,
+                mtime: p.mtime as u64,
+            })
+            .collect(),
+        ignore: texts(&job.ignore),
+        exclude: texts(&job.exclude),
+    }
+}
+
 /// The walk of [`digest`], hashed, and, `since` given, that of [`changed`].
 fn digest_walk(
     job: &CopyJob,
@@ -1491,54 +1582,82 @@ fn digest_walk(
     since: Option<(i64, i64)>,
 ) -> io::Result<(sha2::Sha256, bool)> {
     use sha2::{Digest, Sha256};
-    if job.source != Source::Context {
-        return Err(invalid("only the files of a context have a digest".into()));
+    if job.source == Source::Unpack {
+        return Err(invalid("an archive has no digest".into()));
     }
     let ignore = Ignore::parse(&job.ignore.join("\n"));
     let exclude = Ignore::parse(&job.exclude.join("\n"));
     let mut h = Digester {
+        job,
         hasher: Sha256::new(),
+        out: Vec::new(),
+        records: 0,
+        pending: Vec::new(),
+        linked: Default::default(),
         ignore: &ignore,
         exclude: &exclude,
         source: String::new(),
         below: String::new(),
         since,
         changed: false,
-        buf: vec![0u8; 256 * 1024],
+        buf: vec![0u8; 64 * sparse::HOLE_BLOCK],
     };
+    key::encode_params(&params(job), &mut h.out);
+    h.flush_out();
     let root = source.as_fd();
-    for (item, found) in context_matches(job, &ignore, root, &mut Vec::new())? {
-        h.field(&(found.len() as u64).to_le_bytes());
+    let matches = context_matches(job, &ignore, root, &mut Vec::new())?;
+    let several = matches.iter().map(|(_, f)| f.len()).sum::<usize>() > 1;
+    for (item, found) in matches {
+        h.emit(key::Record::Source(found.len() as u64));
         for m in found {
             let src = m.open(root)?;
             let st = fstat(&src)?;
             h.below = below_source(item, &m.rel);
             // (as text, for the patterns)
             h.source = m.to.to_string_lossy().into_owned();
-            // (the directories `--parents` makes like the sources')
-            if let Some(pivot) = item.pivot {
-                h.parents(root, &m.rel, pivot)?;
-            }
             // (the directories and links on the way: swapped for others,
             // the source is another one)
             if since.is_some() {
                 walk_in_root(root, &m.rel, |_, _, st| h.note_change(st))?;
             }
+            // (a source itself is excluded as `copy_source` says)
+            if !h.below.is_empty()
+                && exclude.ignored(&h.below)
+                && !(kind(&st) == FileType::Directory && exclude.has_exceptions())
+            {
+                h.note_change(&st);
+                continue;
+            }
+            // (the directories `--parents` makes like the sources')
+            if let Some(pivot) = item.pivot {
+                h.parents(root, &m.rel, pivot, kind(&st) == FileType::Directory)?;
+            }
+            // (the name of a file is that of its copy into a directory;
+            // that of a mounted source is seen nowhere)
+            let name = match item.pivot {
+                _ if job.mounted => "",
+                Some(_) => m.rel.as_str(),
+                None if item.dest_dir || several => m.rel.rsplit('/').next().unwrap_or_default(),
+                None => "",
+            };
             let to = h.source.clone();
-            h.node(&src, &Opener::InRoot(root, &m.to), &st, &m.rel, &to)?;
+            h.node(&src, &Opener::InRoot(root, &m.to), &st, name, to)?;
         }
     }
     Ok((h.hasher, h.changed))
 }
 
-/// The digest is a walk of the context: the state of a directory is its
-/// path.
-impl Visit for Digester<'_> {
-    type Dir = String;
+/// What the walk of a digest keeps of a directory it is in.
+struct DigestDir {
+    /// Its path in the source, for the patterns.
+    path: String,
+    /// Left out, but walked for what is taken back from it.
+    taken_back: bool,
+}
 
-    fn enter(&mut self, dir: BorrowedFd<'_>, _: &[OsString], _: &mut String) -> io::Result<()> {
-        self.xattrs(dir)
-    }
+/// The digest is a walk of the sources.
+impl Visit for Digester<'_> {
+    type Dir = DigestDir;
 
     fn entry(
         &mut self,
@@ -1546,17 +1665,30 @@ impl Visit for Digester<'_> {
         child: &OsStr,
         st: &Stat,
         depth: usize,
-        parent: &mut String,
-    ) -> io::Result<Option<String>> {
+        parent: &mut DigestDir,
+    ) -> io::Result<Option<DigestDir>> {
         if depth + 1 > MAX_DEPTH {
             return Err(invalid(format!(
                 "the tree is nested deeper than {MAX_DEPTH} directories"
             )));
         }
-        let rel = parent.as_str();
-        let n = child
-            .to_str()
-            .ok_or_else(|| invalid(format!("`{rel}/{}` is not UTF-8", child.to_string_lossy())))?;
+        let rel = parent.path.as_str();
+        // A pattern cannot say a name that is not UTF-8: with patterns it is
+        // refused, as the copy refuses it, and without any the text is asked
+        // about by nothing.  The key has the bytes.
+        let n = match child.to_str() {
+            Some(n) => Cow::Borrowed(n),
+            None if self.job.ignore.is_empty() && self.job.exclude.is_empty() => {
+                child.to_string_lossy()
+            }
+            None => {
+                return Err(invalid(format!(
+                    "`{rel}/{}` is not UTF-8",
+                    child.to_string_lossy()
+                )))
+            }
+        };
+        let n = n.as_ref();
         let p = join(rel, n);
         // (to look at its times, what the walk saw of it is enough)
         let fd = match self.since {
@@ -1577,27 +1709,49 @@ impl Visit for Digester<'_> {
         let below = p.strip_prefix(&self.source).unwrap_or(&p);
         let below = join(&self.below, below.trim_start_matches('/'));
         let left = LeftOut::of(self.ignore, &p, self.exclude, &below);
-        if left.out && !(kind(&cst) == FileType::Directory && left.entered) {
+        let is_dir = kind(&cst) == FileType::Directory;
+        if left.out && !(is_dir && left.entered) {
             return Ok(None);
         }
-        self.head(&cst, &p);
-        if kind(&cst) == FileType::Directory {
-            return Ok(Some(p));
-        }
+        self.note_change(&cst);
         if let Some(fd) = &fd {
-            self.leaf(fd, &Opener::At(dir, child), &cst)?;
+            if is_dir {
+                self.directory(fd, &cst, child.as_bytes(), left.out)?;
+            } else {
+                self.leaf(fd, &Opener::At(dir, child), &cst, child.as_bytes())?;
+            }
         }
-        Ok(None)
+        Ok(is_dir.then_some(DigestDir {
+            path: p,
+            taken_back: left.out,
+        }))
     }
 
-    fn exit(&mut self, _: BorrowedFd<'_>, _: &mut String) -> io::Result<()> {
-        self.field(b"");
+    fn exit(&mut self, _: BorrowedFd<'_>, state: &mut DigestDir) -> io::Result<()> {
+        // A directory left out from which nothing was taken back is not in
+        // what the copy makes.
+        if state.taken_back && self.pending.pop().is_some() {
+            return Ok(());
+        }
+        if self.since.is_none() {
+            self.emit(key::Record::End);
+        }
         Ok(())
     }
 }
 
 struct Digester<'a> {
+    job: &'a CopyJob,
     hasher: sha2::Sha256,
+    /// The bytes of the record being hashed.
+    out: Vec<u8>,
+    /// The number of records hashed.
+    records: u64,
+    /// The directories left out that are walked and have given nothing yet:
+    /// hashed once something of theirs is.
+    pending: Vec<key::Record>,
+    /// The record of each file with other links, by its node.
+    linked: std::collections::HashMap<(u64, u64), u64>,
     ignore: &'a Ignore,
     exclude: &'a Ignore,
     /// The source walked, as it is opened and as `--exclude` knows it.
@@ -1610,48 +1764,171 @@ struct Digester<'a> {
 }
 
 impl Digester<'_> {
-    /// Each field with its length: no two different walks hash the same.
-    fn field(&mut self, b: &[u8]) {
+    fn flush_out(&mut self) {
         use sha2::Digest;
-        self.hasher.update((b.len() as u64).to_le_bytes());
-        self.hasher.update(b);
+        self.hasher.update(&self.out);
+        self.out.clear();
     }
 
-    /// The node `src` (opened with `O_PATH`, seen as `st`) at `rel`: a
-    /// directory is walked, with the digest of its entries after its own.
+    fn hash(&mut self, record: &key::Record) {
+        key::encode_record(record, &mut self.out);
+        self.records += 1;
+        self.flush_out();
+    }
+
+    /// Hash `record`, after the directories it is in that were waiting.
+    fn emit(&mut self, record: key::Record) {
+        for dir in std::mem::take(&mut self.pending) {
+            self.hash(&dir);
+        }
+        self.hash(&record);
+    }
+
+    /// The xattrs of the open file `fd` that the step takes: those a copy
+    /// keeps, or all that a mount shows but the SELinux label, which is the
+    /// host's and not of the files.
+    fn xattrs(&self, fd: BorrowedFd<'_>) -> io::Result<Xattrs> {
+        match self.job.mounted {
+            true => xattrs_where(Xattred::Open(fd), shown_xattr),
+            false => kept_xattrs(fd),
+        }
+    }
+
+    /// The xattrs of a node that is neither a file nor a directory, which
+    /// `open` says where to find: what a mount shows.  A copy gives it none.
+    fn node_xattrs(&self, open: &Opener<'_>) -> io::Result<Xattrs> {
+        if !self.job.mounted {
+            return Ok(Vec::new());
+        }
+        let parent;
+        let (dir, name) = match open {
+            Opener::At(dir, name) => (*dir, *name),
+            // (a source: resolved, so no link is on the way)
+            Opener::InRoot(root, to) => {
+                let name = to
+                    .file_name()
+                    .ok_or_else(|| invalid(format!("`{}` has no name", to.display())))?;
+                let dir = match to.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    Some(p) => {
+                        parent = open_resolved(*root, p, OFlags::PATH | OFlags::DIRECTORY)?;
+                        parent.as_fd()
+                    }
+                    None => *root,
+                };
+                (dir, name)
+            }
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| invalid("a name has a NUL".into()))?;
+        xattrs_where(Xattred::Named(dir, &name), shown_xattr)
+    }
+
+    /// The owner the copy gives what it copies from a node of `st`; a mount
+    /// shows that of the node, of a context too.
+    fn owner(&self, st: &Stat) -> Option<key::Owner> {
+        self.job
+            .chown
+            .or((self.job.mounted || self.job.source == Source::Image)
+                .then_some((st.st_uid, st.st_gid)))
+            .map(owner_of)
+    }
+
+    /// The owner, mode and xattrs the copy gives a file or a directory.
+    fn attrs(&self, st: &Stat, xattrs: Xattrs) -> key::Attrs {
+        key::Attrs {
+            mode: self.job.chmod.unwrap_or(st.st_mode & 0o7777),
+            owner: self.owner(st),
+            xattrs: xattrs
+                .into_iter()
+                .map(|(name, value)| key::Xattr { name, value })
+                .collect(),
+        }
+    }
+
+    /// The source `src` (opened with `O_PATH`, seen as `st`), named `name`:
+    /// a directory is walked, with the records of its entries after its own.
     fn node(
         &mut self,
         src: &OwnedFd,
         open: &Opener<'_>,
         st: &Stat,
-        rel: &str,
-        to: &str,
+        name: &str,
+        to: String,
     ) -> io::Result<()> {
-        self.head(st, rel);
-        if kind(st) == FileType::Directory {
-            // (the attributes of a directory are those of its listing, the
-            // walk's `enter`)
-            Walk {
-                max_depth: MAX_DEPTH + 1,
-                sorted: true,
-                skip_gone: false,
-                lenient: false,
+        self.note_change(st);
+        if kind(st) != FileType::Directory {
+            if self.since.is_some() {
+                return Ok(());
             }
-            .run(open_listing(src, st)?, to.to_string(), self)?;
-            return Ok(());
+            return self.leaf(src, open, st, name.as_bytes());
         }
-        self.leaf(src, open, st)
+        if self.since.is_none() {
+            // (a copy takes what the directory holds, a mount shows it too)
+            let attrs = match self.job.mounted {
+                true => {
+                    let listing = open_listing(src, st)?;
+                    Some(self.attrs(st, self.xattrs(listing.as_fd())?))
+                }
+                false => None,
+            };
+            self.emit(key::Record::Dir(Vec::new(), attrs, false));
+        }
+        Walk {
+            max_depth: MAX_DEPTH + 1,
+            sorted: true,
+            skip_gone: false,
+            lenient: false,
+        }
+        .run(
+            open_listing(src, st)?,
+            DigestDir {
+                path: to,
+                taken_back: false,
+            },
+            self,
+        )?;
+        Ok(())
     }
 
-    /// The modes and xattrs of the directories on the way to `rel`, from
-    /// its component `pivot` on.
-    fn parents(&mut self, root: BorrowedFd<'_>, rel: &str, pivot: usize) -> io::Result<()> {
+    /// The record of a directory in a source.  One left out and taken back
+    /// from is given no xattrs, and waits for what it holds.
+    fn directory(
+        &mut self,
+        fd: &OwnedFd,
+        st: &Stat,
+        name: &[u8],
+        taken_back: bool,
+    ) -> io::Result<()> {
+        let xattrs = match taken_back {
+            true => Vec::new(),
+            false => self.xattrs(open_listing(fd, st)?.as_fd())?,
+        };
+        let record = key::Record::Dir(name.to_vec(), Some(self.attrs(st, xattrs)), taken_back);
+        match taken_back {
+            true => self.pending.push(record),
+            false => self.emit(record),
+        }
+        Ok(())
+    }
+
+    /// The directories on the way to `rel`, from its component `pivot` on,
+    /// itself too when it is a directory, as `note_source_dirs` takes them.
+    fn parents(
+        &mut self,
+        root: BorrowedFd<'_>,
+        rel: &str,
+        pivot: usize,
+        is_dir: bool,
+    ) -> io::Result<()> {
         let comps: Vec<&str> = parts(rel).collect();
-        for i in pivot..comps.len().saturating_sub(1) {
-            let path = comps[..=i].join("/");
-            let (dir, st) = open_dir_of(root, &path)?;
-            self.head(&st, &path);
-            self.xattrs(dir.as_fd())?;
+        let end = comps.len().saturating_sub(usize::from(!is_dir));
+        for i in pivot..end {
+            let (dir, st) = open_dir_of(root, &comps[..=i].join("/"))?;
+            self.note_change(&st);
+            if self.since.is_none() {
+                let attrs = self.attrs(&st, self.xattrs(dir.as_fd())?);
+                let kept = comps[pivot..=i].join("/");
+                self.emit(key::Record::Parent(kept.into_bytes(), attrs));
+            }
         }
         Ok(())
     }
@@ -1662,60 +1939,143 @@ impl Digester<'_> {
         }
     }
 
-    /// The path and the mode of a node.
-    fn head(&mut self, st: &Stat, rel: &str) {
-        self.note_change(st);
-        self.field(rel.as_bytes());
-        self.field(&st.st_mode.to_le_bytes());
-    }
-
-    /// The content or the target of a node that is no directory.
-    fn leaf(&mut self, src: &OwnedFd, open: &Opener<'_>, st: &Stat) -> io::Result<()> {
-        use sha2::Digest;
-        if self.since.is_some() {
-            return Ok(());
+    /// The record of a node that is no directory.
+    fn leaf(&mut self, src: &OwnedFd, open: &Opener<'_>, st: &Stat, name: &[u8]) -> io::Result<()> {
+        let name = name.to_vec();
+        let kind = kind(st);
+        // (a copy makes a node of its own of each name of what is no regular
+        // file; a mount shows the links)
+        let linked = st.st_nlink > 1 && (kind == FileType::RegularFile || self.job.mounted);
+        let node = (st.st_dev, st.st_ino);
+        if linked {
+            if let Some(&first) = self.linked.get(&node) {
+                self.emit(key::Record::HardLink(name, first));
+                return Ok(());
+            }
         }
-        match kind(st) {
+        let record = match kind {
             FileType::RegularFile => {
                 let input = open.open(st)?;
-                self.xattrs(input.as_fd())?;
+                let attrs = self.attrs(st, self.xattrs(input.as_fd())?);
                 let size = st.st_size.max(0) as u64;
-                self.field(&size.to_le_bytes());
-                let file = velarx_files::sparse::SparseReader::new(std::fs::File::from(input))?;
-                let mut file = file.take(size);
-                let mut read = 0u64;
-                loop {
-                    let n = file.read(&mut self.buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    self.hasher.update(&self.buf[..n]);
-                    read += n as u64;
-                }
-                if read != size {
-                    return Err(io::Error::other("a file changed while it was read"));
-                }
+                let content = self.content(input, size)?;
+                key::Record::File(name, attrs, size, content)
             }
             FileType::Symlink => {
                 let target = readlinkat(src, "", Vec::new())?;
-                self.field(target.as_bytes());
+                let attrs = self.attrs(st, self.node_xattrs(open)?);
+                key::Record::Symlink(name, attrs, target.into_bytes())
             }
-            _ => {}
+            FileType::Fifo => key::Record::Fifo(name, self.attrs(st, self.node_xattrs(open)?)),
+            // Devices and sockets are not copied; a mount shows them.
+            _ if self.job.mounted => {
+                let mut attrs = self.attrs(st, self.node_xattrs(open)?);
+                attrs.mode = st.st_mode;
+                key::Record::Other(name, attrs, st.st_rdev)
+            }
+            _ => return Ok(()),
+        };
+        self.emit(record);
+        if linked {
+            self.linked.insert(node, self.records - 1);
         }
         Ok(())
     }
 
-    fn xattrs(&mut self, fd: BorrowedFd<'_>) -> io::Result<()> {
-        if self.since.is_some() {
-            return Ok(());
+    /// The digest of the content of the file `input`, of `size` bytes (see
+    /// [`Blocks`]).  Only its data is read, so that a hole costs nothing
+    /// however large it is.
+    fn content(&mut self, input: OwnedFd, size: u64) -> io::Result<Vec<u8>> {
+        let file = std::fs::File::from(input);
+        let mut at = sparse::Extents::new(size);
+        let mut blocks = Blocks::default();
+        while let Some(piece) =
+            at.next(&file, &mut self.buf, u64::MAX)
+                .map_err(|e| match e.kind() {
+                    io::ErrorKind::UnexpectedEof => {
+                        io::Error::other("a file changed while it was read")
+                    }
+                    _ => e,
+                })?
+        {
+            match piece {
+                sparse::Piece::Data(d) => blocks.data(d),
+                sparse::Piece::Zeros(n) => blocks.zeros(n),
+            }
         }
-        let kept = kept_xattrs(fd)?;
-        self.field(&(kept.len() as u64).to_le_bytes());
-        for (name, value) in kept {
-            self.field(&name);
-            self.field(&value);
+        Ok(blocks.finish())
+    }
+}
+
+/// The digest of the content of a file: of its blocks that are not all
+/// zeros, each with its place (see `velarx_copykey_core`).  It takes the
+/// content in order, in pieces cut anywhere: the blocks are those of the
+/// file.
+#[derive(Default)]
+struct Blocks {
+    hasher: sha2::Sha256,
+    /// How much of the content was given.
+    pos: u64,
+    /// The block in progress: its first `pos % BLOCK` bytes.
+    partial: Vec<u8>,
+    head: Vec<u8>,
+}
+
+impl Blocks {
+    const BLOCK: u64 = sparse::HOLE_BLOCK as u64;
+
+    fn data(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let have = self.partial.len();
+            let (piece, rest) = data.split_at(data.len().min(sparse::HOLE_BLOCK - have));
+            data = rest;
+            self.pos += piece.len() as u64;
+            // (a whole block is hashed where it is)
+            if piece.len() == sparse::HOLE_BLOCK {
+                self.block(piece);
+                continue;
+            }
+            self.partial.extend_from_slice(piece);
+            if self.partial.len() == sparse::HOLE_BLOCK {
+                self.last_block();
+            }
         }
-        Ok(())
+    }
+
+    /// `len` zeros: the whole blocks among them are only counted.
+    fn zeros(&mut self, len: u64) {
+        const ZEROS: [u8; sparse::HOLE_BLOCK] = [0; sparse::HOLE_BLOCK];
+        let head = ((Self::BLOCK - self.pos % Self::BLOCK) % Self::BLOCK).min(len);
+        self.data(&ZEROS[..head as usize]);
+        let len = len - head;
+        self.pos += len - len % Self::BLOCK;
+        self.data(&ZEROS[..(len % Self::BLOCK) as usize]);
+    }
+
+    /// Hash `block`, which ends at `pos`.
+    fn block(&mut self, block: &[u8]) {
+        use sha2::Digest;
+        if !sparse::is_zeros(block) {
+            self.head.clear();
+            let offset = self.pos - block.len() as u64;
+            key::encode_block_head(offset, block.len() as u64, &mut self.head);
+            self.hasher.update(&self.head);
+            self.hasher.update(block);
+        }
+    }
+
+    /// Hash the block in progress.
+    fn last_block(&mut self) {
+        let mut block = std::mem::take(&mut self.partial);
+        self.block(&block);
+        block.clear();
+        self.partial = block;
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        use sha2::Digest;
+        self.last_block();
+        self.hasher.finalize().to_vec()
     }
 }
 
@@ -1962,6 +2322,7 @@ mod tests {
             exclude: Vec::new(),
             add: false,
             limits: Default::default(),
+            mounted: false,
             digest: false,
             unchanged_since: None,
         }
@@ -2327,6 +2688,451 @@ mod tests {
 
     fn digest_of(s: &Setup, j: &CopyJob) -> io::Result<String> {
         digest(j, open(&s.ctx))
+    }
+
+    /// The key of a copy is of what it copies, not of which files hold it
+    /// or when they were written: the same files made again give the same
+    /// key, and whatever changes what the copy makes changes it.
+    #[test]
+    fn the_key_of_a_copy_is_of_what_it_makes() {
+        let make = |tree: &Path, change: &dyn Fn(&Path)| {
+            std::fs::create_dir_all(tree.join("out/sub")).unwrap();
+            for f in ["out/r", "out/sub/s"] {
+                std::fs::write(tree.join(f), "constant").unwrap();
+                std::fs::set_permissions(tree.join(f), std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+            }
+            for d in ["out", "out/sub"] {
+                std::fs::set_permissions(tree.join(d), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            symlink("r", tree.join("out/l")).unwrap();
+            change(tree);
+        };
+        let key = |job: &CopyJob, change: &dyn Fn(&Path)| {
+            let d = tempfile::tempdir().unwrap();
+            make(d.path(), change);
+            digest(job, open(d.path())).unwrap()
+        };
+        let mut j = job(&[("out", "/x", true)]);
+        j.source = Source::Image;
+        let same = |_: &Path| {};
+        let first = key(&j, &same);
+        // the files made again, with other times, and beside what is copied
+        assert_eq!(key(&j, &same), first);
+        let times = |t: &Path| {
+            let f = std::fs::File::open(t.join("out/r")).unwrap();
+            f.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+        };
+        assert_eq!(key(&j, &times), first, "mtime");
+        let beside = |t: &Path| std::fs::write(t.join("noise"), "1").unwrap();
+        assert_eq!(key(&j, &beside), first, "outside");
+        let top = |t: &Path| {
+            std::fs::set_permissions(t.join("out"), std::fs::Permissions::from_mode(0o700)).unwrap()
+        };
+        assert_eq!(key(&j, &top), first, "the mode of the source directory");
+        type Change = fn(&Path);
+        let changes: [(&str, Change); 7] = [
+            ("content", |t| {
+                std::fs::write(t.join("out/r"), "Constant").unwrap()
+            }),
+            ("mode", |t| {
+                std::fs::set_permissions(t.join("out/r"), std::fs::Permissions::from_mode(0o755))
+                    .unwrap()
+            }),
+            ("directory mode", |t| {
+                std::fs::set_permissions(t.join("out/sub"), std::fs::Permissions::from_mode(0o700))
+                    .unwrap()
+            }),
+            ("name", |t| {
+                std::fs::rename(t.join("out/r"), t.join("out/q")).unwrap()
+            }),
+            ("link target", |t| {
+                std::fs::remove_file(t.join("out/l")).unwrap();
+                symlink("q", t.join("out/l")).unwrap();
+            }),
+            ("hard link", |t| {
+                std::fs::remove_file(t.join("out/sub/s")).unwrap();
+                std::fs::hard_link(t.join("out/r"), t.join("out/sub/s")).unwrap();
+            }),
+            ("empty directory", |t| {
+                std::fs::create_dir(t.join("out/new")).unwrap()
+            }),
+        ];
+        for (what, change) in changes {
+            assert_ne!(key(&j, &change), first, "{what}");
+        }
+        for (what, other) in [
+            (
+                "chown",
+                CopyJob {
+                    chown: Some((1, 1)),
+                    ..j.clone()
+                },
+            ),
+            (
+                "chmod",
+                CopyJob {
+                    chmod: Some(0o600),
+                    ..j.clone()
+                },
+            ),
+            (
+                "exclude",
+                CopyJob {
+                    exclude: vec!["r".into()],
+                    ..j.clone()
+                },
+            ),
+            (
+                "mounted",
+                CopyJob {
+                    mounted: true,
+                    ..j.clone()
+                },
+            ),
+        ] {
+            assert_ne!(key(&other, &same), first, "{what}");
+        }
+        // (with --chmod the modes of the sources make nothing)
+        let chmod = CopyJob {
+            chmod: Some(0o600),
+            ..j.clone()
+        };
+        let exec = |t: &Path| {
+            std::fs::set_permissions(t.join("out/r"), std::fs::Permissions::from_mode(0o755))
+                .unwrap()
+        };
+        assert_eq!(key(&chmod, &exec), key(&chmod, &same));
+        // a directory left out from which nothing is taken back is not there
+        let ignored = CopyJob {
+            exclude: vec!["sub".into(), "!sub/nothing".into()],
+            ..j.clone()
+        };
+        let gone = |t: &Path| std::fs::remove_dir_all(t.join("out/sub")).unwrap();
+        assert_eq!(key(&ignored, &same), key(&ignored, &gone));
+    }
+
+    /// The source of a mount has a key whatever it holds: names that are not
+    /// UTF-8, more than a copy may write, device numbers and the attributes
+    /// the mount shows.
+    #[test]
+    fn a_mounted_source_is_keyed_whatever_it_holds() {
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path();
+        std::fs::create_dir(tree.join("out")).unwrap();
+        let name = OsStr::from_bytes(b"out/n\xff");
+        std::fs::write(tree.join(name), "constant").unwrap();
+        let mut j = job(&[("out", "/x", true)]);
+        j.source = Source::Image;
+        j.mounted = true;
+        let key = |j: &CopyJob| digest(j, open(tree)).unwrap();
+        let first = key(&j);
+        let other = OsStr::from_bytes(b"out/n\xfe");
+        std::fs::rename(tree.join(name), tree.join(other)).unwrap();
+        assert_ne!(key(&j), first, "the bytes of a name");
+        // nothing is written: the limits of a copy are not the walk's
+        let small = CopyJob {
+            limits: Limits {
+                max_bytes: 1,
+                max_entries: 1,
+            },
+            ..j.clone()
+        };
+        assert_eq!(key(&small), key(&j));
+        // a pattern cannot say such a name
+        let patterns = CopyJob {
+            exclude: vec!["a".into()],
+            ..j.clone()
+        };
+        let e = digest(&patterns, open(tree)).unwrap_err().to_string();
+        assert!(e.contains("is not UTF-8"), "{e}");
+        // (making a device or a trusted xattr takes root)
+        if !rustix::process::geteuid().is_root() {
+            return;
+        }
+        let dev = tree.join("out/dev");
+        let make = |minor| {
+            let dev_of = rustix::fs::makedev(1, minor);
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &dev,
+                FileType::CharacterDevice,
+                Mode::RUSR,
+                dev_of,
+            )
+            .unwrap();
+        };
+        make(3);
+        let null = key(&j);
+        std::fs::remove_file(&dev).unwrap();
+        make(5);
+        assert_ne!(key(&j), null, "the number of a device");
+        let before = key(&j);
+        rustix::fs::setxattr(
+            tree.join("out"),
+            "trusted.velarx",
+            b"1",
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        assert_ne!(key(&j), before, "an xattr the mount shows");
+    }
+
+    /// The key of a tree of `make`, changed by `change`.
+    fn key_of_tree(job: &CopyJob, make: &dyn Fn(&Path)) -> String {
+        let d = tempfile::tempdir().unwrap();
+        make(d.path());
+        digest(job, open(d.path())).unwrap()
+    }
+
+    /// A mount shows the owners, the hard links and the xattrs of what is no
+    /// regular file, of a context too: they are in its key.  A copy gives
+    /// none of the last two, and keeps no owner of a context.
+    #[test]
+    fn a_mount_is_keyed_on_the_links_and_attributes_of_every_node() {
+        let copy = job(&[("out", "/x", true)]);
+        let mount = CopyJob {
+            mounted: true,
+            ..copy.clone()
+        };
+        let tree = |t: &Path, linked: bool| {
+            std::fs::create_dir(t.join("out")).unwrap();
+            symlink("to", t.join("out/l1")).unwrap();
+            velarx_base::testing::make_fifo(&t.join("out/p1"));
+            for (one, two) in [("out/l1", "out/l2"), ("out/p1", "out/p2")] {
+                if linked {
+                    std::fs::hard_link(t.join(one), t.join(two)).unwrap();
+                } else if one == "out/l1" {
+                    symlink("to", t.join(two)).unwrap();
+                } else {
+                    velarx_base::testing::make_fifo(&t.join(two));
+                }
+            }
+        };
+        let apart = |t: &Path| tree(t, false);
+        let linked = |t: &Path| tree(t, true);
+        assert_eq!(key_of_tree(&mount, &apart), key_of_tree(&mount, &apart));
+        assert_ne!(
+            key_of_tree(&mount, &apart),
+            key_of_tree(&mount, &linked),
+            "hard links"
+        );
+        assert_eq!(key_of_tree(&copy, &apart), key_of_tree(&copy, &linked));
+
+        // an ACL of a fifo, which its owner may set: user::rw-,
+        // user:65534:r--, group::r--, mask::r--, other::r--
+        let acl: Vec<u8> = [2u32.to_le_bytes().to_vec()]
+            .into_iter()
+            .chain(
+                [
+                    (1u16, 6u16, u32::MAX),
+                    (2, 4, 65534),
+                    (4, 4, u32::MAX),
+                    (0x10, 4, u32::MAX),
+                    (0x20, 4, u32::MAX),
+                ]
+                .map(|(tag, perm, id)| {
+                    [
+                        &tag.to_le_bytes()[..],
+                        &perm.to_le_bytes(),
+                        &id.to_le_bytes(),
+                    ]
+                    .concat()
+                }),
+            )
+            .flatten()
+            .collect();
+        let set = |p: &Path, name: &str, value: &[u8]| {
+            rustix::fs::lsetxattr(p, name, value, rustix::fs::XattrFlags::empty())
+        };
+        // (the mode the ACL gives, on both)
+        let fifo = |t: &Path, with: bool| {
+            tree(t, false);
+            let p = t.join("out/p1");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            if with {
+                set(&p, "system.posix_acl_access", &acl).unwrap();
+            }
+        };
+        let (plain, with) = (|t: &Path| fifo(t, false), |t: &Path| fifo(t, true));
+        assert_ne!(
+            key_of_tree(&mount, &plain),
+            key_of_tree(&mount, &with),
+            "an xattr of a fifo"
+        );
+        assert_eq!(key_of_tree(&copy, &plain), key_of_tree(&copy, &with));
+        // (the source itself, not found by a walk)
+        let one = CopyJob {
+            items: job(&[("out/p1", "/x", false)]).items,
+            ..mount.clone()
+        };
+        assert_ne!(
+            key_of_tree(&one, &plain),
+            key_of_tree(&one, &with),
+            "an xattr of the source"
+        );
+
+        // (a link takes an xattr, and a node another owner, from root)
+        let link = |t: &Path| {
+            tree(t, false);
+            set(&t.join("out/l1"), "trusted.velarx", b"1").unwrap();
+        };
+        let owned = |t: &Path| {
+            tree(t, false);
+            std::os::unix::fs::lchown(t.join("out/l1"), Some(1), Some(1)).unwrap();
+        };
+        if !rustix::process::geteuid().is_root() {
+            return;
+        }
+        assert_ne!(
+            key_of_tree(&mount, &apart),
+            key_of_tree(&mount, &link),
+            "an xattr of a link"
+        );
+        assert_eq!(key_of_tree(&copy, &apart), key_of_tree(&copy, &link));
+        assert_ne!(
+            key_of_tree(&mount, &apart),
+            key_of_tree(&mount, &owned),
+            "the owner a mount of the context shows"
+        );
+        assert_eq!(key_of_tree(&copy, &apart), key_of_tree(&copy, &owned));
+    }
+
+    /// An xattr or a capability of a file is in the layer a copy makes, so
+    /// in its key.
+    #[test]
+    fn the_key_of_a_copy_follows_the_xattrs() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("f");
+        std::fs::write(&file, "content").unwrap();
+        let key = || digest(&job(&[("f", "/x", false)]), open(d.path())).unwrap();
+        let set = |name: &str, value: &[u8]| {
+            rustix::fs::setxattr(&file, name, value, rustix::fs::XattrFlags::empty())
+        };
+        let plain = key();
+        set("user.velarx", b"1").unwrap();
+        let one = key();
+        assert_ne!(one, plain, "an xattr");
+        set("user.velarx", b"2").unwrap();
+        assert_ne!(key(), one, "its value");
+        rustix::fs::removexattr(&file, "user.velarx").unwrap();
+        assert_eq!(key(), plain);
+        // (a capability takes root: revision 2, CAP_NET_RAW permitted)
+        let mut capability = [0u8; 20];
+        capability[..4].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+        capability[4..8].copy_from_slice(&(1u32 << 13).to_le_bytes());
+        if set("security.capability", &capability).is_ok() {
+            assert_ne!(key(), plain, "a capability");
+        }
+    }
+
+    /// With `--parents` the excludes are below where the kept path starts:
+    /// what they leave out is not in the key.
+    #[test]
+    fn the_digest_with_parents_and_excludes() {
+        let s = setup();
+        let mut j = job(&[("a", "/dst/", true)]);
+        j.items[0].pivot = Some(0);
+        let all = digest_of(&s, &j).unwrap();
+        j.exclude = vec!["a/sub".into()];
+        let d = digest_of(&s, &j).unwrap();
+        assert_ne!(d, all);
+        std::fs::write(s.ctx.join("a/sub/two.log"), "left out").unwrap();
+        assert_eq!(digest_of(&s, &j).unwrap(), d, "what is excluded");
+        std::fs::write(s.ctx.join("a/one.txt"), "kept").unwrap();
+        assert_ne!(digest_of(&s, &j).unwrap(), d, "what is copied");
+    }
+
+    /// A hole costs a key nothing however large it is, and its place is in
+    /// the key: the same bytes are the same key whether the zeros around
+    /// them are written or not.
+    #[test]
+    fn a_sparse_file_is_keyed_by_its_data() {
+        use std::os::unix::fs::FileExt;
+        const SIZE: u64 = 1 << 40;
+        let key = |data: &[(u64, &[u8])], size: u64| {
+            let d = tempfile::tempdir().unwrap();
+            let f = std::fs::File::create(d.path().join("f")).unwrap();
+            f.set_len(size).unwrap();
+            for (at, bytes) in data {
+                f.write_all_at(bytes, *at).unwrap();
+            }
+            drop(f);
+            let tree = open(d.path());
+            velarx_base::testing::returns_within(std::time::Duration::from_secs(60), move || {
+                digest(&job(&[("f", "/x", false)]), tree).unwrap()
+            })
+        };
+        let at: u64 = 500 << 30;
+        let first = key(&[(at, b"data"), (SIZE - 2, b"z")], SIZE);
+        assert_eq!(key(&[(at, b"data"), (SIZE - 2, b"z")], SIZE), first);
+        for (what, data) in [
+            ("other bytes", [(at, &b"date"[..]), (SIZE - 2, &b"z"[..])]),
+            (
+                "another place",
+                [(at + 4096, &b"data"[..]), (SIZE - 2, &b"z"[..])],
+            ),
+            (
+                "another place in the block",
+                [(at + 1, &b"data"[..]), (SIZE - 2, &b"z"[..])],
+            ),
+        ] {
+            assert_ne!(key(&data, SIZE), first, "{what}");
+        }
+        assert_ne!(
+            key(&[(at, b"data"), (SIZE - 2, b"z")], SIZE + 1),
+            first,
+            "the size"
+        );
+        // written zeros are a hole
+        let zeros = vec![0u8; 3 * 4096 + 17];
+        assert_eq!(
+            key(&[(0, &zeros), (at, b"data"), (SIZE - 2, b"z")], SIZE),
+            first
+        );
+        let small = |data: &[(u64, &[u8])]| key(data, zeros.len() as u64);
+        assert_eq!(small(&[]), small(&[(0, &zeros)]));
+        assert_ne!(small(&[]), small(&[(zeros.len() as u64 - 1, b"1")]));
+    }
+
+    /// The digest of a content is that of its blocks, however a reader cuts
+    /// it and whichever of its zeros come as holes.
+    #[test]
+    fn the_digest_of_a_content_does_not_depend_on_its_pieces() {
+        use sha2::{Digest, Sha256};
+        let mut data = vec![0u8; 8 * 4096 + 100];
+        for at in [3, 4095, 4096, 6 * 4096 + 7, 8 * 4096 + 99] {
+            data[at] = 1;
+        }
+        let mut hasher = Sha256::new();
+        for (i, block) in data.chunks(4096).enumerate() {
+            if block.iter().any(|b| *b != 0) {
+                let mut head = Vec::new();
+                key::encode_block_head(i as u64 * 4096, block.len() as u64, &mut head);
+                hasher.update(&head);
+                hasher.update(block);
+            }
+        }
+        let want = hasher.finalize().to_vec();
+        // pieces of a size, and the runs of zeros and of other bytes
+        let mut layouts: Vec<Vec<&[u8]>> = [1, 7, 4095, 4096, 4097, 10_000, data.len()]
+            .iter()
+            .map(|n| data.chunks(*n).collect())
+            .collect();
+        layouts.push(data.chunk_by(|a, b| (*a == 0) == (*b == 0)).collect());
+        for (i, pieces) in layouts.iter().enumerate() {
+            for holes in [false, true] {
+                let mut blocks = Blocks::default();
+                for piece in pieces {
+                    match holes && sparse::is_zeros(piece) {
+                        true => blocks.zeros(piece.len() as u64),
+                        false => blocks.data(piece),
+                    }
+                }
+                assert_eq!(blocks.finish(), want, "layout {i}, holes {holes}");
+            }
+        }
     }
 
     /// A link is followed to a target whatever its bytes.
