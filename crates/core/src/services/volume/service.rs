@@ -905,7 +905,14 @@ impl VolumeService {
             }
             MountType::Bind => {
                 let src = spec.source.as_deref().unwrap_or_default();
-                if let Err(e) = fs::metadata(src) {
+                // (a link that is mounted or copied is the source, wherever
+                // it leads)
+                let found = if super::spec::keeps_link(&spec.options.extra) {
+                    fs::symlink_metadata(src)
+                } else {
+                    fs::metadata(src)
+                };
+                if let Err(e) = found {
                     // (as the system says it, in the words of podman's `statfs`)
                     let why = e.to_string();
                     let why = why.split(" (os error").next().unwrap_or(&why);

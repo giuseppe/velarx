@@ -360,14 +360,14 @@ ignore the case). -/
 def Fold (b : Nat) : Nat := if 65 ≤ b ∧ b ≤ 90 then b + 32 else b
 
 /-- The words of the runtime options of `-v` and `--mount` (`suid`, `nosuid`, ...), by their
-number: the first twenty are those that `-v` and `--tmpfs` accept as they are, the last seven are
+number: the first twenty-two are those that `-v` and `--tmpfs` accept as they are, the last seven are
 the options of one kind of mount (`noswap`, `copy-symlink`, `uid`, `gid`, `ptmxmode`,
 `newinstance`, `max`). -/
 def RuntimeWords : List (List Nat) :=
   [W "suid", W "nosuid", W "dev", W "nodev", W "exec", W "noexec", W "sync", W "dirsync",
    W "async", W "atime", W "noatime", W "diratime", W "nodiratime", W "relatime", W "norelatime",
-   W "strictatime", W "nostrictatime", W "symfollow", W "nosymfollow", W "rro", W "noswap",
-   W "copy-symlink", W "uid", W "gid", W "ptmxmode", W "newinstance", W "max"]
+   W "strictatime", W "nostrictatime", W "symfollow", W "nosymfollow", W "rro",
+   W "src-nofollow", W "dest-nofollow", W "noswap", W "copy-symlink", W "uid", W "gid", W "ptmxmode", W "newinstance", W "max"]
 
 /-- The options of other tools that mean nothing here, and are accepted. -/
 def IgnoredWords : List (List Nat) := [W "delegated", W "cached", W "consistent", W "default"]
@@ -389,10 +389,10 @@ def OptMatch (i : Nat) (p : List Nat) : Prop :=
   (i < 6 ∧ p = OptionTable[i]!) ∨ (6 ≤ i ∧ i < 9 ∧ ∃ rest, p = OptionTable[i]! ++ rest) ∨
   (9 ≤ i ∧ i < 16 ∧ p.map Fold = OptionTable[i]!)
 
-/-- A propagation, a runtime option (of the first twenty) or an ignored one, in any case. -/
+/-- A propagation, a runtime option (of the first twenty-two) or an ignored one, in any case. -/
 def OtherOption (p : List Nat) : Prop :=
   (∃ k, k < 8 ∧ p.map Fold = PropagationWords[k]!) ∨
-  (∃ k, k < 20 ∧ p.map Fold = RuntimeWords[k]!) ∨
+  (∃ k, k < 22 ∧ p.map Fold = RuntimeWords[k]!) ∨
   (∃ k, k < 4 ∧ p.map Fold = IgnoredWords[k]!)
 
 /-- **An option of `-v`.**  The options of the table (above), and no other: a word of the table,
@@ -415,11 +415,11 @@ def ValueOf (text w : List Nat) (o d : Span) : Prop :=
 
 /-- The extra option `e` is the one that the option `o` (a span of `text`) names: `e.id` is the
 number of the word `o` is in the list of the runtime options (in any case: `Nosuid` is `nosuid`), or
-21 (`copy-symlink`) for `no-dereference`.  So `nodev` never gives `dev`, and no option gives a
+23 (`copy-symlink`) for `no-dereference`.  So `nodev` never gives `dev`, and no option gives a
 runtime option that no option of the caller names. -/
 def ExtraOf (text : List Nat) (e : Extra) (o : Span) : Prop :=
-  (e.id.val < 20 ∧ (Piece text o.start.val o.end.val).map Fold = RuntimeWords[e.id.val]!) ∨
-  (e.id.val = 21 ∧ Piece text o.start.val o.end.val = W "no-dereference")
+  (e.id.val < 22 ∧ (Piece text o.start.val o.end.val).map Fold = RuntimeWords[e.id.val]!) ∨
+  (e.id.val = 23 ∧ Piece text o.start.val o.end.val = W "no-dereference")
 
 /-- **What the options of `-v` may change of a mount.**  `s'` is `s` after options that are among
 `items` (spans of `text`): the type, the source, the target, the sub path, the image's `rw` and
@@ -581,6 +581,11 @@ def IsMemoryKind (k : Kind) : Prop := k = Kind.Tmpfs ∨ k = Kind.Ramfs ∨ k = 
 /-- A bind or a volume mount. -/
 def IsBindOrVolume (k : Kind) : Prop := k = Kind.Bind ∨ k = Kind.Volume
 
+/-- A path that names a directory, so that a link at its end is followed: two or more bytes that
+end in `/` (byte 47), or in `/.` or `/..` (46 is `.`). -/
+def EndsAsDirectory (p : List Nat) : Prop :=
+  (∃ rest a, p = rest ++ [a, 47]) ∨ (∃ rest, p = rest ++ [47, 46]) ∨ (∃ rest, p = rest ++ [47, 46, 46])
+
 /-- **What `validate` refuses**, as a list of the pairs that go together, whatever the text said:
 
 - a bind mount has an absolute source; a volume has none (an anonymous one) or a name that is
@@ -590,7 +595,10 @@ def IsBindOrVolume (k : Kind) : Prop := k = Kind.Bind ∨ k = Kind.Volume
 - a sub path is of a bind, volume or image mount, not of memory; `U` and `idmap` do not go together;
   `U` and a sub path do not go together on a bind mount; `idmap` is not of memory
 - a tmpfs, an image and a ramfs take no SELinux relabeling (`z`, `Z`)
-- a sub path is not empty, has no NUL and no component `..` (`IsSubpath`).
+- a sub path is not empty, has no NUL and no component `..` (`IsSubpath`)
+- `copy-symlink` (`no-dereference`) goes with neither `src-nofollow` nor `dest-nofollow`
+- `src-nofollow` and `copy-symlink` go with neither `O` nor a sub path, which follow the source,
+  nor with a source that ends as a directory (`EndsAsDirectory`).
 
 Anything else goes through. -/
 def MountRules (text : List Nat) (s : Spec) : Prop :=
@@ -607,7 +615,12 @@ def MountRules (text : List Nat) (s : Spec) : Prop :=
   ¬ (s.subpath ≠ none ∧ s.chown = true ∧ s.kind = Kind.Bind) ∧
   (s.idmap ≠ none → ¬ IsMemoryKind s.kind) ∧
   ((s.kind = Kind.Tmpfs ∨ s.kind = Kind.Image ∨ s.kind = Kind.Ramfs) → s.relabel = none) ∧
-  (∀ sub, s.subpath = some sub → IsSubpath (Piece text sub.start.val sub.end.val))
+  (∀ sub, s.subpath = some sub → IsSubpath (Piece text sub.start.val sub.end.val)) ∧
+  ¬ ((∃ e ∈ s.extra.val, e.id.val = 23) ∧
+    ((∃ e ∈ s.extra.val, e.id.val = 20) ∨ (∃ e ∈ s.extra.val, e.id.val = 21))) ∧
+  (((∃ e ∈ s.extra.val, e.id.val = 20) ∨ (∃ e ∈ s.extra.val, e.id.val = 23)) →
+    s.overlay = false ∧ s.subpath = none ∧
+    ∀ src, s.source = some src → ¬ EndsAsDirectory (Piece text src.start.val src.end.val))
 
 /-- The source and the sub path of the mount are pieces of the text. -/
 def WellSpans (text : Slice Std.U8) (s : Spec) : Prop :=
@@ -617,9 +630,10 @@ def WellSpans (text : Slice Std.U8) (s : Spec) : Prop :=
 /-- **`validate` refuses exactly the mounts that break `MountRules`.**  For a mount whose source and
 sub path are pieces of the text, `validate` returns, and says `Ok` exactly when `MountRules` holds:
 each kind of mount has the source it needs, `rro` and `O` the kind and the flags they need, the
-sub path, `U` and `idmap` the kinds they go with, the relabeling the kinds that take it, and the sub
-path is a sub path (no `..`, no NUL, not empty).  No other pair is refused, and none that is listed
-goes through.
+sub path, `U` and `idmap` the kinds they go with, the relabeling the kinds that take it, the sub
+path is a sub path (no `..`, no NUL, not empty), `copy-symlink` is not given with a `nofollow`
+option, and neither it nor `src-nofollow` with `O`, a sub path or a source that ends as a directory.
+No other pair is refused, and none that is listed goes through.
 
 Not said: which fault it names. -/
 def ValidateRefusesExactlyTheseMounts : Prop :=

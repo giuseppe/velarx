@@ -253,6 +253,278 @@ theorem check_relabel_says (s : Spec) :
 
 
 
+theorem check_copy_symlink_says (s : Spec) :
+    check_copy_symlink s ⦃ r => (r = core.result.Result.Ok () ↔
+      ¬ ((∃ e ∈ s.extra.val, e.id.val = 23) ∧
+        ((∃ e ∈ s.extra.val, e.id.val = 20) ∨ (∃ e ∈ s.extra.val, e.id.val = 21)))) ⦄ := by
+  have nofollow : has_nofollow s ⦃ b => (b = true ↔
+      ((∃ e ∈ s.extra.val, e.id.val = 20) ∨ (∃ e ∈ s.extra.val, e.id.val = 21))) ⦄ := by
+    unfold has_nofollow
+    apply Std.WP.spec_bind (has_extra_says s SRC_NOFOLLOW)
+    intro a ha
+    have src : SRC_NOFOLLOW.val = 20 := by simp [SRC_NOFOLLOW]
+    have dst : DEST_NOFOLLOW.val = 21 := by simp [DEST_NOFOLLOW]
+    rw [src] at ha
+    split
+    · rename_i yes
+      exact (Std.WP.spec_ok _).mpr ⟨fun _ => Or.inl (ha.mp yes), fun _ => rfl⟩
+    · rename_i no
+      apply Std.WP.spec_mono (has_extra_says s DEST_NOFOLLOW)
+      intro b hb
+      rw [dst] at hb
+      rw [hb]
+      exact ⟨Or.inr, fun h => h.resolve_left (fun x => no (ha.mpr x))⟩
+  unfold check_copy_symlink
+  apply Std.WP.spec_bind (has_extra_says s COPY_SYMLINK)
+  intro a ha
+  have copy : COPY_SYMLINK.val = 23 := by simp [COPY_SYMLINK]
+  rw [copy] at ha
+  split
+  · rename_i yes
+    apply Std.WP.spec_bind nofollow
+    intro b hb
+    split
+    · rename_i both
+      simp only [plain, Std.bind_ok]
+      refine (Std.WP.spec_ok _).mpr ?_
+      exact ⟨fun h => (by cases h), fun h => absurd ⟨ha.mp yes, hb.mp both⟩ h⟩
+    · rename_i no
+      exact (Std.WP.spec_ok _).mpr ⟨fun _ h => no (hb.mpr h.2), fun _ => rfl⟩
+  · rename_i no
+    exact (Std.WP.spec_ok _).mpr ⟨fun _ h => no (ha.mpr h.1), fun _ => rfl⟩
+
+/-- A piece that ends with the bytes `x`, `y` of the text is the piece before them with them. -/
+theorem piece_two (t : List Nat) (a b x y : Nat) (wide : a + 2 ≤ b)
+    (hx : t[b - 2]? = some x) (hy : t[b - 1]? = some y) :
+    Piece t a b = Piece t a (b - 2) ++ [x, y] := by
+  have h1 := piece_snoc t a (b - 2) x (by omega) hx
+  have h2 := piece_snoc t a (b - 1) y (by omega) hy
+  rw [show b - 2 + 1 = b - 1 by omega] at h1
+  rw [show b - 1 + 1 = b by omega] at h2
+  rw [h2, h1]
+  simp
+
+theorem ends_as_directory_says (text : Slice Std.U8) (path : Span)
+    (ordered : path.start.val ≤ path.end.val) (inside : path.end.val ≤ text.length) :
+    ends_as_directory text path ⦃ r => (r = true ↔
+      EndsAsDirectory (Piece (Bytes text.val) path.start.val path.end.val)) ⦄ := by
+  have len : (Piece (Bytes text.val) path.start.val path.end.val).length =
+      path.end.val - path.start.val :=
+    piece_length _ _ _ ordered (by simp [Bytes]; exact inside)
+  have byte : ∀ k (h : k < text.val.length), (Bytes text.val)[k]? = some (text.val[k]).val := by
+    intro k h
+    simp [Bytes, h]
+  unfold ends_as_directory
+  step as ⟨ n, n_post ⟩
+  split
+  · rename_i short
+    have short' : n.val < 2 := by simpa [UScalar.lt_equiv] using short
+    refine (Std.WP.spec_ok _).mpr ?_
+    simp only [Bool.false_eq_true, false_iff]
+    rintro (⟨rest, a, h⟩ | ⟨rest, h⟩ | ⟨rest, h⟩) <;>
+      (have := congrArg List.length h; rw [len] at this; simp at this; omega)
+  · rename_i long
+    have long' : 2 ≤ n.val := by simp [UScalar.lt_equiv] at long; omega
+    step as ⟨ i1, i1_post ⟩
+    step as ⟨ last, last_post ⟩
+    have h1 : (Bytes text.val)[path.end.val - 1]? = some last.val := by
+      rw [byte (path.end.val - 1) (by simp at inside; omega)]
+      simp [last_post, i1_post]
+    have shape : ∀ before : Std.U8, (Bytes text.val)[path.end.val - 2]? = some before.val →
+        ∀ rest x y, Piece (Bytes text.val) path.start.val path.end.val = rest ++ [x, y] →
+          x = before.val ∧ y = last.val := by
+      intro before h2 rest x y h
+      rw [piece_two (Bytes text.val) path.start.val path.end.val before.val last.val (by omega) h2 h1] at h
+      have := List.append_inj_right' h rfl
+      simp at this
+      exact ⟨this.1.symm, this.2.symm⟩
+    have h2 : ∃ before : Std.U8, (Bytes text.val)[path.end.val - 2]? = some before.val :=
+      ⟨_, byte (path.end.val - 2) (by simp at inside; omega)⟩
+    obtain ⟨before0, h2⟩ := h2
+    have two := piece_two (Bytes text.val) path.start.val path.end.val before0.val last.val (by omega) h2 h1
+    split
+    · rename_i slash
+      refine (Std.WP.spec_ok _).mpr ?_
+      simp only [true_iff]
+      exact Or.inl ⟨_, before0.val, by rw [two, slash]; rfl⟩
+    · rename_i not_slash
+      have not_slash' : last.val ≠ 47 := fun h => not_slash (by simpa [UScalar.eq_equiv] using h)
+      split
+      · rename_i not_dot
+        have not_dot' : last.val ≠ 46 := by simpa [UScalar.eq_equiv] using not_dot
+        refine (Std.WP.spec_ok _).mpr ?_
+        simp only [Bool.false_eq_true, false_iff]
+        rintro (⟨rest, a, h⟩ | ⟨rest, h⟩ | ⟨rest, h⟩)
+        · exact not_slash' (shape _ h2 _ _ _ h).2.symm
+        · exact not_dot' (shape _ h2 _ _ _ h).2.symm
+        · have h' : Piece (Bytes text.val) path.start.val path.end.val = (rest ++ [47]) ++ [46, 46] := by
+            simpa using h
+          exact not_dot' (shape _ h2 _ _ _ h').2.symm
+      · rename_i dot
+        have dot' : last.val = 46 := by simpa [UScalar.eq_equiv] using dot
+        step as ⟨ i2, i2_post ⟩
+        step as ⟨ before, before_post ⟩
+        have hb : (Bytes text.val)[path.end.val - 2]? = some before.val := by
+          rw [byte (path.end.val - 2) (by simp at inside; omega)]
+          simp [before_post, i2_post]
+        have two := piece_two (Bytes text.val) path.start.val path.end.val before.val last.val (by omega) hb h1
+        split
+        · rename_i slash
+          refine (Std.WP.spec_ok _).mpr ?_
+          simp only [true_iff]
+          exact Or.inr (Or.inl ⟨_, by rw [two, slash, dot']; rfl⟩)
+        · rename_i not_slash2
+          have not_slash2' : before.val ≠ 47 :=
+            fun h => not_slash2 (by simpa [UScalar.eq_equiv] using h)
+          have third : ∀ rest, Piece (Bytes text.val) path.start.val path.end.val =
+              rest ++ [47, 46, 46] → before.val = 46 ∧ 3 ≤ n.val ∧
+              (Bytes text.val)[path.end.val - 3]? = some 47 := by
+            intro rest h
+            have h' : Piece (Bytes text.val) path.start.val path.end.val = (rest ++ [47]) ++ [46, 46] := by
+              simpa using h
+            have wide : 3 ≤ n.val := by
+              have := congrArg List.length h
+              rw [len] at this
+              simp at this
+              omega
+            have b46 := (shape _ hb _ _ _ h').1.symm
+            refine ⟨b46, wide, ?_⟩
+            have at3 : (Piece (Bytes text.val) path.start.val path.end.val)[n.val - 3]? = some 47 := by
+              have l : rest.length = n.val - 3 := by
+                have := congrArg List.length h
+                rw [len] at this
+                simp at this
+                omega
+              rw [h, List.getElem?_append_right (by omega), l]
+              simp
+            rw [piece_getElem?, if_pos (by omega)] at at3
+            rwa [show path.start.val + (n.val - 3) = path.end.val - 3 by omega] at at3
+          have no_others : ∀ rest a, Piece (Bytes text.val) path.start.val path.end.val ≠
+              rest ++ [a, 47] := fun rest a h => not_slash' (shape _ hb _ _ _ h).2.symm
+          have no_dir : ∀ rest, Piece (Bytes text.val) path.start.val path.end.val ≠
+              rest ++ [47, 46] := fun rest h => not_slash2' (shape _ hb _ _ _ h).1.symm
+          have not_it : (before.val = 46 → 3 ≤ n.val → (Bytes text.val)[path.end.val - 3]? ≠ some 47) →
+              ¬ EndsAsDirectory (Piece (Bytes text.val) path.start.val path.end.val) := by
+            rintro none (⟨rest, a, h⟩ | ⟨rest, h⟩ | ⟨rest, h⟩)
+            · exact no_others _ _ h
+            · exact no_dir _ h
+            · obtain ⟨x, y, z⟩ := third _ h
+              exact none x y z
+          split
+          · rename_i is_dot
+            have is_dot' : before.val = 46 := by simpa [UScalar.eq_equiv] using is_dot
+            split
+            · rename_i wide
+              have wide' : 3 ≤ n.val := by simpa [UScalar.le_equiv] using wide
+              step as ⟨ i3, i3_post ⟩
+              step as ⟨ first, first_post ⟩
+              have h3 : (Bytes text.val)[path.end.val - 3]? = some first.val := by
+                rw [byte (path.end.val - 3) (by simp at inside; omega)]
+                simp [first_post, i3_post]
+              by_cases f47 : first = 47#u8
+              · have f47' : first.val = 47 := by rw [f47]; rfl
+                have snoc := piece_snoc (Bytes text.val) path.start.val (path.end.val - 3)
+                  first.val (by omega) h3
+                rw [show path.end.val - 3 + 1 = path.end.val - 2 by omega] at snoc
+                simp only [f47, decide_true, true_iff]
+                refine Or.inr (Or.inr ⟨Piece (Bytes text.val) path.start.val (path.end.val - 3), ?_⟩)
+                rw [two, snoc, f47', is_dot', dot']
+                simp
+              · have f47' : first.val ≠ 47 := fun h => f47 (by simpa [UScalar.eq_equiv] using h)
+                simp only [f47, decide_false, Bool.false_eq_true, false_iff]
+                exact not_it (fun _ _ h => f47' (by rw [h3] at h; simpa using h))
+            · rename_i narrow
+              have narrow' : ¬ 3 ≤ n.val := by simpa [UScalar.le_equiv] using narrow
+              refine (Std.WP.spec_ok _).mpr ?_
+              simp only [Bool.false_eq_true, false_iff]
+              exact not_it (fun _ w => absurd w narrow')
+          · rename_i not_dot2
+            have not_dot2' : before.val ≠ 46 :=
+              fun h => not_dot2 (by simpa [UScalar.eq_equiv] using h)
+            refine (Std.WP.spec_ok _).mpr ?_
+            simp only [Bool.false_eq_true, false_iff]
+            exact not_it (fun h => absurd h not_dot2')
+
+theorem check_keeps_link_says (text : Slice Std.U8) (s : Spec)
+    (well : ∀ src, s.source = some src → src.start.val ≤ src.end.val ∧ src.end.val ≤ text.length) :
+    check_keeps_link text s ⦃ r => (r = core.result.Result.Ok () ↔
+      (((∃ e ∈ s.extra.val, e.id.val = 20) ∨ (∃ e ∈ s.extra.val, e.id.val = 23)) →
+        s.overlay = false ∧ s.subpath = none ∧
+        ∀ src, s.source = some src →
+          ¬ EndsAsDirectory (Piece (Bytes text.val) src.start.val src.end.val))) ⦄ := by
+  -- (what is asked of a mount that keeps a link: the same code for both words)
+  have kept : (if s.overlay = true then do
+        let f ← plain Why.NofollowFollows
+        ok (core.result.Result.Err f)
+      else
+        if core.option.Option.is_some s.subpath = true then do
+          let f ← plain Why.NofollowFollows
+          ok (core.result.Result.Err f)
+        else
+          match s.source with
+          | none => ok (core.result.Result.Ok ())
+          | some source => do
+            let b ← ends_as_directory text source
+            if b = true then do
+              let f ← plain Why.NofollowDirectory
+              ok (core.result.Result.Err f)
+            else ok (core.result.Result.Ok ()) : Result (core.result.Result Unit Fault)) ⦃ r =>
+      (r = core.result.Result.Ok () ↔ (s.overlay = false ∧ s.subpath = none ∧
+        ∀ src, s.source = some src →
+          ¬ EndsAsDirectory (Piece (Bytes text.val) src.start.val src.end.val))) ⦄ := by
+    cases ho : s.overlay
+    · cases hu : s.subpath with
+      | some sub =>
+        simp [core.option.Option.is_some, plain]
+      | none =>
+        cases hs : s.source with
+        | none =>
+          simp [core.option.Option.is_some]
+        | some src =>
+          obtain ⟨o, i⟩ := well src hs
+          simp only [core.option.Option.is_some, Option.isSome_none, Bool.false_eq_true,
+            if_false]
+          apply Std.WP.spec_bind (ends_as_directory_says text src o i)
+          intro b hb
+          split
+          · rename_i yes
+            simp only [plain, Std.bind_ok]
+            refine (Std.WP.spec_ok _).mpr ?_
+            simp [hb.mp yes]
+          · rename_i no
+            refine (Std.WP.spec_ok _).mpr ?_
+            simp
+            exact fun h => no (hb.mpr h)
+    · simp [plain]
+  have src : SRC_NOFOLLOW.val = 20 := by simp [SRC_NOFOLLOW]
+  have copy : COPY_SYMLINK.val = 23 := by simp [COPY_SYMLINK]
+  unfold check_keeps_link
+  apply Std.WP.spec_bind (has_extra_says s SRC_NOFOLLOW)
+  intro a ha
+  rw [src] at ha
+  split
+  · rename_i yes
+    apply Std.WP.spec_mono kept
+    intro r hr
+    rw [hr]
+    exact ⟨fun h _ => h, fun h => h (Or.inl (ha.mp yes))⟩
+  · rename_i no
+    apply Std.WP.spec_bind (has_extra_says s COPY_SYMLINK)
+    intro b hb
+    rw [copy] at hb
+    split
+    · rename_i yes
+      apply Std.WP.spec_mono kept
+      intro r hr
+      rw [hr]
+      exact ⟨fun h _ => h, fun h => h (Or.inr (hb.mp yes))⟩
+    · rename_i no2
+      refine (Std.WP.spec_ok _).mpr ?_
+      simp only [true_iff]
+      rintro (h | h)
+      · exact absurd (ha.mpr h) no
+      · exact absurd (hb.mpr h) no2
+
 /-- Two checks, one after the other (`a?; b`): `Ok` exactly when both are. -/
 theorem seq_ok {a : Result (core.result.Result Unit Fault)}
     {b : Result (core.result.Result Unit Fault)} {pa pb : Prop}
@@ -331,16 +603,17 @@ theorem validate_says (text : Slice Std.U8) (s : Spec) (well : WellSpans text s)
         simp
         intro h; exact absurd (hb.mpr h) no
   have h := seq_ok (check_source_says text s well.1)
-    (seq_ok (check_rro_overlay_says s) (seq_ok (check_owner_says s) (seq_ok (check_relabel_says s) final)))
+    (seq_ok (check_rro_overlay_says s) (seq_ok (check_owner_says s) (seq_ok (check_relabel_says s)
+      (seq_ok (check_copy_symlink_says s) (seq_ok (check_keeps_link_says text s well.1) final)))))
   apply Std.WP.spec_mono h
   intro r hr
   rw [hr]
   simp only [MountRules, SourceRules]
   constructor
-  · rintro ⟨a, ⟨b, c⟩, ⟨d, e, f, g⟩, h, i⟩
-    exact ⟨a.1, a.2.1, a.2.2, b, c, d, e, f, g, h, i⟩
-  · rintro ⟨a1, a2, a3, b, c, d, e, f, g, h, i⟩
-    exact ⟨⟨a1, a2, a3⟩, ⟨b, c⟩, ⟨d, e, f, g⟩, h, i⟩
+  · rintro ⟨a, ⟨b, c⟩, ⟨d, e, f, g⟩, h, j, k, i⟩
+    exact ⟨a.1, a.2.1, a.2.2, b, c, d, e, f, g, h, i, j, k⟩
+  · rintro ⟨a1, a2, a3, b, c, d, e, f, g, h, i, j, k⟩
+    exact ⟨⟨a1, a2, a3⟩, ⟨b, c⟩, ⟨d, e, f, g⟩, h, j, k, i⟩
 
 
 

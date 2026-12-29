@@ -992,6 +992,23 @@ later by the container's own mounts.  `tests/e2e/bats/crun-contract.bats` pins
 this with plain crun (links to a directory of the host, with `..` and an
 absolute target, a magic link, a link to `/proc/sys/kernel`).
 
+Two options of a bind mount (`-v`, `--mount`, the `mountOptions` of CRI)
+ask crun not to follow a link: with `src-nofollow` a source that is a symbolic link is what
+is mounted, not what it leads to, and it need not lead anywhere; with
+`dest-nofollow` the mount is made on the link at the destination (which must
+exist, and not be on `/proc`, `/sys` or a `devpts`).  Neither goes with
+`no-dereference`, which copies the link of the source.  `src-nofollow` also
+does not go with `O` or a subpath, which follow the source.  Both
+`src-nofollow` and `no-dereference` refuse a source that ends in `/`, `/.` or
+`/..`, which names what the link leads to, and `no-dereference` does not go
+with `O` or a subpath either.  With `src-nofollow` (or `no-dereference`), `z`,
+`Z` and `U` change the label and the owner of the link, never of what it leads
+to.  `velarx cp` of a stopped container follows such a mounted link in the
+container, as in a running one, never to the host.  `src-nofollow`,
+`dest-nofollow` and `no-dereference` are refused at create for an OCI runtime
+other than crun and krun: it would ignore them, and follow a link whose text a
+container chose.
+
 What Velarx depends on for that: a kernel of 5.6 or later (`openat2`), the new
 mount API, an OCI runtime that behaves as crun does, `maskedPaths` and `readonlyPaths` in the specification, and
 the mounts of the specification being in the order of the sort above (the engine
@@ -1024,8 +1041,9 @@ directories are the operator's.  Done that way:
   looked up when the container starts, and a mount of what was found at
   `bundle/pin/N` is the source `crun` gets (a mount, not
   `/proc/self/fd/N`, as the sub path of a volume has been); with
-  `no-dereference` the link itself is what is found, and `bundle/pin/N` is a
-  link of the same text;
+  `no-dereference` or `src-nofollow` the link itself is what is found and
+  mounted at `bundle/pin/N`, so the runtime copies or mounts the link of the
+  volume, with its owner and label;
 - the lower layer of an overlay volume (`:O`), and its `upperdir` and
   `workdir` when the user put them inside a volume: the same (the directories
   are made and opened below the data directory, in the mount namespace of the

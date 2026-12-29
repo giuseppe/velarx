@@ -599,7 +599,9 @@ theorem blank_volume_rules (text : List Nat) (s : Spec) (k : s.kind = Kind.Volum
       fun h => (by rw [k] at h; cases h), fun ⟨x, hx, _⟩ => (by rw [e] at hx; cases hx),
       fun h => (by rw [ov] at h; cases h), fun h => (by exact absurd sub h), fun h => (by exact absurd h.2 (by simp [idm])),
       fun h => (by exact absurd h.1 (by simp [sub])), fun h => (by exact absurd h (by simp [idm])),
-      fun h => (by rcases h with h | h | h <;> (rw [k] at h; cases h)), fun sub' h => (by rw [sub] at h; cases h)⟩
+      fun h => (by rcases h with h | h | h <;> (rw [k] at h; cases h)), fun sub' h => (by rw [sub] at h; cases h),
+      fun ⟨⟨x, hx, _⟩, _⟩ => (by rw [e] at hx; cases hx),
+      fun h => (by rcases h with ⟨x, hx, _⟩ | ⟨x, hx, _⟩ <;> (rw [e] at hx; cases hx))⟩
   · exact ⟨fun _ => ⟨up, wk⟩, by rw [up, wk], fun d h => (by rw [up] at h; cases h),
       fun d h => (by rw [wk] at h; cases h), fun h => (by rw [ov] at h; cases h)⟩
   · refine ⟨d, fun x hx => (by rw [e] at hx; cases hx), fun x h => (by rw [up] at h; cases h),

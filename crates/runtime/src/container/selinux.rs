@@ -784,7 +784,7 @@ fn relabel_fd(fd: &OwnedFd, label: &str, engine_dirs: &[PathBuf]) -> std::io::Re
             let mnt = mount_of(dir.as_fd())?;
             relabel_children(dir, bytes, mnt, engine_dirs)
         }
-        FileType::Symlink => Err(std::io::Error::other("a symlink is not relabeled")),
+        // (a link too: what was opened is what gets the label)
         _ => {
             // the magic link of the descriptor reaches the file itself
             let proc = velarx_sys::fd::proc_str(&fd);
@@ -852,6 +852,21 @@ pub fn label_image_files(dir: &Path, label: &str) -> std::io::Result<()> {
 /// directories of the engine as `engine_dirs` for the sources the user
 /// names).
 pub fn relabel_path(path: &Path, label: &str, engine_dirs: &[PathBuf]) -> std::io::Result<()> {
+    relabel_source(path, label, engine_dirs, true)
+}
+
+/// [`relabel_path`] of a source that is mounted or copied as the link it is:
+/// a link at the end of `path` gets the label, never what it leads to.
+pub fn relabel_link(path: &Path, label: &str, engine_dirs: &[PathBuf]) -> std::io::Result<()> {
+    relabel_source(path, label, engine_dirs, false)
+}
+
+fn relabel_source(
+    path: &Path,
+    label: &str,
+    engine_dirs: &[PathBuf],
+    follow: bool,
+) -> std::io::Result<()> {
     use rustix::fs::{Mode, OFlags, ResolveFlags};
     // the path as given, as podman checks it (a link is not resolved)
     let given = if path.is_absolute() {
@@ -865,7 +880,17 @@ pub fn relabel_path(path: &Path, label: &str, engine_dirs: &[PathBuf]) -> std::i
     }
     // what is relabeled is what the mount reaches, so the same rule
     // applies to it: a link to `/usr` is refused
-    let real = std::fs::canonicalize(path)?;
+    let real = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !follow => {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            std::fs::canonicalize(parent)?.join(name)
+        }
+        _ => std::fs::canonicalize(path)?,
+    };
     let fd = rustix::fs::openat2(
         rustix::fs::CWD,
         &real,
@@ -885,14 +910,20 @@ pub fn relabel_path(path: &Path, label: &str, engine_dirs: &[PathBuf]) -> std::i
 
 /// [`relabel_path`] of `rel` inside the directory `root` (a data directory of
 /// a volume): looked up inside it, so a link that another container put in
-/// the path relabels nothing of the host.
+/// the path relabels nothing of the host.  Without `follow`, as
+/// [`relabel_link`].
 pub fn relabel_in_root(
     root: &Path,
     rel: &str,
     label: &str,
     engine_dirs: &[PathBuf],
+    follow: bool,
 ) -> std::io::Result<()> {
-    let found = crate::fsdir::lookup_in_root(root, rel, false)?;
+    let found = if follow {
+        crate::fsdir::lookup_in_root(root, rel, false)?
+    } else {
+        crate::fsdir::lookup_link_in_root(root, rel)?
+    };
     let target = std::fs::read_link(velarx_sys::fd::proc_path(&found.fd))?;
     let t = target.to_string_lossy();
     if !t.starts_with('/') || path_forbidden(&t, engine_dirs) {
@@ -1232,6 +1263,43 @@ mod tests {
         std::os::unix::fs::symlink(d.path().join("sub"), &ok).unwrap();
         let e = relabel_path(&ok, "bad\nlabel", &[]).unwrap_err();
         assert_eq!(e.to_string(), "invalid SELinux label");
+    }
+
+    /// A source that is mounted as a link: the link is what is checked and
+    /// labelled, whatever it leads to.
+    #[test]
+    fn a_link_mounted_as_it_is_gets_the_label_itself() {
+        let d = tempfile::tempdir().unwrap();
+        let link = d.path().join("l");
+        std::os::unix::fs::symlink("/usr", &link).unwrap();
+        let e = relabel_link(&link, "bad\nlabel", &[]).unwrap_err();
+        assert_eq!(e.to_string(), "invalid SELinux label");
+        if !enabled() {
+            return;
+        }
+        let label_of = |p: &Path| {
+            let mut value = [0u8; 256];
+            let n = rustix::fs::lgetxattr(p, XATTR, &mut value).ok()?;
+            Some(
+                String::from_utf8_lossy(&value[..n])
+                    .trim_end_matches('\0')
+                    .to_string(),
+            )
+        };
+        let target = d.path().join("f");
+        std::fs::write(&target, b"x").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let Some(before) = label_of(&target) else {
+            return;
+        };
+        let label = "system_u:object_r:container_ro_file_t:s0";
+        // (where the policy does not let this user set the label there is
+        // nothing to prove)
+        if relabel_link(&link, label, &[]).is_ok() {
+            assert_eq!(label_of(&link).as_deref(), Some(label));
+            assert_eq!(label_of(&target).as_deref(), Some(before.as_str()));
+        }
     }
 
     #[test]
