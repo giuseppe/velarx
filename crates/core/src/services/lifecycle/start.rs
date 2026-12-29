@@ -502,10 +502,13 @@ impl ContainerService {
     ) -> ContainerResult<MonitorConfig> {
         let short = &container.id[..container.id.len().min(12)];
         let runtime = self.runtime_for(config);
-        if config.runtime.is_some() && !runtime.runtime_path().is_file() {
+        if !runtime.runtime_path().is_file() {
             return Err(ContainerError::InvalidArgument(format!(
                 "the OCI runtime of the container ({}) is not there anymore: {}",
-                config.runtime_name.as_deref().unwrap_or_default(),
+                config
+                    .runtime_name
+                    .clone()
+                    .unwrap_or_else(|| runtime.name()),
                 runtime.runtime_path().display()
             )));
         }

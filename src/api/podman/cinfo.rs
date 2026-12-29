@@ -1051,10 +1051,12 @@ pub fn record(info: &Info, state: &AppState) -> ApiResult<typed::ContainerRecord
         tty: cfg.tty,
         stdin: cfg.stdin_open,
         privileged: cfg.privileged,
-        oci_runtime: cfg
-            .runtime_name
-            .clone()
-            .unwrap_or_else(velarx_runtime::container::runtime_name),
+        oci_runtime: cfg.runtime_name.clone().unwrap_or_else(|| {
+            cfg.runtime.as_deref().map_or_else(
+                velarx_runtime::container::runtime_name,
+                velarx_runtime::container::runtime_name_of,
+            )
+        }),
         process: process_of(info),
         host,
         resources: resources_of(info),
