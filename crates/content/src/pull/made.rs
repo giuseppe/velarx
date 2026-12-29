@@ -9,14 +9,14 @@
 
 use super::entry::{self, FileUse, MAX_ENTRIES};
 use super::session::Session;
-use super::stream::{stage_file, Ingested, StagedFile};
+use super::stream::{read_content, stage_file, Ingested, StagedFile};
 use super::tar::{Header, Kind};
 use super::LayerReport;
 use crate::layer::dirtar::{self, check_after, open_content, Content, Out};
 use rustix::fd::BorrowedFd;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::{self, Read};
+use std::io;
 use std::sync::Arc;
 use velarx_storage::{canonical, Toc, TocEntry, TocEntryType, TOC_VERSION_CANONICAL};
 use velarx_types::digest::{Algorithm, Digest, DigestWriter};
@@ -49,20 +49,6 @@ impl Stream<'_> {
         }
         self.diff.update(data);
         (self.observe)(data.len() as u64)
-    }
-}
-
-/// The content of a file as it is read: what goes by is the stream's.
-struct Tee<'s, 'a, R> {
-    file: R,
-    stream: &'s mut Stream<'a>,
-}
-
-impl<R: Read> Read for Tee<'_, '_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.file.read(buf)?;
-        self.stream.push(&buf[..n])?;
-        Ok(n)
     }
 }
 
@@ -182,10 +168,8 @@ impl Out for MadeOut<'_> {
             if size != header.size {
                 return Err(dirtar_changed(path));
             }
-            let mut tee = Tee {
-                file,
-                stream: &mut self.stream,
-            };
+            let stream = &mut self.stream;
+            let mut seen = |data: &[u8]| stream.push(data);
             // (the store has the file, known by its fs-verity digest: what
             // goes by is the stream's and is hashed here, once, for the
             // digest of its content; nothing is written or measured twice)
@@ -199,16 +183,14 @@ impl Out for MadeOut<'_> {
             let staged = match known {
                 Some(verity) => {
                     let mut hasher = DigestWriter::new(self.alg);
-                    if io::copy(&mut (&mut tee).take(size), &mut hasher)? != size {
-                        return Err(io::ErrorKind::UnexpectedEof.into());
-                    }
+                    read_content(file, size, &mut hasher, &mut seen, &mut |_| Ok(()))?;
                     StagedFile {
                         key: verity.to_string(),
                         content: hasher.finalize().to_string(),
                         added: false,
                     }
                 }
-                None => stage_file(self.session, self.alg, &mut tee, size)?,
+                None => stage_file(self.session, self.alg, file, size, &mut seen)?,
             };
             if staged.added {
                 self.report.fetched_files += 1;
@@ -412,6 +394,60 @@ mod tests {
         assert_eq!(made.diff_id, Digest::of(alg, &tar));
         canonical::validate_tar(&tar[..]).unwrap();
         assert_eq!(made.files.len(), 4);
+    }
+
+    /// A sparse file is staged sparse, with the digests and the diff id of
+    /// its content (the holes are zeros in them).
+    #[test]
+    fn a_sparse_file_is_staged_with_its_holes() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let size = (100 << 20) + 7;
+        let f = std::fs::File::create(root.join("big")).unwrap();
+        f.set_len(size).unwrap();
+        f.write_all_at(b"head", 0).unwrap();
+        f.write_all_at(b"tail", size - 4).unwrap();
+        let fd = rustix::fs::openat(
+            rustix::fs::CWD,
+            &root,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let alg = Algorithm::Sha256;
+        let by_walk = session(tmp.path(), "walk");
+        let (made, _) = from_dir(
+            rustix::fd::AsFd::as_fd(&fd),
+            &dirtar::Options::default(),
+            &by_walk,
+            alg,
+            u64::MAX,
+            Box::new(|_| Ok(())),
+        )
+        .unwrap();
+        let mut content = vec![0u8; size as usize];
+        content[..4].copy_from_slice(b"head");
+        content[size as usize - 4..].copy_from_slice(b"tail");
+        let e = &made.toc.entries[0];
+        assert_eq!(e.digest, Some(Digest::of(alg, &content).to_string()));
+        let mut tar = Vec::new();
+        canonical::write(&made.toc.entries, &mut tar, |_, out| {
+            out.write_all(&content)
+        })
+        .unwrap();
+        assert_eq!(made.diff_id, Digest::of(alg, &tar));
+        let staged = by_walk.open_content(&e.content_key().unwrap()).unwrap();
+        assert_eq!(staged.metadata().unwrap().len(), size);
+        assert_eq!(
+            velarx_storage::fsverity_digest_file(alg, &staged).unwrap(),
+            velarx_storage::fsverity_digest_of(alg, &content)
+        );
+        // (where the file system has holes)
+        if f.metadata().unwrap().blocks() * 512 < 1 << 20 {
+            assert!(staged.metadata().unwrap().blocks() * 512 < 1 << 20);
+        }
     }
 
     /// A walk that gives a path below a file or a symbolic link (a tree

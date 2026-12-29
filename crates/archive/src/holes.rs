@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
+use velarx_files::sparse::{read_sparse, Piece};
 
 /// A hole shorter than this is read as data: it is not worth a message, and
 /// the holes of a file that has one every few pages stay in the stream.
@@ -122,41 +123,15 @@ impl HoleWrite for SparseFile {
 /// Copy the first `size` bytes of `file` to `out`, the holes of the file as
 /// holes (but the short ones).  A file that has less is an error.
 pub fn copy_file(file: &File, size: u64, out: &mut dyn HoleWrite, path: &str) -> io::Result<()> {
-    use rustix::fs::{seek, SeekFrom};
-    let mut buf = vec![0u8; BUFFER];
-    let mut pos = 0;
-    while pos < size {
-        // a file system that cannot say gives the whole file as data
-        let data = match seek(file, SeekFrom::Data(pos)) {
-            Ok(d) => d.min(size),
-            Err(rustix::io::Errno::NXIO) => {
-                // a trailing hole, unless the file got shorter
-                if file.metadata()?.len() < size {
-                    return Err(changed(path));
-                }
-                size
-            }
-            Err(_) => pos,
-        };
-        if data - pos >= MIN_HOLE {
-            out.hole(data - pos)?;
-            pos = data;
-        }
-        let end = match seek(file, SeekFrom::Hole(data)) {
-            Ok(h) if data < size => h.max(pos + 1).min(size),
-            _ => size,
-        };
-        while pos < end {
-            let want = (end - pos).min(buf.len() as u64) as usize;
-            let n = file.read_at(&mut buf[..want], pos)?;
-            if n == 0 {
-                return Err(changed(path));
-            }
-            out.write_all(&buf[..n])?;
-            pos += n as u64;
-        }
-    }
-    Ok(())
+    read_sparse(file, size, BUFFER, &mut |piece| match piece {
+        Piece::Data(d) => out.write_all(d),
+        Piece::Zeros(n) if n >= MIN_HOLE => out.hole(n),
+        Piece::Zeros(n) => write_zeros(out, n),
+    })
+    .map_err(|e| match e.kind() {
+        io::ErrorKind::UnexpectedEof => changed(path),
+        _ => e,
+    })
 }
 
 #[cfg(test)]

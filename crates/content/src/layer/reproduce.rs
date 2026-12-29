@@ -5,6 +5,7 @@ use crate::pull::tarsplit::{self, ContentFile, ContentIndex, Contents, Entries, 
 use std::io::{self, Read};
 use std::sync::Arc;
 use velarx_db::{Database, LayerKey};
+use velarx_files::sparse::SparseReader;
 use velarx_storage::{canonical, ObjectOpener, Toc};
 use velarx_types::digest::{Digest, DigestWriter};
 
@@ -27,7 +28,7 @@ impl Contents for StoreContents {
             .objects
             .object_file(&digest, size)
             .map_err(|e| content_error(e, &norm, &digest))?;
-        Ok(Box::new(file))
+        Ok(Box::new(SparseReader::new(file)?))
     }
 }
 
@@ -48,7 +49,7 @@ pub fn stream(
                 let file = objects
                     .object_file(&key, e.size)
                     .map_err(|err| content_error(err, &e.name, &key))?;
-                Ok(Box::new(file))
+                Ok(Box::new(SparseReader::new(file)?))
             },
         )));
     }

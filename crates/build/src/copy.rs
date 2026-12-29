@@ -1681,7 +1681,8 @@ impl Digester<'_> {
                 self.xattrs(input.as_fd())?;
                 let size = st.st_size.max(0) as u64;
                 self.field(&size.to_le_bytes());
-                let mut file = std::fs::File::from(input).take(size);
+                let file = velarx_files::sparse::SparseReader::new(std::fs::File::from(input))?;
+                let mut file = file.take(size);
                 let mut read = 0u64;
                 loop {
                     let n = file.read(&mut self.buf)?;

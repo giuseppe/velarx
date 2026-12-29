@@ -76,6 +76,19 @@ impl<F: Borrow<File>> SparseWriter<F> {
         Ok(())
     }
 
+    /// The same as `write` of `len` zeros: the whole blocks of them are
+    /// passed over.
+    pub fn write_zeros(&mut self, mut len: u64) -> io::Result<()> {
+        if !self.block.is_empty() {
+            let n = len.min((HOLE_BLOCK - self.block.len()) as u64);
+            self.write(&ZEROS[..n as usize])?;
+            len -= n;
+        }
+        let rest = len % HOLE_BLOCK as u64;
+        self.pos += len - rest;
+        self.write(&ZEROS[..rest as usize])
+    }
+
     /// Write `data` at the position, which it advances.
     fn put(&mut self, data: &[u8]) -> io::Result<()> {
         if !data.is_empty() {
@@ -139,7 +152,29 @@ pub fn write_at_sparse(file: &File, data: &[u8], offset: u64) -> io::Result<()> 
 }
 
 pub fn is_zeros(data: &[u8]) -> bool {
-    data.iter().all(|&b| b == 0)
+    // (each byte the one before it, compared as memory and not byte by
+    // byte: holes are gigabytes of this)
+    match data {
+        [0, rest @ ..] => *rest == data[..rest.len()],
+        _ => data.is_empty(),
+    }
+}
+
+/// Zeros in memory, for what takes the content of a hole (not in the
+/// binary).
+static ZEROS: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| vec![0; 64 << 10]);
+
+/// `len` zeros, in pieces.
+pub fn zeros(len: u64) -> impl Iterator<Item = &'static [u8]> {
+    let mut left = len;
+    std::iter::from_fn(move || {
+        if left == 0 {
+            return None;
+        }
+        let n = left.min(ZEROS.len() as u64);
+        left -= n;
+        Some(&ZEROS[..n as usize])
+    })
 }
 
 /// Copy all of `from` to `to` (empty), with the holes of zeros; calls
@@ -339,57 +374,140 @@ fn copy_range(from: &File, at: u64, to: &File, to_at: u64, len: u64) -> io::Resu
     Ok(n as u64)
 }
 
-/// A piece of the content of a file `read_sparse_by` gives: bytes it read,
-/// or the length of a hole (zeros it did not read).
+/// A piece of the content of a file [`Extents`] gives: bytes it read, or
+/// the length of a hole (zeros it did not read).
 pub enum Piece<'a> {
     Data(&'a [u8]),
     Zeros(u64),
 }
 
-/// Give all of `file` to `f` in order, its holes (`SEEK_HOLE`) as lengths
-/// (a file system that cannot tell has none), its data in pieces of at most
-/// `most` bytes.  Returns the size.
-pub fn read_sparse_by(file: &File, most: u64, mut f: impl FnMut(Piece<'_>)) -> io::Result<u64> {
-    use rustix::fs::{seek, SeekFrom};
-    let size = file.metadata()?.len();
-    // (not a megabyte cleared for each of 100,000 small files)
-    let mut buf = vec![0u8; size.min(most) as usize];
-    let mut pos = 0;
-    while pos < size {
+/// A place in the content of a file, read in order, its holes (`SEEK_HOLE`)
+/// as lengths (a file system that cannot tell has none): the one reader of
+/// sparse files.
+pub struct Extents {
+    size: u64,
+    pos: u64,
+    /// The extent `pos` is in: where it ends, and whether it is a hole.
+    end: u64,
+    hole: bool,
+}
+
+impl Extents {
+    /// The first `size` bytes of a file.
+    pub fn new(size: u64) -> Self {
+        Self {
+            size,
+            pos: 0,
+            end: 0,
+            hole: false,
+        }
+    }
+
+    fn seek(&mut self, file: &File) -> io::Result<()> {
+        use rustix::fs::{seek, SeekFrom};
+        let (pos, size) = (self.pos, self.size);
         // (one seek for a file that has no hole)
-        let mut end = match seek(file, SeekFrom::Hole(pos)) {
+        let end = match seek(file, SeekFrom::Hole(pos)) {
             Ok(h) => h.min(size),
             Err(_) => size,
         };
-        if end == pos {
+        (self.hole, self.end) = if end != pos {
+            (false, end)
+        } else {
             match seek(file, SeekFrom::Data(pos)) {
-                Ok(d) if d > pos => {
-                    let d = d.min(size);
-                    f(Piece::Zeros(d - pos));
-                    pos = d;
-                    continue;
-                }
+                Ok(d) if d > pos => (true, d.min(size)),
+                // no data after `pos`: a hole to the end of the file,
+                // which must not be before the size
                 Err(rustix::io::Errno::NXIO) => {
-                    f(Piece::Zeros(size - pos));
-                    break;
+                    if file.metadata()?.len() < size {
+                        return Err(shorter());
+                    }
+                    (true, size)
                 }
-                _ => end = size,
+                _ => (false, size),
             }
-        }
-        while pos < end {
-            let want = (end - pos).min(buf.len() as u64) as usize;
-            let n = file.read_at(&mut buf[..want], pos)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "the file got shorter while it was read",
-                ));
-            }
-            f(Piece::Data(&buf[..n]));
-            pos += n as u64;
-        }
+        };
+        Ok(())
     }
-    Ok(size)
+
+    /// The next piece of `file`, none at the end: data read into `buf`, or
+    /// at most `most` zeros of a hole.  A file that has less than its size
+    /// is an error.
+    pub fn next<'a>(
+        &mut self,
+        file: &File,
+        buf: &'a mut [u8],
+        most: u64,
+    ) -> io::Result<Option<Piece<'a>>> {
+        if self.pos >= self.size {
+            return Ok(None);
+        }
+        if self.pos >= self.end {
+            self.seek(file)?;
+        }
+        let left = self.end - self.pos;
+        if self.hole {
+            let n = left.min(most);
+            self.pos += n;
+            return Ok(Some(Piece::Zeros(n)));
+        }
+        let want = left.min(buf.len() as u64) as usize;
+        let n = file.read_at(&mut buf[..want], self.pos)?;
+        if n == 0 {
+            return Err(shorter());
+        }
+        self.pos += n as u64;
+        Ok(Some(Piece::Data(&buf[..n])))
+    }
+}
+
+/// Give the first `size` bytes of `file` to `f` in order, its holes as
+/// lengths, its data in pieces of at most `most` bytes: [`Extents`] for what
+/// takes the whole file.
+pub fn read_sparse(
+    file: &File,
+    size: u64,
+    most: usize,
+    f: &mut dyn FnMut(Piece<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut at = Extents::new(size);
+    // (not a whole buffer cleared for each of 100,000 small files)
+    let mut buf = vec![0u8; size.min(most as u64) as usize];
+    while let Some(piece) = at.next(file, &mut buf, u64::MAX)? {
+        f(piece)?;
+    }
+    Ok(())
+}
+
+/// The content of a file from its start, as `Read` gives it, the zeros of
+/// its holes not read from it.
+pub struct SparseReader {
+    file: File,
+    at: Extents,
+}
+
+impl SparseReader {
+    pub fn new(file: File) -> io::Result<Self> {
+        let at = Extents::new(file.metadata()?.len());
+        Ok(Self { file, at })
+    }
+}
+
+impl Read for SparseReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let most = buf.len() as u64;
+        Ok(match self.at.next(&self.file, buf, most)? {
+            None => 0,
+            Some(Piece::Data(d)) => d.len(),
+            Some(Piece::Zeros(n)) => {
+                buf[..n as usize].fill(0);
+                n as usize
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -444,6 +562,62 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
     }
 
+    /// `SparseReader` gives the content of the file, in reads of any size,
+    /// and `write_zeros` of a writer makes the same file as the zeros.
+    #[test]
+    fn a_sparse_reader_gives_the_content_and_zeros_are_holes() {
+        for (head, hole, tail) in [(0, 3 << 20, 0), (5000, 1 << 20, 7), (0, 0, 0), (1, 4095, 1)] {
+            let f = tempfile::tempfile().unwrap();
+            let mut w = SparseWriter::new(&f);
+            w.write(&vec![1; head]).unwrap();
+            w.write_zeros(hole).unwrap();
+            w.write(&vec![2; tail]).unwrap();
+            let size = w.finish().unwrap();
+            assert_eq!(size, head as u64 + hole + tail as u64);
+            let mut want = vec![1; head];
+            want.resize(head + hole as usize, 0);
+            want.resize(size as usize, 2);
+            // (a hole of the file system, where it has them)
+            if hole >= 1 << 20 {
+                assert!(f.metadata().unwrap().blocks() * 512 < 1 << 20);
+            }
+            let mut got = Vec::new();
+            let mut r = SparseReader::new(f).unwrap();
+            let mut buf = [0u8; 1000];
+            loop {
+                match r.read(&mut buf).unwrap() {
+                    0 => break,
+                    n => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            assert!(got == want, "{head} {hole} {tail}");
+        }
+    }
+
+    /// A file truncated between two pieces is an error, also where what was
+    /// cut off is a hole.
+    #[test]
+    fn a_file_truncated_while_it_is_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = 4 << 20;
+        // cut inside the hole, at the end of the data, and in the data
+        for cut in [1 << 20, 4096, 10] {
+            let f = holey(dir.path(), "f", size, &[(0, &[1; 4096])]);
+            let mut at = Extents::new(size);
+            let mut buf = [0u8; 4096];
+            assert!(at.next(&f, &mut buf, 4096).unwrap().is_some());
+            f.set_len(cut).unwrap();
+            let e = loop {
+                match at.next(&f, &mut buf, 4096) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("cut at {cut}: read to the end"),
+                    Err(e) => break e,
+                }
+            };
+            assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "cut at {cut}");
+        }
+    }
+
     /// The pieces are the content, the holes of the file as zeros, however
     /// the file starts and ends.
     #[test]
@@ -463,15 +637,18 @@ mod tests {
             copy_sparse(&data[..], &f, |_| {}).unwrap();
             let f = File::open(&path).unwrap();
             let (mut read, mut zeros) = (Vec::new(), 0);
-            let size = read_sparse_by(&f, 1 << 20, |p| match p {
-                Piece::Data(d) => read.extend_from_slice(d),
-                Piece::Zeros(n) => {
-                    zeros += n;
-                    read.extend(std::iter::repeat_n(0, n as usize));
+            let size = f.metadata().unwrap().len();
+            read_sparse(&f, size, 1 << 20, &mut |p| {
+                match p {
+                    Piece::Data(d) => read.extend_from_slice(d),
+                    Piece::Zeros(n) => {
+                        zeros += n;
+                        read.extend(std::iter::repeat_n(0, n as usize));
+                    }
                 }
+                Ok(())
             })
             .unwrap();
-            assert_eq!(size, data.len() as u64);
             assert_eq!(read, data, "{head} {tail}");
             // (a file system that has holes did not read them)
             if f.metadata().unwrap().blocks() < 1024 {

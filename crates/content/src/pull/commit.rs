@@ -88,6 +88,7 @@ use velarx_base::sync::Locked;
 use velarx_commit_core::{
     keep, plan, verdict, Claim, Dig, Facts, Held, Named, Plan, Proof, Seen, Verdict, Why,
 };
+use velarx_files::sparse::{read_sparse, Piece};
 use velarx_storage::{
     measure_file, FileStore, FsVerityHashAlgorithm, FsVerityManager, Object, VerityHasher,
 };
@@ -823,31 +824,38 @@ fn open_staged_file(dir: BorrowedFd<'_>, rel: &str) -> Result<File, Errno> {
 
 /// The digests of the content of `file`, read once: the fs-verity digest of
 /// its blocks (`merkle`) and the hash of the content (`content`), as asked.
+/// Its holes are not read.
 fn read_digests(
     file: &File,
     alg: Algorithm,
     (merkle, content): (bool, bool),
     note: &dyn Fn(usize),
 ) -> io::Result<(Option<String>, Option<Digest>)> {
-    use std::io::Read;
     let mut hasher = merkle.then(|| VerityHasher::new(alg));
     let mut digest = content.then(|| velarx_types::digest::DigestWriter::new(alg));
-    // (not a block of 256 KiB cleared for each of 100,000 small files)
-    let mut buf = vec![0u8; file.metadata()?.len().clamp(1, 256 << 10) as usize];
-    let mut reader = file;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+    read_sparse(file, file.metadata()?.len(), 256 << 10, &mut |piece| {
+        match piece {
+            Piece::Data(data) => {
+                note(data.len());
+                if let Some(h) = &mut hasher {
+                    h.update(data);
+                }
+                if let Some(d) = &mut digest {
+                    d.update(data);
+                }
+            }
+            Piece::Zeros(len) => {
+                note(len as usize);
+                if let Some(h) = &mut hasher {
+                    h.update_zeros(len);
+                }
+                if let Some(d) = &mut digest {
+                    velarx_files::sparse::zeros(len).for_each(|z| d.update(z));
+                }
+            }
         }
-        note(n);
-        if let Some(h) = &mut hasher {
-            h.update(&buf[..n]);
-        }
-        if let Some(d) = &mut digest {
-            d.update(&buf[..n]);
-        }
-    }
+        Ok(())
+    })?;
     Ok((hasher.map(|h| h.finish()), digest.map(|d| d.finalize())))
 }
 
