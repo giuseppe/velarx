@@ -336,6 +336,24 @@ second" "$? $out"
     sh_ container rm jdf > /dev/null
 }
 
+@test "logs: journald keeps a line longer than journalctl prints by default" {
+    local cursor id
+    if ! test -S /run/systemd/journal/socket || ! command -v journalctl > /dev/null; then
+        skip "no journal"
+    fi
+    cursor=$(journal_cursor)
+    sh_ container run --name ll --network none --log-driver journald "$IMAGE" \
+        sh -c 'head -c 20000 /dev/zero | tr "\0" x; echo' > /dev/null 2>&1
+    id=$(sh_ container inspect --format '{{.Id}}' ll)
+    wait_journal "$cursor" "CONTAINER_ID_FULL=$id"
+    if ! journalctl -n 1 -q "CONTAINER_ID_FULL=$id" | grep -q .; then
+        sh_ container rm ll > /dev/null
+        skip "the journal cannot be read"
+    fi
+    check "the line is whole" 20001 "$(sh_ container logs ll | wc -c)"
+    sh_ container rm ll > /dev/null
+}
+
 @test "the default log driver is podman's: journald when the host has a readable journal, else k8s-file" {
     want=k8s-file
     if [ -d /run/systemd/system ]; then

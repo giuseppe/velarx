@@ -45,7 +45,8 @@ pub fn epoch(ns: i64) -> String {
 impl Query {
     fn command(&self, extra: &[String]) -> Command {
         let mut cmd = Command::new(&self.program);
-        cmd.args(["--no-pager", "-o", "json"])
+        // (without --all a field over 4096 bytes is null: the line is lost)
+        cmd.args(["--no-pager", "--all", "-o", "json"])
             .args(extra)
             .arg(format!("CONTAINER_ID_FULL={}", self.id))
             .arg(format!("_UID={}", self.uid))
