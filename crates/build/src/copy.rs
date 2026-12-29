@@ -1507,6 +1507,10 @@ fn context_matches<'a>(
     Ok(matches)
 }
 
+/// The version of what [`digest`] answers: changed with the walk or the
+/// encoding, so that a digest kept by an earlier one is not used.
+pub const DIGEST_VERSION: u32 = 2;
+
 /// The key of what a job copies, before it is copied: the digest of the
 /// bytes `velarx_copykey_core` makes of the job's parameters and of a record
 /// of each node the copy reads, in the order of the walk: the paths each
@@ -1536,6 +1540,15 @@ pub fn changed(job: &CopyJob, source: OwnedFd) -> io::Result<bool> {
 
 fn owner_of((uid, gid): (u32, u32)) -> key::Owner {
     key::Owner { uid, gid }
+}
+
+/// What of `job` the digest of its sources depends on (see [`digest`]):
+/// two jobs with the same answer read the same of the same files.
+pub fn job_digest(job: &CopyJob) -> String {
+    use sha2::Digest;
+    let mut bytes = Vec::new();
+    key::encode_params(&params(job), &mut bytes);
+    hex::encode(sha2::Sha256::digest(&bytes))
 }
 
 /// The parameters of `job` as the key has them.  Not the limits, which say
@@ -2793,7 +2806,19 @@ mod tests {
             ),
         ] {
             assert_ne!(key(&other, &same), first, "{what}");
+            // and the digest of the one is kept apart from the other's
+            assert_ne!(job_digest(&other), job_digest(&j), "{what}");
         }
+        // what changes nothing of what is read finds the digest kept
+        let again = CopyJob {
+            limits: Limits {
+                max_entries: 1,
+                ..j.limits
+            },
+            digest: true,
+            ..j.clone()
+        };
+        assert_eq!(job_digest(&again), job_digest(&j));
         // (with --chmod the modes of the sources make nothing)
         let chmod = CopyJob {
             chmod: Some(0o600),

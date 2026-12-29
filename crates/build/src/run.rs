@@ -661,15 +661,14 @@ impl Build<'_> {
                 let failed = |e: &dyn std::fmt::Display| {
                     BuildError::StepFailed(format!("the source of the mount at {}: {e}", m.target))
                 };
-                let files = self.svc.backend.image_files(Some(id)).await?;
-                let fd = files.root_fd().map_err(|e| failed(&e))?;
-                let digest = self
-                    .svc
-                    .runner
-                    .digest(job, &self.digest_dir(), JobSource::Fd(fd), &self.cancel)
-                    .await
-                    .map_err(|e| failed(&e))?;
-                key["files"] = json!(digest);
+                let read = async {
+                    let files = self.svc.backend.image_files(Some(id)).await?;
+                    let fd = JobSource::Fd(files.root_fd().map_err(|e| failed(&e))?);
+                    let dir = self.digest_dir();
+                    let digest = self.svc.runner.digest(job.clone(), &dir, fd, &self.cancel);
+                    digest.await.map_err(|e| failed(&e))
+                };
+                key["files"] = json!(self.image_digest(id, &job, read).await?);
             }
             (Kind::Secret, _) => {
                 key["present"] = json!(self

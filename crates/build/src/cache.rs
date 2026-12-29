@@ -90,6 +90,21 @@ impl<'a> Build<'a> {
         Ok(Digest::of(Algorithm::Sha256, &serde_json::to_vec(&key)?).to_string())
     }
 
+    /// The digest of what `job` reads of the files of the image `image`,
+    /// `read` it: an image never changes, so the digest is kept and the
+    /// files are read once for each job.  It is kept in a directory among
+    /// those of RUN --mount=type=cache, which the prune of the build cache
+    /// removes with them (their names are hex: none is this one).
+    pub(super) async fn image_digest(
+        &self,
+        image: &str,
+        job: &CopyJob,
+        read: impl std::future::Future<Output = BuildResult<String>>,
+    ) -> BuildResult<String> {
+        let dir = self.svc.cache_dir.join("image-digests");
+        kept_or_read(&dir, &digest_name(image, job), read).await
+    }
+
     /// Take the image the build cache has for the step `key` on the
     /// current image as the next image of the stage, if it has one.
     pub(super) async fn use_cache(&mut self, st: &mut StageState, key: &str) -> BuildResult<bool> {
@@ -244,5 +259,79 @@ impl<'a> Build<'a> {
                 })?;
         }
         Ok(())
+    }
+}
+
+/// The name of the file that keeps the digest of `job` on `image`.
+fn digest_name(image: &str, job: &CopyJob) -> String {
+    let version = copy::DIGEST_VERSION;
+    format!("{version}-{image}-{}", copy::job_digest(job))
+}
+
+/// The digest kept as `name` in `dir`, else what `read` gives, which is then
+/// kept.
+async fn kept_or_read(
+    dir: &std::path::Path,
+    name: &str,
+    read: impl std::future::Future<Output = BuildResult<String>>,
+) -> BuildResult<String> {
+    let file = dir.join(name);
+    if let Some(digest) = kept_digest(&file) {
+        return Ok(digest);
+    }
+    let digest = read.await?;
+    // (no sync: a file lost or cut short is read again; nor is the build one
+    // that fails for what it could not keep)
+    if let Err(e) = private_dir(dir).and_then(|()| std::fs::write(&file, &digest)) {
+        tracing::debug!("Cannot keep a digest in {}: {e}", file.display());
+    }
+    Ok(digest)
+}
+
+/// The digest kept in `file`: none if there is none, or not a whole one.
+fn kept_digest(file: &std::path::Path) -> Option<String> {
+    let digest = std::fs::read_to_string(file).ok()?;
+    digest.parse::<Digest>().is_ok().then_some(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_digest_is_kept_under_the_version_of_the_walk() {
+        let job = CopyJob::new(copy::Source::Image);
+        let name = digest_name("image", &job);
+        let version = format!("{}-image-", copy::DIGEST_VERSION);
+        assert!(name.starts_with(&version), "{name}");
+        assert!(name.ends_with(&copy::job_digest(&job)), "{name}");
+    }
+
+    #[tokio::test]
+    async fn a_kept_digest_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().join("image-digests");
+        let digest = Digest::of(Algorithm::Sha256, b"files").to_string();
+        let first = kept_or_read(&dir, "name", async { Ok(digest.clone()) }).await;
+        assert_eq!(first.unwrap(), digest);
+        let again = kept_or_read(&dir, "name", async { panic!("the files are read again") }).await;
+        assert_eq!(again.unwrap(), digest);
+        // (another job on the image is read)
+        let other = Digest::of(Algorithm::Sha256, b"others").to_string();
+        let read = kept_or_read(&dir, "other", async { Ok(other.clone()) }).await;
+        assert_eq!(read.unwrap(), other);
+    }
+
+    #[test]
+    fn a_digest_is_kept_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("image-job");
+        assert_eq!(kept_digest(&file), None);
+        let digest = Digest::of(Algorithm::Sha256, b"files").to_string();
+        std::fs::write(&file, &digest).unwrap();
+        assert_eq!(kept_digest(&file).as_ref(), Some(&digest));
+        // (cut short by a crash)
+        std::fs::write(&file, &digest[..digest.len() - 1]).unwrap();
+        assert_eq!(kept_digest(&file), None);
     }
 }

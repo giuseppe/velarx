@@ -581,14 +581,18 @@ impl<'a> Build<'a> {
                     limits: self.svc.limits,
                     ..job.clone()
                 };
-                let digest = match source.duplicate() {
-                    Ok(source) => self
+                let read = async {
+                    let source = source.duplicate()?;
+                    let digest = self
                         .svc
                         .runner
-                        .digest(job, &upper, source, &self.cancel)
-                        .await
-                        .map_err(|e| self.failed(i, e)),
-                    Err(e) => Err(e.into()),
+                        .digest(job.clone(), &upper, source, &self.cancel);
+                    digest.await.map_err(|e| self.failed(i, e))
+                };
+                // (the files of an image never change)
+                let digest = match &from_image {
+                    Some(image) => self.image_digest(image, &job, read).await,
+                    None => read.await,
                 };
                 match digest {
                     Ok(d) => digests.push(d),

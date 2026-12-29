@@ -818,5 +818,10 @@ EOT
     echo other > "$ctx/stable"
     src 3 > /dev/null
     check "...with another file" differs "$(differ "$first" "$(use)")"
+    # the digests of the files of images are kept beside the build cache
+    local kept=$XDG_DATA_HOME/velarx/build-cache/image-digests
+    check "digests are kept" yes "$([ -n "$(ls "$kept")" ] && echo yes || echo no)"
+    sh_ image prune --build-cache -f > /dev/null
+    check "the prune of the build cache removes them" no "$([ -e "$kept" ] && echo yes || echo no)"
     sh_ rmi localhost/e2e-fromkey:1 localhost/e2e-fromkey:2 localhost/e2e-fromsrc:1 > /dev/null 2>&1
 }
