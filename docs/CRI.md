@@ -60,10 +60,16 @@ that the service would stay in the domain of systemd, which may not connect
 to the socket of the engine.  The files of the images need no label from the
 administrator: at its start the engine gives the directories of the store
 where they are made (`staging`, `composefs`) the type the policy has for the
-files the containers only read (`ro_file` of `lxc_contexts`,
-`container_ro_file_t`), and a file keeps the type of the directory it was
+files the containers only read (`ro_file`), and a file keeps the type of the directory it was
 made in.  A relabel of the file system by the policy (`restorecon`) takes it
 away until the engine starts again.
+
+The labels are the host's, read as podman reads them: from
+`/usr/share/containers/selinux/contexts`, else from
+`contexts/lxc_contexts` of the policy `/etc/selinux/config` names.  Where
+neither gives a context, nothing is labelled and the containers run without
+a label of their own.  A context may have no level (`user:role:type`, a
+policy without them): no level is then drawn for the containers.
 
 ## Under systemd, with a kubelet
 
@@ -591,7 +597,9 @@ the removal collected is fetched again. With SELinux the links, which are the
 blobs themselves, get the shared label (`s0`, no categories), which every
 container can read and none can write: never a container's own label, which
 would take the files from the containers that use them too. `selinux_relabel`
-of the mount is not read for that reason.
+of the mount is not read for that reason.  A super privileged container (the
+type `spc_t`, its own, or its sandbox's when it names none) has the links
+left as they are, as it has its relabelled mounts, as with CRI-O.
 
 An index of artifacts, one per platform (as `ghcr.io/cri-o/bundle`), is pulled
 as the artifact of the host's platform: that manifest is what is kept, under

@@ -35,7 +35,6 @@ velarx-activation = { path = "../activation" }
 velarx-archive = { path = "../archive" }
 velarx-files = { path = "../files" }
 velarx-imgpath-core = { path = "../imgpath-core" }
-velarx-mcs-core = { path = "../mcs-core" }
 velarx-nsid = { path = "../nsid" }
 velarx-proto = { path = "../proto", features = ["service"] }
 velarx-registry = { path = "../registry" }

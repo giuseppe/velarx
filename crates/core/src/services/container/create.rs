@@ -1282,11 +1282,20 @@ impl ContainerService {
             )
             .await?;
         config.selinux = selinux;
-        if systemd && !req.privileged {
-            // systemd needs the init domain of the policy, as podman's
-            // InitLabel: it manages cgroups, mounts and its own journal
+        if !req.privileged && so.selinux_type.is_none() {
+            // as podman: a VM has the domain of VMs, and systemd needs the
+            // init domain of the policy (it manages cgroups, mounts and its
+            // own journal)
             if let Some(s) = config.selinux.as_mut().filter(|s| !s.disable) {
-                s.typ.get_or_insert_with(|| "container_init_t".into());
+                let runtime = match &config.runtime_name {
+                    Some(name) => Path::new(name),
+                    None => self.runtime.runtime_path(),
+                };
+                let runtime = velarx_runtime::container::runtime_name_of(runtime);
+                let contexts = crate::container::selinux::Contexts::host();
+                if let Some(typ) = contexts.kind_type(&runtime, systemd) {
+                    s.typ = Some(typ.to_string());
+                }
             }
         }
 

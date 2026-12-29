@@ -2048,6 +2048,7 @@ mod tests {
                 "image_mounts",
                 Box::new(|r| {
                     r.image_mounts = vec![velarx_proto::request::ImageMountRequest {
+                        keep_labels: false,
                         image: "alpine".into(),
                         target: "/i".into(),
                         subpath: None,

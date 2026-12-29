@@ -239,6 +239,8 @@ tmpfs" --read-only -- sh -c 'for d in /tmp /var/tmp /run; do grep " $d " /proc/s
     check "each container has its level" yes "$([ "$a" != "$b" ] && echo yes)"
     check "label=level" "system_u:system_r:container_t:s0:c1,c2" \
         "$(sc container run --rm --security-opt label=level:s0:c1,c2 "$IMAGE" sh -c "$LABEL")"
+    check_match "systemd mode: the init type of the policy" '^system_u:system_r:container_init_t:s0:c[0-9]+,c[0-9]+$' \
+        "$(sc container run --rm --systemd=always "$IMAGE" sh -c "$LABEL")"
     check_match "label=disable" '^[^:]*:[^:]*:(spc_t|unconfined_t):' \
         "$(sc container run --rm --security-opt label=disable "$IMAGE" sh -c "$LABEL")"
     check_match "privileged" '^[^:]*:[^:]*:(spc_t|unconfined_t):' \
@@ -271,9 +273,9 @@ tmpfs" --read-only -- sh -c 'for d in /tmp /var/tmp /run; do grep " $d " /proc/s
     fails "an invalid label option" "SELinux" --security-opt label=type:a:b -- true
     fails "a level without the colon before its categories" "SELinux level" --security-opt label=level:s0,c1,c2 -- true
     fails "and with --privileged too" "SELinux level" --privileged --security-opt label=level:s0,c1,c2 -- true
-    # label=files: a privileged container is spc_t, its files are labelled as those of
-    # the others (what the CRI asks for)
-    check "label=files: the process of a privileged container" "system_u:system_r:spc_t:s0" \
+    # label=files: the files of a privileged container are labelled as those of the
+    # others (what the CRI asks for), its process stays as that of a privileged one
+    check_match "label=files: the process of a privileged container" '^[^:]*:[^:]*:(spc_t|unconfined_t):' \
         "$(sc container run --rm --privileged --security-opt label=files "$IMAGE" sh -c "$LABEL")"
     check_match "label=files: its files have a level of their own" 'context="system_u:object_r:container_file_t:s0:c[0-9]+,c[0-9]+"' \
         "$(sc container run --rm --privileged --security-opt label=files "$IMAGE" cat /proc/1/mountinfo)"

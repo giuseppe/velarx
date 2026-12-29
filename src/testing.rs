@@ -1740,7 +1740,22 @@ mod tests {
     ];
 
     /// The lines that may name them (file, text of the line, why).
-    const MAY_NAME_PODMAN_PLACES: [(&str, &str, &str); 8] = [
+    const MAY_NAME_PODMAN_PLACES: [(&str, &str, &str); 11] = [
+        (
+            "crates/base/src/selinux.rs",
+            "`/usr/share/containers/selinux/contexts`, else",
+            "the SELinux contexts of the policy for containers (container-selinux), the labels of the host and no configuration of podman's",
+        ),
+        (
+            "tests/e2e/bats/cri.bats",
+            "local contexts=/usr/share/containers/selinux/contexts",
+            "the SELinux contexts of the policy for containers (container-selinux), the labels of the host and no configuration of podman's",
+        ),
+        (
+            "docs/CRI.md",
+            "`/usr/share/containers/selinux/contexts`, else from",
+            "the SELinux contexts of the policy for containers (container-selinux), the labels of the host and no configuration of podman's",
+        ),
         (
             "tests/e2e/bats/podman-apiv2.bats",
             "for f in \"\\${CONTAINERS_CONF:-}\"",

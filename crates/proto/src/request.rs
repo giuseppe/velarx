@@ -1627,6 +1627,10 @@ pub struct ImageMountRequest {
     /// The absolute path in the container
     pub target: String,
     pub subpath: Option<String>,
+    /// The files of an artifact are not relabelled for this container (a
+    /// super privileged one of the CRI)
+    #[serde(default)]
+    pub keep_labels: bool,
 }
 
 /// The image volume an artifact's file is one of.
@@ -2085,5 +2089,21 @@ mod host_env_tests {
             ),
             ["https_proxy=http://p:3128"]
         );
+    }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::{BindMountRequest, ImageMountRequest};
+
+    /// What a caller of the API may leave out.
+    #[test]
+    fn a_mount_without_the_optional_fields_is_read() {
+        let image: ImageMountRequest =
+            serde_json::from_str(r#"{"image":"x","target":"/i"}"#).unwrap();
+        assert!(!image.keep_labels && image.subpath.is_none());
+        let bind: BindMountRequest =
+            serde_json::from_str(r#"{"source":"/s","target":"/t"}"#).unwrap();
+        assert!(!bind.create_absent && bind.options.is_empty());
     }
 }

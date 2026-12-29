@@ -273,10 +273,11 @@ pub(super) fn mount_config(spec: MountSpec) -> BuildResult<MountConfig> {
 /// connect to (buildah's agent socket has the label of its containers).
 fn agent_listener(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
     use crate::selinux;
-    let label = selinux::enabled().then(|| {
-        let c = selinux::Contexts::host();
-        format!("{}:{}:{}:s0", c.user, c.role, c.typ)
-    });
+    let label = velarx_base::selinux::Contexts::host()
+        .process
+        .as_ref()
+        .filter(|_| selinux::enabled())
+        .map(|c| c.at("s0"));
     // (the context of the sockets this thread makes: no await until it is
     // put back by an empty write)
     let attr = "/proc/thread-self/attr/sockcreate";
@@ -468,8 +469,9 @@ impl Build<'_> {
         if !selinux::enabled() {
             return Ok(());
         }
-        let c = selinux::Contexts::host();
-        let label = format!("{}:{}:{}:s0", c.file_user, c.file_role, c.file_type);
+        let Some(label) = velarx_base::selinux::Contexts::host().shared_files_label() else {
+            return Ok(());
+        };
         for fd in bound {
             if self.owns(fd.as_fd())? {
                 selinux::relabel(fd.as_fd(), &label)?;

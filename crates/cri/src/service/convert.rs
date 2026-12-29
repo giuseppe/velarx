@@ -523,25 +523,38 @@ pub fn selinux_opts(s: &cri::SeLinuxOption) -> Vec<String> {
     v
 }
 
-/// A container of the SELinux type `spc_t` (super privileged: its own type,
-/// or its sandbox's) keeps the labels of what it mounts, as with containerd
-/// and CRI-O: its relabelled mounts are not relabelled.
+/// CRI-O's `isSPC`, a super privileged container: its SELinux type is
+/// `spc_t`, or its sandbox's is and it names no type of its own.
+fn is_super_privileged(
+    cfg: &cri::ContainerConfig,
+    sandbox: Option<&cri::PodSandboxConfig>,
+) -> bool {
+    let kind = |o: Option<&cri::SeLinuxOption>| o.map_or("", |o| o.r#type.as_str()).to_string();
+    let own = cfg.linux.as_ref().and_then(|l| l.security_context.as_ref());
+    let pod = sandbox
+        .and_then(|s| s.linux.as_ref())
+        .and_then(|l| l.security_context.as_ref());
+    let own = kind(own.and_then(|s| s.selinux_options.as_ref()));
+    own == "spc_t"
+        || (own.is_empty() && kind(pod.and_then(|s| s.selinux_options.as_ref())) == "spc_t")
+}
+
+/// A super privileged container keeps the labels of what it mounts, as with
+/// CRI-O: neither its relabelled mounts nor the files of the artifacts it
+/// mounts as image volumes are relabelled.
 pub fn keep_labels_of_spc(
     c: &mut CreateContainerRequest,
     cfg: &cri::ContainerConfig,
     sandbox: Option<&cri::PodSandboxConfig>,
 ) {
-    let spc = |o: Option<&cri::SeLinuxOption>| o.is_some_and(|o| o.r#type == "spc_t");
-    let own = cfg.linux.as_ref().and_then(|l| l.security_context.as_ref());
-    let pod = sandbox
-        .and_then(|s| s.linux.as_ref())
-        .and_then(|l| l.security_context.as_ref());
-    if spc(own.and_then(|s| s.selinux_options.as_ref()))
-        || spc(pod.and_then(|s| s.selinux_options.as_ref()))
-    {
-        for m in &mut c.bind_mounts {
-            m.options.retain(|o| o != "z");
-        }
+    if !is_super_privileged(cfg, sandbox) {
+        return;
+    }
+    for m in &mut c.bind_mounts {
+        m.options.retain(|o| o != "z");
+    }
+    for m in &mut c.image_mounts {
+        m.keep_labels = true;
     }
 }
 
@@ -786,6 +799,7 @@ pub fn container_create_of(
                 image: image.image.clone(),
                 target: m.container_path.clone(),
                 subpath: Some(m.image_sub_path.clone()).filter(|p| !p.is_empty()),
+                keep_labels: false,
             });
             continue;
         }
@@ -895,7 +909,8 @@ pub fn container_create_of(
                 .unwrap_or_default();
             if sc.privileged {
                 // the files of a privileged container have the label of the
-                // others (the engine's default is none), its process `spc_t`
+                // others (the engine's default is none); its process has, as
+                // with CRI-O, the label the runtime's own gives it
                 selinux.push("files".into());
             }
             c.security_opts = selinux.iter().map(|o| format!("label={o}")).collect();
@@ -3012,8 +3027,9 @@ mod tests {
         assert_eq!(image_ref_of(&gone), "abc");
     }
 
-    /// A container of the type `spc_t`, its own or its sandbox's, has its
-    /// mounts not relabelled; another one has.
+    /// A container of the type `spc_t`, its own or, when it names none, its
+    /// sandbox's, has its mounts and image volumes not relabelled; another
+    /// one has.
     #[test]
     fn a_super_privileged_container_keeps_the_labels() {
         let cfg = |kind: &str| cri::ContainerConfig {
@@ -3021,12 +3037,23 @@ mod tests {
                 image: "img".into(),
                 ..Default::default()
             }),
-            mounts: vec![cri::Mount {
-                container_path: "/d".into(),
-                host_path: "/h".into(),
-                selinux_relabel: true,
-                ..Default::default()
-            }],
+            mounts: vec![
+                cri::Mount {
+                    container_path: "/d".into(),
+                    host_path: "/h".into(),
+                    selinux_relabel: true,
+                    ..Default::default()
+                },
+                cri::Mount {
+                    container_path: "/i".into(),
+                    image: Some(cri::ImageSpec {
+                        image: "data".into(),
+                        ..Default::default()
+                    }),
+                    readonly: true,
+                    ..Default::default()
+                },
+            ],
             linux: Some(cri::LinuxContainerConfig {
                 security_context: Some(cri::LinuxContainerSecurityContext {
                     selinux_options: Some(cri::SeLinuxOption {
@@ -3051,7 +3078,9 @@ mod tests {
             )
             .unwrap();
             keep_labels_of_spc(&mut c, cfg, sandbox);
-            c.bind_mounts[0].options.iter().any(|o| o == "z")
+            let relabelled = c.bind_mounts[0].options.iter().any(|o| o == "z");
+            assert_eq!(c.image_mounts[0].keep_labels, !relabelled);
+            relabelled
         };
         assert!(relabelled(&cfg("container_t"), None));
         assert!(!relabelled(&cfg("spc_t"), None));
@@ -3069,6 +3098,9 @@ mod tests {
             ..Default::default()
         };
         assert!(!relabelled(&cfg(""), Some(&pod)));
+        // a type of its own is what the container runs as
+        assert!(relabelled(&cfg("container_t"), Some(&pod)));
+        assert!(!relabelled(&cfg("spc_t"), Some(&pod)));
     }
 
     /// The image of a container's status by the names of its image: its

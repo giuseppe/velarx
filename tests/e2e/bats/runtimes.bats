@@ -60,6 +60,8 @@ root = "$WORKDIR/storage"
 log_driver = "k8s-file"
 [runtimes]
 logged = "$WORKDIR/logged-runtime"
+# (the name of a VM runtime: what it does is crun's)
+krun = "$WORKDIR/logged-runtime"
 [runtimes.flagged]
 path = "$WORKDIR/flagged-runtime"
 args = ["--debug"]
@@ -100,8 +102,8 @@ teardown () {
 }
 
 @test "the runtimes of the engine are told, in libpod's and Docker's info" {
-    check "the runtimes of the engine are told" '["flagged", "handler", "logged"]' "$(api http://d/v5.0.0/libpod/info | python3 -I -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["host"]["ociRuntimes"]))')"
-    check "and Docker's info lists them" 'crun flagged handler logged' "$(api http://d/v1.44/info | python3 -I -c 'import json, sys; print(" ".join(sorted(json.load(sys.stdin)["Runtimes"])))')"
+    check "the runtimes of the engine are told" '["flagged", "handler", "krun", "logged"]' "$(api http://d/v5.0.0/libpod/info | python3 -I -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["host"]["ociRuntimes"]))')"
+    check "and Docker's info lists them" 'crun flagged handler krun logged' "$(api http://d/v1.44/info | python3 -I -c 'import json, sys; print(" ".join(sorted(json.load(sys.stdin)["Runtimes"])))')"
 }
 
 # a container of the runtime of [runtimes]
@@ -118,6 +120,19 @@ teardown () {
     check "a stop too" exited "$(sh_ inspect rt1 --format '{{.State.Status}}')"
     sh_ rm rt1 > /dev/null
     check "the removal deletes it with the runtime" 1 "$(test "$(grep -c "delete.* $id\$" "$LOG")" -ge 1 && echo 1)"
+}
+
+@test "a container of a VM runtime has the SELinux type of VMs, unless a type is asked for" {
+    [ -e /sys/fs/selinux/enforce ] || skip "no SELinux"
+    label_of () { sh_ inspect rtm --format '{{.ProcessLabel}}'; }
+    for runtime in "krun:container_kvm_t" "logged:container_t"; do
+        create '{"image":"'"$IMG"'","name":"rtm","command":["true"],"oci_runtime":"'"${runtime%:*}"'"}' > /dev/null
+        check_match "the type with ${runtime%:*}" "^system_u:system_r:${runtime#*:}:s0:c" "$(label_of)"
+        sh_ rm rtm > /dev/null
+    done
+    create '{"image":"'"$IMG"'","name":"rtm","command":["true"],"oci_runtime":"krun","selinux_opts":["type:container_t"]}' > /dev/null
+    check_match "a type that is asked for stays" "^system_u:system_r:container_t:s0:c" "$(label_of)"
+    sh_ rm rtm > /dev/null
 }
 
 # each call is a run of the runtime

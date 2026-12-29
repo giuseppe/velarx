@@ -3288,7 +3288,10 @@ type ImageMountRequest (
 	image: string,
 	# The absolute path in the container
 	target: string,
-	subpath: ?string
+	subpath: ?string,
+	# The files of an artifact are not relabelled for this container (a
+	# super privileged one of the CRI)
+	keep_labels: bool
 )
 
 # An overlay volume (`-v SRC:DST:O`): the source is the lower layer, the

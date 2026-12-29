@@ -450,8 +450,10 @@ impl ContainerService {
             return Ok((Some(s).filter(|s| s.disable), false));
         }
         // the level of the process of a confined container, of the files of a
-        // privileged one that asks for them labelled
-        let needs_level = s.level.is_none() && (!privileged || s.files);
+        // privileged one that asks for them labelled (none where the policy
+        // has no levels)
+        let needs_level =
+            s.level.is_none() && (!privileged || s.files) && selinux::Contexts::host().has_levels();
         if needs_level {
             let used = self.db.selinux_levels().await?;
             let level = match preferred {

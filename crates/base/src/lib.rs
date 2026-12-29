@@ -24,6 +24,7 @@ pub mod random;
 pub mod reference;
 pub mod sdnotify;
 pub mod sealed;
+pub mod selinux;
 pub mod spawn;
 pub mod sync;
 pub mod testing;
