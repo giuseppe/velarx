@@ -79,12 +79,11 @@
 # The tests, in two tiers (CONTRIBUTING.md says when each runs):
 #
 #   make test        # the quick tier, once per series of changes: fmt-check,
-#                    # clippy, check-fuzzing (clippy checks the rest), the
-#                    # debug build, then side by side the unit tests
+#                    # clippy, the debug build, then side by side the unit tests
 #                    # (test-unit: cargo test, velarx-api's) and the
 #                    # rootless bats files (e2e-rootless)
 #   make test-full   # everything, before a push to GitHub or nightly: the
-#                    # lint tools (no build), clippy, check-fuzzing, one build,
+#                    # lint tools (no build), clippy, one build,
 #                    # then side by side the cargo tests of every package
 #                    # with the waiting ones and fs-verity (VELARX_VERITY_DIR),
 #                    # the fuzz corpora, the rootless bats files, the p2p
@@ -319,22 +318,16 @@ fmt: ## cargo fmt: format the code (the fuzz crate too)
 fmt-check: ## cargo fmt --check, what CI runs
 	$(CARGO) fmt --check
 
-clippy: ## cargo clippy of the workspace with the tests, and of the thin client; warnings are errors (what CI runs)
-	$(CARGO) clippy --workspace --all-targets $(CARGOFLAGS) -- -D warnings
+clippy: ## cargo clippy of the workspace with the tests and --features fuzzing, and of the thin client; warnings are errors (what CI runs)
+	$(CARGO) clippy --workspace --all-targets --features velarx/fuzzing $(CARGOFLAGS) -- -D warnings
 	$(CARGO) clippy -p velarx-bin --no-default-features --bin velarx-client $(CARGOFLAGS) -- -D warnings
 
 rustdoc-check: ## cargo doc of the workspace; a broken or private intra-doc link, a bare URL or a stray HTML tag is an error
 	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --workspace --no-deps $(CARGOFLAGS)
 
-check: ## cargo check of every target of the workspace, also with --features fuzzing, and of the thin client
-	$(CARGO) check --workspace --all-targets $(CARGOFLAGS)
-	$(MAKE) check-fuzzing
+check: ## cargo check of every target of the workspace with --features fuzzing, and of the thin client
+	$(CARGO) check --workspace --all-targets --features velarx/fuzzing $(CARGOFLAGS)
 	$(CARGO) check -p velarx-bin --no-default-features --bin velarx-client $(CARGOFLAGS)
-
-# What check adds to clippy: clippy checks the same targets (clippy-driver
-# cannot reuse what rustc checked, so the two do not share their work).
-check-fuzzing: ## cargo check of every target of the workspace with --features fuzzing
-	$(CARGO) check --workspace --all-targets --features fuzzing $(CARGOFLAGS)
 
 # ---- install ----
 
@@ -408,10 +401,9 @@ uninstall: ## remove what install laid out (DESTDIR/PREFIX as for install)
 # build the binaries again, with the features of the workspace.  They are
 # built before the bats files start, with every CPU; beside the bats files
 # they only run.
-test: ## quick tier, once per series: fmt-check, clippy, check-fuzzing, debug build (and the examples bats files run), then test-unit and e2e-rootless side by side
+test: ## quick tier, once per series: fmt-check, clippy, debug build (and the examples bats files run), then test-unit and e2e-rootless side by side
 	$(MAKE) fmt-check
 	$(MAKE) clippy
-	$(MAKE) check-fuzzing
 	$(MAKE) build-debug
 	$(CARGO) build --examples $(CARGOFLAGS)
 	$(CARGO) build -p velarx-store-conformance $(CARGOFLAGS)
@@ -435,7 +427,7 @@ build-unit: ## build what test-unit runs: the test executables and the binaries 
 test-unit: ## the unit tests and the integration binary (cargo test of the default members) and velarx-api's (TESTARGS=filter)
 	pkgs=$$($(UNIT_PKGS)) && $(OPEN_FILES) $(CARGO) test $$pkgs $(CARGOFLAGS) $(TESTARGS)
 
-# Phases: the lint tools (no build); clippy, check and one build (the
+# Phases: the lint tools (no build); clippy and one build (the
 # binaries, the examples some bats files run, the test executables); then
 # side by side the cargo tests, the rootless and the p2p bats files and the
 # Lean proofs; then the root bats files, also when something of the phase
@@ -445,7 +437,6 @@ test-unit: ## the unit tests and the integration binary (cargo test of the defau
 test-full: ## everything, before a push to GitHub or nightly (LEAN=1 adds the Lean proofs; VELARX_VERITY_DIR: a directory with fs-verity)
 	$(MAKE) -O -j fmt-check reuse issue-refs features-check patches-check deps-check docs-check
 	$(MAKE) clippy
-	$(MAKE) check-fuzzing
 	$(MAKE) build-debug
 	$(CARGO) test --workspace --no-run $(CARGOFLAGS)
 	$(CARGO) build --workspace --examples $(CARGOFLAGS)
@@ -668,7 +659,7 @@ audit: ## advisories, bans, sources and licenses of the dependencies (needs carg
 licenses: ## only the licenses of the dependencies against deny.toml (needs cargo-deny)
 	$(CARGO) deny --workspace check licenses
 
-ci: reuse issue-refs features-check patches-check deps-check docs-check rustdoc-check ## the checks of a change before a merge: the lint tools, make test (fmt-check, clippy, check-fuzzing, debug build, unit tests, rootless bats), docs-commands
+ci: reuse issue-refs features-check patches-check deps-check docs-check rustdoc-check ## the checks of a change before a merge: the lint tools, make test (fmt-check, clippy, debug build, unit tests, rootless bats), docs-commands
 	$(MAKE) test
 	$(MAKE) docs-commands VELARX_BINDIR=$(E2E_BINDIR)
 
