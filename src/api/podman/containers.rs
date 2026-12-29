@@ -1533,10 +1533,22 @@ impl LogsRun {
             ..
         } = self;
         let tty = !framed;
+        // (the lines that are here already go in one write: one for each
+        // line costs more than all the rest)
+        let mut ready = Ready {
+            frames: Vec::new(),
+            tty,
+            out,
+            err,
+        };
         for e in entries {
-            if write_entry(&mut w, tty, out, err, e).await.is_err() {
+            ready.entry(e);
+            if ready.full() && ready.send(&mut w).await.is_err() {
                 return;
             }
+        }
+        if ready.send(&mut w).await.is_err() {
+            return;
         }
         loop {
             // (a container may say nothing for hours: only its end or the
@@ -1549,12 +1561,17 @@ impl LogsRun {
             } else {
                 lines.next().await
             };
-            let Some(l) = next else { break };
-            let c = Chunk {
-                stream: l.stream,
-                data: Arc::new(logs::render(&l, timestamps)),
-            };
-            if write_chunk(&mut w, tty, out, err, &c).await.is_err() {
+            let Some(mut l) = next else { break };
+            loop {
+                ready.add(l.stream, &logs::render(&l, timestamps));
+                // (asked only when there is room: a line taken is written)
+                if ready.full() {
+                    break;
+                }
+                let Some(next) = lines.ready() else { break };
+                l = next;
+            }
+            if ready.send(&mut w).await.is_err() {
                 return;
             }
         }
@@ -1566,8 +1583,16 @@ impl LogsRun {
                     e = journal.recv() => e,
                     () = w.gone() => return,
                 };
-                let Some(e) = got else { break };
-                if write_entry(&mut w, tty, out, err, e).await.is_err() {
+                let Some(mut e) = got else { break };
+                loop {
+                    ready.entry(e);
+                    if ready.full() {
+                        break;
+                    }
+                    let Ok(next) = journal.try_recv() else { break };
+                    e = next;
+                }
+                if ready.send(&mut w).await.is_err() {
                     return;
                 }
             }
@@ -1576,31 +1601,50 @@ impl LogsRun {
     }
 }
 
-/// One line of the journal, written as the stream of its kind.
-async fn write_entry<W: super::stream::Sink>(
-    w: &mut W,
+/// Log lines gathered to be written at once, as [`write_chunk`] writes
+/// each.
+struct Ready {
+    frames: Vec<u8>,
     tty: bool,
     out: bool,
     err: bool,
-    e: velarx_core::services::LogEntry,
-) -> std::io::Result<()> {
-    use velarx_core::services::LogStream;
-    let mut data = Vec::new();
-    if let Some(t) = e.timestamp {
-        data.extend_from_slice(t.as_bytes());
-        data.push(b' ');
+}
+
+impl Ready {
+    fn add(&mut self, stream: u8, data: &[u8]) {
+        if (stream == STDOUT && !self.out) || (stream == STDERR && !self.err) {
+            return;
+        }
+        if self.tty {
+            self.frames.extend_from_slice(data);
+        } else {
+            super::stream::push_mux(&mut self.frames, stream, data);
+        }
     }
-    data.extend_from_slice(e.message.as_bytes());
-    data.push(b'\n');
-    let stream = match e.stream {
-        LogStream::Stdout => STDOUT,
-        LogStream::Stderr => STDERR,
-    };
-    let c = Chunk {
-        stream,
-        data: Arc::new(data),
-    };
-    write_chunk(w, tty, out, err, &c).await
+
+    /// One line of the journal, as the stream of its kind.
+    fn entry(&mut self, e: velarx_core::services::LogEntry) {
+        use velarx_core::services::LogStream;
+        let mut data = e.timestamp.map(|t| t + " ").unwrap_or_default();
+        data.push_str(&e.message);
+        data.push('\n');
+        let stream = match e.stream {
+            LogStream::Stdout => STDOUT,
+            LogStream::Stderr => STDERR,
+        };
+        self.add(stream, data.as_bytes());
+    }
+
+    fn full(&self) -> bool {
+        self.frames.len() >= 32 * 1024
+    }
+
+    async fn send<W: super::stream::Sink>(&mut self, w: &mut W) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        w.write_all(&self.frames).await?;
+        self.frames.clear();
+        Ok(())
+    }
 }
 
 /// The processes of the container `name` that runs, as `ps` with

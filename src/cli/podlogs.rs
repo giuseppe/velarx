@@ -55,18 +55,24 @@ impl<'a> LocalTimes<'a> {
 impl std::io::Write for LocalTimes<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.partial.extend_from_slice(buf);
-        while let Some(end) = self.partial.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.partial.drain(..=end).collect();
-            let text = String::from_utf8_lossy(&line);
-            match text.split_once(' ') {
+        // (the lines that are whole go in one write)
+        let Some(last) = self.partial.iter().rposition(|b| *b == b'\n') else {
+            return Ok(buf.len());
+        };
+        let mut text = Vec::with_capacity(last + 64);
+        for line in self.partial[..=last].split_inclusive(|b| *b == b'\n') {
+            let shown = String::from_utf8_lossy(line);
+            match shown.split_once(' ') {
                 Some((time, rest)) => {
-                    self.out.write_all(local_time(time).as_bytes())?;
-                    self.out.write_all(b" ")?;
-                    self.out.write_all(rest.as_bytes())?;
+                    text.extend_from_slice(local_time(time).as_bytes());
+                    text.push(b' ');
+                    text.extend_from_slice(rest.as_bytes());
                 }
-                None => self.out.write_all(&line)?,
+                None => text.extend_from_slice(line),
             }
         }
+        self.partial.drain(..=last);
+        self.out.write_all(&text)?;
         Ok(buf.len())
     }
 
