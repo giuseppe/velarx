@@ -1273,7 +1273,9 @@ pub(crate) async fn build_services(
 /// its image: the warning says so, and the next start labels again.
 fn label_image_files(dirs: &[PathBuf]) {
     use container::selinux;
-    let label = selinux::Contexts::host().image_files_label();
+    let Some(label) = selinux::Contexts::host().image_files_label() else {
+        return;
+    };
     for dir in dirs {
         let labelled =
             std::fs::create_dir_all(dir).and_then(|()| selinux::label_image_files(dir, &label));

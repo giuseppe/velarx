@@ -68,13 +68,12 @@ fn half(name: &str) -> VolumeError {
     ))
 }
 
-/// Label the directory of a volume for every container: the file type at the
-/// level s0.
+/// Label the directory of a volume for every container: the file context at
+/// the level s0.
 fn label_for_all(dir: &Path) -> VolumeResult<()> {
     use crate::container::selinux;
-    if selinux::enabled() {
-        let c = selinux::Contexts::host();
-        let label = format!("{}:{}:{}:s0", c.file_user, c.file_role, c.file_type);
+    let label = selinux::Contexts::host().shared_files_label();
+    if let Some(label) = label.filter(|_| selinux::enabled()) {
         selinux::relabel_path(dir, &label, &[])?;
     }
     Ok(())

@@ -459,16 +459,16 @@ impl ContainerService {
             .as_deref()
             .filter(|_| crate::container::selinux::enabled())
         {
-            let c = crate::container::selinux::Contexts::host();
-            let label = format!("{}:{}:{ft}:s0", c.file_user, c.file_role);
+            let file = crate::container::selinux::Contexts::host().file.as_ref();
+            let label = file.map(|f| f.with_type(ft).at("s0"));
             for name in mounts.iter().filter_map(|m| m.volume.as_ref()) {
                 let v = self.volume_service.get(name).await?;
                 let fresh = new_volumes.contains(name)
                     || (v.state.needs_copy_up
                         && !v.state.copied_up
                         && self.volume_service.users(name).await?.is_empty());
-                if fresh {
-                    crate::container::selinux::relabel_path(&v.mountpoint, &label, &[])?;
+                if let Some(label) = label.as_ref().filter(|_| fresh) {
+                    crate::container::selinux::relabel_path(&v.mountpoint, label, &[])?;
                 }
             }
         }
@@ -1287,7 +1287,7 @@ impl ContainerService {
                         b.path,
                         format!("{}/{}", target.trim_end_matches('/'), b.name),
                         Some(volume.clone()),
-                        Some("z".to_string()),
+                        (!m.keep_labels).then(|| "z".to_string()),
                         artifact.name.clone(),
                     ));
                 }

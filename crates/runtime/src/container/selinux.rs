@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! SELinux labels of containers, as podman sets them.
 //!
-//! A container runs with the process context of the policy for containers
-//! (`lxc_contexts`: `container_t` by default) and a level of two random
-//! categories (`s0:c1,c2`) that no other container has; its files (the
-//! overlay of the root file system, the tmpfs mounts, the files of its
-//! bundle) get the file context (`container_file_t`) with the same level.
+//! A container runs with the process context the host gives for containers
+//! ([`Contexts`]) and a level of two random categories (`s0:c1,c2`) that no
+//! other container has; its files (the overlay of the root file system, the
+//! tmpfs mounts, the files of its bundle) get the file context with the same
+//! level.  Where the host gives no context, there is no label.
 //! `--privileged` has no label, `--security-opt label=disable` neither;
 //! `label=user:|role:|type:|filetype:|level:` replace a part.
 //!
@@ -18,6 +18,8 @@
 use serde::{Deserialize, Serialize};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use velarx_base::selinux::Context;
+pub use velarx_base::selinux::{valid_name, Contexts};
 use velarx_sys::statmount::{self, Mount};
 
 const XATTR: &str = "security.selinux";
@@ -45,20 +47,12 @@ pub struct SelinuxConfig {
     pub level: Option<String>,
     /// `label=files`: the files of a privileged container are labelled as
     /// those of the others, with a level of their own (`file_level`); its
-    /// process is `spc_t` of the sensitivity `s0` unless `type` and `level`
-    /// say otherwise
+    /// process has no label unless `type` says one
     #[serde(default)]
     pub files: bool,
     /// The level of those files, drawn for the container
     #[serde(default)]
     pub file_level: Option<String>,
-}
-
-/// A user, role or type: no separator.
-pub fn valid_name(v: &str) -> bool {
-    !v.is_empty()
-        && v.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
 }
 
 /// `s0`, `s0:c1,c2`, `s0-s15:c0.c1023`: a sensitivity (or a range of them)
@@ -226,104 +220,8 @@ pub fn allowed(process: &str, object: &str, class: &str, perms: &[&str]) -> Opti
     permitted(std::str::from_utf8(&answer[..n]).ok()?, &perms)
 }
 
-/// The contexts of the policy for containers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Contexts {
-    pub user: String,
-    pub role: String,
-    pub typ: String,
-    pub level: String,
-    pub file_user: String,
-    pub file_role: String,
-    pub file_type: String,
-    pub ro_file_type: String,
-}
-
-/// The value of `key` in a file of `key=value` or `key = "value"` lines.
-fn config_value(text: &str, key: &str) -> Option<String> {
-    text.lines().find_map(|l| {
-        let rest = l.trim_start().strip_prefix(key)?.trim_start();
-        let v = rest.strip_prefix('=')?;
-        Some(v.trim().trim_matches('"').to_string())
-    })
-}
-
-/// `user:role:type:level`
-fn split_context(c: &str) -> Option<(String, String, String, String)> {
-    let at = velarx_mcs_core::context_colons(c.as_bytes())?;
-    let (u, r, t, l) = (
-        &c[..at[0]],
-        &c[at[0] + 1..at[1]],
-        &c[at[1] + 1..at[2]],
-        &c[at[2] + 1..],
-    );
-    (valid_name(u)
-        && valid_name(r)
-        && valid_name(t)
-        && velarx_mcs_core::parse(l.as_bytes()).is_some())
-    .then(|| (u.into(), r.into(), t.into(), l.into()))
-}
-
-impl Contexts {
-    /// Read the contexts below `root` (`/` for the host); the defaults of
-    /// the container policy when the files say nothing.
-    pub fn load(root: &Path) -> Self {
-        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
-        let policy = config_value(&read(root.join("etc/selinux/config")), "SELINUXTYPE")
-            .filter(|p| valid_name(p));
-        let lxc = policy
-            .map(|p| read(root.join(format!("etc/selinux/{p}/contexts/lxc_contexts"))))
-            .unwrap_or_default();
-        let get = |k: &str| config_value(&lxc, k).and_then(|c| split_context(&c));
-        let (user, role, typ, level) = get("process").unwrap_or_else(|| {
-            (
-                "system_u".into(),
-                "system_r".into(),
-                "container_t".into(),
-                "s0".into(),
-            )
-        });
-        let (file_user, file_role, file_type, _) = get("file").unwrap_or_else(|| {
-            (
-                "system_u".into(),
-                "object_r".into(),
-                "container_file_t".into(),
-                "s0".into(),
-            )
-        });
-        let ro_file_type = get("ro_file")
-            .map(|c| c.2)
-            .unwrap_or_else(|| "container_ro_file_t".into());
-        Contexts {
-            user,
-            role,
-            typ,
-            level,
-            file_user,
-            file_role,
-            file_type,
-            ro_file_type,
-        }
-    }
-
-    /// The contexts of the host, read once.
-    pub fn host() -> &'static Contexts {
-        static HOST: std::sync::OnceLock<Contexts> = std::sync::OnceLock::new();
-        HOST.get_or_init(|| Contexts::load(Path::new("/")))
-    }
-
-    /// The label of the files of the images, which every container reads
-    /// and none writes.
-    pub fn image_files_label(&self) -> String {
-        format!(
-            "{}:{}:{}:s0",
-            self.file_user, self.file_role, self.ro_file_type
-        )
-    }
-}
-
 /// The process and mount labels of a container (none when it is not
-/// confined).
+/// confined, or the host gives no context).
 pub fn labels(
     s: &SelinuxConfig,
     privileged: bool,
@@ -332,42 +230,58 @@ pub fn labels(
     if s.disable {
         return (None, None);
     }
-    let user = s.user.as_deref().unwrap_or(&c.user);
-    let role = s.role.as_deref().unwrap_or(&c.role);
-    let mount = |level: &str| {
-        format!(
-            "{}:{}:{}:{level}",
-            s.user.as_deref().unwrap_or(&c.file_user),
-            c.file_role,
-            s.filetype.as_deref().unwrap_or(&c.file_type),
-        )
+    let (Some(p), Some(f)) = (&c.process, &c.file) else {
+        // as go-selinux: the options change the labels of the host, and
+        // without a context for the processes there are none to change
+        let files = c.file.as_ref().filter(|_| !privileged || s.files);
+        return (None, files.map(ToString::to_string));
+    };
+    // (a level that is given or drawn is the label's; without one, the
+    // host's, and a file context keeps its own where the processes have
+    // none, as go-selinux)
+    let process = |typ: &str, level: Option<&str>| {
+        Context {
+            user: s.user.clone().unwrap_or_else(|| p.user.clone()),
+            role: s.role.clone().unwrap_or_else(|| p.role.clone()),
+            typ: typ.into(),
+            level: level.map(str::to_string),
+        }
+        .to_string()
+    };
+    let mount = |level: Option<&str>| {
+        Context {
+            user: s.user.clone().unwrap_or_else(|| f.user.clone()),
+            level: level.map(str::to_string).or_else(|| f.level.clone()),
+            ..f.with_type(s.filetype.as_deref().unwrap_or(&f.typ))
+        }
+        .to_string()
     };
     if privileged {
-        // not confined: the label of the caller, unless a type is given or
-        // the files are labelled; then the type is `spc_t` by default
-        let process = (s.typ.is_some() || s.files).then(|| {
-            let typ = s.typ.as_deref().unwrap_or("spc_t");
-            format!("{user}:{role}:{typ}:{}", s.level.as_deref().unwrap_or("s0"))
-        });
+        // not confined: the label of the caller, unless a type is given
+        let default = p.level.as_ref().map(|_| "s0");
+        let process = s
+            .typ
+            .as_deref()
+            .map(|t| process(t, s.level.as_deref().or(default)));
         let files = s
             .level
             .as_deref()
             .or(s.file_level.as_deref())
-            .unwrap_or(&c.level);
+            .or(p.level.as_deref());
         return (process, s.files.then(|| mount(files)));
     }
-    let level = s.level.as_deref().unwrap_or(&c.level);
-    let process = format!(
-        "{user}:{role}:{}:{level}",
-        s.typ.as_deref().unwrap_or(&c.typ)
-    );
-    (Some(process), Some(mount(level)))
+    let level = s.level.as_deref().or(p.level.as_deref());
+    let typ = s.typ.as_deref().unwrap_or(&p.typ);
+    (Some(process(typ, level)), Some(mount(level)))
 }
 
 /// The label with the level `s0`, shared by every container (`:z`).
 pub fn shared_label(label: &str) -> Option<String> {
-    let at = velarx_mcs_core::context_colons(label.as_bytes())?;
-    Some(format!("{}:s0", &label[..at[2]]))
+    match velarx_mcs_core::context_colons(label.as_bytes()) {
+        Some(at) => Some(format!("{}:s0", &label[..at[2]])),
+        // (without a level every container has it)
+        None => (label.split(':').count() == 3).then(|| label.to_string()),
+    }
 }
 
 /// Whether a container at `a` and one at `b` may reach each other's
@@ -905,10 +819,6 @@ pub fn relabel_in_root(
 mod tests {
     use super::*;
 
-    fn host() -> Contexts {
-        Contexts::load(Path::new("/nonexistent"))
-    }
-
     #[test]
     fn kernel_answers_are_read() {
         // read (1) and write (3): 0b101
@@ -1006,39 +916,21 @@ mod tests {
     }
 
     #[test]
-    fn contexts_from_the_policy() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(d.path().join("etc/selinux/targeted/contexts")).unwrap();
-        std::fs::write(
-            d.path().join("etc/selinux/config"),
-            "SELINUX=enforcing\nSELINUXTYPE=targeted\n",
-        )
-        .unwrap();
-        std::fs::write(
-            d.path().join("etc/selinux/targeted/contexts/lxc_contexts"),
-            "process = \"system_u:system_r:my_t:s0\"\nfile = \"system_u:object_r:my_file_t:s0\"\n\
-             ro_file = \"system_u:object_r:my_ro_t:s0\"\n",
-        )
-        .unwrap();
-        let c = Contexts::load(d.path());
-        assert_eq!(
-            (
-                c.typ.as_str(),
-                c.file_type.as_str(),
-                c.ro_file_type.as_str()
-            ),
-            ("my_t", "my_file_t", "my_ro_t")
-        );
-        let c = host();
-        assert_eq!(
-            (c.typ.as_str(), c.file_type.as_str()),
-            ("container_t", "container_file_t")
-        );
-    }
-
-    #[test]
     fn label_pairs() {
-        let c = host();
+        // (literal inputs: what a host's contexts file may say)
+        let context = |role: &str, typ: &str| {
+            Some(Context {
+                user: "system_u".into(),
+                role: role.into(),
+                typ: typ.into(),
+                level: Some("s0".into()),
+            })
+        };
+        let c = Contexts {
+            process: context("system_r", "container_t"),
+            file: context("object_r", "container_file_t"),
+            ..Default::default()
+        };
         let s = SelinuxConfig {
             level: Some("s0:c1,c2".into()),
             ..Default::default()
@@ -1063,7 +955,7 @@ mod tests {
             Some("system_u:system_r:spc_t:s0")
         );
         // a privileged container: no label of its own, `label=files` labels
-        // the files with a level of their own and the process `spc_t` of `s0`
+        // the files with a level of their own
         let plain = SelinuxConfig::default();
         assert_eq!(labels(&plain, true, &c), (None, None));
         let files = SelinuxConfig {
@@ -1074,7 +966,7 @@ mod tests {
         assert_eq!(
             labels(&files, true, &c),
             (
-                Some("system_u:system_r:spc_t:s0".into()),
+                None,
                 Some("system_u:object_r:container_file_t:s0:c3,c4".into())
             )
         );
@@ -1109,6 +1001,56 @@ mod tests {
         assert_eq!(
             labels(&s, false, &c).1.as_deref(),
             Some("system_u:object_r:x_t:s0")
+        );
+        // a host that gives no context: no label, whatever the options say
+        let none = Contexts::default();
+        assert_eq!(labels(&s, false, &none), (None, None));
+        assert_eq!(labels(&files, true, &none), (None, None));
+        let no_process = Contexts { process: None, ..c };
+        assert_eq!(
+            labels(&s, false, &no_process),
+            (None, Some("system_u:object_r:container_file_t:s0".into()))
+        );
+    }
+
+    /// Processes without a level: the files keep the level of their
+    /// context, as go-selinux gives it.
+    #[test]
+    fn the_files_keep_their_level_where_the_processes_have_none() {
+        let c = Contexts {
+            process: Some(Context {
+                user: "u".into(),
+                role: "r".into(),
+                typ: "p_t".into(),
+                level: None,
+            }),
+            file: Some(Context {
+                user: "u".into(),
+                role: "object_r".into(),
+                typ: "f_t".into(),
+                level: Some("s0".into()),
+            }),
+            ..Default::default()
+        };
+        let (p, m) = labels(&SelinuxConfig::default(), false, &c);
+        assert_eq!(p.as_deref(), Some("u:r:p_t"));
+        assert_eq!(m.as_deref(), Some("u:object_r:f_t:s0"));
+        let files = SelinuxConfig {
+            files: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            labels(&files, true, &c).1.as_deref(),
+            Some("u:object_r:f_t:s0")
+        );
+        // (a level that is given is the files' too)
+        let given = SelinuxConfig {
+            level: Some("s0:c1,c2".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            labels(&given, false, &c).1.as_deref(),
+            Some("u:object_r:f_t:s0:c1,c2")
         );
     }
 
@@ -1393,8 +1335,9 @@ mod tests {
         let Some(before) = label_of(&old) else {
             return;
         };
-        let host = Contexts::host();
-        let label = host.image_files_label();
+        let Some(label) = Contexts::host().image_files_label() else {
+            return;
+        };
         assert_ne!(before, label);
         // a directory that cannot be read: the walk fails, and the next call
         // walks again (root reads it)
@@ -1419,7 +1362,7 @@ mod tests {
         }
         std::fs::write(&new, b"x").unwrap();
         let made = label_of(&new).unwrap();
-        assert_eq!(split_context(&made).unwrap().2, host.ro_file_type);
+        assert_eq!(made.split(':').nth(2), label.split(':').nth(2));
 
         let f = std::fs::File::open(&old).unwrap();
         relabel_root(&f.into(), &before).unwrap();
@@ -1580,6 +1523,41 @@ mod tests {
         assert!(allocate_level(&many).is_ok());
     }
 
+    /// A policy without levels: the labels have none, unless one is given.
+    #[test]
+    fn a_policy_without_levels_gives_none() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("usr/share/containers/selinux");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("contexts"),
+            "process = \"u:r:c_t\"\nfile = \"u:object_r:f_t\"\n",
+        )
+        .unwrap();
+        let c = Contexts::load(d.path());
+        let none = SelinuxConfig::default();
+        let (p, m) = labels(&none, false, &c);
+        assert_eq!(p.as_deref(), Some("u:r:c_t"));
+        assert_eq!(m.as_deref(), Some("u:object_r:f_t"));
+        assert_eq!(shared_label("u:object_r:f_t"), m);
+        let typed = SelinuxConfig {
+            typ: Some("t_t".into()),
+            files: true,
+            ..Default::default()
+        };
+        let (p, m) = labels(&typed, true, &c);
+        assert_eq!(p.as_deref(), Some("u:r:t_t"));
+        assert_eq!(m.as_deref(), Some("u:object_r:f_t"));
+        let given = SelinuxConfig {
+            level: Some("s0:c1,c2".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            labels(&given, false, &c).0.as_deref(),
+            Some("u:r:c_t:s0:c1,c2")
+        );
+    }
+
     /// The level field of a context has colons of its own.
     #[test]
     fn the_level_of_a_context_is_replaced() {
@@ -1589,16 +1567,9 @@ mod tests {
         assert_eq!(f("u:r:t:s0").as_deref(), Some("u:r:t:s0"));
         assert_eq!(f("u:r:t:").as_deref(), Some("u:r:t:s0"));
         assert_eq!(f("u:r:t:x:y:z").as_deref(), Some("u:r:t:s0"));
-        assert_eq!(f("u:r:t"), None);
+        assert_eq!(f("u:r:t").as_deref(), Some("u:r:t"));
+        assert_eq!(f("u:r"), None);
         assert_eq!(f(""), None);
-        assert_eq!(
-            split_context("u:r:t:s0:c1,c2"),
-            Some(("u".into(), "r".into(), "t".into(), "s0:c1,c2".into()))
-        );
-        assert_eq!(split_context("u:r:t:s0:c1024"), None);
-        assert_eq!(split_context("u:r:t"), None);
-        assert_eq!(split_context("u:r:t:"), None);
-        assert_eq!(split_context("u:r:t x:s0"), None);
     }
 
     #[test]

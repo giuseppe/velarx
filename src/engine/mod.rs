@@ -492,11 +492,14 @@ fn warn_selinux_sockets(cmd: &ContainerCommands, activated: &[sdnotify::Activate
     if create.privileged && typ.is_none() {
         return;
     }
-    let contexts = selinux::Contexts::host();
-    let typ = typ.unwrap_or_else(|| contexts.typ.clone());
+    // (no context for the processes: the container has no label)
+    let Some(context) = &selinux::Contexts::host().process else {
+        return;
+    };
+    let typ = typ.unwrap_or_else(|| context.typ.clone());
     // The level of a container is one of its own; only its dominance of the
     // socket's counts.
-    let process = format!("{}:{}:{typ}:s0:c0,c1", contexts.user, contexts.role);
+    let process = context.with_type(&typ).at("s0:c0,c1");
     for (i, a) in activated.iter().enumerate() {
         let fd = a.fd.as_fd();
         let (Some(label), Some(class)) = (selinux::fd_label(fd), selinux::socket_class(fd)) else {

@@ -1086,8 +1086,11 @@ JSON
     command -v selinuxenabled > /dev/null && selinuxenabled || skip "SELinux is not enabled"
     local store=$XDG_DATA_HOME/velarx type d
     # (the type of the policy for what the containers only read)
-    type=$(sed -n 's/^ro_file *= *"[^:]*:[^:]*:\([^:"]*\).*/\1/p' /etc/selinux/*/contexts/lxc_contexts | head -n 1)
-    type=${type:-container_ro_file_t}
+    local contexts=/usr/share/containers/selinux/contexts
+    # (else that of the policy in use, as the engine reads it)
+    [ -e "$contexts" ] || contexts=/etc/selinux/$(sed -n 's/^SELINUXTYPE *= *\([^ ]*\).*/\1/p' /etc/selinux/config | tail -n 1)/contexts/lxc_contexts
+    type=$(sed -n 's/^ro_file *= *"[^:]*:[^:]*:\([^:"]*\).*/\1/p' "$contexts" | head -n 1)
+    [ -n "$type" ] || skip "the host gives no context for what is only read"
     cc pull "$IMAGE" > /dev/null
     check "pull the image" 0 $?
     for d in staging composefs; do
@@ -2570,6 +2573,42 @@ for m in json.load(sys.stdin)["status"]["mounts"]:
     cc rmp "$pod" > /dev/null
     cc rmi "$multi_id" "$paths" > /dev/null
     check "the artifacts are removed" "" "$(cc images -q "$multi"; cc images -q "$paths")"
+}
+
+@test "a super privileged container does not relabel the files of an artifact it mounts" {
+    command -v selinuxenabled > /dev/null && selinuxenabled || skip "SELinux is not enabled"
+    e2e_need_registry
+    # (files of its own: a blob another container relabelled keeps the label)
+    printf 'not relabelled %s' "$WORKDIR" > "$WORKDIR/spc.txt"
+    ref=$E2E_REGISTRY/e2e-cri/art:spc
+    push_artifact e2e-cri/art spc application/x-e2e "$WORKDIR/spc.txt=spc.txt" > /dev/null
+    cat > "$WORKDIR/artpod.json" <<JSON
+{"metadata": {"name": "spc", "namespace": "default", "uid": "u-spc", "attempt": 0},
+ "log_directory": "$WORKDIR/logs",
+ "linux": {"security_context": {"selinux_options": {"type": "spc_t"}}}}
+JSON
+    for r in "$IMAGE" "$ref"; do
+        cc pull "$r" > /dev/null || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    done
+    blob=$(find "$WORKDIR" -path '*/artifacts/blobs/sha256/*' -name "$(sha256sum "$WORKDIR/spc.txt" | cut -d' ' -f1)" | head -1)
+    before=$(stat -c %C "$blob")
+    mount="{\"container_path\": \"/root/artifact\", \"readonly\": true, \"image\": {\"image\": \"$ref\"}}"
+    pod=$(cc runp "$WORKDIR/artpod.json") || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    ctr=$(artifact_ctr "$pod" "$mount") || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    cc start "$ctr" > /dev/null || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    check "the label of the file is as it was" "$before" "$(stat -c %C "$blob")"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+
+    # (any other container gives it the shared label)
+    echo "{\"metadata\": {\"name\": \"art\", \"namespace\": \"default\", \"uid\": \"u-art2\", \"attempt\": 0}, \"log_directory\": \"$WORKDIR/logs\"}" > "$WORKDIR/artpod.json"
+    pod=$(cc runp "$WORKDIR/artpod.json") || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    ctr=$(artifact_ctr "$pod" "$mount") || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    cc start "$ctr" > /dev/null || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    check_match "another container relabels it" ":container_file_t:s0$" "$(stat -c %C "$blob")"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    cc rmi "$ref" > /dev/null
 }
 
 @test "the owner of a device: the security context's with the option, the host's without; outside /dev too, root only" {
