@@ -78,14 +78,10 @@ jobs:
       # a lint test reads `cargo metadata --offline`
       - run: cargo fetch --locked
       - run: make clippy
-      # without the features the tests switch on, which clippy (every
-      # target) and the test job have: what is for tests only must not be
-      # needed to build; warnings are errors, so that code which is dead
-      # without the features of clippy fails too
-      - name: The build without the dev-dependencies
-        run: cargo check --locked
-        env:
-          CARGO_BUILD_WARNINGS: deny
+      # each shipped package on its own and without the features the tests
+      # switch on, which clippy (every target) and the test job have: what is
+      # for tests or for another package only must not be needed to build
+      - run: make check-packages
 
   # the documentation, a broken link or a stray tag being an error
   rustdoc:
