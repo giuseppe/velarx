@@ -130,6 +130,7 @@ pub struct JournalLine {
 pub struct JournalLines {
     pending: [Option<(String, String)>; 2],
     cursor: Option<String>,
+    first: [Option<String>; 2],
 }
 
 impl JournalLines {
@@ -163,7 +164,11 @@ impl JournalLines {
         let partial = ["CONTAINER_PARTIAL_MESSAGE", "PARTIAL_MESSAGE"]
             .iter()
             .any(|k| v.get(*k).and_then(text).as_deref() == Some("true"));
-        let slot = &mut self.pending[usize::from(stderr)];
+        let slot = usize::from(stderr);
+        if self.first[slot].is_none() {
+            self.first[slot].clone_from(&self.cursor);
+        }
+        let slot = &mut self.pending[slot];
         let (first_ts, mut joined) = slot
             .take()
             .unwrap_or((ts.unwrap_or_default(), String::new()));
@@ -177,6 +182,12 @@ impl JournalLines {
             stderr,
             message: joined,
         })
+    }
+
+    /// The cursor of the first entry pushed of a stream: of the line it may
+    /// go on from, what was not pushed.
+    pub fn first_cursor(&self, stderr: bool) -> Option<&str> {
+        self.first[usize::from(stderr)].as_deref()
     }
 
     /// The cursor of the last entry pushed (`journalctl --after-cursor`):

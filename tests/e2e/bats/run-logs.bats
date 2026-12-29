@@ -336,6 +336,91 @@ second" "$? $out"
     sh_ container rm jdf > /dev/null
 }
 
+@test "logs: journald keeps a line longer than journalctl prints by default" {
+    local cursor id
+    if ! test -S /run/systemd/journal/socket || ! command -v journalctl > /dev/null; then
+        skip "no journal"
+    fi
+    cursor=$(journal_cursor)
+    sh_ container run --name ll --network none --log-driver journald "$IMAGE" \
+        sh -c 'head -c 20000 /dev/zero | tr "\0" x; echo' > /dev/null 2>&1
+    id=$(sh_ container inspect --format '{{.Id}}' ll)
+    wait_journal "$cursor" "CONTAINER_ID_FULL=$id"
+    if ! journalctl -n 1 -q "CONTAINER_ID_FULL=$id" | grep -q .; then
+        sh_ container rm ll > /dev/null
+        skip "the journal cannot be read"
+    fi
+    check "the line is whole" 20001 "$(sh_ container logs ll | wc -c)"
+    sh_ container rm ll > /dev/null
+}
+
+# `logs --tail`, --since and --until give the lines of `logs` they select,
+# whatever the driver: the streams apart, a long line one line.
+@test "logs: a tail and a time range are those lines of the whole log" {
+    local driver n t want cursor id all=$WORKDIR/all
+    # (long lines on both streams, more lines than go in one write, and a
+    # line of stderr far from the others)
+    cat > "$WORKDIR/talk.sh" << 'EOF'
+echo early >&2
+seq 1 3000
+head -c 40000 /dev/zero | tr '\0' x
+echo
+seq 1 30
+head -c 20000 /dev/zero | tr '\0' y >&2
+echo >&2
+echo out
+echo late >&2
+printf 'last\n'
+EOF
+    for driver in k8s-file journald; do
+        if [ "$driver" = journald ] && { ! test -S /run/systemd/journal/socket || ! command -v journalctl > /dev/null; }; then
+            continue
+        fi
+        cursor=$(journal_cursor)
+        sh_ container run --name tl --network none --log-driver "$driver" -v "$WORKDIR/talk.sh:/talk.sh:ro,z" \
+            "$IMAGE" sh /talk.sh > /dev/null 2>&1
+        if [ "$driver" = journald ]; then
+            id=$(sh_ container inspect --format '{{.Id}}' tl)
+            wait_journal "$cursor" "CONTAINER_ID_FULL=$id"
+            if ! journalctl -n 1 -q "CONTAINER_ID_FULL=$id" | grep -q .; then
+                sh_ container rm tl > /dev/null
+                continue
+            fi
+        fi
+        sh_ container logs -t tl > "$all" 2>&1
+        check "$driver: every line" 3036 "$(wc -l < "$all")"
+        check "$driver: a long line is one" "40000 20000" \
+            "$(echo $(awk '{ print length($2) }' "$all" | grep -x -e 40000 -e 20000))"
+        for n in 0 1 2 3 4 5 33 34 35 36 1000 3035 3036 4000; do
+            sh_ container logs -t --tail "$n" tl > "$WORKDIR/tail" 2>&1
+            tail -n "$n" "$all" | cmp - "$WORKDIR/tail"
+            check "$driver: --tail $n" 0 $?
+        done
+        # (how the two streams interleave is the monitor's: each one of a
+        # tail is the end of the same one of the whole log)
+        sh_ container logs tl > "$WORKDIR/fo" 2> "$WORKDIR/fe"
+        sh_ container logs --tail 5 tl > "$WORKDIR/out" 2> "$WORKDIR/err"
+        check "$driver: the tail of both streams" 5 "$(cat "$WORKDIR/out" "$WORKDIR/err" | wc -l)"
+        for n in o e; do
+            [ "$n" = o ] && want=$WORKDIR/out || want=$WORKDIR/err
+            tail -n "$(wc -l < "$want")" "$WORKDIR/f$n" | cmp - "$want"
+            check "$driver: the streams apart ($n)" 0 $?
+        done
+        t=$(sed -n '3000s/ .*//p' "$all")
+        for n in since until; do
+            if [ "$n" = since ]; then
+                want=$(awk -v t="$t" '$1 >= t' "$all")
+            else
+                want=$(awk -v t="$t" '$1 <= t' "$all")
+            fi
+            check "$driver: --$n" "$want" "$(sh_ container logs -t --$n "$t" tl 2>&1)"
+            check "$driver: --$n --tail" "$(tail -n 7 <<< "$want")" \
+                "$(sh_ container logs -t --$n "$t" --tail 7 tl 2>&1)"
+        done
+        sh_ container rm tl > /dev/null
+    done
+}
+
 @test "the default log driver is podman's: journald when the host has a readable journal, else k8s-file" {
     want=k8s-file
     if [ -d /run/systemd/system ]; then

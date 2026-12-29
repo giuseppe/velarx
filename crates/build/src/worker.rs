@@ -109,6 +109,9 @@ pub struct Runner {
     pub exe: Option<PathBuf>,
     /// A worker that runs longer is killed.
     pub timeout: Duration,
+    /// The directories of the store, which no job reads when a source has
+    /// them (a context that is a home directory).
+    pub store: Vec<PathBuf>,
 }
 
 impl Default for Runner {
@@ -116,6 +119,7 @@ impl Default for Runner {
         Self {
             exe: None,
             timeout: Duration::from_secs(3600),
+            store: Vec::new(),
         }
     }
 }
@@ -207,6 +211,14 @@ impl Runner {
         source: JobSource,
         cancel: &Cancel,
     ) -> io::Result<String> {
+        use std::os::unix::fs::MetadataExt;
+        let mut job = job;
+        job.hidden = self
+            .store
+            .iter()
+            .filter_map(|d| std::fs::metadata(d).ok())
+            .map(|m| (m.dev(), m.ino()))
+            .collect();
         let dest_fd = open_dir(dest, rustix::fs::OFlags::RDONLY)?;
         let source_fd = match source {
             JobSource::Dir(p) => open_dir(&p, rustix::fs::OFlags::PATH)?,

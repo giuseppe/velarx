@@ -1368,6 +1368,18 @@ print("ready", flush=True); print(s.recv(200).decode(), flush=True)' "$WORKDIR/n
     check "the store is no context" 125 $?
     check_match "and the build says why" "is in the store of velarx" "$(cat "$d/out")"
     check "the store is not in the image" "Containerfile" "$(own run --rm --network none localhost/own:1 ls /c | xargs)"
+    printf 'FROM %s\nCOPY store /c\n' "$IMAGE" > "$d/ctx/Containerfile"
+    own build -t localhost/own:2 "$d/ctx" > "$d/out" 2>&1
+    check "the store is no source" 125 $?
+    check_match "it is not there" "no such file or directory" "$(cat "$d/out")"
+    printf 'FROM %s\nRUN --mount=type=bind,source=.,target=/m ls /m > /seen\nCOPY --from=n . /n\nCOPY * /all/\n' \
+        "$IMAGE" > "$d/ctx/Containerfile"
+    mkdir -p "$d/ctx/dir"
+    echo f > "$d/ctx/dir/f"
+    own build -t localhost/own:3 --build-context "n=$d/ctx" "$d/ctx" > "$d/out" 2>&1
+    check "build with a mount, a named context and a pattern" 0 $?
+    check "none has the store" "Containerfile dir Containerfile dir Containerfile f" \
+        "$(own run --rm --network none localhost/own:3 sh -c 'echo $(cat /seen) $(ls /n) $(ls /all)')"
     own rmi -a -f > /dev/null
 }
 

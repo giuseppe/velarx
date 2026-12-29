@@ -242,7 +242,9 @@ pub async fn build_of(
             .unpack_context(file, &mut dir, &into)
             .await
             .map_err(|e| FrontError::invalid(e.to_string()))?;
-        req.options.contexts.insert(name, NamedContext::Dir(into));
+        let dir = crate::blocking(|| BuildContext::new(&into, None))
+            .map_err(|e| FrontError::invalid(format!("the build context {name}: {e}")))?;
+        req.options.contexts.insert(name, NamedContext::Dir(dir));
     }
     crate::blocking(|| take_secrets(&secrets, &mut req, Some(&context_dir)))?;
     named_contexts_of(&front, &contexts, &mut req, &mut dir, false).await?;
@@ -428,7 +430,7 @@ async fn named_contexts_of(
                     .fetch_context(url, work, &into)
                     .await
                     .map_err(|e| FrontError::invalid(format!("the build context {name}: {e}")))?;
-                NamedContext::Dir(root)
+                named_dir(name, &root)?
             }
             BuildContextKind::Host => {
                 let p = &c.source;
@@ -441,17 +443,19 @@ async fn named_contexts_of(
                 if !is_dir(&path).await {
                     return Err(FrontError::invalid(format!("{p} is not a directory")));
                 }
-                NamedContext::Dir(path)
-            }
-            BuildContextKind::Upload => {
-                return Err(FrontError::invalid(format!(
-                    "the build context {name}: a directory of the upload is the command line's"
-                )))
+                named_dir(name, &path)?
             }
         };
         req.options.contexts.insert(name.clone(), named);
     }
     Ok(())
+}
+
+/// The named context that is the directory `path`, opened now.
+pub(super) fn named_dir(name: &str, path: &Path) -> FrontResult<NamedContext> {
+    crate::blocking(|| BuildContext::new(path, None))
+        .map(NamedContext::Dir)
+        .map_err(|e| FrontError::invalid(format!("the build context {name}: {e}")))
 }
 
 /// Whether `path` is a directory (one stat, off the async threads).

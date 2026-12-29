@@ -152,9 +152,6 @@ pub fn read_secret(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextSource {
-    /// A directory the client sent at the top of the upload, under this
-    /// name.
-    Upload(String),
     /// An image.
     Image(String),
     /// A git repository or the URL of a tar.
@@ -404,17 +401,6 @@ pub fn parse_output(spec: &str) -> Result<Output, String> {
     }
 }
 
-/// The name a directory context has at the top of the upload.
-pub fn upload_name(index: usize) -> String {
-    format!(".velarx-context-{}-{index}", std::process::id())
-}
-
-/// Whether `name` is one [`upload_name`] makes (one component, nothing to
-/// follow).
-pub fn is_upload_name(name: &str) -> bool {
-    name.starts_with(".velarx-context-") && !name.contains('/') && name != ".." && name != "."
-}
-
 /// A directory of a context exists and is one.
 pub fn context_dir(path: &Path) -> Result<PathBuf, String> {
     let abs = path
@@ -436,9 +422,6 @@ pub struct BuildImageRequest {
     /// Path to the Containerfile in the context
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dockerfile: Option<String>,
-    /// The Containerfile is not in the directory of the context: the
-    /// client added it to the tar as `dockerfile`.
-    pub containerfile_outside: bool,
     /// The Containerfile is an http(s) URL the engine fetches (`-f URL`)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub containerfile_url: Option<String>,
@@ -500,7 +483,6 @@ impl Default for BuildImageRequest {
     fn default() -> Self {
         Self {
             dockerfile: None,
-            containerfile_outside: false,
             containerfile_url: None,
             remote: None,
             tags: Vec::new(),
@@ -594,14 +576,11 @@ impl BuildImageRequest {
                 .map(|c| BuildContextSpec {
                     name: c.name.clone(),
                     kind: match &c.source {
-                        ContextSource::Upload(_) => BuildContextKind::Upload,
                         ContextSource::Image(_) => BuildContextKind::Image,
                         ContextSource::Url(_) => BuildContextKind::Url,
                     },
                     source: match &c.source {
-                        ContextSource::Upload(s)
-                        | ContextSource::Image(s)
-                        | ContextSource::Url(s) => s.clone(),
+                        ContextSource::Image(s) | ContextSource::Url(s) => s.clone(),
                     },
                 })
                 .collect(),
@@ -609,7 +588,6 @@ impl BuildImageRequest {
             stdin: self.stdin,
             flags: self.flags.clone(),
             containerfile: self.dockerfile.clone(),
-            containerfile_outside: self.containerfile_outside,
             containerfile_url: self.containerfile_url.clone(),
             remote: self.remote.clone(),
             ..Default::default()
@@ -654,12 +632,11 @@ impl BuildImageRequest {
         let mut contexts = Vec::new();
         for c in spec.contexts {
             let source = match c.kind {
-                BuildContextKind::Upload => ContextSource::Upload(c.source),
                 BuildContextKind::Image => ContextSource::Image(c.source),
                 BuildContextKind::Url => ContextSource::Url(c.source),
                 BuildContextKind::Host => {
                     return Err(format!(
-                        "the build context {}: only the upload, an image or a URL are the command line's",
+                        "the build context {}: only an image or a URL are the command line's",
                         c.name
                     ))
                 }
@@ -679,7 +656,6 @@ impl BuildImageRequest {
             .collect();
         Ok(Self {
             dockerfile: spec.containerfile,
-            containerfile_outside: spec.containerfile_outside,
             containerfile_url: spec.containerfile_url,
             remote: spec.remote,
             tags: spec.tags,
@@ -877,8 +853,6 @@ mod tests {
         }
         assert!(!is_remote_context("./github.com/o/r") && !is_remote_context("-"));
         assert!(is_remote_file("https://h/Containerfile") && !is_remote_file("git://h/x"));
-        assert!(is_upload_name(&upload_name(3)));
-        assert!(!is_upload_name("../x") && !is_upload_name(".velarx-context-1/x"));
 
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("agent");
@@ -923,7 +897,6 @@ mod build_request_tests {
         use crate::buildopts::{BuildSecret, ContextSource, NamedContextRequest};
         let req = BuildImageRequest {
             dockerfile: Some("sub/Containerfile".into()),
-            containerfile_outside: true,
             containerfile_url: Some("https://example.invalid/Containerfile".into()),
             remote: Some("https://example.invalid/r.git#main:sub".into()),
             tags: vec!["localhost/a:1".into()],
@@ -957,10 +930,6 @@ mod build_request_tests {
                 value: b"\x00hunter2".to_vec(),
             }],
             contexts: vec![
-                NamedContextRequest {
-                    name: "u".into(),
-                    source: ContextSource::Upload("u".into()),
-                },
                 NamedContextRequest {
                     name: "i".into(),
                     source: ContextSource::Image("alpine".into()),

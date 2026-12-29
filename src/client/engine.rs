@@ -2194,7 +2194,12 @@ impl EngineClient {
             if n == 0 {
                 return Ok(());
             }
-            for (stream, data) in frames.push(&buf[..n]) {
+            // (the frames of one stream in a row go in one write)
+            let mut got = frames.push(&buf[..n]).into_iter().peekable();
+            while let Some((stream, mut data)) = got.next() {
+                while let Some((_, more)) = got.next_if(|(s, _)| *s == stream) {
+                    data.extend_from_slice(&more);
+                }
                 let w: &mut dyn std::io::Write = if stream == 2 { &mut *err } else { &mut *out };
                 w.write_all(&data)
                     .and_then(|()| w.flush())

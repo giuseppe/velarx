@@ -347,6 +347,11 @@ impl Lines {
         }
     }
 
+    /// The next line, if one is here already.
+    pub fn ready(&mut self) -> Option<Line> {
+        self.batch.next()
+    }
+
     pub async fn next(&mut self) -> Option<Line> {
         loop {
             if let Some(l) = self.batch.next() {

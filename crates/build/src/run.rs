@@ -515,9 +515,9 @@ impl Build<'_> {
         let image = match self.opts.contexts.get(from) {
             Some(NamedContext::Dir(d)) => {
                 return Ok(Root::Dir(DirRoot {
-                    fd: open_path_dir(d)?,
-                    ignore: BuildContext::ignore_of_dir(d)?,
-                    path: Some(d.clone()),
+                    fd: d.fd()?,
+                    ignore: d.named_ignore()?,
+                    path: d.path.clone(),
                     copied: false,
                 }))
             }

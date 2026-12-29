@@ -85,6 +85,15 @@ pub fn mux_frame(stream: u8, data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Add to `buf` the frames [`write_mux`] writes.
+pub fn push_mux(buf: &mut Vec<u8>, stream: u8, data: &[u8]) {
+    for chunk in data.chunks(32 * 1024) {
+        buf.extend_from_slice(&[stream, 0, 0, 0]);
+        buf.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+        buf.extend_from_slice(chunk);
+    }
+}
+
 /// Write `data` as frames of the stream, at most 32 KiB each.
 pub async fn write_mux<W: AsyncWrite + Unpin>(
     w: &mut W,

@@ -140,10 +140,11 @@ pub trait AgentSource: std::fmt::Debug + Send + Sync {
 }
 
 /// A named context of a build.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum NamedContext {
-    /// A directory of the daemon's host.
-    Dir(PathBuf),
+    /// A directory: one of the engine's host, fetched, or one the command
+    /// line holds open.
+    Dir(crate::BuildContext),
     /// An image (`docker-image://` or podman's `image:`).
     Image(String),
 }
@@ -226,6 +227,8 @@ pub struct BuildSettings {
     /// The entitlements builds may be allowed (`[build]
     /// insecure_entitlements`).
     pub entitlements: Vec<velarx_base::entitlement::Entitlement>,
+    /// The directories of the store: no build reads them.
+    pub store: Vec<std::path::PathBuf>,
 }
 
 impl Default for BuildSettings {
@@ -237,6 +240,7 @@ impl Default for BuildSettings {
             max_pending: 16,
             max_scratch: 100 << 30,
             entitlements: Vec::new(),
+            store: Vec::new(),
         }
     }
 }

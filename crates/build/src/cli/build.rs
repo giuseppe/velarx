@@ -4,11 +4,13 @@
 //! and what the command writes after it (the id, its files, `--output`).
 
 use super::args::{BuildArgs, BuildExtra};
+use super::local::Input;
 use super::local::{BuildEvent, Local};
 use super::{
     absolute_path, build_access, check_digest_flag, opt_mode, parse_duration, parse_memory_size,
     retry_of, write_file,
 };
+use crate::front::LocalDirs;
 use velarx_wire::buildopts::BuildImageRequest;
 use velarx_wire::progress::shown_unless;
 
@@ -436,11 +438,10 @@ pub fn run(args: BuildArgs, local: &Local) -> anyhow::Result<()> {
             context.display()
         );
     }
-    // A Containerfile outside of the context is sent with it, and
-    // the daemon takes it out before the build.
-    let mut extra: Option<(String, Vec<u8>)> = None;
-    let mut containerfile_outside = false;
-    let mut dockerfile = match (file.as_slice(), &stdin) {
+    // A Containerfile that is no file of the context (outside of it, of
+    // several files, a pipe, preprocessed): its text goes to the build
+    let mut containerfile_text: Option<Vec<u8>> = None;
+    let dockerfile = match (file.as_slice(), &stdin) {
         ([_, ..], Some(StdinContext::Containerfile(_))) => {
             anyhow::bail!("the Containerfile is the standard input: -f names one of a context")
         }
@@ -485,10 +486,8 @@ pub fn run(args: BuildArgs, local: &Local) -> anyhow::Result<()> {
                     text.push(b'\n');
                 }
             }
-            let name = format!(".velarx-containerfile-{}", std::process::id());
-            extra = Some((name.clone(), text));
-            containerfile_outside = true;
-            Some(name)
+            containerfile_text = Some(text);
+            None
         }
         // `-f -`: the Containerfile is the standard input, the context a
         // directory; `-f <(...)` and `-f /dev/fd/N` are read as it is
@@ -501,28 +500,21 @@ pub fn run(args: BuildArgs, local: &Local) -> anyhow::Result<()> {
                 text = std::fs::read(f)
                     .map_err(|e| anyhow::anyhow!("the Containerfile {}: {e}", f.display()))?;
             }
-            let name = format!(".velarx-containerfile-{}", std::process::id());
-            extra = Some((name.clone(), text));
-            containerfile_outside = true;
-            Some(name)
+            containerfile_text = Some(text);
+            None
         }
         ([f], None) => {
             // as buildah: where the command is, else in the context
             let abs = containerfile_path(f, &context)?;
             if abs.extension().is_some_and(|e| e == "in") {
-                let text = preprocess(&abs, &context, &cpp_flag)?;
-                let name = format!(".velarx-containerfile-{}", std::process::id());
-                extra = Some((name.clone(), text));
-                containerfile_outside = true;
-                Some(name)
+                containerfile_text = Some(preprocess(&abs, &context, &cpp_flag)?);
+                None
             } else {
                 match abs.strip_prefix(&context) {
                     Ok(rel) => Some(rel.to_string_lossy().to_string()),
                     Err(_) => {
-                        let name = format!(".velarx-containerfile-{}", std::process::id());
-                        extra = Some((name.clone(), std::fs::read(&abs)?));
-                        containerfile_outside = true;
-                        Some(name)
+                        containerfile_text = Some(std::fs::read(&abs)?);
+                        None
                     }
                 }
             }
@@ -578,44 +570,26 @@ pub fn run(args: BuildArgs, local: &Local) -> anyhow::Result<()> {
         _ => None,
     };
     // The engine applies (to what COPY sees) the ignore file of the
-    // Containerfile it is given, else the context's: when the one
-    // applied here is another (`--ignorefile`, that of a Containerfile
-    // outside of the context, of several), it goes with the
-    // Containerfile, added to the context, as `<name>.dockerignore`.
-    let mut extras: Vec<(String, Vec<u8>)> = Vec::new();
+    // Containerfile it reads in the context, else the context's: when the
+    // one that applies is another (`--ignorefile`, that of a Containerfile
+    // whose text it is given), it goes with the context.
+    let mut ignore_text = None;
     if let (None, Some(applied)) = (&stdin, ignorefile.as_ref().or(cf_ignore.as_ref())) {
-        if ignorefile.is_some() || containerfile_outside {
-            if extra.is_none() {
-                let rel = match &dockerfile {
-                    Some(d) => d.clone(),
-                    None => ["Containerfile", "Dockerfile"]
-                        .into_iter()
-                        .find(|n| context.join(n).is_file())
-                        .unwrap_or("Containerfile")
-                        .to_string(),
-                };
-                let text = std::fs::read(context.join(&rel))
-                    .map_err(|e| anyhow::anyhow!("the Containerfile {rel}: {e}"))?;
-                let name = format!(".velarx-containerfile-{}", std::process::id());
-                extra = Some((name.clone(), text));
-                containerfile_outside = true;
-                dockerfile = Some(name);
-            }
-            let text = std::fs::read(applied)
-                .map_err(|e| anyhow::anyhow!("the ignore file {}: {e}", applied.display()))?;
-            if text.len() as u64 > velarx_wire::parse::MAX_FILE {
-                anyhow::bail!("the ignore file {} is too large", applied.display());
-            }
-            let name = dockerfile.clone().unwrap_or_default();
-            extras.push((format!("{name}.dockerignore"), text));
+        if ignorefile.is_some() || containerfile_text.is_some() {
+            ignore_text = Some(
+                velarx_base::conf::read_config_file(applied, velarx_wire::parse::MAX_FILE)
+                    .map_err(|e| anyhow::anyhow!("the ignore file {}: {e}", applied.display()))?,
+            );
         }
     }
-    extras.splice(0..0, extra);
-    // (an ignore file does not leave the build without its file)
-    let keep: Vec<String> = match &dockerfile {
-        Some(d) => vec![d.clone()],
-        None => vec!["Containerfile".to_string(), "Dockerfile".to_string()],
-    };
+    let containerfile_text = containerfile_text
+        .map(|text| {
+            if text.len() as u64 > velarx_wire::parse::MAX_FILE {
+                anyhow::bail!("the Containerfile is too large");
+            }
+            String::from_utf8(text).map_err(|e| anyhow::anyhow!("the Containerfile: {e}"))
+        })
+        .transpose()?;
     let getenv = |k: &str| std::env::var(k).ok();
     let mut secrets = Vec::new();
     for spec in &secret {
@@ -654,19 +628,14 @@ pub fn run(args: BuildArgs, local: &Local) -> anyhow::Result<()> {
                     );
                 }
                 let dir = velarx_wire::buildopts::context_dir(&d).map_err(anyhow::Error::msg)?;
-                let upload = velarx_wire::buildopts::upload_name(named_dirs.len());
-                if context.join(&upload).exists() {
-                    anyhow::bail!("the context has a file named {upload}");
-                }
-                named_dirs.push((upload.clone(), dir));
-                ContextSource::Upload(upload)
+                named_dirs.push((name, dir));
+                continue;
             }
         };
         contexts.push(velarx_wire::buildopts::NamedContextRequest { name, source });
     }
     let req = BuildImageRequest {
         dockerfile,
-        containerfile_outside,
         containerfile_url: url_file,
         remote: remote.clone(),
         tags: tag,
@@ -723,29 +692,34 @@ pub fn run(args: BuildArgs, local: &Local) -> anyhow::Result<()> {
             split.switch(&format!("linux/{}", velarx_wire::flags::host_go_arch()))?;
         }
     }
-    let own = local.store_directories();
-    if stdin.is_none() && remote.is_none() {
-        for dir in std::iter::once(&context).chain(named_dirs.iter().map(|(_, d)| d)) {
-            not_in_the_store(dir, &own)?;
+    // A context that is a directory is read where it is; a tar or a
+    // Containerfile on the standard input is sent, and a remote context is
+    // fetched by the build.
+    let input = match stdin {
+        Some(s) => Input::Upload(Box::new(|w| s.write(w))),
+        None if remote.is_some() => Input::Upload(Box::new(|_| Ok(()))),
+        None => {
+            let own = local.store_directories();
+            let open = |dir: &std::path::Path| {
+                not_in_the_store(dir, &own)?;
+                tell_store_left_out(dir, &local.store_paths());
+                open_context(dir)
+            };
+            Input::Dirs(LocalDirs {
+                context: open(&context)?,
+                containerfile_text,
+                ignore_text,
+                named: named_dirs
+                    .into_iter()
+                    .map(|(name, dir)| Ok((name, open(&dir)?)))
+                    .collect::<anyhow::Result<_>>()?,
+            })
         }
-    }
+    };
     let mut shown = shown_unless(quiet);
     let built = local.build(
         &req,
-        Box::new(|w| match stdin {
-            Some(s) => s.write(w),
-            None if remote.is_some() => Ok(()),
-            None => context_tar_without(
-                &context,
-                ignorefile.as_deref().or(cf_ignore.as_deref()),
-                extras,
-                &keep,
-                &named_dirs,
-                &own,
-                w,
-            )
-            .map_err(std::io::Error::other),
-        }),
+        input,
         auth.as_ref(),
         &agents,
         &mut |event| match event {
@@ -1110,19 +1084,6 @@ impl StdinContext {
     }
 }
 
-/// [`context_tar_without`] that leaves no directory out.
-#[cfg(test)]
-pub(crate) fn context_tar(
-    dir: &std::path::Path,
-    ignorefile: Option<&std::path::Path>,
-    extra: Vec<(String, Vec<u8>)>,
-    keep: &[String],
-    named: &[(String, std::path::PathBuf)],
-    out: &mut dyn std::io::Write,
-) -> anyhow::Result<()> {
-    context_tar_without(dir, ignorefile, extra, keep, named, &[], out)
-}
-
 /// Refuse a build context that is the store of the engine, or is in it (see
 /// [`Local::store_directories`](super::local::Local::store_directories)).
 fn not_in_the_store(context: &std::path::Path, own: &[(u64, u64)]) -> anyhow::Result<()> {
@@ -1141,233 +1102,45 @@ fn not_in_the_store(context: &std::path::Path, own: &[(u64, u64)]) -> anyhow::Re
     Ok(())
 }
 
-/// Write the tar of a build context to `out`: links as links, nothing
-/// followed out of it, what `.containerignore` (or `.dockerignore`) leaves
-/// out not sent (but the ignore file and the Containerfile, `keep`);
-/// `extra` is added at the top.  The directories `own` (device and inode)
-/// are left out, with a warning.
-fn context_tar_without(
-    dir: &std::path::Path,
-    ignorefile: Option<&std::path::Path>,
-    extra: Vec<(String, Vec<u8>)>,
-    keep: &[String],
-    named: &[(String, std::path::PathBuf)],
-    own: &[(u64, u64)],
-    out: &mut dyn std::io::Write,
-) -> anyhow::Result<()> {
-    use std::io::Read;
-    use velarx_wire::parse::{Ignore, MAX_FILE};
-    let mut ignore = Ignore::default();
-    // `--ignorefile`, else the context's
-    let candidates: Vec<std::path::PathBuf> = match ignorefile {
-        Some(f) => vec![f.to_path_buf()],
-        None => [".containerignore", ".dockerignore"]
-            .iter()
-            .map(|n| dir.join(n))
-            .collect(),
-    };
-    if let Some(f) = ignorefile {
-        if !f.is_file() {
-            anyhow::bail!("the ignore file {}: no such file", f.display());
-        }
-    }
-    for path in candidates {
-        // (in the context, a link is not followed out of it)
-        let meta = if ignorefile.is_some() {
-            std::fs::metadata(&path)
-        } else {
-            std::fs::symlink_metadata(&path)
+/// Say which directories of the store a context that has them leaves out
+/// (the build reads the context without them).
+fn tell_store_left_out(context: &std::path::Path, store: &[std::path::PathBuf]) {
+    let below: Vec<_> = store
+        .iter()
+        .filter_map(|d| d.canonicalize().ok())
+        .filter_map(|d| {
+            d.strip_prefix(context)
+                .ok()
+                .map(std::path::Path::to_path_buf)
+        })
+        .collect();
+    for (n, rel) in below.iter().enumerate() {
+        // (one in another is left out with it)
+        let in_another = |(m, other): (usize, &std::path::PathBuf)| {
+            m != n && rel.starts_with(other) && (other != rel || m < n)
         };
-        if meta.is_ok_and(|m| m.is_file()) {
-            let mut text = String::new();
-            std::fs::File::open(&path)?
-                .take(MAX_FILE)
-                .read_to_string(&mut text)?;
-            ignore = Ignore::parse(&text);
-            break;
+        if !below.iter().enumerate().any(in_another) {
+            eprintln!(
+                "time=\"{}\" level=warning msg={:?}",
+                chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z"),
+                format!(
+                    "the store of velarx, {}, is left out of the build context",
+                    rel.display()
+                )
+            );
         }
     }
-    struct Walk<'a> {
-        ignore: Ignore,
-        keep: &'a [String],
-        own: &'a [(u64, u64)],
-    }
-    impl Walk<'_> {
-        fn sent(&self, rel: &str) -> bool {
-            !self.ignore.ignored(rel)
-                || rel == ".containerignore"
-                || rel == ".dockerignore"
-                || self.keep.iter().any(|k| {
-                    k == rel
-                        || rel
-                            .strip_prefix(k.as_str())
-                            .is_some_and(|e| e == ".containerignore" || e == ".dockerignore")
-                })
-        }
+}
 
-        /// Whether something below `rel` may be sent though it is ignored.
-        fn may_send_below(&self, rel: &str) -> bool {
-            self.ignore.may_take_back(rel)
-                || self.keep.iter().any(|k| k.starts_with(&format!("{rel}/")))
-        }
-
-        /// Add what the directory `dir` holds, named `rel` in the archive.
-        fn add(
-            self,
-            tar: &mut tar::Builder<&mut dyn std::io::Write>,
-            dir: &std::path::Path,
-            rel: &str,
-        ) -> anyhow::Result<()> {
-            velarx_base::walk::Walk {
-                max_depth: velarx_base::tree::MAX_DEPTH,
-                sorted: true,
-                skip_gone: false,
-                lenient: false,
-            }
-            .run(
-                velarx_base::tree::open_root(dir)?,
-                rel.to_string(),
-                &mut Context {
-                    walk: self,
-                    tar,
-                    links: Default::default(),
-                },
-            )?;
-            Ok(())
-        }
-    }
-    /// The walk of a context into a tar: the state of a directory is its
-    /// path in the archive.  An entry is read through the descriptor of its
-    /// directory (`/proc/self/fd`), so a name replaced by a link is not
-    /// followed.
-    struct Context<'a, 'b> {
-        walk: Walk<'a>,
-        tar: &'a mut tar::Builder<&'b mut dyn std::io::Write>,
-        /// The path of the first file sent of each node with other links:
-        /// the next ones are links to it, as the context has them.
-        links: std::collections::HashMap<(u64, u64), String>,
-    }
-    impl velarx_base::walk::Visit for Context<'_, '_> {
-        type Dir = String;
-
-        fn entry(
-            &mut self,
-            dir: std::os::fd::BorrowedFd<'_>,
-            name: &std::ffi::OsStr,
-            st: &rustix::fs::Stat,
-            _: usize,
-            rel: &mut String,
-        ) -> std::io::Result<Option<String>> {
-            let path = velarx_sys::fd::proc_path(&dir).join(name);
-            let Some(name) = name.to_str().map(str::to_string) else {
-                return Err(std::io::Error::other(format!(
-                    "`{}` is not UTF-8",
-                    std::path::Path::new(&*rel).join(name).display()
-                )));
-            };
-            let child = if rel.is_empty() {
-                name
-            } else {
-                format!("{rel}/{name}")
-            };
-            let ft = rustix::fs::FileType::from_raw_mode(st.st_mode);
-            let sent = self.walk.sent(&child);
-            let tar = &mut *self.tar;
-            let other = |e: anyhow::Error| std::io::Error::other(e.to_string());
-            if ft == rustix::fs::FileType::Directory {
-                if self.walk.own.contains(&(st.st_dev, st.st_ino)) {
-                    eprintln!(
-                        "time=\"{}\" level=warning msg={:?}",
-                        chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z"),
-                        format!("the store of velarx, {child}, is left out of the build context")
-                    );
-                    return Ok(None);
-                }
-                if sent {
-                    append_xattrs(tar, &path).map_err(other)?;
-                    tar.append_dir(&child, &path)?;
-                }
-                return Ok((sent || self.walk.may_send_below(&child)).then_some(child));
-            }
-            let is_link = ft == rustix::fs::FileType::Symlink;
-            if sent && ft == rustix::fs::FileType::RegularFile && st.st_nlink > 1 {
-                let node = (st.st_dev, st.st_ino);
-                if let Some(first) = self.links.get(&node) {
-                    let mut h = tar::Header::new_gnu();
-                    h.set_metadata(&std::fs::symlink_metadata(&path)?);
-                    h.set_entry_type(tar::EntryType::Link);
-                    h.set_size(0);
-                    tar.append_link(&mut h, &child, first)?;
-                    return Ok(None);
-                }
-                self.links.insert(node, child.clone());
-            }
-            if sent && (ft == rustix::fs::FileType::RegularFile || is_link) {
-                if !is_link {
-                    append_xattrs(tar, &path).map_err(other)?;
-                }
-                // append_path_with_name keeps a link a link.
-                tar.append_path_with_name(&path, &child)?;
-            } else if sent && ft == rustix::fs::FileType::Fifo {
-                let meta = std::fs::symlink_metadata(&path)?;
-                let mut h = tar::Header::new_gnu();
-                h.set_metadata(&meta);
-                h.set_entry_type(tar::EntryType::Fifo);
-                h.set_size(0);
-                tar.append_data(&mut h, &child, std::io::empty())?;
-            }
-            Ok(None)
-        }
-    }
-    /// The xattrs a build keeps (the user's and the file capabilities) of
-    /// `path`, as the PAX records of its entry.
-    fn append_xattrs(
-        tar: &mut tar::Builder<&mut dyn std::io::Write>,
-        path: &std::path::Path,
-    ) -> anyhow::Result<()> {
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(names) = xattr::list(path) else {
-            return Ok(());
-        };
-        let mut records = Vec::new();
-        for n in names {
-            let b = n.as_bytes();
-            if !(b.starts_with(b"user.") || b == b"security.capability") {
-                continue;
-            }
-            if let Some(v) = xattr::get(path, &n)? {
-                records.extend(velarx_wire::cp::xattr_key(b).map(|key| (key, v)));
-            }
-        }
-        if !records.is_empty() {
-            records.sort();
-            tar.append_pax_extensions(records.iter().map(|(k, v)| (k.as_str(), v.as_slice())))?;
-        }
-        Ok(())
-    }
-    let mut tar = tar::Builder::new(out);
-    tar.follow_symlinks(false);
-    for (name, content) in extra {
-        let mut h = tar::Header::new_gnu();
-        h.set_size(content.len() as u64);
-        h.set_mode(0o644);
-        h.set_entry_type(tar::EntryType::Regular);
-        tar.append_data(&mut h, name, &content[..])?;
-    }
-    Walk { ignore, keep, own }.add(&mut tar, dir, "")?;
-    // the named contexts at the top, under the names the request gives
-    // them (the ignore file is the main context's)
-    for (name, path) in named {
-        tar.append_dir(name, path)?;
-        Walk {
-            ignore: Ignore::default(),
-            keep: &[],
-            own,
-        }
-        .add(&mut tar, path, name)?;
-    }
-    tar.finish()?;
-    Ok(())
+/// The context directory `dir`, held open: what the build reads.
+fn open_context(dir: &std::path::Path) -> anyhow::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    rustix::fs::open(
+        dir,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| anyhow::anyhow!("the build context {}: {e}", dir.display()))
 }
 
 /// Copy `stream` to the standard output.
@@ -1465,251 +1238,5 @@ mod tests {
                 },
             })
         );
-    }
-
-    /// A writer that changes `file` when the first header has been
-    /// written, so the file changes after its size was taken.
-    struct ChangesFile {
-        out: Vec<u8>,
-        file: std::path::PathBuf,
-        change: Option<fn(&std::path::Path)>,
-    }
-
-    impl std::io::Write for ChangesFile {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.out.extend_from_slice(buf);
-            if let Some(change) = self.change.take() {
-                change(&self.file);
-            }
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    fn context_tar_of_changing_file(change: fn(&std::path::Path)) -> (anyhow::Result<()>, Vec<u8>) {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join("f"), "abc").unwrap();
-        std::fs::write(d.path().join("g"), "next").unwrap();
-        let mut out = ChangesFile {
-            out: Vec::new(),
-            file: d.path().join("f"),
-            change: Some(change),
-        };
-        let r = context_tar(d.path(), None, Vec::new(), &[], &[], &mut out);
-        (r, out.out)
-    }
-
-    #[test]
-    fn test_context_tar_cuts_a_file_that_grew_at_its_size() {
-        let (r, out) = context_tar_of_changing_file(|f| {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().append(true).open(f).unwrap();
-            f.write_all(&[b'x'; 600]).unwrap();
-        });
-        r.unwrap();
-        let mut files = std::collections::BTreeMap::new();
-        for e in tar::Archive::new(&out[..]).entries().unwrap() {
-            let mut e = e.unwrap();
-            let mut data = String::new();
-            std::io::Read::read_to_string(&mut e, &mut data).unwrap();
-            files.insert(e.path().unwrap().to_string_lossy().into_owned(), data);
-        }
-        assert_eq!(files["f"], "abc");
-        assert_eq!(files["g"], "next");
-    }
-
-    #[test]
-    fn test_context_tar_sends_the_hard_links_as_links() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir(d.path().join("sub")).unwrap();
-        std::fs::write(d.path().join("a"), "data").unwrap();
-        std::fs::hard_link(d.path().join("a"), d.path().join("sub/b")).unwrap();
-        let mut out = Vec::new();
-        context_tar(d.path(), None, Vec::new(), &[], &[], &mut out).unwrap();
-        let entries: Vec<(String, tar::EntryType, Option<String>)> = tar::Archive::new(&out[..])
-            .entries()
-            .unwrap()
-            .map(|e| {
-                let e = e.unwrap();
-                (
-                    e.path().unwrap().to_string_lossy().into_owned(),
-                    e.header().entry_type(),
-                    e.link_name()
-                        .unwrap()
-                        .map(|l| l.to_string_lossy().into_owned()),
-                )
-            })
-            .collect();
-        assert!(
-            entries.contains(&("a".into(), tar::EntryType::Regular, None)),
-            "{entries:?}"
-        );
-        assert!(
-            entries.contains(&("sub/b".into(), tar::EntryType::Link, Some("a".into()))),
-            "{entries:?}"
-        );
-    }
-
-    /// An xattr whose name has a `=` is not sent: the build would read it as
-    /// another one.
-    #[test]
-    fn test_context_tar_leaves_out_an_xattr_no_record_can_name() {
-        use rustix::fs::{setxattr, XattrFlags};
-        let d = tempfile::tempdir().unwrap();
-        let f = d.path().join("f");
-        std::fs::write(&f, "data").unwrap();
-        if setxattr(&f, "user.k", b"real", XattrFlags::empty()).is_err() {
-            eprintln!("skipped: no user xattrs here");
-            return;
-        }
-        setxattr(&f, "user.k=evil", b"x", XattrFlags::empty()).unwrap();
-        let mut out = Vec::new();
-        context_tar(d.path(), None, Vec::new(), &[], &[], &mut out).unwrap();
-        let mut found = Vec::new();
-        for e in tar::Archive::new(&out[..]).entries().unwrap() {
-            for x in e.unwrap().pax_extensions().unwrap().into_iter().flatten() {
-                let x = x.unwrap();
-                found.push((x.key().unwrap().to_string(), x.value_bytes().to_vec()));
-            }
-        }
-        assert_eq!(found, [("SCHILY.xattr.user.k".into(), b"real".to_vec())]);
-    }
-
-    #[test]
-    fn test_context_tar_refuses_a_file_that_shrank() {
-        let (r, _) = context_tar_of_changing_file(|f| {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(f)
-                .unwrap()
-                .set_len(1)
-                .unwrap();
-        });
-        let e = r.unwrap_err().to_string();
-        assert!(e.contains("changed while it was read"), "{e}");
-    }
-
-    /// The pieces of a file with holes are copied as long as its map
-    /// says too: one that shrank is the same error.
-    #[test]
-    fn test_context_tar_refuses_a_file_with_holes_that_shrank() {
-        let d = tempfile::tempdir().unwrap();
-        let f = d.path().join("f");
-        {
-            use std::os::unix::fs::FileExt;
-            let file = std::fs::File::create(&f).unwrap();
-            file.write_all_at(b"abc", 0).unwrap();
-            file.write_all_at(b"end", 1 << 20).unwrap();
-        }
-        let mut out = Vec::new();
-        context_tar(d.path(), None, Vec::new(), &[], &[], &mut out).unwrap();
-        let mut entries = tar::Archive::new(&out[..]);
-        let e = entries.entries().unwrap().next().unwrap().unwrap();
-        if e.header().entry_type() != tar::EntryType::GNUSparse {
-            eprintln!("no holes in this file system: skipped");
-            return;
-        }
-        let mut out = ChangesFile {
-            out: Vec::new(),
-            file: f,
-            change: Some(|f| {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(f)
-                    .unwrap()
-                    .set_len(1 << 19)
-                    .unwrap();
-            }),
-        };
-        let e = context_tar(d.path(), None, Vec::new(), &[], &[], &mut out)
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("`f` changed while it was read"), "{e}");
-    }
-
-    #[test]
-    fn test_context_tar_leaves_out_what_is_ignored() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path();
-        std::fs::create_dir_all(p.join(".git/objects")).unwrap();
-        std::fs::create_dir_all(p.join("sub/keep")).unwrap();
-        std::fs::write(p.join(".git/objects/o"), "o").unwrap();
-        std::fs::write(p.join("secret.env"), "s").unwrap();
-        std::fs::write(p.join("sub/keep/k"), "k").unwrap();
-        std::fs::write(p.join("sub/other"), "o").unwrap();
-        std::fs::write(p.join("app"), "a").unwrap();
-        std::fs::write(p.join("Containerfile"), "FROM x").unwrap();
-        std::fs::write(
-            p.join(".containerignore"),
-            ".git\n*.env\nsub\n!sub/keep\nContainerfile\n",
-        )
-        .unwrap();
-        std::os::unix::fs::symlink("/etc/passwd", p.join("link")).unwrap();
-        let mut out = Vec::new();
-        context_tar(
-            p,
-            None,
-            vec![("added".into(), b"FROM y".to_vec())],
-            &["Containerfile".into()],
-            &[],
-            &mut out,
-        )
-        .unwrap();
-        let mut names: Vec<(String, tar::EntryType)> = tar::Archive::new(&out[..])
-            .entries()
-            .unwrap()
-            .map(|e| {
-                let e = e.unwrap();
-                (
-                    e.path()
-                        .unwrap()
-                        .to_string_lossy()
-                        .trim_end_matches('/')
-                        .to_string(),
-                    e.header().entry_type(),
-                )
-            })
-            .collect();
-        names.sort_by(|a, b| a.0.cmp(&b.0));
-        let shown: Vec<&str> = names.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(
-            shown,
-            [
-                ".containerignore",
-                "Containerfile",
-                "added",
-                "app",
-                "link",
-                "sub/keep",
-                "sub/keep/k"
-            ]
-        );
-        let link = names.iter().find(|(n, _)| n == "link").unwrap();
-        assert_eq!(link.1, tar::EntryType::Symlink);
-
-        // --ignorefile replaces the context's
-        let other = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(other.path(), "app\n").unwrap();
-        let mut out = Vec::new();
-        context_tar(p, Some(other.path()), Vec::new(), &[], &[], &mut out).unwrap();
-        let names: Vec<String> = tar::Archive::new(&out[..])
-            .entries()
-            .unwrap()
-            .map(|e| {
-                e.unwrap()
-                    .path()
-                    .unwrap()
-                    .to_string_lossy()
-                    .trim_end_matches('/')
-                    .to_string()
-            })
-            .collect();
-        assert!(!names.contains(&"app".to_string()), "{names:?}");
-        assert!(names.contains(&"secret.env".to_string()), "{names:?}");
-        let missing = d.path().join("nonexistent-ignore");
-        assert!(context_tar(p, Some(&missing), Vec::new(), &[], &[], &mut Vec::new()).is_err());
     }
 }

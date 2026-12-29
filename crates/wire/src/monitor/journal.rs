@@ -18,6 +18,10 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 
 use super::logfmt::{self, JournalLine, JournalLines};
 
+/// The fields `JournalLines` reads: journalctl gives the cursor and the
+/// times always, and takes far longer to give all the others too.
+const FIELDS: &str = "--output-fields=MESSAGE,PRIORITY,CONTAINER_PARTIAL_MESSAGE,PARTIAL_MESSAGE";
+
 /// Which lines of the journal are read.
 #[derive(Debug, Clone)]
 pub struct Query {
@@ -45,7 +49,8 @@ pub fn epoch(ns: i64) -> String {
 impl Query {
     fn command(&self, extra: &[String]) -> Command {
         let mut cmd = Command::new(&self.program);
-        cmd.args(["--no-pager", "-o", "json"])
+        // (without --all a field over 4096 bytes is null: the line is lost)
+        cmd.args(["--no-pager", "--all", "-o", "json", FIELDS])
             .args(extra)
             .arg(format!("CONTAINER_ID_FULL={}", self.id))
             .arg(format!("_UID={}", self.uid))
@@ -54,10 +59,8 @@ impl Query {
         cmd
     }
 
-    /// What the journal holds of `self` with `extra`, once it took in what
-    /// was sent to it.
+    /// What the journal holds of `self` with `extra`.
     fn output(&self, extra: &[String]) -> io::Result<Vec<u8>> {
-        sync(&self.program)?;
         let out = self.command(extra).stderr(Stdio::piped()).output()?;
         if !out.status.success() {
             return Err(failed(&self.program, &out.stderr));
@@ -66,6 +69,8 @@ impl Query {
     }
 
     /// The lines the journal holds, after it took in what was sent to it.
+    /// For a tail it is asked for its last entries only, more of them until
+    /// they hold the lines asked for.
     pub fn read(&self) -> io::Result<Vec<JournalLine>> {
         let mut extra = Vec::new();
         if let Some(ns) = self.since_ns {
@@ -74,13 +79,59 @@ impl Query {
         if let Some(ns) = self.until_ns {
             extra.push(format!("--until={}", epoch(ns)));
         }
-        let out = self.output(&extra)?;
-        let mut lines = JournalLines::default();
-        let mut got: Vec<JournalLine> = entries(&out).filter_map(|e| lines.push(e)).collect();
-        if let Some(n) = self.tail {
-            got.drain(..got.len().saturating_sub(n));
+        sync(&self.program)?;
+        // (a few more entries than lines: a long line is several of them.
+        // Not with `--since`: some versions of journalctl then give the
+        // first entries for `--lines`, not the last)
+        let mut ask = self
+            .tail
+            .filter(|_| self.since_ns.is_none())
+            .and_then(|n| i32::try_from(n.saturating_add(16)).ok());
+        loop {
+            let mut args = extra.clone();
+            args.extend(ask.map(|k| format!("--lines={k}")));
+            let out = self.output(&args)?;
+            let mut lines = JournalLines::default();
+            let mut got: Vec<JournalLine> = entries(&out).filter_map(|e| lines.push(e)).collect();
+            let Some(n) = self.tail else {
+                return Ok(got);
+            };
+            let cut = got.len().saturating_sub(n);
+            let all = ask.is_none_or(|k| entries(&out).count() < k as usize);
+            if all || (got.len() >= n && self.begin_in(&lines, &got, cut)?) {
+                got.drain(..cut);
+                return Ok(got);
+            }
+            ask = ask.and_then(|k| k.checked_mul(4));
         }
-        Ok(got)
+    }
+
+    /// Whether the lines of `got` from `cut` on have all their entries in
+    /// those `lines` was given, the last ones of the journal: the first line
+    /// there of a stream may have begun before them.
+    fn begin_in(&self, lines: &JournalLines, got: &[JournalLine], cut: usize) -> io::Result<bool> {
+        for stderr in [false, true] {
+            let of = |l: &JournalLine| l.stderr == stderr;
+            if got[..cut].iter().any(of) || !got[cut..].iter().any(of) {
+                continue;
+            }
+            let Some(cursor) = lines.first_cursor(stderr) else {
+                return Ok(false);
+            };
+            // (that entry, and the one of its stream before it)
+            let out = self.output(&[
+                "--reverse".to_string(),
+                "--lines=2".to_string(),
+                format!("--cursor={cursor}"),
+                format!("PRIORITY={}", if stderr { 3 } else { 6 }),
+            ])?;
+            let before = entries(&out).nth(1);
+            // (an entry that ends a line gives one)
+            if before.is_some_and(|e| JournalLines::default().push(e).is_none()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Start to follow the lines (`journalctl --follow`): what the journal
@@ -228,6 +279,7 @@ impl Follow {
         if let Some(ns) = until {
             extra.push(format!("--until={}", epoch(ns)));
         }
+        sync(&self.query.program)?;
         let out = self.query.output(&extra)?;
         for entry in entries(&out) {
             if !take(&mut lines, entry) {
@@ -341,6 +393,121 @@ esac
         let got: Vec<String> = q.read().unwrap().into_iter().map(|l| l.message).collect();
         assert_eq!(got, ["b1b2", "c"]);
         assert_eq!(calls(dir.path()), ["--sync", "--no-pager"]);
+    }
+
+    /// A `journalctl` of the entries in the file `log`, with the options of
+    /// a tail.
+    fn journal_of(dir: &std::path::Path) -> Query {
+        let script = format!(
+            r#"[ "$1" = --sync ] && exit 0
+echo "$*" >> {dir}/calls
+lines= cursor= priority=
+for a; do
+  case $a in
+    --lines=*) lines=${{a#*=}} ;;
+    --cursor=*) cursor=${{a#*=}} ;;
+    PRIORITY=*) priority=${{a#*=}} ;;
+  esac
+done
+if [ -n "$cursor" ]; then
+  grep "\"PRIORITY\":\"$priority\"" {dir}/log | sed "/\"__CURSOR\":\"$cursor\"/q" | tail -n "$lines" | tac
+elif [ -n "$lines" ]; then
+  tail -n "$lines" {dir}/log
+else
+  cat {dir}/log
+fi
+"#,
+            dir = dir.display()
+        );
+        let program = dir.join("journalctl");
+        velarx_base::testing::write_script(&program, &script);
+        Query {
+            program,
+            id: "id1".into(),
+            uid: 7,
+            since_ns: None,
+            until_ns: None,
+            tail: None,
+        }
+    }
+
+    /// The log of the entries: (stream is stderr, the line goes on).
+    fn write_log(dir: &std::path::Path, entries: &[(bool, bool)]) {
+        let log: String = entries
+            .iter()
+            .enumerate()
+            .map(|(i, &(stderr, partial))| {
+                let e = entry(&format!("m{i};"), &format!("c{i};"), partial);
+                let p = if stderr { "3" } else { "6" };
+                e.replace(r#""PRIORITY":"6""#, &format!(r#""PRIORITY":"{p}""#)) + "\n"
+            })
+            .collect();
+        std::fs::write(dir.join("log"), log).unwrap();
+    }
+
+    /// Whatever the lines are made of, a tail is the end of what a read of
+    /// the whole journal gives.
+    #[test]
+    fn a_tail_is_the_end_of_the_whole_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = journal_of(dir.path());
+        // one stream; two interleaved; a long line of each around many of
+        // the other; a long line longer than what is asked first; one line
+        // of stderr after many of stdout
+        let out = (false, false);
+        let mut logs: Vec<Vec<(bool, bool)>> = vec![vec![], vec![out; 40]];
+        let mut long = vec![(true, false), (true, true), (false, true)];
+        long.extend([(true, false); 30]);
+        long.extend([(false, false), (true, true), (true, false)]);
+        logs.push(long);
+        let mut longer = vec![out; 3];
+        longer.extend([(false, true); 90]);
+        longer.extend([out, out]);
+        logs.push(longer);
+        let mut late = vec![(true, false)];
+        late.extend([out; 50]);
+        late.extend([(true, true); 20]);
+        late.extend([out; 17]);
+        late.push((true, false));
+        logs.push(late);
+        for log in logs {
+            write_log(dir.path(), &log);
+            q.tail = None;
+            let all = q.read().unwrap();
+            for n in [0, 1, 2, 3, 5, 16, 17, 20, 31, 100] {
+                q.tail = Some(n);
+                let got = q.read().unwrap();
+                let want = &all[all.len().saturating_sub(n)..];
+                assert_eq!(got, want, "tail {n} of {log:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tail_asks_for_the_last_entries_and_their_fields_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = journal_of(dir.path());
+        write_log(dir.path(), &[(false, false); 100]);
+        q.tail = Some(2);
+        assert_eq!(q.read().unwrap().len(), 2);
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        let calls: Vec<&str> = calls.lines().collect();
+        assert!(
+            calls[0].contains(FIELDS) && calls[0].contains(" --lines=18 "),
+            "{calls:?}"
+        );
+        // (stdout has a line before the two asked: nothing more is asked)
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        // (the only line of stderr there may have begun before)
+        let mut log = vec![(false, false); 100];
+        log[99] = (true, false);
+        write_log(dir.path(), &log);
+        std::fs::remove_file(dir.path().join("calls")).unwrap();
+        assert_eq!(q.read().unwrap().len(), 2);
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        let calls: Vec<&str> = calls.lines().collect();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[1].contains("--cursor=c99; PRIORITY=3"), "{calls:?}");
     }
 
     #[test]

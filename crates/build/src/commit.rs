@@ -209,30 +209,30 @@ impl<'a> Build<'a> {
 
     /// Commit what a COPY or ADD put in `upper`, or take the image of the
     /// build cache for the same files on the same image.  `key`: the key
-    /// of the step, known before the copy; `tree`: the files it was copied
-    /// into.
+    /// of the step known before the copy, which the cache did not have.
+    ///
+    /// A step that copied files it saw change is recorded under the digest
+    /// of what it copied, so a copy `of_context`, whose files may have been
+    /// written just before an earlier build, is looked up under that too.
     pub(super) async fn commit_copy(
         &mut self,
         st: &mut StageState,
         i: &Instr,
         upper: &Path,
-        key: Option<String>,
+        mut key: Option<String>,
+        of_context: bool,
     ) -> BuildResult<()> {
-        let key = if key.is_some() {
-            key
-        } else if self.caching(st) {
+        if self.caching(st) && (key.is_none() || of_context && !self.opts.no_cache) {
             let dir = upper.to_path_buf();
             let files = tokio::task::spawn_blocking(move || tree_digest(&dir))
                 .await
                 .map_err(std::io::Error::other)??;
-            let key = self.cache_key(st, &i.raw_text(), json!({ "files": files }))?;
-            if self.use_cache(st, &key).await? {
+            let copied = self.cache_key(st, &i.raw_text(), json!({ "files": files }))?;
+            if self.use_cache(st, &copied).await? {
                 return Ok(());
             }
-            Some(key)
-        } else {
-            None
-        };
+            key.get_or_insert(copied);
+        }
         self.commit(
             st,
             &created_by(i),
