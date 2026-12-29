@@ -79,12 +79,11 @@
 # The tests, in two tiers (CONTRIBUTING.md says when each runs):
 #
 #   make test        # the quick tier, once per series of changes: fmt-check,
-#                    # clippy, check-fuzzing (clippy checks the rest), the
-#                    # debug build, then side by side the unit tests
+#                    # clippy, the debug build, then side by side the unit tests
 #                    # (test-unit: cargo test, velarx-api's) and the
 #                    # rootless bats files (e2e-rootless)
 #   make test-full   # everything, before a push to GitHub or nightly: the
-#                    # lint tools (no build), clippy, check-fuzzing, one build,
+#                    # lint tools (no build), clippy, one build,
 #                    # then side by side the cargo tests of every package
 #                    # with the waiting ones and fs-verity (VELARX_VERITY_DIR),
 #                    # the fuzz corpora, the rootless bats files, the p2p
@@ -152,6 +151,7 @@ export E2E_JOBS E2E_TIMEOUT E2E_LOGDIR
 # cargo's profile flag: release builds get --release; `debug` is cargo's default.
 PROFILEFLAG = $(if $(filter release,$(PROFILE)),--release,$(if $(filter debug,$(PROFILE)),,--profile $(PROFILE)))
 BUILD = $(CARGO) build $(PROFILEFLAG) $(CARGOFLAGS)
+HAVE_PROTOC = $(shell command -v protoc)
 RUNALL = tests/e2e/run-all.sh $(T) $(if $(BATS_ARGS),-- $(BATS_ARGS))
 
 # velarx-p2p and its unit when it was built.
@@ -167,8 +167,8 @@ USER_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service) $(if $(API),,velarx-a
 
 .DEFAULT_GOAL := all
 .PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands rustdoc-check build build-debug build-default build-engine build-shared build-registry build-kube build-build build-quadlet build-client build-p2p \
-	build-api build-cri build-pkg man \
-	fmt fmt-check clippy check install install-files uninstall list \
+	build-api build-cri build-pkg build-dev man \
+	fmt fmt-check clippy check check-packages install install-files uninstall list \
 	test test-diff build-unit test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri test-buildkit cri-tests cri-e2e critest-root cri-kubelet test-workspace test-all \
 	test-fuzz-corpus e2e e2e-bin e2e-rootless e2e-root e2e-p2p p2p-rig e2e-list fuzz fuzz-list fuzz-all \
 	coverage \
@@ -228,7 +228,11 @@ unsetup-env: ## remove .velarx-dev.mk written by setup-env
 
 # ---- build ----
 
-build: build-shared build-registry build-kube build-build build-client build-p2p build-api build-cri ## all binaries (velarx, monitor, client, build, p2p, api, cri)
+# A release build (and install) builds package by package, so that a binary
+# has the features of its own package only; a debug build takes one cargo
+# call for all but the thin client, which compiles the crates they share once.
+PACKAGE_BUILDS = build-shared build-registry build-kube build-build build-client build-p2p build-api build-cri
+build: $(if $(filter debug,$(PROFILE)),build-dev build-client,$(PACKAGE_BUILDS)) ## all binaries (velarx, monitor, client, build, p2p, api, cri)
 
 # The binaries whose packages resolve the features of every crate alike, in
 # one cargo build: the crates they share are compiled once, and none of them
@@ -248,6 +252,12 @@ build-registry: ## velarx-registry, the fetcher of the registries
 
 build-debug: ## all binaries, debug profile (what the e2e tests run)
 	$(MAKE) build PROFILE=debug
+
+# (velarx-client is left out: the thin client is built on its own)
+DEV_BINS = $(SHARED_BINS) velarx-registry velarx-kube velarx-build velarx-p2p velarx-api $(if $(HAVE_PROTOC),velarx-cri)
+build-dev: # every binary but the thin client, debug, in one cargo build (build-debug)
+	$(BUILD) --workspace $(addprefix --bin ,$(DEV_BINS)) $(if $(HAVE_PROTOC),--features velarx-build/buildkit)
+	@$(if $(HAVE_PROTOC),:,echo "protoc is missing: velarx-cri and BuildKit's API are not built")
 
 build-default: ## cargo build of the default members (what CI builds); PROFILE=debug for CI
 	$(BUILD)
@@ -270,7 +280,7 @@ build-kube: ## velarx-kube, play, down, generate and apply of Kubernetes YAML
 	$(BUILD) -p velarx-kube-bin
 
 build-build: ## velarx-build, the builds of images (with BuildKit's API for buildx when protoc is there)
-	$(BUILD) -p velarx-build-bin $(if $(shell command -v protoc),--features buildkit,)
+	$(BUILD) -p velarx-build-bin $(if $(HAVE_PROTOC),--features buildkit)
 
 build-quadlet: ## velarx-quadlet, the Quadlet generator and its list, print, rm and install
 	$(BUILD) -p velarx-quadlet-bin
@@ -279,8 +289,8 @@ build-api: ## velarx-api, the REST API frontend
 	$(BUILD) -p velarx-api-bin
 
 build-cri: ## velarx-cri, the Kubernetes CRI frontend (skipped without protoc)
-	@if command -v protoc > /dev/null; then $(BUILD) -p velarx-cri-bin; \
-	else echo "protoc is missing: velarx-cri is not built"; fi
+	@$(if $(HAVE_PROTOC),:,echo "protoc is missing: velarx-cri is not built")
+	$(if $(HAVE_PROTOC),$(BUILD) -p velarx-cri-bin)
 
 build-pkg: ## one package: make build-pkg PKG=velarx-core
 	@test -n "$(PKG)" || { echo "usage: make build-pkg PKG=<package>" >&2; exit 2; }
@@ -319,26 +329,25 @@ fmt: ## cargo fmt: format the code (the fuzz crate too)
 fmt-check: ## cargo fmt --check, what CI runs
 	$(CARGO) fmt --check
 
-clippy: ## cargo clippy of the workspace with the tests, and of the thin client; warnings are errors (what CI runs)
-	$(CARGO) clippy --workspace --all-targets $(CARGOFLAGS) -- -D warnings
+clippy: ## cargo clippy of the workspace with the tests and --features fuzzing, and of the thin client; warnings are errors (what CI runs)
+	$(CARGO) clippy --workspace --all-targets --features velarx/fuzzing $(CARGOFLAGS) -- -D warnings
 	$(CARGO) clippy -p velarx-bin --no-default-features --bin velarx-client $(CARGOFLAGS) -- -D warnings
 
 rustdoc-check: ## cargo doc of the workspace; a broken or private intra-doc link, a bare URL or a stray HTML tag is an error
 	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --workspace --no-deps $(CARGOFLAGS)
 
-check: ## cargo check of every target of the workspace, also with --features fuzzing, and of the thin client
-	$(CARGO) check --workspace --all-targets $(CARGOFLAGS)
-	$(MAKE) check-fuzzing
+check: ## cargo check of every target of the workspace with --features fuzzing, and of the thin client
+	$(CARGO) check --workspace --all-targets --features velarx/fuzzing $(CARGOFLAGS)
 	$(CARGO) check -p velarx-bin --no-default-features --bin velarx-client $(CARGOFLAGS)
 
-# What check adds to clippy: clippy checks the same targets (clippy-driver
-# cannot reuse what rustc checked, so the two do not share their work).
-check-fuzzing: ## cargo check of every target of the workspace with --features fuzzing
-	$(CARGO) check --workspace --all-targets --features fuzzing $(CARGOFLAGS)
+# build-debug is one cargo call, where a package can use what only another
+# one enables; the release build, install and the RPM build each on its own.
+check-packages: ## cargo check of each shipped package on its own, without the tests; warnings are errors (what CI runs)
+	CARGO_BUILD_WARNINGS=deny $(MAKE) build-engine build-kube build-build build-quadlet build-client build-p2p build-api build-cri BUILD='$(CARGO) check $(CARGOFLAGS)'
 
 # ---- install ----
 
-install: build man licenses-binary install-files ## build, then install into DESTDIR/PREFIX
+install: $(PACKAGE_BUILDS) man licenses-binary install-files ## build, then install into DESTDIR/PREFIX
 
 install-files: ## install what is already built into DESTDIR/PREFIX (make man first)
 	$(INSTALL) -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(SYSTEMDDIR)/system \
@@ -408,10 +417,9 @@ uninstall: ## remove what install laid out (DESTDIR/PREFIX as for install)
 # build the binaries again, with the features of the workspace.  They are
 # built before the bats files start, with every CPU; beside the bats files
 # they only run.
-test: ## quick tier, once per series: fmt-check, clippy, check-fuzzing, debug build (and the examples bats files run), then test-unit and e2e-rootless side by side
+test: ## quick tier, once per series: fmt-check, clippy, debug build (and the examples bats files run), then test-unit and e2e-rootless side by side
 	$(MAKE) fmt-check
 	$(MAKE) clippy
-	$(MAKE) check-fuzzing
 	$(MAKE) build-debug
 	$(CARGO) build --examples $(CARGOFLAGS)
 	$(CARGO) build -p velarx-store-conformance $(CARGOFLAGS)
@@ -435,7 +443,7 @@ build-unit: ## build what test-unit runs: the test executables and the binaries 
 test-unit: ## the unit tests and the integration binary (cargo test of the default members) and velarx-api's (TESTARGS=filter)
 	pkgs=$$($(UNIT_PKGS)) && $(OPEN_FILES) $(CARGO) test $$pkgs $(CARGOFLAGS) $(TESTARGS)
 
-# Phases: the lint tools (no build); clippy, check and one build (the
+# Phases: the lint tools (no build); clippy and one build (the
 # binaries, the examples some bats files run, the test executables); then
 # side by side the cargo tests, the rootless and the p2p bats files and the
 # Lean proofs; then the root bats files, also when something of the phase
@@ -445,7 +453,6 @@ test-unit: ## the unit tests and the integration binary (cargo test of the defau
 test-full: ## everything, before a push to GitHub or nightly (LEAN=1 adds the Lean proofs; VELARX_VERITY_DIR: a directory with fs-verity)
 	$(MAKE) -O -j fmt-check reuse issue-refs features-check patches-check deps-check docs-check
 	$(MAKE) clippy
-	$(MAKE) check-fuzzing
 	$(MAKE) build-debug
 	$(CARGO) test --workspace --no-run $(CARGOFLAGS)
 	$(CARGO) build --workspace --examples $(CARGOFLAGS)
@@ -668,8 +675,9 @@ audit: ## advisories, bans, sources and licenses of the dependencies (needs carg
 licenses: ## only the licenses of the dependencies against deny.toml (needs cargo-deny)
 	$(CARGO) deny --workspace check licenses
 
-ci: reuse issue-refs features-check patches-check deps-check docs-check rustdoc-check ## the checks of a change before a merge: the lint tools, make test (fmt-check, clippy, check-fuzzing, debug build, unit tests, rootless bats), docs-commands
+ci: reuse issue-refs features-check patches-check deps-check docs-check rustdoc-check ## the checks of a change before a merge: the lint tools, make test (fmt-check, clippy, debug build, unit tests, rootless bats), check-packages, docs-commands
 	$(MAKE) test
+	$(MAKE) check-packages
 	$(MAKE) docs-commands VELARX_BINDIR=$(E2E_BINDIR)
 
 # ---- size ----

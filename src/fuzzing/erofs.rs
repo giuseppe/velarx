@@ -614,7 +614,11 @@ fn damage(image: &mut Vec<u8>, input: &mut Input) {
                     // (the fields a reader refuses, and any other)
                     let field = input.pick(&[0, 12, 14, 40, 44]);
                     let any = usize::from(input.byte()) % 128;
-                    let at = if input.byte() % 2 == 0 { field } else { any };
+                    let at = if input.byte().is_multiple_of(2) {
+                        field
+                    } else {
+                        any
+                    };
                     (1024 + at, input.pick(&[1, 2, 4, 8]))
                 }
                 1 => (usize::from(input.word()) % image.len(), 1),
