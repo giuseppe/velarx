@@ -11,7 +11,7 @@ open Aeneas Aeneas.Std Result velarx_volspec_core
 set_option linter.unusedSimpArgs false
 namespace VolspecCore
 
-theorem passthrough_val : PASSTHROUGH.val = 20 := by simp [PASSTHROUGH]
+theorem passthrough_val : PASSTHROUGH.val = 22 := by simp [PASSTHROUGH]
 theorem ignored_val : IGNORED.val = 4 := by simp [IGNORED]
 theorem o_words_val : O_WORDS.val = 16 := by simp [O_WORDS]
 theorem o_whole_val : O_WHOLE.val = 6 := by simp [O_WHOLE]
@@ -23,20 +23,20 @@ def Folded (fold : Bool) (p : List Nat) : List Nat := if fold then p.map Fold el
 
 
 /-- **`passthrough`** finds a runtime option the piece is: when it answers `some id`, the id is one
-of the first twenty and the piece (in lower case when `fold`) is the word of that id; when it
-answers `none`, the piece is none of the twenty words. -/
+of the first twenty-two and the piece (in lower case when `fold`) is the word of that id; when it
+answers `none`, the piece is none of the twenty-two words. -/
 @[step] theorem passthrough_says (text : Slice Std.U8) (s : Span) (fold : Bool)
     (ordered : s.start.val ≤ s.end.val) (inside : s.end.val ≤ text.length) :
     passthrough text s fold ⦃ r =>
-      (∀ id, r = some id → id.val < 20 ∧ Folded fold (Piece (Bytes text.val) s.start s.end) =
+      (∀ id, r = some id → id.val < 22 ∧ Folded fold (Piece (Bytes text.val) s.start s.end) =
         RuntimeWords[id.val]!) ∧
-      (r = none ↔ ∀ k, k < 20 → Folded fold (Piece (Bytes text.val) s.start s.end) ≠
+      (r = none ↔ ∀ k, k < 22 → Folded fold (Piece (Bytes text.val) s.start s.end) ≠
         RuntimeWords[k]!) ⦄ := by
   unfold passthrough passthrough_loop
   apply loop.spec_decr_nat
-    (fun (q : Option Std.U8 × Std.U8) => if q.1.isNone then 21 - q.2.val else 0)
-    (fun (q : Option Std.U8 × Std.U8) => q.2.val ≤ 20 ∧
-      (∀ id, q.1 = some id → id.val < 20 ∧ Folded fold (Piece (Bytes text.val) s.start s.end) =
+    (fun (q : Option Std.U8 × Std.U8) => if q.1.isNone then 23 - q.2.val else 0)
+    (fun (q : Option Std.U8 × Std.U8) => q.2.val ≤ 22 ∧
+      (∀ id, q.1 = some id → id.val < 22 ∧ Folded fold (Piece (Bytes text.val) s.start s.end) =
         RuntimeWords[id.val]!) ∧
       (q.1 = none → ∀ k, k < q.2.val → Folded fold (Piece (Bytes text.val) s.start s.end) ≠
         RuntimeWords[k]!))
@@ -49,7 +49,7 @@ answers `none`, the piece is none of the twenty words. -/
       have found_none : found = none := by simpa using is_none
       split
       · rename_i below
-        have below' : id.val < 20 := by simpa [UScalar.lt_equiv, passthrough_val] using below
+        have below' : id.val < 22 := by simpa [UScalar.lt_equiv, passthrough_val] using below
         cases fold <;>
         · try simp only [Bool.false_eq_true, ↓reduceIte]
           step as ⟨ w, w_post ⟩
@@ -77,8 +77,8 @@ answers `none`, the piece is none of the twenty words. -/
             · intro h; cases h
             · simp [found_none]; omega
       · rename_i not_below
-        have id20 : id.val = 20 := by
-          have : ¬ id.val < 20 := by simpa [UScalar.lt_equiv, passthrough_val] using not_below
+        have id20 : id.val = 22 := by
+          have : ¬ id.val < 22 := by simpa [UScalar.lt_equiv, passthrough_val] using not_below
           omega
         simp only [WP.spec_ok]
         refine ⟨some_ok, ?_⟩
