@@ -75,6 +75,7 @@ AREAS=(
     "crates/xchg-core/:images fetcher-* sha512-* many-layers referrers"
     "crates/imgpath-core/:build-*"
     "crates/glob-core/:build-*"
+    "crates/copykey-core/:build-*"
     "crates/fetchwalk-core/:images fetcher-* sha512-* many-layers lazy-*"
     "crates/ws-core/:cri cri-checkpoint"
     "crates/tarsplit/:images layer-digests sha512-*"
