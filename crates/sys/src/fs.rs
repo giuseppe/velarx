@@ -2,6 +2,7 @@
 //! File system calls that `rustix` does not wrap, and the open of a name
 //! below a directory that no link can lead out of (`open_beneath`).
 
+use std::ffi::CStr;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
@@ -63,6 +64,80 @@ pub fn statfs_ids(fd: BorrowedFd<'_>) -> std::io::Result<(i64, [i32; 2])> {
     // SAFETY: fsid_t is two C ints (`__val`), what `f_fsid` is read as.
     let id: [i32; 2] = unsafe { std::mem::transmute_copy(&st.f_fsid) };
     Ok((st.f_type as i64, id))
+}
+
+/// `getxattrat` and `listxattrat` (Linux 6.13): the same numbers on every
+/// architecture, which the libc crate lacks.
+pub const SYS_GETXATTRAT: i64 = 464;
+pub const SYS_LISTXATTRAT: i64 = 465;
+
+/// `struct xattr_args`: where `getxattrat` puts the value.
+#[repr(C)]
+struct XattrArgs {
+    value: u64,
+    size: u32,
+    flags: u32,
+}
+
+/// The names of the xattrs of `name` in `dir`, a link not followed, into
+/// `list`: their length.  Also of what cannot be opened to be read (a link,
+/// a device, a socket).
+pub fn list_xattrs_at(
+    dir: BorrowedFd<'_>,
+    name: &CStr,
+    list: &mut [u8],
+) -> rustix::io::Result<usize> {
+    // SAFETY: the name ends with a NUL and the kernel writes at most
+    // `list.len()` bytes at `list`, both live for the call.
+    let r = unsafe {
+        libc::syscall(
+            SYS_LISTXATTRAT,
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+            list.as_mut_ptr(),
+            list.len(),
+        )
+    };
+    length(r)
+}
+
+/// The value of the xattr `attr` of `name` in `dir`, a link not followed,
+/// into `value`: its length.
+pub fn get_xattr_at(
+    dir: BorrowedFd<'_>,
+    name: &CStr,
+    attr: &CStr,
+    value: &mut [u8],
+) -> rustix::io::Result<usize> {
+    let args = XattrArgs {
+        value: value.as_mut_ptr() as u64,
+        size: u32::try_from(value.len()).unwrap_or(u32::MAX),
+        flags: 0,
+    };
+    // SAFETY: both names end with a NUL, `args` has the layout and the size
+    // given, and the kernel writes at most `args.size` bytes at `value`, all
+    // live for the call.
+    let r = unsafe {
+        libc::syscall(
+            SYS_GETXATTRAT,
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+            attr.as_ptr(),
+            &args as *const XattrArgs,
+            std::mem::size_of::<XattrArgs>(),
+        )
+    };
+    length(r)
+}
+
+/// What a call that returns a length or -1 returned.
+fn length(r: libc::c_long) -> rustix::io::Result<usize> {
+    usize::try_from(r).map_err(|_| {
+        let e = std::io::Error::last_os_error();
+        rustix::io::Errno::from_io_error(&e).unwrap_or(rustix::io::Errno::IO)
+    })
 }
 
 /// Open the file a handle names (`open_by_handle_at`) with `O_RDONLY |

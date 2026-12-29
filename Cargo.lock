@@ -4842,6 +4842,7 @@ dependencies = [
  "velarx-base",
  "velarx-buildkit",
  "velarx-config",
+ "velarx-copykey-core",
  "velarx-files",
  "velarx-imgpath-core",
  "velarx-nsid",
@@ -5012,6 +5013,10 @@ dependencies = [
  "zlink",
  "zstd",
 ]
+
+[[package]]
+name = "velarx-copykey-core"
+version = "0.1.0"
 
 [[package]]
 name = "velarx-core"

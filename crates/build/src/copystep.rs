@@ -528,71 +528,11 @@ impl<'a> Build<'a> {
                                 .await?
                         }
                     };
-                    // Read once the cache was asked: its files are not
-                    // read for a step it has.
                     from_image = Some(image);
                 }
             }
         };
-        // The files of a context have a digest before they are copied, an
-        // image is its manifest's: a step the cache has is not copied at
-        // all.
-        let mut key = None;
-        let from_dirs = jobs
-            .iter()
-            .all(|(j, s)| j.source == Source::Context && s.is_tree());
-        // (taken before the digests: a file changed from then on and copied
-        // makes the copy say so, see below)
-        let since = change_horizon();
-        if self.caching(st) && from_dirs {
-            let mut parts = Vec::new();
-            if let Some(image) = &from_image {
-                let rec = match self.svc.backend.image(image).await {
-                    Ok(rec) => rec,
-                    Err(e) => {
-                        cleanup_copy(&upper, downloads.as_deref(), &clones);
-                        return Err(e.into());
-                    }
-                };
-                parts.push(json!({
-                    "image": rec.manifest_digest,
-                    "sources": sources,
-                    "dst": dst,
-                    "dest_dir": dest_dir,
-                    "chown": chown,
-                    "chmod": chmod,
-                }));
-            }
-            for (job, source) in &jobs {
-                let paths = item_paths(job);
-                let job = CopyJob {
-                    parents: Self::parents(tree, &paths),
-                    limits: copy::Limits::default(),
-                    ..job.clone()
-                };
-                let digest = self
-                    .svc
-                    .runner
-                    .digest(job.clone(), &upper, source.duplicate()?, &self.cancel)
-                    .await
-                    .map_err(|e| self.failed(i, e));
-                let digest = match digest {
-                    Ok(d) => d,
-                    Err(e) => {
-                        cleanup_copy(&upper, downloads.as_deref(), &clones);
-                        return Err(e);
-                    }
-                };
-                parts.push(json!({ "job": job, "digest": digest }));
-            }
-            let k = self.cache_key(st, &i.raw_text(), json!({ "sources": parts }))?;
-            if self.use_cache(st, &k).await? {
-                cleanup_copy(&upper, downloads.as_deref(), &clones);
-                return Ok(());
-            }
-            key = Some(k);
-        }
-        // (kept until the copy is done: its job reads their root)
+        // (kept until the copy is done: its jobs read their root)
         let mut image_files = None;
         if let Some(image) = &from_image {
             let found = self
@@ -624,6 +564,50 @@ impl<'a> Build<'a> {
                     return Err(e);
                 }
             }
+        }
+        // What is copied has a digest before it is copied, of the files of
+        // a context as of those of a stage or an image: a step the cache has
+        // is not copied at all.
+        let mut key = None;
+        // (taken before the digests: a file changed from then on and copied
+        // makes the copy say so, see below)
+        let since = change_horizon();
+        if self.caching(st) && jobs.iter().all(|(_, s)| s.is_tree()) {
+            let mut digests = Vec::new();
+            for (job, source) in &jobs {
+                let paths = item_paths(job);
+                let job = CopyJob {
+                    parents: Self::parents(tree, &paths),
+                    limits: self.svc.limits,
+                    ..job.clone()
+                };
+                let read = async {
+                    let source = source.duplicate()?;
+                    let digest = self
+                        .svc
+                        .runner
+                        .digest(job.clone(), &upper, source, &self.cancel);
+                    digest.await.map_err(|e| self.failed(i, e))
+                };
+                // (the files of an image never change)
+                let digest = match &from_image {
+                    Some(image) => self.image_digest(image, &job, read).await,
+                    None => read.await,
+                };
+                match digest {
+                    Ok(d) => digests.push(d),
+                    Err(e) => {
+                        cleanup_copy(&upper, downloads.as_deref(), &clones);
+                        return Err(e);
+                    }
+                }
+            }
+            let k = self.cache_key(st, &i.raw_text(), json!({ "sources": digests }))?;
+            if self.use_cache(st, &k).await? {
+                cleanup_copy(&upper, downloads.as_deref(), &clones);
+                return Ok(());
+            }
+            key = Some(k);
         }
         let mut space = self.svc.scratch.reservation();
         let mut ran = Ok(());

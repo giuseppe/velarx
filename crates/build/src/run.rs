@@ -218,6 +218,7 @@ fn mount_job(source: &str, ignore: Vec<String>) -> CopyJob {
             ..Default::default()
         }],
         ignore,
+        mounted: true,
         ..CopyJob::new(Source::Context)
     }
 }
@@ -649,7 +650,26 @@ impl Build<'_> {
                     view.digest = Some(digest.to_string());
                 }
             }
-            (_, Some(Root::Image(id))) => key["image"] = json!(id),
+            // (what the step sees of the image, not which image it is: one
+            // built again with the same files is the same step)
+            (_, Some(Root::Image(id))) => {
+                let job = CopyJob {
+                    source: Source::Image,
+                    limits: self.svc.limits,
+                    ..mount_job(&context_relative(&m.source), Vec::new())
+                };
+                let failed = |e: &dyn std::fmt::Display| {
+                    BuildError::StepFailed(format!("the source of the mount at {}: {e}", m.target))
+                };
+                let read = async {
+                    let files = self.svc.backend.image_files(Some(id)).await?;
+                    let fd = JobSource::Fd(files.root_fd().map_err(|e| failed(&e))?);
+                    let dir = self.digest_dir();
+                    let digest = self.svc.runner.digest(job.clone(), &dir, fd, &self.cancel);
+                    digest.await.map_err(|e| failed(&e))
+                };
+                key["files"] = json!(self.image_digest(id, &job, read).await?);
+            }
             (Kind::Secret, _) => {
                 key["present"] = json!(self
                     .opts
