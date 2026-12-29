@@ -17,7 +17,7 @@ use crate::api::ops::ByteStream;
 use crate::api::AppState;
 use bytes::Bytes;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs::{fstat, openat, FileType, Mode, OFlags};
+use rustix::fs::{fstat, FileType, OFlags};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,17 +29,8 @@ use velarx_core::storage_driver::{StorageDriver, Writable};
 use velarx_db::ContainerRecord;
 use velarx_proto::engine::Condition;
 use velarx_runtime::container::RootfsDir;
+use velarx_runtime::fsdir::{find_source, Found};
 use velarx_wire::cp::{self, ExtractOptions, IdMaps, TreeWriter};
-
-fn open_dir(path: &Path) -> io::Result<OwnedFd> {
-    openat(
-        rustix::fs::CWD,
-        path,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(io::Error::from)
-}
 
 /// The root of the process `pid`, if it is the container's (its root is
 /// the root file system the monitor of `mon_dir` attached, or the
@@ -85,6 +76,9 @@ struct Target {
     image: Option<ImageParts>,
     /// The volumes and bind mounts of a container that does not run.
     mounts: Vec<HostMount>,
+    /// The data directories of the volumes, in which the sources of binds
+    /// that are inside one are looked up.
+    volume_roots: Vec<PathBuf>,
     /// Where images are mounted in a container that does not run.
     image_mounts: Vec<String>,
 }
@@ -95,8 +89,58 @@ struct HostMount {
     destination: String,
     source: PathBuf,
     subpath: Option<String>,
+    /// A link at the end of the source is what the runtime gets, not what
+    /// it leads to (`src-nofollow`, `no-dereference`)
+    keeps_link: bool,
     /// Why nothing is copied into it, if so
     refused: Option<&'static str>,
+}
+
+impl HostMount {
+    /// The source as the start of the container finds it.
+    fn find(&self, volume_roots: &[PathBuf]) -> io::Result<Found> {
+        find_source(volume_roots, &self.source, !self.keeps_link)
+    }
+}
+
+/// The most links of mounts on the way of a path, as the kernel's.
+const MAX_MOUNT_LINKS: u32 = 40;
+
+/// `path` with the mounts of links it goes through resolved as the
+/// container resolves them: where `src-nofollow` mounted a link, the text of
+/// the link is a path of the container, never one of the host.
+fn through_mounted_links(
+    mounts: &[HostMount],
+    volume_roots: &[PathBuf],
+    path: &str,
+) -> io::Result<String> {
+    let mut path = path.to_string();
+    for _ in 0..MAX_MOUNT_LINKS {
+        let Some((m, inside)) = host_mount_of(mounts, &path) else {
+            return Ok(path);
+        };
+        if !m.keeps_link {
+            return Ok(path);
+        }
+        let found = m.find(volume_roots)?;
+        if !found.is_link {
+            return Ok(path);
+        }
+        let text = rustix::fs::readlinkat(&found.fd, "", Vec::new())?;
+        let text = text
+            .to_str()
+            .map_err(|_| io::Error::other("the text of a mounted link is not UTF-8"))?;
+        let mut next = match text.starts_with('/') {
+            true => text.to_string(),
+            false => format!("{}/{text}", cp::split_path(&m.destination).0),
+        };
+        // (a final `/` or `/.` of the path asked stays)
+        if inside != "/" || path.ends_with('/') {
+            next = format!("{}{inside}", next.trim_end_matches('/'));
+        }
+        path = next;
+    }
+    Err(io::Error::from_raw_os_error(libc::ELOOP))
 }
 
 /// podman's refusals of a copy into a read-only mount, and into an image
@@ -179,7 +223,11 @@ impl Target {
             }
         };
         // (a running container has its mounts in the root of its process)
-        let mounts = match pid {
+        let volume_roots = match pid {
+            Some(_) => Vec::new(),
+            None => state.volume_service.volume_roots().await?,
+        };
+        let mut mounts = match pid {
             Some(_) => Vec::new(),
             None => cfg
                 .mounts
@@ -199,14 +247,26 @@ impl Target {
                         Some(_) => m.subpath_in_root(),
                         None => m.subpath.clone(),
                     },
+                    keeps_link: velarx_core::services::keeps_link(&m.options),
                     refused: m
                         .options
                         .iter()
                         .any(|o| o == "ro" || o == "readonly")
                         .then_some(READ_ONLY_MOUNT),
                 })
-                .collect(),
+                .collect::<Vec<_>>(),
         };
+        // (`no-dereference` of a link mounts nothing: the runtime made the
+        // link in the container, which is where the path leads)
+        let copied: Vec<String> = cfg
+            .mounts
+            .iter()
+            .filter(|m| m.options.iter().any(|o| o == "copy-symlink"))
+            .map(|m| cp::clean_path(&m.target))
+            .collect();
+        mounts.retain(|m| {
+            !copied.contains(&m.destination) || !m.find(&volume_roots).is_ok_and(|f| f.is_link)
+        });
         Ok(Target {
             pid,
             writable: state.container_service.writable(&rec.id),
@@ -234,6 +294,7 @@ impl Target {
             user: cfg.user,
             image,
             mounts,
+            volume_roots,
             image_mounts: match pid {
                 Some(_) => Vec::new(),
                 None => cfg
@@ -246,6 +307,11 @@ impl Target {
         })
     }
 
+    /// [`through_mounted_links`] of the container's mounts.
+    fn resolve_mounted_links(&self, path: &str) -> io::Result<String> {
+        through_mounted_links(&self.mounts, &self.volume_roots, path)
+    }
+
     /// The root that has `path` of the container, the path in it and the
     /// destination of the mount that root is (none: the container's root):
     /// a path of a volume or a bind mount of a container that does not run
@@ -254,7 +320,11 @@ impl Target {
         let Some((m, inside)) = host_mount_of(&self.mounts, path) else {
             return Ok((self.open()?, path.to_string(), None));
         };
-        let mut dir = open_dir(&m.source)?;
+        let found = m.find(&self.volume_roots)?;
+        if !found.is_dir {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        let mut dir = found.fd;
         if let Some(sub) = m.subpath.as_deref().filter(|s| !s.is_empty()) {
             dir = cp::open_in_root(dir.as_fd(), sub, OFlags::PATH | OFlags::DIRECTORY, true)?;
         }
@@ -348,13 +418,14 @@ fn base_name(path: &str) -> String {
 }
 
 /// What a stat of `path`, resolved to `at`, says: a link is reported with
-/// the path it resolves to (its target is what is copied).
-fn path_stat(at: Resolved<'_>, path: &str) -> PathStat {
+/// the path it resolves to (its target is what is copied).  `asked` is the
+/// path the client named.
+fn path_stat(at: Resolved<'_>, path: &str, asked: &str) -> PathStat {
     // the client copies the contents of a directory asked as DIR/.
     let link_target = preserve_base_path(path, &at.path);
     // Docker names the path asked (a link by its name)
-    let name = match base_name(path).as_str() {
-        "." if !path.ends_with("/.") => "/".to_string(),
+    let name = match base_name(asked).as_str() {
+        "." if !asked.ends_with("/.") => "/".to_string(),
         n => n.to_string(),
     };
     PathStat {
@@ -529,13 +600,14 @@ async fn stat_of(
     let target = Arc::new(Target::of(state, &rec, true).await?);
     let (t2, p2) = (target.clone(), path.clone());
     let stat = tokio::task::spawn_blocking(move || {
-        let (root, inside, mount) = t2.open_at(&p2)?;
+        let resolved = t2.resolve_mounted_links(&p2)?;
+        let (root, inside, mount) = t2.open_at(&resolved)?;
         let at = Resolved::of(&root, &inside)?;
         let excluded = match mount {
             Some(_) => Excluded::None,
             None => at.excluded(),
         };
-        let mut stat = path_stat(at, &inside);
+        let mut stat = path_stat(at, &inside, &p2);
         // (what a link resolves to is a path of the container)
         if let Some(dest) = mount.filter(|d| *d != "/") {
             stat.link_target = format!("{dest}{}", stat.link_target);
@@ -588,7 +660,8 @@ fn tar_of(target: Arc<Target>, path: String) -> ByteStream {
     let contents = path.ends_with("/.");
     tokio::task::spawn_blocking(move || {
         let result = (|| -> io::Result<()> {
-            let (root, inside, mount) = target.open_at(&path)?;
+            let resolved = target.resolve_mounted_links(&path)?;
+            let (root, inside, mount) = target.open_at(&resolved)?;
             let mut b = tar::Builder::new(ChanWriter {
                 tx: tx.clone(),
                 buf: Vec::new(),
@@ -698,6 +771,7 @@ pub(crate) async fn archive_put_of(
     let job = tokio::task::spawn_blocking(move || -> io::Result<()> {
         // (the owner is the user of the container, the files go to the
         // mount that has the path)
+        let p2 = target.resolve_mounted_links(&p2)?;
         let mount = host_mount_of(&target.mounts, &p2).map(|(m, _)| m);
         let image = target.image_mounts.iter().any(|at| {
             cp::clean_path(&p2)
@@ -1086,6 +1160,61 @@ mod tests {
         assert!(super::compose(&[(0, 5, 10)], &m).is_empty());
     }
     use super::*;
+    use velarx_runtime::fsdir::open_dir;
+
+    fn mount_at(destination: &str, source: &Path, keeps_link: bool) -> HostMount {
+        HostMount {
+            destination: destination.into(),
+            source: source.into(),
+            subpath: None,
+            keeps_link,
+            refused: None,
+        }
+    }
+
+    /// A mounted link leads to a path of the container, whatever it names of
+    /// the host, and the source of a bind inside a volume is looked up in it.
+    #[test]
+    fn a_mounted_link_leads_into_the_container_and_never_to_the_host() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        let (host, data) = (r.join("host"), r.join("volumes/v/_data"));
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::create_dir_all(data.join("sub")).unwrap();
+        symlink(&host, r.join("abs")).unwrap();
+        symlink("../etc", r.join("rel")).unwrap();
+        symlink(&host, data.join("out")).unwrap();
+        symlink("/sub", data.join("in")).unwrap();
+        symlink("/l", r.join("loop")).unwrap();
+        let through = |m: HostMount, path: &str| through_mounted_links(&[m], &[], path);
+        for source in [r.join("abs"), data.join("out")] {
+            let kept = || mount_at("/a/l", &source, true);
+            let at = host.to_str().unwrap();
+            assert_eq!(through(kept(), "/a/l").unwrap(), at);
+            assert_eq!(through(kept(), "/a/l/f").unwrap(), format!("{at}/f"));
+            assert_eq!(through(kept(), "/a/l/.").unwrap(), format!("{at}/."));
+            assert_eq!(through(kept(), "/a/x").unwrap(), "/a/x");
+        }
+        let rel = mount_at("/a/l", &r.join("rel"), true);
+        assert_eq!(through(rel, "/a/l/f").unwrap(), "/a/../etc/f");
+        let looped = mount_at("/l", &r.join("loop"), true);
+        assert_eq!(
+            through(looped, "/l").unwrap_err().raw_os_error(),
+            Some(libc::ELOOP)
+        );
+        // a link inside a volume that is followed is followed in the volume:
+        // one that names the host leads nowhere
+        let followed = mount_at("/l", &data.join("out"), false);
+        assert_eq!(through(followed, "/l").unwrap(), "/l");
+        assert!(mount_at("/l", &data.join("out"), false).find(&[]).is_err());
+        let inside = mount_at("/l", &data.join("in"), false).find(&[]).unwrap();
+        assert!(inside.is_dir);
+        assert_eq!(
+            std::fs::read_link(velarx_sys::fd::proc_path(&inside.fd)).unwrap(),
+            data.join("sub")
+        );
+    }
 
     #[tokio::test]
     async fn the_usage_of_what_a_container_wrote_counts_entries_and_blocks() {
@@ -1153,6 +1282,7 @@ mod tests {
     #[test]
     fn a_path_of_a_mount_is_in_the_deepest_mount() {
         let m = |d: &str| HostMount {
+            keeps_link: false,
             destination: d.to_string(),
             source: PathBuf::from("/host"),
             subpath: None,
@@ -1178,7 +1308,7 @@ mod tests {
         std::fs::write(d.path().join("etc/f"), "x").unwrap();
         std::os::unix::fs::symlink("/etc", d.path().join("l")).unwrap();
         let root = Root::Process(open_dir(d.path()).unwrap());
-        let path_stat = |p: &str| Resolved::of(&root, p).map(|at| path_stat(at, p));
+        let path_stat = |p: &str| Resolved::of(&root, p).map(|at| path_stat(at, p, p));
         let ps = path_stat("/l").unwrap();
         assert!(ps.st.is_dir);
         assert_eq!((ps.name.as_str(), ps.link_target.as_str()), ("l", "/etc"));

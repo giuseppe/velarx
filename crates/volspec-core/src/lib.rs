@@ -199,6 +199,15 @@ pub enum Why {
     /// `value` has a `,`: the options of a mount are joined with commas for
     /// the runtime, so no value of one can hold it.
     CommaInValue,
+    /// `no-dereference` (`copy-symlink`) with `src-nofollow` or
+    /// `dest-nofollow`: one copies the link, the others mount it.
+    CopySymlinkNofollow,
+    /// `src-nofollow` or `no-dereference` with `O` or a sub path: they follow
+    /// the source.
+    NofollowFollows,
+    /// `src-nofollow` or `no-dereference` with a source that ends in `/`,
+    /// `/.` or `/..`: it names what the link leads to.
+    NofollowDirectory,
 }
 
 /// A refusal: what, and the text it is about (`NONE` when it is not about
@@ -226,14 +235,16 @@ fn plain(why: Why) -> Fault {
 // The words of the options that go to the runtime as they are.  The first
 // `PASSTHROUGH` ids are the words of OCI mount options of the engine's
 // list; the rest are options of one kind of mount.
-const PASSTHROUGH: u8 = 20;
-pub const NOSWAP: u8 = 20;
-pub const COPY_SYMLINK: u8 = 21;
-pub const UID: u8 = 22;
-pub const GID: u8 = 23;
-pub const PTMXMODE: u8 = 24;
-pub const NEWINSTANCE: u8 = 25;
-pub const MAX: u8 = 26;
+const PASSTHROUGH: u8 = 22;
+pub const SRC_NOFOLLOW: u8 = 20;
+pub const DEST_NOFOLLOW: u8 = 21;
+pub const NOSWAP: u8 = 22;
+pub const COPY_SYMLINK: u8 = 23;
+pub const UID: u8 = 24;
+pub const GID: u8 = 25;
+pub const PTMXMODE: u8 = 26;
+pub const NEWINSTANCE: u8 = 27;
+pub const MAX: u8 = 28;
 /// `rro`: every mount below a read-only bind mount is read-only too.
 pub const RRO: u8 = 19;
 
@@ -257,6 +268,8 @@ const W_NOSTRICTATIME: &[u8] = b"nostrictatime";
 const W_SYMFOLLOW: &[u8] = b"symfollow";
 const W_NOSYMFOLLOW: &[u8] = b"nosymfollow";
 const W_RRO: &[u8] = b"rro";
+const W_SRC_NOFOLLOW: &[u8] = b"src-nofollow";
+const W_DEST_NOFOLLOW: &[u8] = b"dest-nofollow";
 const W_NOSWAP: &[u8] = b"noswap";
 const W_COPY_SYMLINK: &[u8] = b"copy-symlink";
 const W_UID: &[u8] = b"uid";
@@ -288,12 +301,14 @@ pub fn word(id: u8) -> &'static [u8] {
         17 => W_SYMFOLLOW,
         18 => W_NOSYMFOLLOW,
         19 => W_RRO,
-        20 => W_NOSWAP,
-        21 => W_COPY_SYMLINK,
-        22 => W_UID,
-        23 => W_GID,
-        24 => W_PTMXMODE,
-        25 => W_NEWINSTANCE,
+        20 => W_SRC_NOFOLLOW,
+        21 => W_DEST_NOFOLLOW,
+        22 => W_NOSWAP,
+        23 => W_COPY_SYMLINK,
+        24 => W_UID,
+        25 => W_GID,
+        26 => W_PTMXMODE,
+        27 => W_NEWINSTANCE,
         _ => W_MAX,
     }
 }
@@ -912,12 +927,62 @@ fn check_relabel(s: &Spec) -> Result<(), Fault> {
     }
 }
 
-/// The checks that depend on the type of the mount.
+/// `no-dereference` copies the link: it takes neither `src-nofollow` nor
+/// `dest-nofollow`, which mount it and mount on it.
+fn check_copy_symlink(s: &Spec) -> Result<(), Fault> {
+    if has_extra(s, COPY_SYMLINK) && has_nofollow(s) {
+        return Err(plain(Why::CopySymlinkNofollow));
+    }
+    Ok(())
+}
+
+/// Whether the path ends as one that names a directory, and so follows a
+/// link: in `/`, `/.` or `/..` (the root itself is no link).
+fn ends_as_directory(text: &[u8], path: Span) -> bool {
+    let n = path.end - path.start;
+    if n < 2 {
+        return false;
+    }
+    let last = text[path.end - 1];
+    if last == b'/' {
+        return true;
+    }
+    if last != b'.' {
+        return false;
+    }
+    let before = text[path.end - 2];
+    before == b'/' || (before == b'.' && n >= 3 && text[path.end - 3] == b'/')
+}
+
+/// `src-nofollow` mounts the link itself and `no-dereference` copies it: the
+/// lower directory of an overlay, a sub path and a source that names a
+/// directory are what the link leads to.
+fn check_keeps_link(text: &[u8], s: &Spec) -> Result<(), Fault> {
+    if !has_extra(s, SRC_NOFOLLOW) && !has_extra(s, COPY_SYMLINK) {
+        return Ok(());
+    }
+    if s.overlay || s.subpath.is_some() {
+        return Err(plain(Why::NofollowFollows));
+    }
+    match s.source {
+        Some(source) if ends_as_directory(text, source) => Err(plain(Why::NofollowDirectory)),
+        _ => Ok(()),
+    }
+}
+
+/// `src-nofollow` or `dest-nofollow` was given.
+fn has_nofollow(s: &Spec) -> bool {
+    has_extra(s, SRC_NOFOLLOW) || has_extra(s, DEST_NOFOLLOW)
+}
+
+/// The checks of the options against each other and the type of the mount.
 pub fn validate(text: &[u8], s: &Spec) -> Result<(), Fault> {
     check_source(text, s)?;
     check_rro_overlay(s)?;
     check_owner(s)?;
     check_relabel(s)?;
+    check_copy_symlink(s)?;
+    check_keeps_link(text, s)?;
     match s.subpath {
         Some(sub) if !valid_subpath(text, sub) => Err(fault(Why::InvalidSubpath, NONE, sub)),
         _ => Ok(()),

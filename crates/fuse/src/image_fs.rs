@@ -1178,11 +1178,8 @@ impl ImageMounts {
 pub fn unmount_or_detach(path: &Path) {
     use rustix::io::Errno;
     use rustix::mount::{unmount, UnmountFlags};
-    // (a link is no mount point, and what it names is not ours: a link made
-    // at a path of the bundle has the text a volume gave it)
-    if is_link(path) {
-        return;
-    }
+    // (a link may be a mount point, a mounted link of a volume: it is what is
+    // unmounted, never what it names, `NOFOLLOW`)
     leave_peers(path);
     match unmount(path, UnmountFlags::NOFOLLOW) {
         Ok(()) | Err(Errno::INVAL) | Err(Errno::NOENT) => return,
@@ -1238,8 +1235,9 @@ pub fn detach_stale(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    // (a link may be a mount point, a mounted link of a volume: the calls
+    // below never follow it)
     match std::fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_symlink() => return Ok(()),
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),

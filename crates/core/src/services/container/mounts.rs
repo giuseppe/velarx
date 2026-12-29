@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use crate::services::artifact::{Artifact, ArtifactError, ArtifactStore};
-use crate::services::{mount_arg, mount_fields, MountType, VolumeResult};
+use crate::services::{keeps_link, mount_arg, mount_fields, MountType, VolumeResult};
 
 pub(super) fn bundle_file_mount(
     bundle_path: &Path,
@@ -223,7 +223,7 @@ fn expand_glob_mount(arg: &str) -> ContainerResult<Option<Vec<String>>> {
 /// in it leads out).
 pub(super) fn host_subpath(m: &mut MountConfig, roots: &[PathBuf]) -> ContainerResult<()> {
     let io_err = |e: String| ContainerError::Io(std::io::Error::other(e));
-    match velarx_base::volroot::locate(roots, Path::new(&m.source))? {
+    match velarx_base::volroot::locate(roots, Path::new(&m.source), true)? {
         Some((root, via)) => {
             m.subpath_root = Some(root.to_string_lossy().into_owned());
             m.subpath_via = Some(via);
@@ -235,6 +235,35 @@ pub(super) fn host_subpath(m: &mut MountConfig, roots: &[PathBuf]) -> ContainerR
         }
     }
     Ok(())
+}
+
+/// Refuse the mount options of crun that the OCI runtime at `runtime` does
+/// not have.  Another runtime ignores them and follows the link they are
+/// about: at the pin of a link of a volume, one with a text a container
+/// chose, to anywhere on the host.
+fn check_link_options(spec: &serde_json::Value, runtime: &Path) -> ContainerResult<()> {
+    let asked = spec["mounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["options"].as_array())
+        .flatten()
+        .find_map(|o| match o.as_str()? {
+            "copy-symlink" => Some("no-dereference"),
+            "src-nofollow" => Some("src-nofollow"),
+            "dest-nofollow" => Some("dest-nofollow"),
+            _ => None,
+        });
+    match asked {
+        Some(option) if !crate::container::has_crun_options(runtime) => {
+            Err(ContainerError::InvalidArgument(format!(
+                "the mount option {option} needs crun or krun: the OCI runtime {} would \
+                 ignore it and follow the link",
+                runtime.display()
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The binds of `spec` whose source is inside a volume of `roots`: the
@@ -262,13 +291,14 @@ pub(super) fn pin_mounts(
         else {
             continue;
         };
-        let Some((volume, subpath)) = velarx_base::volroot::locate(roots, Path::new(source))?
+        let no_follow = has("copy-symlink") || has("src-nofollow");
+        let Some((volume, subpath)) =
+            velarx_base::volroot::locate(roots, Path::new(source), !no_follow)?
         else {
             continue;
         };
         let target = bundle.join("pin").join(pinned.len().to_string());
         fs::create_dir_all(&target)?;
-        let no_follow = has("copy-symlink");
         m["source"] = serde_json::json!(target);
         pinned.push(crate::monitor::config::SubpathVolume {
             volume,
@@ -382,10 +412,11 @@ impl ContainerService {
             }
         }
         for m in &req.bind_mounts {
+            let spec = MountSpec::bind(&m.source, &m.target, &m.options, None)?;
             if m.create_absent {
-                make_absent_source(Path::new(&m.source))?;
+                make_bind_source(Path::new(&m.source), &spec.options.extra)?;
             }
-            specs.push(MountSpec::bind(&m.source, &m.target, &m.options, None)?);
+            specs.push(spec);
         }
         for m in &req.volume_mounts {
             specs.push(MountSpec::volume(&m.name, &m.target, &m.options)?);
@@ -623,8 +654,8 @@ impl ContainerService {
         // (a place inside a volume is the volume's to look up: a container
         // that has it changes the links in it at any time)
         let roots = self.volume_service.volume_roots().await?;
-        let inside = |p: &str| -> ContainerResult<Option<(PathBuf, String)>> {
-            Ok(velarx_base::volroot::locate(&roots, Path::new(p))?)
+        let inside = |p: &str, follow: bool| -> ContainerResult<Option<(PathBuf, String)>> {
+            Ok(velarx_base::volroot::locate(&roots, Path::new(p), follow)?)
         };
 
         let mut image_index = 0;
@@ -702,10 +733,12 @@ impl ContainerService {
                     // (a place inside a volume is looked up in it by the monitor,
                     // the lower, the upper and the work directory alike)
                     let to = |p: &str| -> ContainerResult<Option<velarx_wire::request::InVolume>> {
-                        Ok(inside(p)?.map(|(r, path)| velarx_wire::request::InVolume {
-                            root: r.to_string_lossy().into_owned(),
-                            path,
-                        }))
+                        Ok(
+                            inside(p, true)?.map(|(r, path)| velarx_wire::request::InVolume {
+                                root: r.to_string_lossy().into_owned(),
+                                path,
+                            }),
+                        )
                     };
                     ov.lower_in = match below {
                         Some(at) => Some(at),
@@ -992,28 +1025,35 @@ impl ContainerService {
                             m.options.push(format!("uid={uid}"));
                             m.options.push(format!("gid={gid}"));
                         }
-                        _ if m.volume.is_none() && inside(&m.source)?.is_some() => {
-                            // through the descriptor looked up in the volume
-                            let (root, rel) = inside(&m.source)?.expect("inside");
-                            tokio::task::spawn_blocking(move || {
-                                volcopy::chown_in_root(&root, &rel, host_uid, host_gid, false)
-                            })
-                            .await
-                            .map_err(|e| io_err(e.to_string()))??;
-                        }
                         _ => {
-                            let source = PathBuf::from(&m.source);
-                            if m.volume.is_none() && !volcopy::chown_allowed(&source) {
-                                return Err(io_err(format!(
-                                    "the U option is refused for {}: it is a system directory",
-                                    source.display()
-                                )));
+                            let follow = !keeps_link(&m.options);
+                            let placed = match m.volume {
+                                None => inside(&m.source, follow)?,
+                                Some(_) => None,
+                            };
+                            if let Some((root, rel)) = placed {
+                                // through the descriptor looked up in the volume
+                                tokio::task::spawn_blocking(move || {
+                                    volcopy::chown_in_root(
+                                        &root, &rel, host_uid, host_gid, false, follow,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| io_err(e.to_string()))??;
+                            } else {
+                                let source = PathBuf::from(&m.source);
+                                if m.volume.is_none() && !volcopy::chown_allowed(&source) {
+                                    return Err(io_err(format!(
+                                        "the U option is refused for {}: it is a system directory",
+                                        source.display()
+                                    )));
+                                }
+                                tokio::task::spawn_blocking(move || {
+                                    volcopy::chown_path(&source, host_uid, host_gid)
+                                })
+                                .await
+                                .map_err(|e| io_err(e.to_string()))??;
                             }
-                            tokio::task::spawn_blocking(move || {
-                                volcopy::chown_path(&source, host_uid, host_gid)
-                            })
-                            .await
-                            .map_err(|e| io_err(e.to_string()))??;
                         }
                     }
                 }
@@ -1030,13 +1070,19 @@ impl ContainerService {
     /// starts, and the bundle has a mount of what was found at
     /// `bundle/pin/N`, which the specification names instead (podman does as
     /// much for the sub path of a volume).  Binds of the user, of CDI and of
-    /// the plugins of NRI are all in `spec`.
+    /// the plugins of NRI are all in `spec`, and so are the options about
+    /// links, refused here for a runtime without them.
     pub(super) async fn pin_spec_mounts(
         &self,
         config: &mut ContainerConfig,
         spec: &mut serde_json::Value,
         bundle: &Path,
     ) -> ContainerResult<()> {
+        let runtime = config
+            .runtime
+            .as_deref()
+            .unwrap_or(self.runtime.runtime_path());
+        check_link_options(spec, runtime)?;
         let roots = self.volume_service.volume_roots().await?;
         pin_mounts(spec, &mut config.pinned_sources, bundle, &roots)
     }
@@ -1081,8 +1127,9 @@ impl ContainerService {
                 m.subpath_in_root(),
             );
             // a bind of a place inside a volume: through the volume
+            let follow = !keeps_link(&m.options);
             let placed = match (&root, m.volume.is_none()) {
-                (None, true) => velarx_base::volroot::locate(&roots, &source)?,
+                (None, true) => velarx_base::volroot::locate(&roots, &source, follow)?,
                 _ => None,
             };
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -1090,7 +1137,9 @@ impl ContainerService {
                 if let Some((root, rel)) = placed {
                     // (a source that is gone is the runtime's to report; a
                     // look that leaves the volume is refused)
-                    return match volcopy::chown_in_root(&root, &rel, host_uid, host_gid, true) {
+                    let done =
+                        volcopy::chown_in_root(&root, &rel, host_uid, host_gid, true, follow);
+                    return match done {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                         r => r,
                     };
@@ -1326,15 +1375,22 @@ impl ContainerService {
         Ok(self.volume_service.volume_roots().await?)
     }
 
-    pub(super) async fn relabel_mounts(
+    /// With `again`, at a start: only the `:z` and `:Z` sources, and of
+    /// those only what does not have the label (what is there may not be
+    /// what was there when the container was made).
+    pub(crate) async fn relabel_mounts(
         &self,
         config: &ContainerConfig,
         bundle_path: &Path,
+        again: bool,
     ) -> ContainerResult<()> {
         use crate::container::selinux;
         let Some(s) = config.selinux.as_ref().filter(|_| selinux::enabled()) else {
             return Ok(());
         };
+        if again && config.mounts.iter().all(|m| m.relabel.is_none()) {
+            return Ok(());
+        }
         let (_, Some(label)) = selinux::labels(s, config.privileged, selinux::Contexts::host())
         else {
             return Ok(());
@@ -1346,7 +1402,17 @@ impl ContainerService {
             ContainerError::InvalidArgument(format!("cannot relabel {src}: {e}"))
         };
         for m in &config.mounts {
-            let src = Path::new(&m.source);
+            // (the source of a sub path is where the monitor mounts it: what
+            // is mounted there is looked up in its root)
+            let sub = m.subpath_root.as_deref().zip(m.subpath_in_root());
+            let sub = sub.map(|(root, rel)| {
+                let root = PathBuf::from(root);
+                let path = root.join(rel.trim_start_matches('/'));
+                (root, path)
+            });
+            let src = sub
+                .as_ref()
+                .map_or(Path::new(&m.source), |(_, path)| path.as_path());
             // (the links of the files of an artifact are the blobs of the
             // store themselves: they get the shared label, or none)
             let (own, label_of_mount) =
@@ -1354,22 +1420,34 @@ impl ContainerService {
             let Some(l) = label_of_mount else {
                 continue;
             };
+            if again && (own || m.relabel.is_none()) {
+                continue;
+            }
             // a named volume is in the directory of the engine
             let forbidden: &[std::path::PathBuf] = if own || m.volume.is_some() {
                 &[]
             } else {
                 &engine
             };
+            // (a link that is mounted or copied gets the label, never what
+            // it leads to)
+            let follow = !keeps_link(&m.options);
             // (a bind of a place inside a volume is looked up in it)
-            let placed = match (own, m.volume.is_none(), m.subpath_root.is_none()) {
-                (false, true, true) => {
-                    velarx_base::volroot::locate(&roots, src).map_err(|e| fail(&m.source, e))?
+            let placed = match &sub {
+                Some((root, _)) => {
+                    velarx_base::volroot::locate(std::slice::from_ref(root), src, follow)
                 }
-                _ => None,
-            };
+                None if !own && m.volume.is_none() => {
+                    velarx_base::volroot::locate(&roots, src, follow)
+                }
+                None => Ok(None),
+            }
+            .map_err(|e| fail(&m.source, e))?;
             match placed {
-                Some((root, rel)) => selinux::relabel_in_root(&root, &rel, &l, forbidden),
-                None => selinux::relabel_path(src, &l, forbidden),
+                Some((root, rel)) => {
+                    selinux::relabel_in_root(&root, &rel, &l, forbidden, follow, again)
+                }
+                None => selinux::relabel_source(src, &l, forbidden, follow, again),
             }
             .map_err(|e| fail(&m.source, e))?;
         }
@@ -1619,6 +1697,33 @@ mod pin_tests {
     }
 
     #[test]
+    fn the_link_options_are_refused_for_a_runtime_without_them() {
+        use velarx_base::testing::{write_runtime, CRUN_FEATURES, RUNC_FEATURES};
+        let d = tempfile::tempdir().unwrap();
+        let (crun, other) = (d.path().join("crun"), d.path().join("other"));
+        write_runtime(&crun, Some(CRUN_FEATURES));
+        write_runtime(&other, Some(RUNC_FEATURES));
+        for (option, named) in [
+            ("src-nofollow", "src-nofollow"),
+            ("dest-nofollow", "dest-nofollow"),
+            ("copy-symlink", "no-dereference"),
+        ] {
+            let spec = json!({"mounts": [
+                {"destination": "/a", "options": ["rbind"]},
+                {"destination": "/b", "options": ["rbind", option]},
+            ]});
+            check_link_options(&spec, &crun).unwrap();
+            let e = check_link_options(&spec, &other).unwrap_err().to_string();
+            assert!(
+                e.contains(named) && e.contains(other.to_str().unwrap()),
+                "{e}"
+            );
+        }
+        let plain = json!({"mounts": [{"destination": "/a", "options": ["rbind"]}]});
+        check_link_options(&plain, &other).unwrap();
+    }
+
+    #[test]
     fn the_binds_of_a_volume_are_looked_up_in_it_whoever_added_them() {
         let (_d, data, base) = laid();
         // (a bind of the user, one of CDI with the option, one of a plugin
@@ -1631,6 +1736,8 @@ mod pin_tests {
             {"destination": "/5", "type": "bind", "source": base.join("elsewhere"), "options": ["rbind"]},
             {"destination": "/6", "type": "bind", "source": data, "options": ["rbind"]},
             {"destination": "/7", "type": "bind", "source": base.join("volumes/v/../v/_data/b"), "options": ["rbind"]},
+            {"destination": "/8", "type": "bind", "source": data.join("l"), "options": ["rbind", "src-nofollow"]},
+            {"destination": "/9", "type": "bind", "source": data.join("l"), "options": ["rbind", "dest-nofollow"]},
         ]});
         let pinned = pin(&mut spec, &base).unwrap();
         let sources: Vec<_> = spec["mounts"]
@@ -1657,7 +1764,9 @@ mod pin_tests {
                 ("a/x", false, true),
                 ("a", false, true),
                 ("l", true, true),
-                ("b", false, true)
+                ("b", false, true),
+                ("l", true, true),
+                ("l", false, true)
             ]
         );
         assert!(pin_at(0).is_dir());
@@ -1821,6 +1930,15 @@ mod label_tests {
         assert_eq!(std::fs::read(shm.path().join("l2")).unwrap(), b"x");
     }
 }
+/// [`make_absent_source`] for a mount with these options: a link that is
+/// mounted or copied is there, wherever it leads.
+fn make_bind_source(source: &Path, options: &[String]) -> ContainerResult<()> {
+    if keeps_link(options) && source.is_symlink() {
+        return Ok(());
+    }
+    make_absent_source(source)
+}
+
 /// Make `source`, the host path of a bind mount that is not there, as a
 /// directory (mode 0755, the engine's user as owner).  It must be an
 /// absolute path with no `.` and no `..`; a directory below a link that
@@ -1872,6 +1990,23 @@ fn make_absent_source(source: &Path) -> ContainerResult<()> {
 #[cfg(test)]
 mod absent_source_tests {
     use super::*;
+
+    #[test]
+    fn a_dangling_link_that_is_mounted_is_not_a_source_to_make() {
+        let d = tempfile::tempdir().unwrap();
+        let link = d.path().join("l");
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        for o in ["src-nofollow", "copy-symlink"] {
+            make_bind_source(&link, &[o.to_string()]).unwrap();
+            assert!(!d.path().join("nowhere").exists(), "{o}");
+        }
+        // followed, it is what it leads to that is missing
+        let _ = make_bind_source(&link, &[]);
+        assert!(link.is_symlink());
+        let absent = d.path().join("new");
+        make_bind_source(&absent, &["src-nofollow".into()]).unwrap();
+        assert!(absent.is_dir());
+    }
 
     #[test]
     fn an_absent_source_is_made_as_a_directory_of_a_plain_path() {

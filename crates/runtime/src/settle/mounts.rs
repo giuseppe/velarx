@@ -55,10 +55,12 @@ fn open_beneath(root: &OwnedFd, dir: &Path, point: &Path) -> Option<OwnedFd> {
         )
         .ok();
     }
+    // (`O_NOFOLLOW`: a mount point may be a mounted link, which is what is
+    // unmounted)
     openat2(
         root,
         rel,
-        OFlags::PATH | OFlags::CLOEXEC,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
     )
@@ -261,6 +263,38 @@ mod tests {
 
     /// The root is a link to the storage (a symlinked directory of the
     /// engine): the mounts are found where it leads.
+    #[test]
+    fn a_mounted_link_is_detached_and_what_it_names_stays() {
+        velarx_base::testing::in_child(|| {
+            use rustix::mount::{mount_bind_recursive, move_mount, open_tree};
+            use rustix::mount::{MoveMountFlags, OpenTreeFlags};
+            if !velarx_base::testing::private_namespace() {
+                return;
+            }
+            let d = tempfile::tempdir().unwrap();
+            let victim = d.path().join("victim");
+            let pins = d.path().join("pins");
+            fs::create_dir_all(&victim).unwrap();
+            fs::create_dir_all(&pins).unwrap();
+            mount_bind_recursive(&victim, &victim).unwrap();
+            let link = d.path().join("link");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            let tree = open_tree(
+                rustix::fs::CWD,
+                &link,
+                OpenTreeFlags::OPEN_TREE_CLONE | OpenTreeFlags::AT_SYMLINK_NOFOLLOW,
+            )
+            .unwrap();
+            fs::write(pins.join("0"), "").unwrap();
+            let on = MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH;
+            move_mount(&tree, "", rustix::fs::CWD, pins.join("0"), on).unwrap();
+            assert!(is_mount_point(&pins.join("0")));
+            assert!(detach_mounts_below(&pins));
+            assert!(!is_mount_point(&pins.join("0")));
+            assert!(is_mount_point(&victim));
+        });
+    }
+
     #[test]
     fn the_mounts_below_a_root_that_is_a_link_are_detached() {
         velarx_base::testing::in_child(|| {

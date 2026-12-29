@@ -178,8 +178,9 @@ pub struct SubpathVolume {
     pub volume: PathBuf,
     pub subpath: String,
     pub target: PathBuf,
-    /// A link at the end of the path is what is mounted (`copy-symlink`):
-    /// the runtime copies it, so `target` is made a link of the same text
+    /// A link at the end of the path is what the runtime gets (`copy-symlink`,
+    /// `src-nofollow`): the link itself is mounted at `target`, and the
+    /// runtime copies or mounts it
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_follow: bool,
 }

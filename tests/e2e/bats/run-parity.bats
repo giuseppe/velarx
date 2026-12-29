@@ -705,6 +705,175 @@ inside" "$out"
     sh_ volume rm -f pinv pinw > /dev/null 2>&1
 }
 
+@test "src-nofollow mounts a link itself and dest-nofollow mounts on a link; neither goes with no-dereference" {
+    # (no SELinux label: the host files are read, not relabelled)
+    d=$WORKDIR/nofollow
+    mkdir -p "$d/foo" "$d/bar"
+    ln -s does-not-exist "$d/foo/dst"
+    echo test > "$d/bar/data"
+    out=$(sh_ container run --rm --security-opt label=disable -v "$d/foo:/foo" -v "$d/bar/data:/foo/dst:dest-nofollow" "$IMAGE" cat /foo/dst 2>&1)
+    check "dest-nofollow: the mount is on the link" "test" "$out"
+    check "the link of the source directory is as it was" "does-not-exist" "$(readlink "$d/foo/dst")"
+
+    ln -s /no/such/file "$d/link"
+    out=$(sh_ container run --rm --security-opt label=disable -v "$d/link:/l:src-nofollow" "$IMAGE" readlink /l 2>&1)
+    check "src-nofollow: the link itself" "/no/such/file" "$out"
+    out=$(sh_ container run --rm --security-opt label=disable --mount "type=bind,src=$d/link,dst=/l,src-nofollow" "$IMAGE" readlink /l 2>&1)
+    check "src-nofollow of --mount" "/no/such/file" "$out"
+    sh_ volume create nofollow > /dev/null
+    vdir=$(sh_ volume inspect -f '{{.Mountpoint}}' nofollow)
+    out=$(sh_ container run --rm --security-opt label=disable -v nofollow:/v "$IMAGE" ln -s sub/f /v/l 2>&1)
+    out=$(sh_ container run --rm --security-opt label=disable -v "$vdir/l:/l:src-nofollow" "$IMAGE" readlink /l 2>&1)
+    check "src-nofollow of a link inside a volume" "sub/f" "$out"
+    sh_ volume rm -f nofollow > /dev/null 2>&1
+
+    for o in src-nofollow dest-nofollow; do
+        out=$(sh_ container run --rm --security-opt label=disable -v "$d/link:/l:no-dereference,$o" "$IMAGE" true 2>&1)
+        check_match "no-dereference with $o" "cannot be used with .src-nofollow." "$out"
+    done
+    for o in O,src-nofollow src-nofollow,O; do
+        out=$(sh_ container run --rm -v "$d/link:/l:$o" "$IMAGE" true 2>&1)
+        check_match "$o" "cannot be used with .O. or a subpath" "$out"
+    done
+    out=$(sh_ container run --rm --mount "type=volume,src=nofollow3,dst=/l,subpath=a,src-nofollow" "$IMAGE" true 2>&1)
+    check_match "a subpath with src-nofollow" "cannot be used with .O. or a subpath" "$out"
+
+    # a relative source that is a link stays the link
+    ln -s /no/such/file "$d/rel"
+    out=$(cd "$d" && sh_ container run --rm --security-opt label=disable -v ./rel:/l:src-nofollow "$IMAGE" readlink /l 2>&1)
+    check "src-nofollow of a relative source" "/no/such/file" "$out"
+
+    # a link into a volume, and one outside, are the link themselves
+    sh_ volume create nofollow2 > /dev/null
+    vdir=$(sh_ volume inspect -f '{{.Mountpoint}}' nofollow2)
+    ln -s "$vdir" "$d/into"
+    out=$(sh_ container run --rm --security-opt label=disable -v "$d/into:/l:src-nofollow" "$IMAGE" readlink /l 2>&1)
+    check "src-nofollow of a link into a volume" "$vdir" "$out"
+    sh_ volume rm -f nofollow2 > /dev/null 2>&1
+}
+
+# (a runtime that ignored the options would follow a link whose text a
+# container chose)
+@test "the link options are refused for a runtime without crun's" {
+    ln -s / "$WORKDIR/plain-link"
+    printf '#!/bin/sh\n[ "$*" = features ] && echo {}\n' > "$WORKDIR/plain-runtime"
+    chmod +x "$WORKDIR/plain-runtime"
+    for o in src-nofollow dest-nofollow no-dereference; do
+        out=$(sh_ container create --runtime "$WORKDIR/plain-runtime" -v "$WORKDIR/plain-link:/l:$o" "$IMAGE" true 2>&1) && rc=0 || rc=$?
+        check "$o is refused" 125 "$rc"
+        check_match "and named, with the runtime" "mount option $o needs crun.*plain-runtime" "$out"
+    done
+}
+
+@test "src-nofollow with :z, :Z and :U changes the link and never what it leads to" {
+    d=$WORKDIR/nofollow-z
+    mkdir -p "$d"
+    echo data > "$d/target"
+    ln -s "$d/target" "$d/link"
+    before=$(stat -c %C%u:%g "$d/target")
+    # (U with z: without a label the container may not read the link)
+    for o in z Z z,U; do
+        # (U to a user that is not the engine's: following the link would
+        # change the owner of the target)
+        out=$(sh_ container run --rm --user 1:1 -v "$d/link:/l:src-nofollow,$o" "$IMAGE" readlink /l 2>&1)
+        check "the link with $o" "$d/target" "$out"
+        check "what the link leads to after $o" "$before" "$(stat -c %C%u:%g "$d/target")"
+    done
+    check "the link has the owner of the container's user" other "$([ "$(stat -c %u "$d/link")" = "$(id -u)" ] && echo engine || echo other)"
+    if [ "$(cat /sys/fs/selinux/enforce 2> /dev/null)" != "" ]; then
+        check_match "the link has the label of containers" ":container_file_t:" "$(stat -c %C "$d/link")"
+    fi
+}
+
+@test "z and U on a link inside a volume change the link of the volume, also at a restart" {
+    # (a directory laid out as a volume is looked up in as one, and is not
+    # the engine's, which z does not relabel)
+    vdir=$WORKDIR/volumes/nfu/_data
+    mkdir -p "$vdir"
+    echo data > "$vdir/target"
+    ln -s target "$vdir/link"
+    before=$(stat -c %C%u:%g "$vdir/target")
+    out=$(sh_ container run --rm --user 1:1 -v "$vdir/link:/l:src-nofollow,z,U" "$IMAGE" stat -c %u:%g /l 2>&1)
+    check "the container sees the owner it was given" "1:1" "$out"
+    check "the link of the volume has it" other "$([ "$(stat -c %u "$vdir/link")" = "$(id -u)" ] && echo engine || echo other)"
+    check "what the link leads to is as it was" "$before" "$(stat -c %C%u:%g "$vdir/target")"
+    if [ "$(cat /sys/fs/selinux/enforce 2> /dev/null)" != "" ]; then
+        check_match "the link has the label of containers" ":container_file_t:" "$(stat -c %C "$vdir/link")"
+    fi
+
+    # another link in its place, of the engine's user: the restart gives it
+    # to the user of the container, and labels it
+    rm -f "$vdir/link"
+    ln -s target "$vdir/link"
+    sh_ container run --name nfu --user 1:1 -v "$vdir/link:/l:src-nofollow,z,U" "$IMAGE" stat -c %u:%g /l > /dev/null
+    rm -f "$vdir/link"
+    ln -s target "$vdir/link"
+    sh_ container start -a nfu > "$WORKDIR/nfu.out" 2>&1
+    check "the restart sees the new link" "1:1" "$(cat "$WORKDIR/nfu.out")"
+    check "the new link has the owner" other "$([ "$(stat -c %u "$vdir/link")" = "$(id -u)" ] && echo engine || echo other)"
+    check "what it leads to is as it was" "$before" "$(stat -c %C%u:%g "$vdir/target")"
+    sh_ container rm nfu > /dev/null
+}
+
+@test "a source that ends in a slash is refused with src-nofollow and no-dereference" {
+    d=$WORKDIR/nofollow-slash
+    mkdir -p "$d/dir"
+    ln -s dir "$d/link"
+    for o in src-nofollow no-dereference; do
+        for source in "$d/link/" "$d/link/."; do
+            out=$(sh_ container run --rm -v "$source:/l:$o" "$IMAGE" true 2>&1)
+            check_match "$o of $source" "names what a link leads to" "$out"
+        done
+        out=$(cd "$d" && sh_ container run --rm -v "./link/:/l:$o" "$IMAGE" true 2>&1)
+        check_match "$o of a relative source" "names what a link leads to" "$out"
+    done
+    out=$(sh_ container run --rm -v "$d/link:/l:no-dereference,O" "$IMAGE" true 2>&1)
+    check_match "no-dereference with O" "cannot be used with .O. or a subpath" "$out"
+}
+
+@test "cp of a stopped container does not go through a mounted link to the host" {
+    host=$WORKDIR/cp-host
+    mkdir -p "$host"
+    echo host > "$host/f"
+    ln -s "$host" "$WORKDIR/cp-link"
+    sh_ volume create cpnf > /dev/null
+    vdir=$(sh_ volume inspect -f '{{.Mountpoint}}' cpnf)
+    ln -s "$host" "$vdir/l"
+    echo new > "$WORKDIR/cp-new"
+
+    # (a plain link inside a volume leads nowhere in the volume: the
+    # container does not start, and nothing is copied either)
+    for mount in "$WORKDIR/cp-link:/l:src-nofollow" "$WORKDIR/cp-link:/l:no-dereference" \
+        "$vdir/l:/l:src-nofollow" "$vdir/l:/l:no-dereference" "$vdir/l:/l"; do
+        sh_ container run --name cpnf --security-opt label=disable -v "$mount" "$IMAGE" true > /dev/null 2>&1 ||
+            sh_ container inspect cpnf > /dev/null 2>&1 ||
+            sh_ container create --name cpnf --security-opt label=disable -v "$mount" "$IMAGE" true > /dev/null
+        rm -rf "$WORKDIR/cp-out"
+        sh_ cp cpnf:/l/f "$WORKDIR/cp-out" > /dev/null 2>&1 || true
+        check "$mount: nothing of the host is copied out" "" "$(cat "$WORKDIR/cp-out" 2> /dev/null)"
+        sh_ cp "$WORKDIR/cp-new" cpnf:/l/f > /dev/null 2>&1 || true
+        sh_ cp "$WORKDIR/cp-new" cpnf:/l/g > /dev/null 2>&1 || true
+        sh_ cp "$WORKDIR/cp-new" cpnf:/l > /dev/null 2>&1 || true
+        check "$mount: nothing of the host is written" "f host" "$(ls "$host" | tr '\n' ' ')$(cat "$host/f")"
+        sh_ container rm cpnf > /dev/null
+    done
+
+    # the link leads where it does in the container
+    ln -s /var/inside "$WORKDIR/cp-in"
+    for o in src-nofollow no-dereference; do
+        sh_ container run --name cpnf --security-opt label=disable -v "$WORKDIR/cp-in:/l:$o" "$IMAGE" \
+            sh -c 'mkdir /var/inside; echo inside > /var/inside/f' > /dev/null
+        rm -rf "$WORKDIR/cp-out"
+        sh_ cp cpnf:/l/f "$WORKDIR/cp-out" > /dev/null
+        check "$o: out through the link" "inside" "$(cat "$WORKDIR/cp-out")"
+        sh_ cp "$WORKDIR/cp-new" cpnf:/l/g > /dev/null
+        sh_ cp cpnf:/var/inside/g "$WORKDIR/cp-out" > /dev/null
+        check "$o: in through the link" "new" "$(cat "$WORKDIR/cp-out")"
+        sh_ container rm cpnf > /dev/null
+    done
+    sh_ volume rm -f cpnf > /dev/null 2>&1
+}
+
 @test "a bind from inside a volume with :U, :z and :O does not act through a link of the volume" {
     skip_unless_root
     sh_ volume create pinu > /dev/null

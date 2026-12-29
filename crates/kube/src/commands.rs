@@ -362,7 +362,7 @@ fn prepare_host_path(h: &HostPath, roots: &[PathBuf]) -> Result<()> {
 /// path says.
 fn make_host(p: &Path, file: bool, roots: &[PathBuf]) -> std::io::Result<()> {
     use velarx_base::volroot::{locate, make_in_root, Make};
-    match locate(roots, p)? {
+    match locate(roots, p, true)? {
         Some((root, rel)) => {
             make_in_root(&root, &rel, if file { Make::File } else { Make::Dir }).map(drop)
         }

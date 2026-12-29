@@ -107,10 +107,37 @@ fn lookup(root: &std::path::Path, rel: &str, want_dir: bool, follow: bool) -> io
     })
 }
 
+/// The source of a bind mount as the start of a container finds it: a place
+/// inside a volume (of `volume_roots`, or laid out as one) is looked up in
+/// it, and without `follow` a link at the end is what is found.
+pub fn find_source(
+    volume_roots: &[std::path::PathBuf],
+    source: &std::path::Path,
+    follow: bool,
+) -> io::Result<Found> {
+    if let Some((root, rel)) = velarx_base::volroot::locate(volume_roots, source, follow)? {
+        return if follow {
+            lookup_in_root(&root, &rel, false)
+        } else {
+            lookup_link_in_root(&root, &rel)
+        };
+    }
+    let mut flags = OFlags::PATH | OFlags::CLOEXEC;
+    if !follow {
+        flags |= OFlags::NOFOLLOW;
+    }
+    let fd = fs::openat(fs::CWD, source, flags, Mode::empty())?;
+    let kind = fs::FileType::from_raw_mode(fs::fstat(&fd)?.st_mode);
+    Ok(Found {
+        is_dir: kind == fs::FileType::Directory,
+        is_link: kind == fs::FileType::Symlink,
+        fd,
+    })
+}
+
 /// Make `path`, a place in the bundle where a mount is made, a directory or
 /// (`dir` false) a file: what is there that is another kind is removed, and a
-/// link there never followed.  A link may be there from an earlier start, made
-/// for a link of a volume (`no-dereference`) whose text another container chose.
+/// link there never followed.
 pub fn mountpoint(path: &std::path::Path, dir: bool) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() && dir => return Ok(()),
@@ -133,21 +160,6 @@ pub fn mountpoint(path: &std::path::Path, dir: bool) -> io::Result<()> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
             .map(drop)
-    }
-}
-
-/// (`mountpoint` removes a link as well: this one is a second line of defence
-/// for the callers that detach what is at the path before they make it, and
-/// costs one `lstat`.)
-///
-/// Remove a link at `path` (never what it names): where a mount is to be made
-/// and an earlier start left a link.  Anything else is left.
-pub fn remove_link(path: &std::path::Path) -> io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => std::fs::remove_file(path),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
     }
 }
 

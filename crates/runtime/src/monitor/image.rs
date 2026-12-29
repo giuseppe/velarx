@@ -176,9 +176,8 @@ mod imp {
         }
         rootfs.anchor_subpath_volumes(cfg)?;
         for v in &cfg.subpath_volumes {
-            if mount_subpath_volume(v)? {
-                rootfs.bound.push(v.target.clone());
-            }
+            mount_subpath_volume(v)?;
+            rootfs.bound.push(v.target.clone());
         }
         Ok(rootfs)
     }
@@ -451,37 +450,19 @@ mod imp {
     /// up inside the volume, and what was looked up is what is mounted (a
     /// clone of the mount at that descriptor), so another container of the
     /// volume that swaps it for a link cannot lead the mount out of it.
-    fn mount_subpath_volume(v: &SubpathVolume) -> io::Result<bool> {
+    fn mount_subpath_volume(v: &SubpathVolume) -> io::Result<()> {
         use rustix::mount::{move_mount, open_tree, MoveMountFlags, OpenTreeFlags};
         let fail = |what: &str, e: rustix::io::Errno| io_err(format!("{what} failed: {e}"));
-        // (a link at the mount point is from an earlier start, made for a
-        // link of the volume with a text another container chose: it goes
-        // before anything is done at the path, which never follows it)
-        crate::fsdir::remove_link(&v.target)?;
         let found = if v.no_follow {
             crate::fsdir::lookup_link_in_root(&v.volume, &v.subpath)?
         } else {
             crate::fsdir::lookup_in_root(&v.volume, &v.subpath, false)?
         };
-        if found.is_link {
-            // a link cannot be mounted: the runtime copies a link at the
-            // source (`copy-symlink`), which is made the same as the one found
-            let text = rustix::fs::readlinkat(&found.fd, "", Vec::new()).map_err(io_err)?;
-            velarx_fuse::detach_stale(&v.target)?;
-            match std::fs::symlink_metadata(&v.target) {
-                Ok(m) if m.is_dir() => std::fs::remove_dir(&v.target)?,
-                Ok(_) => std::fs::remove_file(&v.target)?,
-                Err(_) => {}
-            }
-            std::os::unix::fs::symlink(
-                <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(text.to_bytes()),
-                &v.target,
-            )?;
-            return Ok(false);
-        }
-        let (is_dir, found) = (found.is_dir, found.fd);
+        // (a link that the runtime copies or mounts is mounted as itself: the
+        // owner and the label the container sees are those of the link of
+        // the volume)
         let tree = open_tree(
-            &found,
+            &found.fd,
             "",
             OpenTreeFlags::OPEN_TREE_CLONE
                 | OpenTreeFlags::OPEN_TREE_CLOEXEC
@@ -490,9 +471,10 @@ mod imp {
         )
         .map_err(|e| fail("open_tree", e))?;
         velarx_fuse::detach_stale(&v.target)?;
-        // the mount point (in the bundle) is of the kind of what is mounted,
-        // which may not be the kind it had at the previous start
-        crate::fsdir::mountpoint(&v.target, is_dir)?;
+        // the mount point (in the bundle) is of the kind of what is mounted
+        // (a file for a link), which may not be the kind it had at the
+        // previous start
+        crate::fsdir::mountpoint(&v.target, found.is_dir)?;
         move_mount(
             &tree,
             "",
@@ -500,8 +482,7 @@ mod imp {
             &v.target,
             MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
         )
-        .map_err(|e| fail("move_mount", e))?;
-        Ok(true)
+        .map_err(|e| fail("move_mount", e))
     }
 
     /// An overlay volume: the lower layer as the user gave it (never written
@@ -562,7 +543,6 @@ mod imp {
                 std::os::unix::fs::chown(&v.upper, Some(uid), Some(gid))?;
             }
         }
-        crate::fsdir::remove_link(&v.target)?;
         velarx_fuse::detach_stale(&v.target)?;
         crate::fsdir::mountpoint(&v.target, true)?;
         let fail = |what: &str, e: rustix::io::Errno| io_err(format!("{what} failed: {e}"));
@@ -677,12 +657,9 @@ mod imp {
             }
             for v in &cfg.subpath_volumes {
                 velarx_fuse::unmount_or_detach(&v.target);
-                // (a mount point that is a link now is no mount: nothing of
-                // it is unmounted at the end, whatever it names)
                 self.bound.retain(|t| t != &v.target);
-                if mount_subpath_volume(v)? {
-                    self.bound.push(v.target.clone());
-                }
+                mount_subpath_volume(v)?;
+                self.bound.push(v.target.clone());
             }
             Ok(())
         }
@@ -780,9 +757,9 @@ mod imp {
                 assert_eq!(std::fs::read_to_string(&at).unwrap(), "inside");
                 // ... and a link to a host file is not the host's
                 assert!(mount("to-passwd", 5).is_err());
-                // `copy-symlink`: the link itself is what the runtime gets,
-                // made the same (not what it leads to, inside the volume or
-                // out of it)
+                // `copy-symlink`, `src-nofollow`: the link itself is what the
+                // runtime gets, mounted (not what it leads to, inside the
+                // volume or out of it)
                 for (sub, text, n) in [("to-file", "a/b/file", 6), ("to-passwd", "/etc/passwd", 7)]
                 {
                     let target = d.path().join(format!("t{n}"));
@@ -792,8 +769,21 @@ mod imp {
                         target: target.clone(),
                         no_follow: true,
                     };
-                    assert!(!mount_subpath_volume(&v).unwrap());
+                    mount_subpath_volume(&v).unwrap();
                     assert_eq!(std::fs::read_link(&target).unwrap().to_str().unwrap(), text);
+                    assert!(velarx_sys::statmount::is_mount_point(&target).unwrap());
+                    // (the link of the volume itself, not a copy of it)
+                    let of = |p: &Path| {
+                        let m = std::fs::symlink_metadata(p).unwrap();
+                        (
+                            std::os::unix::fs::MetadataExt::dev(&m),
+                            std::os::unix::fs::MetadataExt::ino(&m),
+                        )
+                    };
+                    assert_eq!(of(&target), of(&volume.join(sub)));
+                    // ... and it goes, with what it names left as it is
+                    velarx_fuse::detach_stale(&target).unwrap();
+                    assert!(!velarx_sys::statmount::is_mount_point(&target).unwrap());
                 }
                 // the next start mounts what the sub path is now: a
                 // directory where a file was (the mount point follows)
@@ -815,10 +805,10 @@ mod imp {
     mod mount_point_tests {
         use super::*;
 
-        /// The mount point of a link of a volume (`no-dereference`) is a link
-        /// of the text another container chose.  At the next start the volume
-        /// has a file there, and nothing the link names is created, opened or
-        /// detached.
+        /// The mount point of a link of a volume (`no-dereference`,
+        /// `src-nofollow`) has that link mounted on it, whose text another
+        /// container chose.  At the next start the volume has a file there,
+        /// and nothing the link names is created, opened or detached.
         #[test]
         fn a_link_left_at_the_mount_point_by_an_earlier_start_is_not_followed() {
             velarx_base::testing::in_child(|| {
@@ -830,7 +820,6 @@ mod imp {
                 let d = tempfile::tempdir().unwrap();
                 let volume = d.path().join("volume");
                 std::fs::create_dir_all(&volume).unwrap();
-                std::fs::write(volume.join("l"), "now a file").unwrap();
                 let outside = d.path().join("outside");
                 let fifo = d.path().join("fifo");
                 rustix::fs::mknodat(
@@ -844,22 +833,28 @@ mod imp {
                 let victim = d.path().join("victim");
                 std::fs::create_dir(&victim).unwrap();
                 mount("t", &victim, "tmpfs", MountFlags::empty(), None).unwrap();
+                let l = volume.join("l");
                 for (n, to) in [outside.clone(), fifo.clone(), victim.clone()]
                     .into_iter()
                     .enumerate()
                 {
                     let target = d.path().join(format!("pin{n}"));
-                    std::os::unix::fs::symlink(&to, &target).unwrap();
                     for no_follow in [false, true] {
-                        let v = SubpathVolume {
+                        let v = |no_follow| SubpathVolume {
                             volume: volume.clone(),
                             subpath: "l".into(),
                             target: target.clone(),
                             no_follow,
                         };
-                        // a file (or a link of the volume, copied) is made at the
-                        // mount point, not at what the old link named
-                        let mounted = mount_subpath_volume(&v).unwrap();
+                        let _ = std::fs::remove_file(&l);
+                        std::os::unix::fs::symlink(&to, &l).unwrap();
+                        mount_subpath_volume(&v(true)).unwrap();
+                        std::fs::remove_file(&l).unwrap();
+                        std::fs::write(&l, "now a file").unwrap();
+                        // the file is mounted at the mount point, not at what
+                        // the old link named
+                        mount_subpath_volume(&v(no_follow)).unwrap();
+                        assert_eq!(std::fs::read_to_string(&target).unwrap(), "now a file");
                         assert!(!outside.exists(), "created through the link");
                         assert!(
                             std::fs::symlink_metadata(&fifo)
@@ -869,12 +864,8 @@ mod imp {
                             "the fifo is as it was"
                         );
                         assert!(velarx_sys::statmount::is_mount_point(&victim).unwrap());
-                        // (a file of the volume is mounted, a link would be copied)
-                        assert!(mounted);
-                        rustix::mount::unmount(&target, rustix::mount::UnmountFlags::DETACH)
-                            .unwrap();
-                        std::fs::remove_file(&target).unwrap();
-                        std::os::unix::fs::symlink(&to, &target).unwrap();
+                        velarx_fuse::detach_stale(&target).unwrap();
+                        assert!(!velarx_sys::statmount::is_mount_point(&target).unwrap());
                     }
                 }
             });
@@ -909,7 +900,7 @@ mod imp {
                     bound: Vec::new(),
                     anchors: Vec::new(),
                 };
-                assert!(mount_subpath_volume(v).unwrap());
+                mount_subpath_volume(v).unwrap();
                 rootfs.bound.push(target.clone());
                 assert_eq!(std::fs::read_to_string(target.join("f")).unwrap(), "old");
                 std::fs::rename(volume.join("sub"), volume.join("sub.old")).unwrap();
@@ -970,7 +961,8 @@ mod imp {
                 assert!(velarx_sys::statmount::is_mount_point(&victim).unwrap());
                 assert!(velarx_sys::statmount::is_mount_point(&target).unwrap());
                 // (the volume makes a link of what was a directory, and the
-                // next restart mounts nothing at the mount point)
+                // next restart mounts that link: nothing it names is
+                // unmounted)
                 std::fs::remove_dir(volume.join("sub")).unwrap();
                 std::os::unix::fs::symlink(&victim, volume.join("sub")).unwrap();
                 let cfg = config(&volume, &target, true);
@@ -979,7 +971,7 @@ mod imp {
                     .unwrap()
                     .file_type()
                     .is_symlink());
-                assert!(rootfs.bound.is_empty(), "{:?}", rootfs.bound);
+                assert!(velarx_sys::statmount::is_mount_point(&target).unwrap());
                 drop(rootfs);
                 assert!(
                     velarx_sys::statmount::is_mount_point(&victim).unwrap(),
@@ -1016,7 +1008,7 @@ mod imp {
                     anchors: Vec::new(),
                 };
                 rootfs.anchor_subpath_volumes(&cfg).unwrap();
-                assert!(mount_subpath_volume(&cfg.subpath_volumes[0]).unwrap());
+                mount_subpath_volume(&cfg.subpath_volumes[0]).unwrap();
                 rootfs.bound.push(target.clone());
                 // the host mounts on the source: it is stacked on the pin
                 tmpfs(&src);

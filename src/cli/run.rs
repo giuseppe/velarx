@@ -1602,9 +1602,21 @@ fn absolute_volumes_in(
         } else {
             cwd.join(source)
         };
-        let path = path.canonicalize().unwrap_or(path);
         // (a value: the directory of the command may hold a `:` or a `,`)
         let (target, options) = rest.split_once(':').unwrap_or((rest, ""));
+        // a link that is mounted or copied is not followed (as the parser
+        // reads the words: `no-dereference` in that case only)
+        let keeps_link = options
+            .split(',')
+            .any(|o| o == "no-dereference" || o.eq_ignore_ascii_case("src-nofollow"));
+        // (a final `/`, `/.` or `/..` stays for the engine to refuse)
+        let directory = ["/", "/.", "/.."].iter().any(|e| source.ends_with(e));
+        let path = match (path.parent(), path.file_name()) {
+            _ if keeps_link && directory => Ok(path.clone()),
+            (Some(parent), Some(name)) if keeps_link => parent.canonicalize().map(|p| p.join(name)),
+            _ => path.canonicalize(),
+        }
+        .unwrap_or(path);
         binds.push(velarx_proto::request::BindMountRequest {
             source: path.to_string_lossy().into_owned(),
             target: target.to_string(),
@@ -2811,6 +2823,35 @@ mod tests {
         );
         assert_eq!(binds[1].source, "/w/a:b,c/../up");
         assert!(binds[1].options.is_empty());
+    }
+
+    /// With `src-nofollow` or `no-dereference` a relative source that is a
+    /// link stays the link; its directory is resolved as for any other.
+    #[test]
+    fn a_relative_volume_that_is_a_link_stays_the_link_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(cwd.join("real")).unwrap();
+        std::fs::write(cwd.join("real/f"), b"").unwrap();
+        std::os::unix::fs::symlink("real", cwd.join("d")).unwrap();
+        std::os::unix::fs::symlink("f", cwd.join("real/l")).unwrap();
+        let source = |options: &str| {
+            let v = format!("./d/l:/x{options}");
+            let (_, mut binds) = super::absolute_volumes_in(&cwd, &[v]).unwrap();
+            binds.remove(0).source
+        };
+        let link = cwd.join("real/l").display().to_string();
+        let target = cwd.join("real/f").display().to_string();
+        for o in [":src-nofollow", ":ro,SRC-NOFOLLOW", ":no-dereference"] {
+            assert_eq!(source(o), link, "{o}");
+        }
+        for o in ["", ":ro", ":dest-nofollow"] {
+            assert_eq!(source(o), target, "{o}");
+        }
+        // one that names a directory is left for the engine to refuse
+        let (_, binds) =
+            super::absolute_volumes_in(&cwd, &["./d/l/:/x:src-nofollow".into()]).unwrap();
+        assert!(binds[0].source.ends_with('/'), "{}", binds[0].source);
     }
 
     /// The health durations of run: whole seconds, or Go's durations (which

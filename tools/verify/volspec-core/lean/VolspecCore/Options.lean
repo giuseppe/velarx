@@ -56,7 +56,7 @@ theorem push_val {α : Type} (v : alloc.vec.Vec α) (x : α) (room : v.val.lengt
   step as ⟨ r, r_post ⟩
   exact r_post
 
-/-- **`other_option`** accepts exactly a propagation, a runtime option of the first twenty or an
+/-- **`other_option`** accepts exactly a propagation, a runtime option of the first twenty-two or an
 ignored option (in any case), and changes the mount only by the propagation or by that one
 extra option, with no value. -/
 @[step] theorem other_option_says (text : Slice Std.U8) (o : Span) (s : Spec)
@@ -118,7 +118,7 @@ extra option, with no value. -/
 
 
 
-theorem copy_symlink_val : COPY_SYMLINK.val = 21 := by simp [COPY_SYMLINK]
+theorem copy_symlink_val : COPY_SYMLINK.val = 23 := by simp [COPY_SYMLINK]
 
 /-- What `option_item` promises of one answer (see `option_item_says`). -/
 def ItemPost (text : Slice Std.U8) (o : Span) (s : Spec) (rg : Bool)

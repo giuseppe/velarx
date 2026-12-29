@@ -39,7 +39,14 @@ fn is_root(roots: &[PathBuf], dir: &Path) -> bool {
 ///
 /// `roots` are the data directories the engine knows (given as they are in
 /// its database; both they and their real paths are matched).
-pub fn locate(roots: &[PathBuf], source: &Path) -> io::Result<Option<(PathBuf, String)>> {
+///
+/// Without `follow`, a link at the end of `source` is the place itself (the
+/// link is mounted, copied or changed, not what it leads to).
+pub fn locate(
+    roots: &[PathBuf],
+    source: &Path,
+    follow: bool,
+) -> io::Result<Option<(PathBuf, String)>> {
     if !source.is_absolute() {
         return Ok(None);
     }
@@ -69,7 +76,7 @@ pub fn locate(roots: &[PathBuf], source: &Path) -> io::Result<Option<(PathBuf, S
         }
         let next = cur.join(&c);
         match std::fs::symlink_metadata(&next) {
-            Ok(m) if m.file_type().is_symlink() => {
+            Ok(m) if m.file_type().is_symlink() && (follow || !todo.is_empty()) => {
                 links += 1;
                 if links > MAX_LINKS {
                     return Err(io::Error::other(format!(
@@ -271,10 +278,13 @@ mod tests {
         let (_d, r) = volumes();
         let data = r.join("volumes/v/_data");
         let at = |p: &str| Some((data.clone(), p.to_string()));
-        assert_eq!(locate(&[], &data.join("a/b")).unwrap(), at("a/b"));
-        assert_eq!(locate(&[], &data.join("a/./b/")).unwrap(), at("a/b"));
+        assert_eq!(locate(&[], &data.join("a/b"), true).unwrap(), at("a/b"));
+        assert_eq!(locate(&[], &data.join("a/./b/"), true).unwrap(), at("a/b"));
         // (`..` that stays inside is kept: a link may be in the way)
-        assert_eq!(locate(&[], &data.join("a/../b")).unwrap(), at("a/../b"));
+        assert_eq!(
+            locate(&[], &data.join("a/../b"), true).unwrap(),
+            at("a/../b")
+        );
     }
 
     #[test]
@@ -287,9 +297,9 @@ mod tests {
             r.join("volumes/v/other/a"),
             r.join("a/b"),
         ] {
-            assert_eq!(locate(&[], &p).unwrap(), None, "{}", p.display());
+            assert_eq!(locate(&[], &p, true).unwrap(), None, "{}", p.display());
         }
-        assert_eq!(locate(&[], Path::new("a/b")).unwrap(), None);
+        assert_eq!(locate(&[], Path::new("a/b"), true).unwrap(), None);
     }
 
     #[test]
@@ -297,7 +307,7 @@ mod tests {
         let (_d, r) = volumes();
         let data = r.join("volumes/v/_data");
         for p in ["..", "../w/_data/a", "a/../../b"] {
-            let e = locate(&[], &data.join(p)).unwrap_err().to_string();
+            let e = locate(&[], &data.join(p), true).unwrap_err().to_string();
             assert!(e.contains("leaves the volume"), "{p}: {e}");
         }
     }
@@ -306,10 +316,30 @@ mod tests {
     fn a_dot_dot_before_the_data_directory_is_resolved() {
         let (_d, r) = volumes();
         let data = r.join("volumes/v/_data");
-        let got = locate(&[], &r.join("volumes/v/../v/_data/x")).unwrap();
+        let got = locate(&[], &r.join("volumes/v/../v/_data/x"), true).unwrap();
         assert_eq!(got, Some((data.clone(), "x".into())));
-        let got = locate(&[], &r.join("a/../volumes/v/_data/x")).unwrap();
+        let got = locate(&[], &r.join("a/../volumes/v/_data/x"), true).unwrap();
         assert_eq!(got, Some((data, "x".into())));
+    }
+
+    #[test]
+    fn a_link_at_the_end_is_the_place_when_it_is_not_followed() {
+        let (_d, r) = volumes();
+        let data = r.join("volumes/v/_data");
+        symlink("/etc", data.join("a/l")).unwrap();
+        symlink(data.join("a"), r.join("out")).unwrap();
+        // a link inside the volume is the place, also through a link
+        for p in [data.join("a/l"), r.join("out/l")] {
+            assert_eq!(
+                locate(&[], &p, false).unwrap(),
+                Some((data.clone(), "a/l".into())),
+                "{}",
+                p.display()
+            );
+        }
+        // a link outside to a place inside a volume is not inside one
+        assert_eq!(locate(&[], &r.join("out"), false).unwrap(), None);
+        assert!(locate(&[], &r.join("out"), true).unwrap().is_some());
     }
 
     #[test]
@@ -320,15 +350,15 @@ mod tests {
         symlink("alias/a", r.join("alias2")).unwrap();
         symlink("volumes", r.join("vols")).unwrap();
         assert_eq!(
-            locate(&[], &r.join("alias/a/b")).unwrap(),
+            locate(&[], &r.join("alias/a/b"), true).unwrap(),
             Some((data.clone(), "a/b".into()))
         );
         assert_eq!(
-            locate(&[], &r.join("alias2/b")).unwrap(),
+            locate(&[], &r.join("alias2/b"), true).unwrap(),
             Some((data.clone(), "a/b".into()))
         );
         assert_eq!(
-            locate(&[], &r.join("vols/v/_data/x")).unwrap(),
+            locate(&[], &r.join("vols/v/_data/x"), true).unwrap(),
             Some((data, "x".into()))
         );
     }
@@ -341,11 +371,11 @@ mod tests {
         symlink(r.join("volumes/w/_data"), data.join("swapped")).unwrap();
         symlink("/etc", data.join("etc")).unwrap();
         assert_eq!(
-            locate(&[], &data.join("swapped/x")).unwrap(),
+            locate(&[], &data.join("swapped/x"), true).unwrap(),
             Some((data.clone(), "swapped/x".into()))
         );
         assert_eq!(
-            locate(&[], &data.join("etc")).unwrap(),
+            locate(&[], &data.join("etc"), true).unwrap(),
             Some((data, "etc".into()))
         );
     }
@@ -355,9 +385,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let moved = std::fs::canonicalize(d.path()).unwrap().join("elsewhere");
         std::fs::create_dir_all(moved.join("a")).unwrap();
-        assert_eq!(locate(&[], &moved.join("a")).unwrap(), None);
+        assert_eq!(locate(&[], &moved.join("a"), true).unwrap(), None);
         assert_eq!(
-            locate(std::slice::from_ref(&moved), &moved.join("a")).unwrap(),
+            locate(std::slice::from_ref(&moved), &moved.join("a"), true).unwrap(),
             Some((moved.clone(), "a".into()))
         );
     }
@@ -416,6 +446,6 @@ mod tests {
         let r = std::fs::canonicalize(d.path()).unwrap();
         symlink("b", r.join("a")).unwrap();
         symlink("a", r.join("b")).unwrap();
-        assert!(locate(&[], &r.join("a/x")).is_err());
+        assert!(locate(&[], &r.join("a/x"), true).is_err());
     }
 }

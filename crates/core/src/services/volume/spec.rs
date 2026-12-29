@@ -35,6 +35,15 @@ pub enum MountType {
     Image,
 }
 
+/// Whether a link at the source of a mount with these options is what the
+/// runtime gets (`src-nofollow` mounts it, `copy-symlink` copies it): the
+/// engine does not follow it either.
+pub fn keeps_link<S: AsRef<str>>(options: &[S]) -> bool {
+    options
+        .iter()
+        .any(|o| matches!(o.as_ref(), "src-nofollow" | "copy-symlink"))
+}
+
 /// A volume name: what podman allows (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`).
 pub fn valid_volume_name(name: &str) -> bool {
     core::valid_volume_name(name.as_bytes())
@@ -153,6 +162,15 @@ fn refusal(text: &[u8], f: Fault) -> VolumeError {
         Why::BareQuote => VolumeError::Parse(format!("bare \" in non-quoted-field: `{}`", value())),
         Why::LineBreak => parse("a line break in the argument of --mount"),
         Why::BadQuotedField => parse("extraneous or missing \" in quoted-field"),
+        Why::CopySymlinkNofollow => {
+            parse("`no-dereference` cannot be used with `src-nofollow` or `dest-nofollow`")
+        }
+        Why::NofollowFollows => parse(
+            "`src-nofollow` and `no-dereference` cannot be used with `O` or a subpath, which follow the link",
+        ),
+        Why::NofollowDirectory => parse(
+            "a source that ends in `/`, `/.` or `/..` names what a link leads to: `src-nofollow` and `no-dereference` take the path of the link itself",
+        ),
         Why::CommaInValue => VolumeError::Parse(format!(
             "a `,` cannot be in the value `{}` of a mount option",
             value()
@@ -408,6 +426,83 @@ mod tests {
 
     fn mount(arg: &str) -> MountSpec {
         MountSpec::parse_mount_arg(arg).unwrap()
+    }
+
+    #[test]
+    fn the_nofollow_options_go_to_the_runtime_and_not_with_no_dereference() {
+        let both = ["src-nofollow", "dest-nofollow"];
+        for m in [
+            volume("/h:/c:src-nofollow,dest-nofollow"),
+            mount("type=bind,src=/h,dst=/c,src-nofollow,dest-nofollow"),
+        ] {
+            assert_eq!(m.options.extra, both);
+        }
+        for one in both {
+            for spec in [
+                MountSpec::parse_volume_arg(&format!("/h:/c:no-dereference,{one}")),
+                MountSpec::parse_volume_arg(&format!("v:/c:{one},no-dereference")),
+                MountSpec::parse_mount_arg(&format!(
+                    "type=bind,src=/h,dst=/c,{one},no-dereference"
+                )),
+                MountSpec::bind("/h", "/c", &["no-dereference".into(), one.into()], None),
+            ] {
+                let e = spec.unwrap_err().to_string();
+                assert!(e.contains("`no-dereference` cannot be used with"), "{e}");
+            }
+        }
+        assert!(MountSpec::parse_mount_arg(
+            "type=bind,src=/h,dst=/c,src-nofollow,no-dereference=false"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn src_nofollow_not_with_what_follows_the_source() {
+        for spec in [
+            MountSpec::parse_volume_arg("/h:/c:O,src-nofollow"),
+            MountSpec::parse_volume_arg("v:/c:SRC-NOFOLLOW,O"),
+            MountSpec::parse_mount_arg("type=volume,src=v,dst=/c,subpath=a,src-nofollow"),
+            MountSpec::bind("/h", "/c", &["O".into(), "src-nofollow".into()], None),
+            MountSpec::parse_volume_arg("/h:/c:no-dereference,O"),
+            MountSpec::parse_mount_arg("type=volume,src=v,dst=/c,subpath=a,no-dereference"),
+        ] {
+            let e = spec.unwrap_err().to_string();
+            assert!(e.contains("cannot be used with `O` or a subpath"), "{e}");
+        }
+        // (the destination has nothing to do with them)
+        assert!(MountSpec::parse_volume_arg("/h:/c:O,dest-nofollow").is_ok());
+        let m = volume("/h:/c:SRC-NOFOLLOW");
+        assert!(keeps_link(&m.options.extra), "{:?}", m.options.extra);
+        // (as CRI gives them)
+        let m = MountSpec::bind("/h", "/c", &["Src-Nofollow".into()], None).unwrap();
+        assert!(keeps_link(&m.options.extra), "{:?}", m.options.extra);
+        let m = volume("/h:/c:no-dereference");
+        assert!(keeps_link(&m.options.extra), "{:?}", m.options.extra);
+        assert!(!keeps_link(&volume("/h:/c:dest-nofollow").options.extra));
+    }
+
+    #[test]
+    fn a_source_that_names_a_directory_does_not_keep_a_link() {
+        for source in ["/h/l/", "/h/l/.", "/h/l/..", "/h/l//"] {
+            for o in ["src-nofollow", "no-dereference"] {
+                for spec in [
+                    MountSpec::parse_volume_arg(&format!("{source}:/c:{o}")),
+                    MountSpec::parse_mount_arg(&format!("type=bind,src={source},dst=/c,{o}")),
+                    MountSpec::bind(source, "/c", &[o.into()], None),
+                ] {
+                    let e = spec.unwrap_err().to_string();
+                    assert!(
+                        e.contains("names what a link leads to"),
+                        "{source} {o}: {e}"
+                    );
+                }
+            }
+            assert!(MountSpec::parse_volume_arg(&format!("{source}:/c:dest-nofollow")).is_ok());
+        }
+        for source in ["/", "/h/l", "/h/l.", "/h/..l", "/h/l..", "/h/..."] {
+            let spec = MountSpec::bind(source, "/c", &["src-nofollow".into()], None);
+            assert!(spec.is_ok(), "{source}");
+        }
     }
 
     /// A host path of a mount given as values is the path, whatever it

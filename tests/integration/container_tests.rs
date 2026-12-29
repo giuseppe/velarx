@@ -692,6 +692,29 @@ async fn test_a_create_syncs_its_bundle_and_the_log_only_for_a_container_that_st
     assert_eq!(syncs(), [(files, None), (vec![], None)]);
 }
 
+/// A create that asks for no runtime records the default one: a later command,
+/// whose default can be another, uses it (`runtimes.bats` changes it).
+#[tokio::test]
+async fn test_a_create_records_the_default_runtime() {
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir(&rootfs).unwrap();
+    let id = with
+        .containers
+        .create(create_with_id(&rootfs, &"0a".repeat(32)))
+        .await
+        .unwrap();
+    let record = e.db.get_container(&id).await.unwrap();
+    let config: velarx_runtime::container::ContainerConfig =
+        serde_json::from_str(&record.config).unwrap();
+    assert_eq!(
+        config.runtime.as_deref(),
+        Some(with.containers.runtime().runtime_path())
+    );
+}
+
 /// A create records the users of its secrets with its row, in one step: a
 /// `secret rm` of another secret (which drops the users of no container)
 /// keeps them, a create that fails (its name or its id in use) records

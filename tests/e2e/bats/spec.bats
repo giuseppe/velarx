@@ -281,6 +281,64 @@ tmpfs" --read-only -- sh -c 'for d in /tmp /var/tmp /run; do grep " $d " /proc/s
         "$(sc container run --rm --privileged --security-opt label=files "$IMAGE" cat /proc/1/mountinfo)"
 }
 
+# (as podman: a start labels the sources of :z and :Z again, what is there
+# may have been replaced since the create)
+@test "SELinux labels the sources of :z and :Z again at each start" {
+    [ -e /sys/fs/selinux/enforce ] || skip "no SELinux"
+    d=$WORKDIR/again
+    mkdir -p "$d/dir" "$d/linked"
+    echo one > "$d/dir/f"
+    echo target > "$d/linked/f"
+    ln -s "$d/linked/f" "$d/link"
+    sc container create --name again-d -v "$d/dir:/d:z" "$IMAGE" cat /d/f > /dev/null
+    sc container create --name again-p -v "$d/dir:/d:Z" "$IMAGE" cat /d/f > /dev/null
+    sc container create --name again-l -v "$d/link:/l:src-nofollow,z" "$IMAGE" readlink /l > /dev/null
+    check "the first start" "one" "$(sc container start -a again-d 2>&1)"
+    check "the first start of the link" "$d/linked/f" "$(sc container start -a again-l 2>&1)"
+    before=$(stat -c %C "$d/linked/f")
+
+    mv "$d/dir" "$d/old"
+    mkdir "$d/dir"
+    echo two > "$d/dir/f"
+    rm "$d/link"
+    ln -s "$d/linked/f" "$d/link"
+    check "the new directory is not labelled yet" 0 "$(stat -c %C "$d/dir" | grep -c container_file_t)"
+    check "a restart reads the new directory" "two" "$(sc container start -a again-d 2>&1)"
+    check_match "the directory has the shared label" 'container_file_t:s0$' "$(stat -c %C "$d/dir")"
+    check_match "so do its files" 'container_file_t:s0$' "$(stat -c %C "$d/dir/f")"
+    check "a container with :Z reads it" "two" "$(sc container start -a again-p 2>&1)"
+    check_match "it has the level of the container" 'container_file_t:s0:c[0-9]+,c[0-9]+$' "$(stat -c %C "$d/dir/f")"
+    check "a restart reads the new link" "$d/linked/f" "$(sc container start -a again-l 2>&1)"
+    check_match "the link has the label of containers" 'container_file_t:s0$' "$(stat -c %C "$d/link")"
+    check "what the link leads to is as it was" "$before" "$(stat -c %C "$d/linked/f")"
+    sc container rm again-d again-p again-l > /dev/null
+}
+
+@test "SELinux labels the sub path that is mounted" {
+    [ -e /sys/fs/selinux/enforce ] || skip "no SELinux"
+    sc volume create sub-label > /dev/null
+    v=$(sc volume inspect -f '{{.Mountpoint}}' sub-label)
+    mkdir "$v/a" "$v/b"
+    echo one > "$v/a/f"
+    echo other > "$v/b/f"
+    chcon -R -t user_tmp_t "$v/a" "$v/b"
+    m=type=volume,src=sub-label,dst=/d,subpath=a
+    sc container create --name sub-z --mount "$m,relabel=shared" "$IMAGE" cat /d/f > /dev/null
+    check "the sub path is read" "one" "$(sc container start -a sub-z 2>&1)"
+    check_match "it has the shared label" 'container_file_t:s0$' "$(stat -c %C "$v/a/f")"
+    check_match "what is not mounted is as it was" ':user_tmp_t:' "$(stat -c %C "$v/b/f")"
+
+    mv "$v/a" "$v/old"
+    mkdir "$v/a"
+    echo two > "$v/a/f"
+    chcon -R -t user_tmp_t "$v/a"
+    check "a start reads the new sub path" "two" "$(sc container start -a sub-z 2>&1)"
+    check "with :Z" "two" "$(sc container run --rm --mount "$m,relabel=private" "$IMAGE" cat /d/f 2>&1)"
+    check_match ":Z gives the level of the container" 'container_file_t:s0:c[0-9]+,c[0-9]+$' "$(stat -c %C "$v/a/f")"
+    sc container rm sub-z > /dev/null
+    sc volume rm sub-label > /dev/null
+}
+
 @test "an AppArmor profile without AppArmor" {
     if [ -e /sys/module/apparmor/parameters/enabled ] && [ "$(cat /sys/module/apparmor/parameters/enabled)" = Y ]; then
         skip "AppArmor is enabled"

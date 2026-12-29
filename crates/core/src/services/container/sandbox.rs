@@ -323,7 +323,7 @@ impl ContainerService {
             }
         }
         config.mounts = etc;
-        self.relabel_mounts(&config, &dir).await?;
+        self.relabel_mounts(&config, &dir, false).await?;
         // (what a runtime would set in the namespaces: the engine does, and
         // reads it where the runtime would)
         let spec = self.runtime.generate_spec_json(&config, &dir)?;
