@@ -1069,20 +1069,21 @@ impl ContainerService {
         options
             .engine_annotations
             .extend(podman_security_annotations(&req.security_opts));
+        // (kept also when none is asked for: the default of a later
+        // command or of a restarted daemon can be another one)
         let (runtime, runtime_name) = match req.runtime.as_deref().filter(|r| !r.is_empty()) {
-            None => (None, None),
-            Some(name) => {
-                let path = self
-                    .find_runtime(name)
-                    .map_err(ContainerError::InvalidArgument)?;
-                // (kept even when it is the runtime of this process: a
-                // global --runtime makes it that one, and the later
-                // commands of the container run with the default)
-                (Some(path), Some(name.to_string()))
-            }
+            None => (
+                self.runtime.runtime_path().to_path_buf(),
+                velarx_runtime::container::configured_runtime_name(),
+            ),
+            Some(name) => (
+                self.find_runtime(name)
+                    .map_err(ContainerError::InvalidArgument)?,
+                Some(name.to_string()),
+            ),
         };
         let mut config = ContainerConfig {
-            runtime,
+            runtime: Some(runtime),
             runtime_name,
             runtime_flags: req
                 .runtime_flags

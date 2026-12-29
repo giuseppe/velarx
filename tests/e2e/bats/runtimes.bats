@@ -95,7 +95,7 @@ teardown () {
     [ -n "${WORKDIR:-}" ] || return 0
     mv "$WORKDIR/logged-runtime.gone" "$WORKDIR/logged-runtime" 2> /dev/null
     sh_ pod rm -f -t 0 rtpod > /dev/null 2>&1
-    sh_ rm -f -t 0 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rtm > /dev/null 2>&1
+    sh_ rm -f -t 0 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rtm rtd > /dev/null 2>&1
     return 0
 }
 
@@ -186,6 +186,28 @@ teardown () {
     "$BIN/velarx" --config "$CONF" kill -s USR1 rt5 > /dev/null
     "$BIN/velarx" --config "$CONF" rm -f -t 0 rt5 > /dev/null
     check "so does the removal" 1 "$(test "$(grep -c "delete.* $id\$" "$LOG")" -ge 1 && echo 1)"
+}
+
+# (podman resolves the runtime at the create too)
+@test "a container keeps the default runtime it was made with when the default changes" {
+    cat > "$WORKDIR/other-runtime" <<EOT
+#!/bin/sh
+echo "other \$@" >> "$LOG"
+exec $(command -v crun) "\$@"
+EOT
+    chmod +x "$WORKDIR/other-runtime"
+    vx () { "$BIN/velarx" --config "$CONF" "$@"; }
+    vx create --name rtd --network none "$IMG" echo kept > /dev/null
+    id=$(vx inspect rtd --format '{{.Id}}')
+    check "it starts" kept "$(vx --runtime "$WORKDIR/other-runtime" start -a rtd)"
+    check "the new default ran none of it" 0 "$(calls "^other .* $id\$")"
+    vx --runtime "$WORKDIR/other-runtime" rm rtd > /dev/null
+    check "nor its removal" 0 "$(calls "^other .* $id\$")"
+    # (the new default is the one of a new container)
+    vx --runtime "$WORKDIR/other-runtime" run --name rtd --network none "$IMG" true
+    id=$(vx inspect rtd --format '{{.Id}}')
+    check "a new one is made by it" 1 "$(test "$(calls "^other .*create.* $id\$")" -ge 1 && echo 1)"
+    vx rm rtd > /dev/null
 }
 
 # the tunables of the allocator the engine starts a monitor with are the

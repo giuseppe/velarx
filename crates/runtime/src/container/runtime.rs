@@ -118,9 +118,9 @@ pub struct ContainerConfig {
     /// network gives it as it attaches (on the loopback until then)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosts_names: Option<String>,
-    /// The OCI runtime of the container when it is not the default one: its
-    /// path (resolved when the container was made) and the name it was asked
-    /// for with
+    /// The OCI runtime of the container: its path (resolved when the
+    /// container was made) and the name it was asked for with, or that of
+    /// `[server] runtime` (none for crun by default)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1533,6 +1533,11 @@ pub fn which_runtime() -> RuntimeResult<PathBuf> {
         return Ok(runtime.clone());
     }
     velarx_config::find_runtime("crun").map_err(RuntimeError::Runtime)
+}
+
+/// The runtime as `[server] runtime` (or `--runtime`) names it, if one does.
+pub fn configured_runtime_name() -> Option<String> {
+    RUNTIME_NAME.get().cloned()
 }
 
 /// The name of the OCI runtime in messages: that of the configured one,
