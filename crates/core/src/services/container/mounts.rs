@@ -1375,15 +1375,22 @@ impl ContainerService {
         Ok(self.volume_service.volume_roots().await?)
     }
 
-    pub(super) async fn relabel_mounts(
+    /// With `again`, at a start: only the `:z` and `:Z` sources, and of
+    /// those only what does not have the label (what is there may not be
+    /// what was there when the container was made).
+    pub(crate) async fn relabel_mounts(
         &self,
         config: &ContainerConfig,
         bundle_path: &Path,
+        again: bool,
     ) -> ContainerResult<()> {
         use crate::container::selinux;
         let Some(s) = config.selinux.as_ref().filter(|_| selinux::enabled()) else {
             return Ok(());
         };
+        if again && config.mounts.iter().all(|m| m.relabel.is_none()) {
+            return Ok(());
+        }
         let (_, Some(label)) = selinux::labels(s, config.privileged, selinux::Contexts::host())
         else {
             return Ok(());
@@ -1395,7 +1402,17 @@ impl ContainerService {
             ContainerError::InvalidArgument(format!("cannot relabel {src}: {e}"))
         };
         for m in &config.mounts {
-            let src = Path::new(&m.source);
+            // (the source of a sub path is where the monitor mounts it: what
+            // is mounted there is looked up in its root)
+            let sub = m.subpath_root.as_deref().zip(m.subpath_in_root());
+            let sub = sub.map(|(root, rel)| {
+                let root = PathBuf::from(root);
+                let path = root.join(rel.trim_start_matches('/'));
+                (root, path)
+            });
+            let src = sub
+                .as_ref()
+                .map_or(Path::new(&m.source), |(_, path)| path.as_path());
             // (the links of the files of an artifact are the blobs of the
             // store themselves: they get the shared label, or none)
             let (own, label_of_mount) =
@@ -1403,6 +1420,9 @@ impl ContainerService {
             let Some(l) = label_of_mount else {
                 continue;
             };
+            if again && (own || m.relabel.is_none()) {
+                continue;
+            }
             // a named volume is in the directory of the engine
             let forbidden: &[std::path::PathBuf] = if own || m.volume.is_some() {
                 &[]
@@ -1413,15 +1433,21 @@ impl ContainerService {
             // it leads to)
             let follow = !keeps_link(&m.options);
             // (a bind of a place inside a volume is looked up in it)
-            let placed = match (own, m.volume.is_none(), m.subpath_root.is_none()) {
-                (false, true, true) => velarx_base::volroot::locate(&roots, src, follow)
-                    .map_err(|e| fail(&m.source, e))?,
-                _ => None,
-            };
+            let placed = match &sub {
+                Some((root, _)) => {
+                    velarx_base::volroot::locate(std::slice::from_ref(root), src, follow)
+                }
+                None if !own && m.volume.is_none() => {
+                    velarx_base::volroot::locate(&roots, src, follow)
+                }
+                None => Ok(None),
+            }
+            .map_err(|e| fail(&m.source, e))?;
             match placed {
-                Some((root, rel)) => selinux::relabel_in_root(&root, &rel, &l, forbidden, follow),
-                None if follow => selinux::relabel_path(src, &l, forbidden),
-                None => selinux::relabel_link(src, &l, forbidden),
+                Some((root, rel)) => {
+                    selinux::relabel_in_root(&root, &rel, &l, forbidden, follow, again)
+                }
+                None => selinux::relabel_source(src, &l, forbidden, follow, again),
             }
             .map_err(|e| fail(&m.source, e))?;
         }

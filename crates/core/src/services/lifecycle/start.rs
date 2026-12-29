@@ -2487,6 +2487,7 @@ impl ContainerService {
         let judged = self.verify_image_at_start(container, config).await?;
         let bundle_path = self.bundle_dir(&container.id);
         self.chown_mounts_again(config).await?;
+        self.relabel_mounts(config, &bundle_path, true).await?;
         if !bundle_path.join("config.json").exists() {
             return Err(ContainerError::NotFound(format!(
                 "the bundle of {}",
