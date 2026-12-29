@@ -43,7 +43,7 @@ pub(super) fn leaves_out(root: OwnedFd, rel: &str, ignore: &Ignore) -> std::io::
         return Ok(false);
     }
     // (a source that does not resolve is for the mount to report)
-    let Ok(found) = super::copy::resolve(root.as_fd(), rel) else {
+    let Ok(found) = super::copy::resolve(root.as_fd(), rel, &[]) else {
         return Ok(false);
     };
     let to = found.to.to_string_lossy().into_owned();
@@ -120,8 +120,8 @@ pub struct BuildContext {
     /// A Containerfile that is not in the context (`-f` outside of it):
     /// its text, never one of the files COPY sees.
     pub containerfile_text: Option<String>,
-    /// The ignore file a client added with that Containerfile
-    /// (`<name>.dockerignore`, taken out with it): the one it applied.
+    /// The ignore file the client gives, which applies instead of the
+    /// context's.
     ignore_text: Option<String>,
 }
 
@@ -193,41 +193,11 @@ impl BuildContext {
         Ok(Some(s))
     }
 
-    /// The Containerfile is a file a client added to the context: read it
-    /// and remove it, COPY does not see it.
-    pub fn take_containerfile(mut self) -> BuildResult<Self> {
-        let name = self
-            .containerfile
-            .clone()
-            .ok_or_else(|| BuildError::Parse("no Containerfile was named".into()))?;
-        // A name at the top of the context: nothing on the way to follow.
-        if name.components().count() != 1
-            || !matches!(
-                name.components().next(),
-                Some(std::path::Component::Normal(_))
-            )
-        {
-            return Err(BuildError::Parse(format!(
-                "the added Containerfile `{}` is not at the top of the context",
-                name.display()
-            )));
-        }
-        let text = self.containerfile()?;
-        let root = &self.root;
-        rustix::fs::unlinkat(root, &name, rustix::fs::AtFlags::empty())
-            .map_err(std::io::Error::from)?;
-        self.containerfile_text = Some(text);
-        // (the ignore file the client applied, when it is not the one the
-        // context has: `--ignorefile`, that of a Containerfile outside)
-        let mut companion = name.into_os_string();
-        companion.push(".dockerignore");
-        let companion = PathBuf::from(companion);
-        if let Some(text) = self.read(&companion, parse::MAX_FILE)? {
-            rustix::fs::unlinkat(root, &companion, rustix::fs::AtFlags::empty())
-                .map_err(std::io::Error::from)?;
-            self.ignore_text = Some(text);
-        }
-        Ok(self)
+    /// The ignore file is this text (that of `--ignorefile`, or of a
+    /// Containerfile that is not read from the context).
+    pub(super) fn with_ignore_text(mut self, text: Option<String>) -> Self {
+        self.ignore_text = text;
+        self
     }
 
     /// `--ignorefile`: the file `name` of the context is the ignore file,
@@ -266,7 +236,7 @@ impl BuildContext {
         )))
     }
 
-    /// The ignore file the client added, else that of the Containerfile
+    /// The ignore file the client gives, else that of the Containerfile
     /// (`<file>.dockerignore` before `<file>.containerignore`), else the
     /// context's, as buildah's.
     pub(super) fn ignore(&self) -> BuildResult<Ignore> {
@@ -298,10 +268,10 @@ impl BuildContext {
         self.first_ignore(&names)
     }
 
-    /// The ignore file of the named context at `dir`, as BuildKit reads the
-    /// one of each of its directory contexts.
-    pub(super) fn ignore_of_dir(dir: &Path) -> BuildResult<Ignore> {
-        Self::new(dir, None)?.first_ignore(&IGNORE_FILES.map(String::from))
+    /// The ignore file of a named context, as BuildKit reads the one of
+    /// each of its directory contexts.
+    pub(super) fn named_ignore(&self) -> BuildResult<Ignore> {
+        self.first_ignore(&IGNORE_FILES.map(String::from))
     }
 
     /// The first of the files `names` there is, else no pattern.

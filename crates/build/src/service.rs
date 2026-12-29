@@ -84,6 +84,7 @@ impl BuildService {
             runner: Runner {
                 exe: worker,
                 timeout: settings.worker_timeout,
+                store: settings.store,
             },
             limits: settings.limits,
             builds: tokio::sync::Semaphore::new(settings.max_concurrent.max(1)),

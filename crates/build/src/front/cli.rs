@@ -4,6 +4,7 @@
 
 use super::{Front, FrontError, FrontResult};
 use crate::ByteStream;
+use crate::NamedContext;
 use futures::StreamExt;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -132,12 +133,32 @@ async fn unpack_upload(
     Ok(())
 }
 
-/// The context of a build (a tar, `input`) written to disk as it comes and
-/// extracted by a confined worker, and the options of `req`.
+/// The context of a build of the command line.
+pub enum Source {
+    /// A tar, written to disk as it comes and extracted by a confined
+    /// worker (for a remote context, nothing)
+    Stream(ByteStream),
+    Dirs(LocalDirs),
+}
+
+/// The directories of a build of the command line, held open: the build
+/// reads them where they are, as that of a client that sends a descriptor
+/// (nothing of them is copied first, mounted or relabeled).
+pub struct LocalDirs {
+    pub context: std::os::fd::OwnedFd,
+    /// A Containerfile that is not read from the context
+    pub containerfile_text: Option<String>,
+    /// The ignore file that applies instead of the context's
+    pub ignore_text: Option<String>,
+    /// The named contexts that are directories
+    pub named: Vec<(String, std::os::fd::OwnedFd)>,
+}
+
+/// The context `input` of a build and the options of `req`.
 pub async fn prepare_build(
     front: &Front,
     req: BuildImageRequest,
-    input: ByteStream,
+    input: Source,
 ) -> FrontResult<Build> {
     let bad = FrontError::Invalid;
     let containerfile = match req.dockerfile.as_deref().filter(|d| !d.is_empty()) {
@@ -167,16 +188,20 @@ pub async fn prepare_build(
     crate::off_thread(move || std::fs::create_dir(made))
         .await
         .map_err(FrontError::failed)?;
-    let root = match &req.remote {
-        Some(remote) => front
-            .builds
-            .fetch_context(remote, &mut work, &dir)
-            .await
-            .map_err(|e| bad(e.to_string()))?,
-        None => {
-            unpack_upload(front, input, &mut work, &dir).await?;
-            dir.clone()
+    let (root, local) = match (&req.remote, input) {
+        (Some(remote), _) => {
+            let root = front
+                .builds
+                .fetch_context(remote, &mut work, &dir)
+                .await
+                .map_err(|e| bad(e.to_string()))?;
+            (root, None)
         }
+        (None, Source::Stream(input)) => {
+            unpack_upload(front, input, &mut work, &dir).await?;
+            (dir.clone(), None)
+        }
+        (None, Source::Dirs(dirs)) => (dir.clone(), Some(dirs)),
     };
     let containerfile_text = match &req.containerfile_url {
         Some(url) => Some(
@@ -188,13 +213,26 @@ pub async fn prepare_build(
         ),
         None => None,
     };
-    let mut context = crate::blocking(|| crate::BuildContext::new(&root, containerfile.as_deref()))
-        .map_err(|e| bad(format!("Invalid build context: {e}")))?;
-    if req.containerfile_outside {
-        context = context
-            .take_containerfile()
-            .map_err(|e| bad(format!("Invalid build context: {e}")))?;
-    }
+    let invalid = |e: crate::BuildError| bad(format!("Invalid build context: {e}"));
+    let mut named = Vec::new();
+    let mut context = match local {
+        None => crate::blocking(|| crate::BuildContext::new(&root, containerfile.as_deref()))
+            .map_err(invalid)?,
+        Some(dirs) => {
+            for (name, fd) in dirs.named {
+                let dir =
+                    crate::blocking(|| crate::BuildContext::from_fd(fd, None)).map_err(invalid)?;
+                named.push((name, NamedContext::Dir(dir)));
+            }
+            let mut context = crate::blocking(|| {
+                crate::BuildContext::from_fd(dirs.context, containerfile.as_deref())
+            })
+            .map_err(invalid)?
+            .with_ignore_text(dirs.ignore_text);
+            context.containerfile_text = dirs.containerfile_text;
+            context
+        }
+    };
     if containerfile_text.is_some() {
         context.containerfile_text = containerfile_text;
     }
@@ -210,7 +248,12 @@ pub async fn prepare_build(
             return Err(bad(format!("the secret {} is given twice", s.id)));
         }
     }
-    let contexts = named_contexts(front, req.contexts, &dir, &mut work).await?;
+    let mut contexts = named_contexts(front, req.contexts, &mut work).await?;
+    for (name, dir) in named {
+        if contexts.insert(name.clone(), dir).is_some() {
+            return Err(bad(format!("the build context {name} is given twice")));
+        }
+    }
     let mut flags = req.flags;
     complete_build_flags(&front.config, &mut flags).map_err(bad)?;
     let options = crate::BuildOptions {
@@ -279,41 +322,19 @@ pub(super) fn complete_build_flags(
     Ok(())
 }
 
-/// The named contexts of a request: the directories the client put at the
-/// top of the upload `dir` (moved out of the context), the images, the
-/// repositories and tars of URLs (fetched into `work`).
+/// The named contexts of a request: the images, the repositories and tars
+/// of URLs (fetched into `work`).
 async fn named_contexts(
     front: &Front,
     requested: Vec<velarx_wire::buildopts::NamedContextRequest>,
-    dir: &std::path::Path,
     work: &mut crate::ContextDir,
-) -> FrontResult<std::collections::HashMap<String, crate::NamedContext>> {
-    use crate::NamedContext;
+) -> FrontResult<std::collections::HashMap<String, NamedContext>> {
     use velarx_wire::buildopts::ContextSource;
     let bad = FrontError::Invalid;
     let mut out = std::collections::HashMap::new();
     for (n, c) in requested.into_iter().enumerate() {
         let named = match c.source {
             ContextSource::Image(i) => NamedContext::Image(i),
-            ContextSource::Upload(name) => {
-                if !velarx_wire::buildopts::is_upload_name(&name) {
-                    return Err(bad(format!(
-                        "the build context {}: invalid name {name:?}",
-                        c.name
-                    )));
-                }
-                let moved = work.path().join(format!("named-{n}"));
-                let (from, to) = (dir.join(&name), moved.clone());
-                crate::off_thread(move || std::fs::rename(from, to))
-                    .await
-                    .map_err(|e| {
-                        bad(format!(
-                            "the build context {} is not in the upload: {e}",
-                            c.name
-                        ))
-                    })?;
-                NamedContext::Dir(moved)
-            }
             ContextSource::Url(url) => {
                 let into = work.path().join(format!("named-{n}"));
                 let made = into.clone();
@@ -325,7 +346,7 @@ async fn named_contexts(
                     .fetch_context(&url, work, &into)
                     .await
                     .map_err(|e| bad(format!("the build context {}: {e}", c.name)))?;
-                NamedContext::Dir(root)
+                super::spec::named_dir(&c.name, &root)?
             }
         };
         if out.insert(c.name.clone(), named).is_some() {

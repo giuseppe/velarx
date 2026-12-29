@@ -58,6 +58,7 @@ impl Builder {
                 max_pending: build.max_pending,
                 max_scratch: build.max_scratch_gib.saturating_mul(1 << 30),
                 entitlements: build.insecure_entitlements.clone(),
+                store: store_paths(&config),
             },
         )?;
         #[cfg(feature = "buildkit")]
@@ -102,6 +103,12 @@ impl Builder {
             .map_err(|e| format!("the engine: {e}"))?
             .map_err(|e| e.to_string())
     }
+}
+
+/// The directories of the store of `config`: a build writes in them, so
+/// they are no part of what it reads.
+pub(crate) fn store_paths(config: &velarx_config::Config) -> Vec<std::path::PathBuf> {
+    vec![config.server.root_dir.clone(), config.storage.root.clone()]
 }
 
 /// What the builds have of the engine: its events, the export of a

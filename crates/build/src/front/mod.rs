@@ -12,7 +12,7 @@ mod credentials;
 mod pipe;
 mod spec;
 
-pub use cli::{prepare_build, BrokerAgents, Build};
+pub use cli::{prepare_build, BrokerAgents, Build, LocalDirs, Source};
 pub use credentials::{Asks, StreamAsker};
 pub use pipe::PipeSource;
 pub use spec::{build_of, build_prune, cli_events, dir_build_of, local_build_of, BuildRun};

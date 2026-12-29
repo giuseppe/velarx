@@ -31,11 +31,13 @@ fn job(source: Source, items: &[(&str, &str, bool)]) -> CopyJob {
         mounted: false,
         digest: false,
         unchanged_since: None,
+        hidden: Vec::new(),
     }
 }
 
 fn worker() -> Runner {
     Runner {
+        store: Vec::new(),
         exe: Some(env!("CARGO_BIN_EXE_velarx-build").into()),
         ..Runner::default()
     }
@@ -324,6 +326,7 @@ async fn test_the_worker_stops_bombs_and_hangs() {
     // A stream that never ends: the worker is killed.
     let (reader, writer) = std::io::pipe().unwrap();
     let runner = Runner {
+        store: Vec::new(),
         exe: Some(env!("CARGO_BIN_EXE_velarx-build").into()),
         timeout: std::time::Duration::from_secs(1),
     };

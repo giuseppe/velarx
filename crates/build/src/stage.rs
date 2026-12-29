@@ -572,7 +572,7 @@ impl<'a> Build<'a> {
                 .run(job, &upper, JobSource::Dir(source.clone()), &self.cancel)
                 .await
                 .map_err(|e| self.failed(i, e))?;
-            self.commit_copy(st, i, &upper, None).await?;
+            self.commit_copy(st, i, &upper, None, false).await?;
             match st.squash_dir.clone() {
                 Some(sq) => self.merge_squash(
                     squash::Source::Path(&upper),

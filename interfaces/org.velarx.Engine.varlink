@@ -2452,9 +2452,6 @@ type BuildSpec (
 	# The Containerfile is a file of the host of the engine (the local
 	# build)
 	containerfile_host: ?string,
-	# The Containerfile is not in the directory of the context: the client
-	# put it in the upload as `dockerfile`
-	containerfile_outside: bool,
 	# The Containerfile is an http(s) URL the engine fetches (`-f URL`)
 	containerfile_url: ?string,
 	# The ignore file of the build, a path in the uploaded context
@@ -2591,8 +2588,6 @@ type BuildContextKind (
 	image,
 	# A git repository or the URL of a tar
 	url,
-	# A directory the client put at the top of the upload, under this name
-	upload,
 	# A directory of the host of the engine (the local build)
 	host
 )
@@ -2601,7 +2596,7 @@ type BuildContextKind (
 type BuildContextSpec (
 	name: string,
 	kind: BuildContextKind,
-	# The image, the URL, the name in the upload, the path
+	# The image, the URL, the path
 	source: string
 )
 

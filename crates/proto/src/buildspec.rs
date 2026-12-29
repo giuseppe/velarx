@@ -313,8 +313,6 @@ pub enum BuildContextKind {
     Image,
     /// A git repository or the URL of a tar
     Url,
-    /// A directory the client put at the top of the upload, under this name
-    Upload,
     /// A directory of the host of the engine (the local build)
     Host,
 }
@@ -325,7 +323,7 @@ pub enum BuildContextKind {
 pub struct BuildContextSpec {
     pub name: String,
     pub kind: BuildContextKind,
-    /// The image, the URL, the name in the upload, the path
+    /// The image, the URL, the path
     pub source: String,
 }
 
@@ -490,9 +488,6 @@ pub struct BuildSpec {
     /// The Containerfile is a file of the host of the engine (the local
     /// build)
     pub containerfile_host: Option<String>,
-    /// The Containerfile is not in the directory of the context: the client
-    /// put it in the upload as `dockerfile`
-    pub containerfile_outside: bool,
     /// The Containerfile is an http(s) URL the engine fetches (`-f URL`)
     pub containerfile_url: Option<String>,
     /// The ignore file of the build, a path in the uploaded context
@@ -588,7 +583,7 @@ mod tests {
             }],
             contexts: vec![BuildContextSpec {
                 name: "n".into(),
-                kind: BuildContextKind::Upload,
+                kind: BuildContextKind::Url,
                 source: "n".into(),
             }],
             env: vec![

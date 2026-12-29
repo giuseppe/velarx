@@ -825,3 +825,105 @@ EOT
     check "the prune of the build cache removes them" no "$([ -e "$kept" ] && echo yes || echo no)"
     sh_ rmi localhost/e2e-fromkey:1 localhost/e2e-fromkey:2 localhost/e2e-fromsrc:1 > /dev/null 2>&1
 }
+
+# A context that is a directory is read where it is: what the build makes of
+# it, and keys its steps by, is what it makes of the same files sent as a tar.
+@test "build: a directory context gives the image and the cache of its tar" {
+    local ctx=$WORKDIR/dctx list out
+    mkdir -p "$ctx/d/e" "$ctx/out" "$ctx/kept"
+    echo a > "$ctx/d/a"
+    ln "$ctx/d/a" "$ctx/d/e/hard"
+    ln -s ../a "$ctx/d/e/soft"
+    echo run > "$ctx/d/run.sh"
+    chmod 4751 "$ctx/d/run.sh"
+    chmod 700 "$ctx/d/e"
+    mkfifo "$ctx/d/fifo"
+    echo gone > "$ctx/out/gone"
+    echo kept > "$ctx/kept/kept"
+    echo other > "$ctx/kept/other"
+    printf 'out\nkept/other\n' > "$ctx/.containerignore"
+    printf 'FROM %s\nCOPY . /c\nRUN --mount=type=bind,source=d,target=/m ls -R /m > /mounted\n' "$IMAGE" > "$ctx/Containerfile"
+    list='cd /c && find . | sort | xargs stat -c "%n %F %a %u:%g %h" && readlink d/e/soft && cat d/a d/e/hard kept/kept /mounted'
+    # (read in place the files of the caller are root's, which a mount of
+    # the context shows and its key says.  The tar first: a step that mounts
+    # a file changed just before is not recorded)
+    tar -C "$ctx" --owner=0 --group=0 -c . | sh_ image build -q -t localhost/e2e-dctx:tar - > /dev/null
+    check "build of the tar" 0 $?
+    out=$(sh_ image build -t localhost/e2e-dctx:cached "$ctx" 2>&1)
+    check "build of the directory" 0 $?
+    check "...of which every step is in the cache" 2 "$(grep -c -e '--> Using cache' <<< "$out")"
+    sh_ image build -q --no-cache -t localhost/e2e-dctx:dir "$ctx" > /dev/null
+    check "what is copied is the same" \
+        "$(sh_ run --rm --network none localhost/e2e-dctx:tar sh -c "$list")" \
+        "$(sh_ run --rm --network none localhost/e2e-dctx:dir sh -c "$list")"
+    sh_ rmi localhost/e2e-dctx:dir localhost/e2e-dctx:tar localhost/e2e-dctx:cached > /dev/null 2>&1
+}
+
+@test "build: what a copy of files just written recorded is found by one of files that are not" {
+    # (those of a tar are extracted for the build, so just written; the
+    # ones beside this file are not)
+    local out
+    printf 'FROM %s\nCOPY helpers.bash /h\n' "$IMAGE" > "$WORKDIR/Containerfile"
+    tar -c -C "$BATS_TEST_DIRNAME" helpers.bash -C "$WORKDIR" Containerfile |
+        sh_ image build -q -t localhost/e2e-recorded:tar - > /dev/null
+    check "build of the tar" 0 $?
+    out=$(sh_ image build -t localhost/e2e-recorded:dir -f "$WORKDIR/Containerfile" "$BATS_TEST_DIRNAME" 2>&1)
+    check "build of the directory" 0 $?
+    check "...the copy is in the cache" 1 "$(grep -c -e '--> Using cache' <<< "$out")"
+    sh_ rmi localhost/e2e-recorded:tar localhost/e2e-recorded:dir > /dev/null 2>&1
+}
+
+@test "build: no link of a directory context is followed out of it" {
+    local ctx=$WORKDIR/ectx src out
+    mkdir -p "$ctx" "$WORKDIR/eoutside"
+    echo secret > "$WORKDIR/eoutside/secret"
+    ln -s ../eoutside "$ctx/up"
+    ln -s "$WORKDIR/eoutside/secret" "$ctx/abs"
+    ln -s ../eoutside/secret "$ctx/file"
+    for src in up/secret abs file; do
+        printf 'FROM %s\nCOPY %s /x\n' "$IMAGE" "$src" > "$ctx/Containerfile"
+        out=$(sh_ image build -q --no-cache "$ctx" 2>&1)
+        check "COPY $src" 125 $?
+        check_match "...finds nothing" "no such file or directory" "$out"
+    done
+    printf 'FROM %s\nCOPY . /c\nRUN --mount=type=bind,source=.,target=/m cat /m/abs /m/file /m/up/secret > /seen 2>/dev/null; true\n' \
+        "$IMAGE" > "$ctx/Containerfile"
+    sh_ image build -q --no-cache -t localhost/e2e-ectx:1 "$ctx" > /dev/null
+    check "the links are copied as links" "$WORKDIR/eoutside/secret ../eoutside 0" \
+        "$(sh_ run --rm --network none localhost/e2e-ectx:1 sh -c 'echo $(readlink /c/abs) $(readlink /c/up) $(wc -c < /seen)')"
+    # (an ignore file that is a link out of the context is not read)
+    echo abs > "$WORKDIR/eoutside/ignore"
+    ln -s ../eoutside/ignore "$ctx/.containerignore"
+    printf 'FROM %s\nCOPY . /c\n' "$IMAGE" > "$ctx/Containerfile"
+    sh_ image build -q --no-cache -t localhost/e2e-ectx:2 "$ctx" > /dev/null
+    sh_ run --rm --network none localhost/e2e-ectx:2 test -L /c/abs
+    check "what it names is in the context" 0 $?
+    sh_ rmi localhost/e2e-ectx:1 localhost/e2e-ectx:2 > /dev/null 2>&1
+}
+
+@test "build: which ignore file applies to a directory context" {
+    local ctx=$WORKDIR/gctx out=$WORKDIR/goutside
+    mkdir -p "$ctx" "$out/n"
+    touch "$ctx/a" "$ctx/b" "$ctx/c" "$out/n/a" "$out/n/b" "$out/n/c"
+    echo a > "$ctx/.containerignore"
+    printf 'FROM %s\nCOPY . /c\n' "$IMAGE" > "$ctx/Containerfile"
+    copied () {
+        sh_ image build -q --no-cache -t localhost/e2e-gctx:1 "$@" "$ctx" > /dev/null 2>&1 || { echo failed; return; }
+        sh_ run --rm --network none localhost/e2e-gctx:1 sh -c 'cd /c && echo $(ls -d [abc] 2>/dev/null)'
+    }
+    check "the context's" "b c" "$(copied)"
+    echo b > "$out/ignore"
+    check "--ignorefile instead" "a c" "$(copied --ignorefile "$out/ignore")"
+    cp "$ctx/Containerfile" "$ctx/Other"
+    echo c > "$ctx/Other.dockerignore"
+    check "that of -f" "a b" "$(copied -f "$ctx/Other")"
+    cp "$ctx/Containerfile" "$out/Outside"
+    check "a Containerfile outside: the context's" "b c" "$(copied -f "$out/Outside")"
+    echo c > "$out/Outside.containerignore"
+    check "a Containerfile outside: its own" "a b" "$(copied -f "$out/Outside")"
+    check "a Containerfile on the standard input" "b c" "$(copied -f - < "$ctx/Containerfile")"
+    printf 'FROM %s\nCOPY --from=n . /c\n' "$IMAGE" > "$out/Named"
+    echo c > "$out/n/.dockerignore"
+    check "a named context that is a directory has its own" "a b" "$(copied -f "$out/Named" --build-context "n=$out/n")"
+    sh_ rmi localhost/e2e-gctx:1 > /dev/null 2>&1
+}

@@ -138,6 +138,9 @@ pub struct CopyJob {
     /// changed (its ctime) at or after this time (seconds, nanoseconds): what
     /// it copied may then not be what a digest taken from then on read.
     pub unchanged_since: Option<(i64, i64)>,
+    /// Directories (device, inode) that are not in the source though they
+    /// are below it: those of the store, which the build writes in.
+    pub hidden: Vec<(u64, u64)>,
 }
 
 impl CopyJob {
@@ -155,6 +158,7 @@ impl CopyJob {
             mounted: false,
             digest: false,
             unchanged_since: None,
+            hidden: Vec::new(),
         }
     }
 }
@@ -191,6 +195,11 @@ impl Copied {
             self.skipped_names.push(name);
         }
     }
+}
+
+/// Whether the node of `st` is one of the directories `hidden`.
+fn is_hidden(hidden: &[(u64, u64)], st: &Stat) -> bool {
+    kind(st) == FileType::Directory && hidden.contains(&(st.st_dev, st.st_ino))
 }
 
 /// Whether the node of `st` changed (its ctime) at or after `since`.
@@ -902,6 +911,9 @@ impl Visit for CopyWalk<'_, '_> {
             Mode::empty(),
         )?;
         let cst = fstat(&fd)?;
+        if is_hidden(&d.job.hidden, &cst) {
+            return Ok(None);
+        }
         let is_dir = kind(&cst) == FileType::Directory;
         if !ignored && !is_dir {
             let open = Opener::At(dir, child);
@@ -1002,10 +1014,12 @@ impl LeftOut {
 /// their modes, as podman does).  A link on the way is resolved in the tree,
 /// never out of it, and `..` stays at its root.  The directories looked in
 /// go to `listed`: a name added to or removed from one of them changes what
-/// the pattern matches.
+/// the pattern matches.  A `hidden` directory is not in the tree, so no
+/// name of it matches.
 fn expand_glob(
     root: BorrowedFd<'_>,
     pattern: &str,
+    hidden: &[(u64, u64)],
     listed: &mut Vec<String>,
 ) -> io::Result<Vec<String>> {
     let mut found = vec![String::new()];
@@ -1039,23 +1053,29 @@ fn expand_glob(
                 ) => continue,
                 Err(e) => return Err(e.into()),
             };
-            let mut add = |path| {
+            let mut add = |name: &str| {
+                if !hidden.is_empty()
+                    && statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)
+                        .is_ok_and(|st| is_hidden(hidden, &st))
+                {
+                    return Ok(());
+                }
                 if next.len() == MAX_MATCHES {
                     return Err(invalid(format!("`{pattern}` matches too many files")));
                 }
-                next.push(path);
+                next.push(join(&p, name));
                 Ok(())
             };
             if glob {
                 for name in list(dir.as_fd())? {
                     let Some(n) = name.to_str() else { continue };
                     if fnmatch(c, n) {
-                        add(join(&p, n))?;
+                        add(n)?;
                     }
                 }
             } else {
                 match statat(&dir, c, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(_) => add(join(&p, c))?,
+                    Ok(_) => add(c)?,
                     Err(rustix::io::Errno::NOENT | rustix::io::Errno::ACCESS) => {}
                     Err(e) => return Err(e.into()),
                 }
@@ -1486,14 +1506,14 @@ fn context_matches<'a>(
     let mut matches = Vec::new();
     for item in &job.items {
         let found = if !item.literal && has_glob(&item.src) {
-            expand_glob(root, &item.src, listed)?
+            expand_glob(root, &item.src, &job.hidden, listed)?
         } else {
             vec![parts(&item.src).collect::<Vec<_>>().join("/")]
         };
         let mut kept = Vec::new();
         for rel in found {
             // What the ignore file leaves out is not in the context.
-            match in_context(root, ignore, &rel) {
+            match in_context(root, ignore, &job.hidden, &rel) {
                 Ok(m) => kept.extend(m),
                 Err(e) if missing(&e) => return Err(not_found(&item.src)),
                 Err(e) => return Err(e),
@@ -1717,6 +1737,9 @@ impl Visit for Digester<'_> {
             Some(fd) => fstat(fd)?,
             None => *st,
         };
+        if is_hidden(&self.job.hidden, &cst) {
+            return Ok(None);
+        }
         // As a copy: an ignored path is left out, but for a directory a `!`
         // pattern may take something back from.
         let below = p.strip_prefix(&self.source).unwrap_or(&p);
@@ -2103,9 +2126,15 @@ pub(super) struct Resolved {
     missing: bool,
 }
 
-pub(super) fn resolve(root: BorrowedFd<'_>, rel: &str) -> io::Result<Resolved> {
+pub(super) fn resolve(
+    root: BorrowedFd<'_>,
+    rel: &str,
+    hidden: &[(u64, u64)],
+) -> io::Result<Resolved> {
     let mut links = Vec::new();
+    let mut in_hidden = false;
     let (to, missing) = walk_in_root(root, rel, |comps, _, st| {
+        in_hidden |= is_hidden(hidden, st);
         if kind(st) == FileType::Symlink {
             let path: PathBuf = comps.iter().collect();
             links.push(path.to_string_lossy().into_owned());
@@ -2114,7 +2143,7 @@ pub(super) fn resolve(root: BorrowedFd<'_>, rel: &str) -> io::Result<Resolved> {
     Ok(Resolved {
         links,
         to: to.iter().collect(),
-        missing,
+        missing: missing || in_hidden,
     })
 }
 
@@ -2133,13 +2162,18 @@ fn missing(e: &io::Error) -> bool {
 /// leaves out is there for what a `!` pattern may take back from it, which
 /// the patterns alone say (the copy tells whether anything was).  An error
 /// [`missing`] when nothing is at `rel`.
-fn in_context(root: BorrowedFd<'_>, ignore: &Ignore, rel: &str) -> io::Result<Option<Match>> {
+fn in_context(
+    root: BorrowedFd<'_>,
+    ignore: &Ignore,
+    hidden: &[(u64, u64)],
+    rel: &str,
+) -> io::Result<Option<Match>> {
     let left_out = |p: &str| !p.is_empty() && ignore.ignored(p);
     let gone = || match left_out(rel) {
         true => Ok(None),
         false => Err(io::Error::from(io::ErrorKind::NotFound)),
     };
-    let found = match resolve(root, rel) {
+    let found = match resolve(root, rel, hidden) {
         Ok(f) if !f.missing => f,
         Ok(_) => return gone(),
         Err(e) if missing(&e) => return gone(),
@@ -2338,6 +2372,7 @@ mod tests {
             mounted: false,
             digest: false,
             unchanged_since: None,
+            hidden: Vec::new(),
         }
     }
 
@@ -3024,6 +3059,44 @@ mod tests {
         assert_eq!(key_of_tree(&copy, &apart), key_of_tree(&copy, &owned));
     }
 
+    /// A directory of the store below a context is not in it: not copied,
+    /// not found by its name, through a link or by a pattern, not in a key.
+    #[test]
+    fn a_hidden_directory_is_not_in_the_source() {
+        use std::os::unix::fs::MetadataExt;
+        let s = setup();
+        let store = s.ctx.join("kept/store");
+        std::fs::create_dir_all(store.join("sub")).unwrap();
+        std::fs::write(store.join("sub/f"), "private").unwrap();
+        std::fs::write(s.ctx.join("kept/file"), "kept").unwrap();
+        std::os::unix::fs::symlink("kept/store/sub/f", s.ctx.join("to-store")).unwrap();
+        let m = std::fs::metadata(&store).unwrap();
+        let hiding = |items: &[(&str, &str, bool)]| CopyJob {
+            hidden: vec![(m.dev(), m.ino())],
+            ..job(items)
+        };
+        for src in ["kept/store", "kept/store/sub/f", "to-store", "kept/st*/sub"] {
+            let e = run_job(&s, &hiding(&[(src, "/x", false)])).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{src}: {e}");
+        }
+        for pattern in ["kept/*", "kept/st*"] {
+            let found = expand_glob(
+                open(&s.ctx).as_fd(),
+                pattern,
+                &[(m.dev(), m.ino())],
+                &mut Vec::new(),
+            )
+            .unwrap();
+            assert!(!found.iter().any(|p| p == "kept/store"), "{found:?}");
+        }
+        let all = hiding(&[("kept", "/all", false)]);
+        run_job(&s, &all).unwrap();
+        assert!(s.out.join("all/file").exists() && !s.out.join("all/store").exists());
+        let with_it = digest_of(&s, &all).unwrap();
+        std::fs::remove_dir_all(&store).unwrap();
+        assert_eq!(with_it, digest_of(&s, &all).unwrap(), "the key without it");
+    }
+
     /// An xattr or a capability of a file is in the layer a copy makes, so
     /// in its key.
     #[test]
@@ -3372,7 +3445,8 @@ mod tests {
         symlink("/a/l2", s.ctx.join("a/l1")).unwrap();
         symlink("../../../a/rel", s.ctx.join("a/l2")).unwrap();
         symlink("nothing", s.ctx.join("a/gone")).unwrap();
-        let links = |rel: &str| resolve(open(&s.ctx).as_fd(), rel).map(|f| (f.links, f.missing));
+        let links =
+            |rel: &str| resolve(open(&s.ctx).as_fd(), rel, &[]).map(|f| (f.links, f.missing));
         let through = |rel: &str| links(rel).unwrap().0;
         assert_eq!(through("d/l1"), ["d", "a/l1", "a/l2", "a/rel"]);
         assert!(through("a/one.txt").is_empty());
@@ -3446,7 +3520,7 @@ mod tests {
 
     /// The paths the glob `pattern` matches in the context.
     fn glob(s: &Setup, pattern: &str) -> Vec<String> {
-        expand_glob(open(&s.ctx).as_fd(), pattern, &mut Vec::new()).unwrap()
+        expand_glob(open(&s.ctx).as_fd(), pattern, &[], &mut Vec::new()).unwrap()
     }
 
     /// A wildcard may be in any component: what follows it matches only

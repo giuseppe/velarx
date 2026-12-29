@@ -3,8 +3,10 @@
 //! as the service runs those of the frontends, and the engine is asked for
 //! what the command does after it (its outputs, the id files).
 
+use crate::builder::store_paths;
 use crate::builder::Builder;
 use crate::front;
+use crate::front::LocalDirs;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use velarx_proto::buildspec::{BuildEvent as Event, BuildEventKind, BuildStream};
@@ -31,6 +33,14 @@ pub enum BuildEvent {
 
 /// The tar of a build context, written as it is read.
 pub type Upload<'a> = Box<dyn FnOnce(&mut dyn std::io::Write) -> std::io::Result<()> + Send + 'a>;
+
+/// The context of a build of the command line.
+pub enum Input<'a> {
+    /// A tar, or nothing for a context the build fetches
+    Upload(Upload<'a>),
+    /// Directories, which the build reads where they are
+    Dirs(LocalDirs),
+}
 
 /// The builder of this command and the runtime it runs on.
 pub struct Local {
@@ -65,26 +75,31 @@ impl Local {
         Some(self.signalled.load(std::sync::atomic::Ordering::Relaxed)).filter(|s| *s != 0)
     }
 
-    /// The directories of the store of the configuration (device, inode),
-    /// which a context they are in (`build ~`) is sent without: the engine
-    /// writes in them while the context is read.
+    /// The directories of the store of the configuration, which a context
+    /// they are in (`build ~`) is read without: the engine writes in them
+    /// while the context is read.
+    pub fn store_paths(&self) -> Vec<std::path::PathBuf> {
+        store_paths(&self.config)
+    }
+
+    /// [`Self::store_paths`] as (device, inode).
     pub fn store_directories(&self) -> Vec<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
-        [&self.config.server.root_dir, &self.config.storage.root]
+        self.store_paths()
             .into_iter()
             .filter_map(|d| std::fs::metadata(d).ok())
             .map(|m| (m.dev(), m.ino()))
             .collect()
     }
 
-    /// Build the context `upload` writes (a tar): the id of the image.
+    /// Build the context `input` gives: the id of the image.
     /// `auth` is the auth file of the command: the build asks for the
     /// entries of the endpoints of each reference it pulls.  `agents`: the
     /// sockets of the ssh agents of `req.ssh`, in its order.
     pub fn build(
         &self,
         req: &BuildImageRequest,
-        upload: Upload<'_>,
+        input: Input<'_>,
         auth: Option<&velarx_registry::AuthConfig>,
         agents: &[std::path::PathBuf],
         on: &mut dyn FnMut(BuildEvent),
@@ -113,8 +128,6 @@ impl Local {
         } else {
             None
         };
-        // The context goes from a thread that writes the tar to the build
-        // that reads it as it comes.
         // (^C and SIGTERM stop the build as a build asked to stop: its RUN
         // containers end, and it fails.  Taken here, also when the shell
         // that started this process in the background ignores SIGINT)
@@ -136,34 +149,46 @@ impl Local {
             signalled.store(signal, std::sync::atomic::Ordering::Relaxed);
             let _ = stop.send(true);
         });
-        let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(16);
         let front = self.builder.front.clone();
-        let started = std::thread::scope(|scope| {
-            scope.spawn(move || {
-                let mut out = ChannelWriter(tx.clone());
-                let written = upload(&mut out);
-                if let Err(e) = written {
-                    let _ = tx.blocking_send(Err(e));
-                }
-            });
-            self.rt.block_on(async {
-                let upload: crate::ByteStream =
-                    Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx));
-                let request = req.clone();
-                let mut build = front::prepare_build(&front, request, upload).await?;
-                if let Some(broker) = broker {
-                    let ids = build.ssh.clone();
-                    build = build.with_agents(Arc::new(front::BrokerAgents {
-                        ids,
-                        broker: Arc::new(tokio::sync::Mutex::new(broker)),
-                    }));
-                }
-                if let Some(stdin) = stdin {
-                    build = build.with_stdin(stdin);
-                }
-                anyhow::Ok(front::cli_events(front.clone(), build, cancel))
-            })
-        });
+        let finish = |mut build: front::Build| {
+            if let Some(broker) = broker {
+                let ids = build.ssh.clone();
+                build = build.with_agents(Arc::new(front::BrokerAgents {
+                    ids,
+                    broker: Arc::new(tokio::sync::Mutex::new(broker)),
+                }));
+            }
+            if let Some(stdin) = stdin {
+                build = build.with_stdin(stdin);
+            }
+            anyhow::Ok(front::cli_events(front.clone(), build, cancel))
+        };
+        let request = req.clone();
+        let started = match input {
+            Input::Dirs(dirs) => self.rt.block_on(async {
+                let dirs = front::Source::Dirs(dirs);
+                finish(front::prepare_build(&front, request, dirs).await?)
+            }),
+            // The context goes from a thread that writes the tar to the
+            // build that reads it as it comes.
+            Input::Upload(upload) => {
+                let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(16);
+                std::thread::scope(|scope| {
+                    scope.spawn(move || {
+                        let mut out = ChannelWriter(tx.clone());
+                        if let Err(e) = upload(&mut out) {
+                            let _ = tx.blocking_send(Err(e));
+                        }
+                    });
+                    self.rt.block_on(async {
+                        let upload: crate::ByteStream =
+                            Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx));
+                        let upload = front::Source::Stream(upload);
+                        finish(front::prepare_build(&front, request, upload).await?)
+                    })
+                })
+            }
+        };
         let mut events = started.map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut image_id = None;
         while let Some(line) = events.blocking_recv() {

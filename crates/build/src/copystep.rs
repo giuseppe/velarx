@@ -507,13 +507,13 @@ impl<'a> Build<'a> {
                             items,
                             chown,
                             chmod,
-                            ignore: BuildContext::ignore_of_dir(dir)?.lines(),
+                            ignore: dir.named_ignore()?.lines(),
                             exclude: excludes.clone(),
                             add,
                             limits: self.svc.limits,
                             ..CopyJob::new(Source::Context)
                         };
-                        jobs.push((job, JobSource::Dir(dir.clone())));
+                        jobs.push((job, JobSource::Fd(dir.fd()?)));
                         None
                     }
                     Some(NamedContext::Image(image)) => Some(image.clone()),
@@ -609,6 +609,7 @@ impl<'a> Build<'a> {
             }
             key = Some(k);
         }
+        let of_context = jobs.iter().any(|(j, _)| j.source == Source::Context);
         let mut space = self.svc.scratch.reservation();
         let mut ran = Ok(());
         for (job, source) in jobs {
@@ -653,7 +654,7 @@ impl<'a> Build<'a> {
         let r = match ran.map_err(|e| self.failed(i, e)) {
             Ok(()) => {
                 space.set(disk_usage(&upper)?)?;
-                let r = self.commit_copy(st, i, &upper, key).await;
+                let r = self.commit_copy(st, i, &upper, key, of_context).await;
                 match (st.squash_dir.clone(), r) {
                     (Some(sq), Ok(())) => self.merge_squash(
                         squash::Source::Path(&upper),
