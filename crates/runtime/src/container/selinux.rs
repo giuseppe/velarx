@@ -14,6 +14,11 @@
 //! followed after that) and the paths podman refuses (`NEVER_RELABELED`: exact
 //! paths such as `/usr` and `/etc`, `$HOME`) and the directories of the engine
 //! are refused.
+//!
+//! The sources of `:z` and `:Z` are labelled when the container is created
+//! and again when the engine starts it: what is there may have been replaced
+//! since.  Such a start leaves a source whose top has the label as it is (as
+//! podman), so that nothing is walked when nothing was replaced.
 
 use serde::{Deserialize, Serialize};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -766,20 +771,26 @@ pub fn label_image_files(dir: &Path, label: &str) -> std::io::Result<()> {
 /// directories of the engine as `engine_dirs` for the sources the user
 /// names).
 pub fn relabel_path(path: &Path, label: &str, engine_dirs: &[PathBuf]) -> std::io::Result<()> {
-    relabel_source(path, label, engine_dirs, true)
+    relabel_source(path, label, engine_dirs, true, false)
 }
 
-/// [`relabel_path`] of a source that is mounted or copied as the link it is:
-/// a link at the end of `path` gets the label, never what it leads to.
-pub fn relabel_link(path: &Path, label: &str, engine_dirs: &[PathBuf]) -> std::io::Result<()> {
-    relabel_source(path, label, engine_dirs, false)
+/// Whether the file open as `fd` (`O_PATH`, a link too) has `label`.
+fn has_label(fd: &OwnedFd, label: &str) -> bool {
+    let mut buf = [0u8; 256];
+    let proc = velarx_sys::fd::proc_str(&fd);
+    rustix::fs::getxattr(Path::new(proc.as_str()), XATTR, &mut buf[..])
+        .is_ok_and(|n| buf[..n].strip_suffix(b"\0").unwrap_or(&buf[..n]) == label.as_bytes())
 }
 
-fn relabel_source(
+/// [`relabel_path`]; without `follow`, of a source that is mounted or copied
+/// as the link it is: a link at the end of `path` gets the label, never what
+/// it leads to.  With `unless_labelled`, one that has the label is left.
+pub fn relabel_source(
     path: &Path,
     label: &str,
     engine_dirs: &[PathBuf],
     follow: bool,
+    unless_labelled: bool,
 ) -> std::io::Result<()> {
     use rustix::fs::{Mode, OFlags, ResolveFlags};
     // the path as given, as podman checks it (a link is not resolved)
@@ -819,19 +830,23 @@ fn relabel_source(
     if !t.starts_with('/') || path_forbidden(&t, engine_dirs) {
         return Err(not_allowed(&t));
     }
+    if unless_labelled && has_label(&fd, label) {
+        return Ok(());
+    }
     relabel_fd(&fd, label, engine_dirs)
 }
 
 /// [`relabel_path`] of `rel` inside the directory `root` (a data directory of
 /// a volume): looked up inside it, so a link that another container put in
-/// the path relabels nothing of the host.  Without `follow`, as
-/// [`relabel_link`].
+/// the path relabels nothing of the host.  `follow` and `unless_labelled`
+/// as [`relabel_source`].
 pub fn relabel_in_root(
     root: &Path,
     rel: &str,
     label: &str,
     engine_dirs: &[PathBuf],
     follow: bool,
+    unless_labelled: bool,
 ) -> std::io::Result<()> {
     let found = if follow {
         crate::fsdir::lookup_in_root(root, rel, false)?
@@ -842,6 +857,9 @@ pub fn relabel_in_root(
     let t = target.to_string_lossy();
     if !t.starts_with('/') || path_forbidden(&t, engine_dirs) {
         return Err(not_allowed(&t));
+    }
+    if unless_labelled && has_label(&found.fd, label) {
+        return Ok(());
     }
     relabel_fd(&found.fd, label, engine_dirs)
 }
@@ -1214,7 +1232,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let link = d.path().join("l");
         std::os::unix::fs::symlink("/usr", &link).unwrap();
-        let e = relabel_link(&link, "bad\nlabel", &[]).unwrap_err();
+        let e = relabel_source(&link, "bad\nlabel", &[], false, false).unwrap_err();
         assert_eq!(e.to_string(), "invalid SELinux label");
         if !enabled() {
             return;
@@ -1238,10 +1256,55 @@ mod tests {
         let label = "system_u:object_r:container_ro_file_t:s0";
         // (where the policy does not let this user set the label there is
         // nothing to prove)
-        if relabel_link(&link, label, &[]).is_ok() {
+        if relabel_source(&link, label, &[], false, false).is_ok() {
             assert_eq!(label_of(&link).as_deref(), Some(label));
             assert_eq!(label_of(&target).as_deref(), Some(before.as_str()));
         }
+    }
+
+    #[test]
+    fn a_start_labels_only_what_lost_the_label() {
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("f"), "x").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("src/f", &link).unwrap();
+        let label = "system_u:object_r:container_file_t:s0";
+        let of = |p: &Path| {
+            let mut buf = [0u8; 256];
+            let n = rustix::fs::lgetxattr(p, XATTR, &mut buf).unwrap_or(0);
+            String::from_utf8_lossy(&buf[..n])
+                .trim_end_matches('\0')
+                .to_string()
+        };
+        let start = |path: &Path, follow| relabel_source(path, label, &[], follow, true);
+        let before = of(&src);
+        let unlabel = |p: &Path| {
+            let flags = rustix::fs::XattrFlags::empty();
+            rustix::fs::lsetxattr(p, XATTR, before.as_bytes(), flags).unwrap();
+        };
+        // (where there is no SELinux, or no right to label, nothing to see)
+        if !enabled() || relabel_path(&src, label, &[]).is_err() {
+            return;
+        }
+        assert_eq!(of(&src.join("f")), label);
+        // the top has the label: nothing below is walked
+        unlabel(&src.join("f"));
+        start(&src, true).unwrap();
+        assert_eq!(of(&src.join("f")), before);
+        // the directory was replaced: all of it is labelled
+        std::fs::remove_dir_all(&src).unwrap();
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("f"), "x").unwrap();
+        start(&src, true).unwrap();
+        assert_eq!(of(&src), label);
+        assert_eq!(of(&src.join("f")), label);
+        // a link that is mounted as itself gets the label, not its target
+        unlabel(&src.join("f"));
+        start(&link, false).unwrap();
+        assert_eq!(of(&link), label);
+        assert_eq!(of(&src.join("f")), before);
     }
 
     #[test]

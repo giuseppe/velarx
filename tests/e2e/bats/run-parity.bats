@@ -802,10 +802,10 @@ inside" "$out"
     fi
 
     # another link in its place, of the engine's user: the restart gives it
-    # to the user of the container (no label: z relabels at the create only)
+    # to the user of the container, and labels it
     rm -f "$vdir/link"
     ln -s target "$vdir/link"
-    sh_ container run --name nfu --user 1:1 --security-opt label=disable -v "$vdir/link:/l:src-nofollow,U" "$IMAGE" stat -c %u:%g /l > /dev/null
+    sh_ container run --name nfu --user 1:1 -v "$vdir/link:/l:src-nofollow,z,U" "$IMAGE" stat -c %u:%g /l > /dev/null
     rm -f "$vdir/link"
     ln -s target "$vdir/link"
     sh_ container start -a nfu > "$WORKDIR/nfu.out" 2>&1

@@ -1551,7 +1551,7 @@ impl ContainerService {
                 }
             }
         }
-        self.relabel_mounts(&config, &bundle_path).await?;
+        self.relabel_mounts(&config, &bundle_path, false).await?;
 
         // the path the runtime is given for the root file system
         let spec_root = crate::userns::rootless::public_rootfs(
