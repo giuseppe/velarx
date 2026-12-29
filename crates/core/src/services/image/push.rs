@@ -12,7 +12,6 @@ use super::meter::{Meter, Subject};
 use super::*;
 use velarx_base::sync::Locked;
 pub(super) mod signing;
-use std::io::BufWriter;
 use tokio::task::JoinSet;
 use velarx_content::layer::reproduce::StoredLayer;
 use velarx_content::layer::writer::{
@@ -1462,7 +1461,9 @@ impl PushWorker {
         tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&staging)?;
             let file = tempfile::tempfile_in(&staging)?;
-            let out = BufWriter::new(file.try_clone()?);
+            // (an uncompressed blob has the zeros of the layer's sparse
+            // files: they are holes of the spool)
+            let mut out = velarx_storage::SparseWriter::new(file.try_clone()?);
             let layer_error = |e: std::io::Error| ImageError::Layer(format!("layer {layer}: {e}"));
             // (the stream is hashed once, by the layer writer: its diff id is
             // compared with the stored one below)
@@ -1471,12 +1472,13 @@ impl PushWorker {
             // (a canonical layer is written as one: its zstd:chunked blob has
             // no tar-split)
             let written = if stored.is_canonical() {
-                write_canonical_layer(&mut stream, alg, compression, level, out)
+                write_canonical_layer(&mut stream, alg, compression, level, &mut out)
             } else {
-                write_layer_level(&mut stream, alg, compression, level, out)
+                write_layer_level(&mut stream, alg, compression, level, &mut out)
             }
             .map_err(layer_error)?;
             stream.finish(false);
+            out.finish()?;
             if written.diff_id != stored.diff_id {
                 let why = if stored.is_canonical() {
                     ": its table of contents does not describe the canonical tar the image claims"

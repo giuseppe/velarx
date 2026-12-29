@@ -15,6 +15,7 @@ use crate::pull::tar::{Header, Kind, Sink, TarReader};
 use crate::pull::tarsplit;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use velarx_files::sparse::{is_zeros, zeros};
 use velarx_storage::{
     canonical, table, Toc, TocEntry, TocEntryType, VerityHasher, TOC_VERSION, TOC_VERSION_CANONICAL,
 };
@@ -40,23 +41,6 @@ const HOLE_THRESHOLD: usize = 1024;
 /// besides its `fsverity` digest: containers/storage identifies files by
 /// it, velarx does not need it.
 const TOC_SHA256_DIGEST: bool = true;
-
-/// Zeros that are fed to the hashes and the compressor a megabyte at a time
-/// (not in the binary).
-static ZEROS: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| vec![0; 1 << 20]);
-
-/// `len` zeros, in pieces.
-fn zeros(len: u64) -> impl Iterator<Item = &'static [u8]> {
-    let mut left = len;
-    std::iter::from_fn(move || {
-        if left == 0 {
-            return None;
-        }
-        let n = left.min(ZEROS.len() as u64);
-        left -= n;
-        Some(&ZEROS[..n as usize])
-    })
-}
 
 const ROLLSUM_WINDOW: usize = 64;
 const ROLLSUM_CHAR_OFFSET: u32 = 31;
@@ -601,6 +585,10 @@ impl<W: Write> Writer<W> {
         while i < data.len() {
             let mut j = i;
             if self.in_hole {
+                // (a piece of a long hole is compared whole)
+                if is_zeros(&data[i..]) {
+                    j = data.len();
+                }
                 while j < data.len() && data[j] == 0 {
                     j += 1;
                 }

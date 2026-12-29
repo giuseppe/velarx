@@ -7,8 +7,10 @@ use super::session::Session;
 use super::LayerReport;
 use bytes::Bytes;
 use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use velarx_files::sparse::{read_sparse, zeros, Piece};
 use velarx_storage::Toc;
 use velarx_types::digest::{Algorithm, Digest, DigestWriter};
 
@@ -140,20 +142,64 @@ pub(super) struct StagedFile {
     pub(super) added: bool,
 }
 
+/// Give the first `size` bytes of `file` to the digest of its content
+/// (`hasher`), to `seen` (the tar stream) and to `data` (what is made of the
+/// file).  A hole of the file is not read: `data` is told its length, and
+/// `hasher` and `seen` take zeros from memory.
+pub(super) fn read_content(
+    file: &std::fs::File,
+    size: u64,
+    hasher: &mut DigestWriter,
+    seen: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    data: &mut dyn FnMut(Piece<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    read_sparse(file, size, 256 << 10, &mut |piece| match piece {
+        Piece::Data(d) => {
+            seen(d)?;
+            hasher.update(d);
+            data(Piece::Data(d))
+        }
+        Piece::Zeros(len) => {
+            data(Piece::Zeros(len))?;
+            // (in steps: an error of `seen`, a cancelled commit, does not
+            // wait for the hash of a whole hole)
+            let mut left = len;
+            while left > 0 {
+                let step = left.min(1 << 30);
+                left -= step;
+                std::thread::scope(|s| {
+                    let mut hash = || zeros(step).for_each(|z| hasher.update(z));
+                    // (a long hole: its two hashes side by side)
+                    if step >= 64 << 20 {
+                        std::thread::Builder::new().spawn_scoped(s, hash)?;
+                    } else {
+                        hash();
+                    }
+                    zeros(step).try_for_each(&mut *seen)
+                })?;
+            }
+            Ok(())
+        }
+    })
+}
+
 /// Write the content of a regular file to the session.  Both digests of the
 /// content are made in the one pass over its bytes: its hash in `alg` (the
 /// algorithm of the digests of its layer), which the layer knows it by, and
 /// its fs-verity digest, which the store names it by; a file the store has is
-/// not kept, and is known by the digest the store has it by.
-pub(super) fn stage_file<R: Read>(
+/// not kept, and is known by the digest the store has it by.  `seen` is given
+/// every byte of the content, in order.
+pub(super) fn stage_file(
     session: &Session,
     alg: Algorithm,
-    entry: &mut R,
+    entry: &std::fs::File,
     size: u64,
+    seen: &mut dyn FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<StagedFile> {
     if size <= SMALL_FILE {
         let mut data = vec![0u8; size as usize];
-        entry.read_exact(&mut data)?;
+        entry.read_exact_at(&mut data, 0)?;
+        seen(&data)?;
         let content = Digest::of(alg, &data).to_string();
         let verity = velarx_storage::fsverity_digest_of(alg, &data);
         let (key, added) = session.put_measured(&content, &verity, &data)?;
@@ -166,22 +212,19 @@ pub(super) fn stage_file<R: Read>(
     let (file, path) = session.create_temp()?;
     let mut hasher = DigestWriter::new(alg);
     let mut verity = velarx_storage::VerityHasher::new(alg);
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut left = size;
     let result = (|| -> io::Result<()> {
         // a sparse file keeps its holes, which cost no disk
         let mut out = velarx_storage::SparseWriter::new(&file);
-        while left > 0 {
-            let want = buf.len().min(left as usize);
-            let n = entry.read(&mut buf[..want])?;
-            if n == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
+        read_content(entry, size, &mut hasher, seen, &mut |piece| match piece {
+            Piece::Data(d) => {
+                verity.update(d);
+                out.write(d)
             }
-            hasher.update(&buf[..n]);
-            verity.update(&buf[..n]);
-            out.write(&buf[..n])?;
-            left -= n as u64;
-        }
+            Piece::Zeros(len) => {
+                verity.update_zeros(len);
+                out.write_zeros(len)
+            }
+        })?;
         out.finish().map(|_| ())
     })();
     drop(file);

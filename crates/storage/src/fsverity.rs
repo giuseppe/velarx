@@ -650,6 +650,17 @@ fn zero_hash(alg: Algorithm, level: usize) -> Hash {
     })[level]
 }
 
+/// The hash of a data block: a block of zeros (of a hole that reads as
+/// data, of a tar stream) is compared, not hashed again.
+#[inline(never)]
+fn block_hash(alg: Algorithm, block: &[u8; VERITY_BLOCK]) -> Hash {
+    if velarx_files::sparse::is_zeros(block) {
+        zero_hash(alg, 0)
+    } else {
+        hash_of(alg, block)
+    }
+}
+
 /// The fs-verity digest (blocks of 4096 bytes, no salt) of the content fed
 /// to it, in the algorithm it was made for, computed here: the one the
 /// kernel measures of a file with that content and the name of an object of
@@ -698,11 +709,12 @@ impl VerityHasher {
                 return;
             }
             let block = std::mem::take(&mut self.partial);
-            self.push(0, hash_of(self.alg, &block));
+            let block = block.as_array().expect("a whole block");
+            self.push(0, block_hash(self.alg, block));
         }
         let (blocks, rest) = data.as_chunks::<VERITY_BLOCK>();
         for block in blocks {
-            self.push(0, hash_of(self.alg, block));
+            self.push(0, block_hash(self.alg, block));
         }
         self.partial.extend_from_slice(rest);
     }
@@ -730,7 +742,7 @@ impl VerityHasher {
                 .chunks(blocks.len().div_ceil(threads))
                 .map(|part| {
                     std::thread::Builder::new().spawn_scoped(s, move || {
-                        part.iter().map(|b| hash_of(alg, b)).collect::<Vec<_>>()
+                        part.iter().map(|b| block_hash(alg, b)).collect::<Vec<_>>()
                     })
                 })
                 .collect::<io::Result<Vec<_>>>()?;
@@ -850,13 +862,15 @@ fn object_name(alg: Algorithm, raw: &[u8]) -> String {
 /// of a big file are hashed on several threads ([`VerityHasher::update_wide`]).
 pub fn fsverity_digest_file(alg: Algorithm, file: &std::fs::File) -> io::Result<String> {
     let mut hasher = VerityHasher::new(alg);
-    let mut failed = Ok(());
-    velarx_files::sparse::read_sparse_by(file, WIDE_PIECE, |piece| match piece {
-        _ if failed.is_err() => {}
-        velarx_files::sparse::Piece::Data(d) => failed = hasher.update_wide(d),
-        velarx_files::sparse::Piece::Zeros(n) => hasher.update_zeros(n),
+    use velarx_files::sparse::Piece;
+    let size = file.metadata()?.len();
+    velarx_files::sparse::read_sparse(file, size, WIDE_PIECE as usize, &mut |piece| match piece {
+        Piece::Data(d) => hasher.update_wide(d),
+        Piece::Zeros(n) => {
+            hasher.update_zeros(n);
+            Ok(())
+        }
     })?;
-    failed?;
     Ok(hasher.finish())
 }
 
