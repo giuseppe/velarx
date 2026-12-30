@@ -1426,7 +1426,9 @@ impl PushWorker {
             )
             .await?;
         self.settled(&desc.digest, placed, written.size);
-        self.record(destination.as_ref(), &[written.digest]).await;
+        // (where the blob made here is, is not recorded: it is of no layer
+        // of the store, so nothing would ever forget the row; a pull of it
+        // records where it came from)
         Ok(PushedLayer {
             descriptor: OciDescriptor {
                 media_type: written.media_type.to_string(),

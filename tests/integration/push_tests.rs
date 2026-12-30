@@ -215,6 +215,18 @@ async fn test_foreign_layers_are_regenerated_for_another_registry() {
         .annotations
         .keys()
         .any(|k| k.ends_with("manifest-position")));
+    // no layer of this store is of a blob made for the push, so nothing
+    // would ever forget where it is: it is not recorded
+    assert_eq!(
+        a.db.blob_sources(&pushed.config.digest, &host_b)
+            .await
+            .unwrap(),
+        ["copy"]
+    );
+    for l in &pushed.layers {
+        let sources = a.db.blob_sources(&l.digest, &host_b).await.unwrap();
+        assert!(sources.is_empty(), "{}: {sources:?}", l.digest);
+    }
 
     let other = side_with(Some(&conf_for(&[&a.host, &host_b]))).await;
     other
