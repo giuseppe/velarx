@@ -243,18 +243,7 @@ impl Hold {
     /// with is gone, what it still uses of the store is pinned until the
     /// last user lets go.
     pub fn clear(&self) -> io::Result<()> {
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            if entry.file_name() == PINS {
-                continue;
-            }
-            if entry.file_type()?.is_dir() {
-                velarx_base::tree::remove_dir_all(entry.path())?;
-            } else {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        Ok(())
+        velarx_base::tree::empty_side_by_side(open_dir(&self.dir)?.into(), PINS.as_ref())
     }
 
     /// Pin the `items` of `kind` ([`LAYER`], [`IMAGE`], [`FILE`]): what the
@@ -591,11 +580,40 @@ mod tests {
         assert!(pinned.files.contains("fsverity-sha256-12:ab"));
     }
 
+    /// Whether this is the test process of the test `name` alone; if not,
+    /// run the test in one and check that it passed.  A program that another
+    /// thread starts holds a copy of every descriptor until it is executed
+    /// (`O_CLOEXEC` closes at the exec, not at the fork), and with it the
+    /// lock: what asserts that closing a descriptor lets go runs where no
+    /// other test starts programs.
+    fn alone(name: &str) -> bool {
+        const ALONE: &str = "VELARX_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("holds::tests::{name}")])
+            .args(["--test-threads", "1"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     /// A hold handed over lives while the other copy of its descriptor is
     /// open (the engine's is closed without an unlock), and is let go by
     /// its adoption or by the end of its keeper.
     #[test]
     fn a_hold_handed_over_lives_with_its_keeper() {
+        if !alone("a_hold_handed_over_lives_with_its_keeper") {
+            return;
+        }
         let dir = staging();
         let name = new_name("build");
         let hold = Hold::create(dir.path(), &name).unwrap();
@@ -807,9 +825,13 @@ mod tests {
     /// when the process lets go though the program runs on.
     #[test]
     fn a_program_started_does_not_keep_a_hold() {
+        if !alone("a_program_started_does_not_keep_a_hold") {
+            return;
+        }
         let dir = staging();
         fs::create_dir_all(dir.path().join("pull-ee")).unwrap();
         let hold = Hold::join(dir.path(), "pull-ee").unwrap();
+        // (`spawn` returns once the program is executed)
         let monitor = Program(
             std::process::Command::new("sleep")
                 .arg("1000")
@@ -817,13 +839,10 @@ mod tests {
                 .unwrap(),
         );
         drop(hold);
-        // (at once, but for the moment another thread of the test binary that
-        // starts a program holds a copy until the program is executed)
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while matches!(probe(&dir.path().join("pull-ee")).unwrap(), Probe::Live) {
-            assert!(std::time::Instant::now() < deadline, "still held");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        assert!(!matches!(
+            probe(&dir.path().join("pull-ee")).unwrap(),
+            Probe::Live
+        ));
         drop(monitor);
     }
 

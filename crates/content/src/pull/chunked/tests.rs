@@ -1446,6 +1446,7 @@ fn a_file_the_claim_names_that_was_not_handed_over_is_missing() {
     let evil = tmp.path().join("evil");
     std::fs::write(&evil, b"evil").unwrap();
     let mut source = StagedFiles {
+        ahead: None,
         index: tarsplit::content_index(&toc),
         store: None,
         handed: HashMap::from([(
@@ -1479,6 +1480,7 @@ fn a_file_of_two_names_is_one_copy() {
     let path = tmp.path().join("copy");
     std::fs::write(&path, b"same").unwrap();
     let mut source = StagedFiles {
+        ahead: None,
         index: tarsplit::content_index(&toc),
         store: None,
         handed: HashMap::from([(
@@ -1520,6 +1522,7 @@ fn a_file_of_another_size_than_the_claim_says_is_refused() {
     let path = tmp.path().join("copy");
     std::fs::write(&path, b"abcd").unwrap();
     let mut source = StagedFiles {
+        ahead: None,
         index: tarsplit::content_index(&toc),
         store: None,
         handed: HashMap::from([(

@@ -4,15 +4,16 @@
 //! [`remove_tree`], [`empty`]).  Each holds a few descriptors whatever the
 //! depth, never follows a symbolic link and does not recurse.
 
-use crate::walk::{open_dir_at, Visit, Walk};
+use crate::walk::{names, open_dir_at, Visit, Walk};
 use rustix::fs::{
-    chmodat, fstat, openat, statat, statx, unlinkat, AtFlags, FileType, Mode, OFlags, Stat,
+    chmodat, fstat, openat, statat, statx, unlinkat, AtFlags, Dir, FileType, Mode, OFlags, Stat,
     StatxFlags, CWD,
 };
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The deepest directory a whole-tree operation walks into.  A path of a
 /// descriptor has no length limit; this one only stops a tree made to be
@@ -282,6 +283,77 @@ pub fn empty(dir: OwnedFd, opts: &Remove) -> io::Result<()> {
     .run(dir, (), &mut Remover { opts: *opts, root })
 }
 
+/// The threads [`empty_side_by_side`] removes with, at most.
+const REMOVERS: usize = 8;
+
+/// [`empty`] but for the entry `keep`, with what is below `dir` removed by a
+/// few threads: a thread has one directory at a time, so they do not wait
+/// for one another.  A directory of directories (the `xx/` of a store of
+/// files) is shared out by its own entries.
+pub fn empty_side_by_side(dir: OwnedFd, keep: &OsStr) -> io::Result<()> {
+    let mut jobs: Vec<(usize, OsString)> = names(dir.as_fd())?
+        .into_iter()
+        .filter(|name| name != keep)
+        .map(|name| (0, name))
+        .collect();
+    let mut dirs = vec![dir];
+    let mut split = Vec::new();
+    // (two levels: `files/xx/`; the descriptors held are bounded whatever
+    // the tree has)
+    for _ in 0..2 {
+        for (at, name) in std::mem::take(&mut jobs) {
+            match open_dir_at(dirs[at].as_fd(), &name) {
+                Ok(sub) if dirs.len() < 16 && holds_directories(sub.as_fd())? => {
+                    jobs.extend(names(sub.as_fd())?.into_iter().map(|n| (dirs.len(), n)));
+                    dirs.push(sub);
+                    split.push((at, name));
+                }
+                // (no directory of directories, or no directory at all)
+                _ => jobs.push((at, name)),
+            }
+        }
+    }
+    let next = AtomicUsize::new(0);
+    let remove = || {
+        while let Some((at, name)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            match remove_at(dirs[*at].as_fd(), name, &Remove::default()) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(REMOVERS));
+    std::thread::scope(|scope| {
+        // (a thread that cannot be made is done without)
+        let others: Vec<_> = (1..threads.min(jobs.len()))
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, remove).ok())
+            .collect();
+        others.into_iter().fold(remove(), |done, other| {
+            done.and(
+                other
+                    .join()
+                    .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            )
+        })
+    })?;
+    for (at, name) in split.iter().rev() {
+        gone_is_done(unlinkat(&dirs[*at], name, AtFlags::REMOVEDIR))?;
+    }
+    Ok(())
+}
+
+/// Whether the first entry of `dir` is a directory.
+fn holds_directories(dir: BorrowedFd<'_>) -> io::Result<bool> {
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+            return Ok(entry.file_type() == FileType::Directory);
+        }
+    }
+    Ok(false)
+}
+
 /// Remove `name` of `dir`, and what is below it for a directory, without
 /// following a link.
 pub fn remove_at(dir: BorrowedFd<'_>, name: &OsStr, opts: &Remove) -> io::Result<()> {
@@ -392,6 +464,31 @@ mod tests {
             )
             .unwrap(),
         ));
+    }
+
+    #[test]
+    fn test_emptying_side_by_side_keeps_one_entry_and_follows_no_link() {
+        let _fds = FDS.locked();
+        let tmp = tempfile::tempdir().unwrap();
+        let (t, out) = (tmp.path().join("t"), tmp.path().join("out"));
+        for dir in ["00", "put/aa", "put/bb", "files/files/cc/dd", "empty"] {
+            std::fs::create_dir_all(t.join(dir)).unwrap();
+        }
+        std::fs::create_dir(&out).unwrap();
+        for file in ["pins", "f", "00/f", "put/aa/f", "files/files/cc/dd/f"] {
+            std::fs::write(t.join(file), "x").unwrap();
+        }
+        std::fs::write(out.join("f"), "x").unwrap();
+        for link in ["link", "00/link", "put/bb/link"] {
+            std::os::unix::fs::symlink(&out, t.join(link)).unwrap();
+        }
+        empty_side_by_side(open_root(&t).unwrap(), OsStr::new("pins")).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&t)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["pins"]);
+        assert!(out.join("f").exists());
     }
 
     /// The tree removed in a child test process whose limit of descriptors
