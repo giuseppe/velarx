@@ -20,6 +20,10 @@ pub const PROTO: u32 = 1;
 /// The most descriptors of one message.
 pub const MAX_FDS: usize = 16;
 
+/// The most reuse hints of one `Fetch` (a chunk is 16 KiB or more: a
+/// layer of a few GiB).
+pub const MAX_HINTS: usize = 1 << 18;
+
 /// The most bytes of the credentials in a sealed memory file.
 pub const MAX_ACCESS: u64 = 1 << 20;
 

@@ -15,7 +15,7 @@ use crate::activation;
 use crate::fetcher::fetch::{
     Ack, Answer, Blob, BlobReply, EventKind, Failure, FailureClass, FetchEvent, FetchReply,
     FetcherError, FileKind, NotLazy, Parts, ProbeReply, Probed, Reuse, TocSource, Urgency,
-    MAX_ACCESS, MAX_FDS, PROTO,
+    MAX_ACCESS, MAX_FDS, MAX_HINTS, PROTO,
 };
 use crate::fetcher::proto::{
     Ack as RegistryAck, Downloaded, Found, Hit, RegistryError, Remote, Tagged, MAX_ANSWER,
@@ -213,10 +213,6 @@ pub struct UnpackCall {
     /// Cancelled when the client goes away or the layer is cancelled
     pub cancel: Cancel,
 }
-
-/// The most reuse hints of one `Fetch` (a chunk is 16 KiB or more: a
-/// layer of a few GiB).
-const MAX_HINTS: usize = 1 << 18;
 
 /// The layers one scope keeps at once (each holds its staging directory
 /// and its table of contents until `Forget`).

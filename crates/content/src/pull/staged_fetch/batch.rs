@@ -241,10 +241,7 @@ impl StagedFetch {
             use futures::{StreamExt, TryStreamExt};
             let (names, bytes, name) = (&names, &bytes, name.as_str());
             let (sourced, breaker) = (&sourced, &breaker);
-            let batches: Vec<Vec<String>> = keys
-                .chunks(self.max_objects)
-                .map(<[String]>::to_vec)
-                .collect();
+            let batches = reuse.batches(&keys, self.max_objects);
             futures::stream::iter(batches)
                 .map(|batch: Vec<String>| async move {
                     let counts = Counts {
