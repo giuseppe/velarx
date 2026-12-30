@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The reuse hints of a fetch: the chunks of the store a fetcher may take.
 
-use crate::fetcher::fetch::Reuse;
+use crate::fetcher::fetch::{Reuse, MAX_HINTS};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -72,12 +72,37 @@ impl Reuses {
         Ok(self)
     }
 
-    /// The hints of the files `keys` and the one descriptor they name.
+    /// `keys` in the batches they are fetched in: at most `most` files, and
+    /// no more hints than a fetch takes, so that every chunk of the store is
+    /// named.  A file that alone has more of them is a batch of its own.
+    pub(super) fn batches(&self, keys: &[String], most: usize) -> Vec<Vec<String>> {
+        let mut batches: Vec<Vec<String>> = Vec::new();
+        let mut hints = 0;
+        for key in keys {
+            let of_key = self.by_key.get(key).map_or(0, Vec::len);
+            match batches.last_mut() {
+                Some(batch) if batch.len() < most && hints + of_key <= MAX_HINTS => {
+                    batch.push(key.clone());
+                }
+                _ => {
+                    batches.push(vec![key.clone()]);
+                    hints = 0;
+                }
+            }
+            hints += of_key;
+        }
+        batches
+    }
+
+    /// The hints of the files `keys` and the one descriptor they name: no
+    /// more than a fetch takes, which only a batch of one file can have (the
+    /// chunks past them are downloaded).
     pub(super) fn of(&self, keys: &[String]) -> io::Result<(Vec<Reuse>, Vec<OwnedFd>)> {
         let hints: Vec<Reuse> = keys
             .iter()
             .filter_map(|k| self.by_key.get(k))
             .flatten()
+            .take(MAX_HINTS)
             .map(|(chunk, offset, size)| Reuse {
                 chunk: chunk.clone(),
                 fd: 0,

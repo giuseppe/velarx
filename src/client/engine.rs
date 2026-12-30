@@ -12,7 +12,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use velarx_base::sync::Locked;
 use velarx_proto::build::MAX_FRAME;
 use velarx_proto::engine::{
-    ArtifactAddSpec, AttachOptions, ChangeKind, CheckpointFlags, CommitSpec, Compression,
+    calls_of, ArtifactAddSpec, AttachOptions, ChangeKind, CheckpointFlags, CommitSpec, Compression,
     Condition, DiffType, EngineError, EngineProxy, Filter, ImportSpec, InstanceSpec,
     LayerCompression, LogOptions, PlatformSpec, PodLogOptions, PullSpec, PushSpec, SessionReply,
     UpdateSpec, Waited,
@@ -23,7 +23,7 @@ use velarx_proto::workload::{
     ArtifactListed, ArtifactRecord, Committed, ContainerListed, ContainerRecord, ExecSpec,
     ImageHistoryEntry, ImageRecord, ImageRemoved, ImagesRemoved, ManifestRemoved, NetworkRecord,
     NetworkSpec, PodListed, PodLogLine, PodLogListed, PodRecord, PrunedImage, PushedImage,
-    SecretRecord, StatsListed, TransferStats, VolumeRecord, VolumeSpec,
+    SecretRecord, TransferStats, VolumeRecord, VolumeSpec,
 };
 use velarx_proto::workload::{
     EventListed, ImageHistoryListed, ImageListed, ImagePruneListed, NetworkListed, Pulled,
@@ -2260,19 +2260,53 @@ impl EngineClient {
         interval_ms: u64,
         each: &mut dyn FnMut(Vec<velarx_proto::workload::StatsRecord>) -> bool,
     ) -> ClientResult<()> {
-        let (mut sample, mut more) = (Vec::new(), true);
-        self.typed_once("ContainerStats", |conn| {
-            ask_each(
-                conn.container_stats(names.to_vec(), all, false, stream, Some(interval_ms)),
-                |listed: StatsListed| {
-                    // (the connection closes when `each` is done: the samples end)
-                    match listed.stats {
-                        Some(record) => sample.push(record),
-                        None => more = each(std::mem::take(&mut sample)),
+        use velarx_proto::zlink::futures_util::StreamExt;
+        trace_call("ContainerStats", || {
+            // a call and a connection for each part of the names, a sample
+            // being the samples of them all
+            let mut links = calls_of(names)
+                .map(|_| self.connect())
+                .collect::<ClientResult<Vec<_>>>()?;
+            let mut calls = links
+                .iter_mut()
+                .zip(calls_of(names))
+                .map(|(link, part)| {
+                    let call = link.conn.container_stats(
+                        part.to_vec(),
+                        all,
+                        false,
+                        stream,
+                        Some(interval_ms),
+                    );
+                    Ok(Box::pin(ready(call)?.map_err(call_error)?))
+                })
+                .collect::<Result<Vec<_>, CallError>>()
+                .map_err(client_error)?;
+            // (the connections close when `each` is done: the samples end)
+            loop {
+                let mut sample = Vec::new();
+                for replies in &mut calls {
+                    let before = sample.len();
+                    loop {
+                        let Some(reply) = ready(replies.next()).map_err(client_error)? else {
+                            return Ok(());
+                        };
+                        match answered(reply).map_err(client_error)?.stats {
+                            Some(record) => sample.push(record),
+                            None => break,
+                        }
                     }
-                    more
-                },
-            )
+                    // (none of a part: its containers are gone, the last
+                    // sample is empty)
+                    if sample.len() == before {
+                        sample.clear();
+                        break;
+                    }
+                }
+                if !each(sample) {
+                    return Ok(());
+                }
+            }
         })
     }
 
@@ -3159,36 +3193,44 @@ impl EngineClient {
         let index_annotations: std::collections::BTreeMap<String, String> =
             req.index_annotations.clone().into_iter().collect();
         match op {
-            ManifestOp::Create => self
-                .typed_access("ManifestCreate", &req.access, |conn, access, fds| {
-                    ask(conn.manifest_create(
-                        list,
-                        req.images.clone(),
-                        req.amend,
-                        req.all,
-                        req.tls_verify,
-                        index_annotations.clone(),
-                        instance.clone(),
-                        None,
-                        req.algorithm.clone(),
-                        access,
-                        fds,
-                    ))
-                })
-                .map(|id| id.id),
-            ManifestOp::Add => self
-                .typed_access("ManifestAddImages", &req.access, |conn, access, fds| {
-                    ask(conn.manifest_add_images(
-                        list,
-                        req.images.clone(),
-                        req.all,
-                        instance.clone(),
-                        req.tls_verify,
-                        access,
-                        fds,
-                    ))
-                })
-                .map(|id| id.id),
+            ManifestOp::Create => {
+                let mut parts = calls_of(&req.images);
+                let first = parts.next().unwrap_or_default();
+                let id = self
+                    .typed_access("ManifestCreate", &req.access, |conn, access, fds| {
+                        ask(conn.manifest_create(
+                            list,
+                            first.to_vec(),
+                            req.amend,
+                            req.all,
+                            req.tls_verify,
+                            index_annotations.clone(),
+                            instance.clone(),
+                            None,
+                            req.algorithm.clone(),
+                            access,
+                            fds,
+                        ))
+                    })?
+                    .id;
+                for part in parts {
+                    if let Err(e) = self.manifest_add_part(&id, part, req) {
+                        // (no list is left of a create that fails)
+                        if !req.amend {
+                            let _ = self.manifest_delete(&id);
+                        }
+                        return Err(e);
+                    }
+                }
+                Ok(id)
+            }
+            ManifestOp::Add => {
+                let mut id = String::new();
+                for part in calls_of(&req.images) {
+                    id = self.manifest_add_part(list, part, req)?;
+                }
+                Ok(id)
+            }
             ManifestOp::Annotate => self
                 .typed("ManifestAnnotate", |conn| {
                     ask(conn.manifest_annotate(
@@ -3214,6 +3256,27 @@ impl EngineClient {
     }
 
     /// A list, local or of a registry: podman's document of it.
+    /// Add `images`, at most those of one call, to a list: its id.
+    fn manifest_add_part(
+        &self,
+        list: &str,
+        images: &[String],
+        req: &ManifestRequest,
+    ) -> ClientResult<String> {
+        self.typed_access("ManifestAddImages", &req.access, |conn, access, fds| {
+            ask(conn.manifest_add_images(
+                list,
+                images.to_vec(),
+                req.all,
+                instance_spec(&req.instance),
+                req.tls_verify,
+                access,
+                fds,
+            ))
+        })
+        .map(|id| id.id)
+    }
+
     pub fn manifest_inspect(&self, list: &str, req: &ManifestRequest) -> ClientResult<Value> {
         let record = self.manifest_record(list, req.tls_verify, &req.access)?;
         Ok(velarx_shape::manifest::index_document(&record))

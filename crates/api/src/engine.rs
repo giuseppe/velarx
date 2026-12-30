@@ -26,10 +26,11 @@ use std::sync::Arc;
 use velarx_proto::buildspec::BuildSpec;
 use velarx_proto::connect::{self, filled_pipe, ConnectError};
 use velarx_proto::engine::{
-    ArtifactAddSpec, AttachOptions, CheckpointFlags, Checkpointed, CommitSpec, ContainerCreated,
-    ContainersPruned, EngineError, EngineProxy, Filter, ImportSpec, InstanceSpec, LayerCompression,
-    LogOptions, LoginReply, ManifestArtifactSpec, PathStat, PlatformSpec, PullSpec, PushSpec,
-    RemovedContainer, RestoreFlags, Restored, SearchHit, Stream, UpdateSpec, Waited,
+    calls_of, ArtifactAddSpec, AttachOptions, CheckpointFlags, Checkpointed, CommitSpec,
+    ContainerCreated, ContainersPruned, EngineError, EngineProxy, Filter, ImportSpec, InstanceSpec,
+    LayerCompression, LogOptions, LoginReply, ManifestArtifactSpec, PathStat, PlatformSpec,
+    PullSpec, PushSpec, RemovedContainer, RestoreFlags, Restored, SearchHit, Stream, UpdateSpec,
+    Waited,
 };
 use velarx_proto::pod::PodAction;
 use velarx_proto::retry::Retry;
@@ -216,21 +217,29 @@ pub(crate) fn check_args<T: serde::Serialize + ?Sized>(method: &str, args: &T) -
 
 /// The samples of the stats of containers that [`Engine::container_stats`]
 /// receives.
-pub struct Samples(tokio::sync::mpsc::Receiver<ApiResult<StatsListed>>);
+pub struct Samples(Vec<tokio::sync::mpsc::Receiver<ApiResult<StatsListed>>>);
 
 impl Samples {
     /// The next sample (none: the samples ended).
     pub async fn next(&mut self) -> Option<ApiResult<Vec<StatsRecord>>> {
         let mut sample = Vec::new();
-        loop {
-            match self.0.recv().await {
-                None if sample.is_empty() => return None,
-                None => return Some(Ok(sample)),
-                Some(Err(e)) => return Some(Err(e)),
-                Some(Ok(StatsListed { stats: Some(s) })) => sample.push(s),
-                Some(Ok(StatsListed { stats: None })) => return Some(Ok(sample)),
+        for replies in &mut self.0 {
+            let before = sample.len();
+            loop {
+                match replies.recv().await {
+                    None if sample.len() == before => return None,
+                    None => break,
+                    Some(Err(e)) => return Some(Err(e)),
+                    Some(Ok(StatsListed { stats: Some(s) })) => sample.push(s),
+                    Some(Ok(StatsListed { stats: None })) => break,
+                }
+            }
+            // (none of a part: its containers are gone, the sample is empty)
+            if sample.len() == before {
+                return Some(Ok(Vec::new()));
             }
         }
+        Some(Ok(sample))
     }
 }
 
@@ -755,13 +764,17 @@ impl Engine {
         stream: bool,
         interval_ms: Option<u64>,
     ) -> ApiResult<Samples> {
-        let names = names.to_vec();
-        replies_call!(
-            self,
-            container_stats(names, all, size, stream, interval_ms),
-            &(&names, all, size, stream, interval_ms)
-        )
-        .map(Samples)
+        // a call for each part of the names
+        let mut calls = Vec::new();
+        for part in calls_of(names) {
+            let names = part.to_vec();
+            calls.push(replies_call!(
+                self,
+                container_stats(names, all, size, stream, interval_ms),
+                &(&names, all, size, stream, interval_ms)
+            )?);
+        }
+        Ok(Samples(calls))
     }
 
     /// Start an exec session.  `upgraded`: the client sends input.  None
@@ -1374,27 +1387,43 @@ impl Engine {
         access: &RegistryAccess,
     ) -> ApiResult<String> {
         let (at, fds) = access_memfd(access)?;
+        let mut parts = calls_of(&images);
+        let first = parts.next().unwrap_or_default().to_vec();
         check_args(
             "manifest_create",
-            &(name, &images, &annotations, &instance, &subject),
+            &(name, &first, &annotations, &instance, &subject),
         )?;
-        raw_call!(
+        let instances = instance.clone();
+        let id = raw_call!(
             self,
             manifest_create(
                 name,
-                images,
+                first,
                 amend,
                 all,
                 tls_verify,
                 annotations,
-                instance,
+                instances,
                 subject,
                 None,
                 at,
                 fds
             )
-        )
-        .map(|r| r.id)
+        )?
+        .id;
+        for part in parts {
+            let added = self
+                .manifest_add_part(&id, part, all, instance.clone(), tls_verify, access)
+                .await;
+            if let Err(e) = added {
+                // (no list is left of a create that fails)
+                if !amend {
+                    let _ = engine_call!(self, manifest_remove(&id));
+                }
+                return Err(e);
+            }
+        }
+        Ok(id)
     }
 
     /// A manifest list as OCI's index.
@@ -1419,6 +1448,26 @@ impl Engine {
         tls_verify: bool,
         access: &RegistryAccess,
     ) -> ApiResult<String> {
+        let mut id = String::new();
+        for part in calls_of(&images) {
+            id = self
+                .manifest_add_part(name, part, all, instance.clone(), tls_verify, access)
+                .await?;
+        }
+        Ok(id)
+    }
+
+    /// Add `images`, at most those of one call, to a list: its id.
+    async fn manifest_add_part(
+        &self,
+        name: &str,
+        images: &[String],
+        all: bool,
+        instance: InstanceSpec,
+        tls_verify: bool,
+        access: &RegistryAccess,
+    ) -> ApiResult<String> {
+        let images = images.to_vec();
         let (at, fds) = access_memfd(access)?;
         check_args("manifest_add_images", &(name, &images, &instance))?;
         raw_call!(

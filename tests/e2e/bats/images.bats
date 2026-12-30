@@ -786,3 +786,34 @@ PY
     out=$($SH artifact push --sign-by-sigstore /p localhost/a:1 2>&1)
     check_match "artifact push --sign-by-sigstore" "^Error: --sign-by-sigstore is not supported: velarx signs no artifact" "$out"
 }
+
+# (a call to the engine names at most 64 images)
+@test "manifest create and add of more images than a call names" {
+    local i names=() list=localhost/e2e-many:$$
+    $SH image pull -q --tls-verify=false "$IMG" > /dev/null
+    for i in $(seq 1 64); do
+        $SH image tag "$IMG" "localhost/e2e-many-img:$i" > /dev/null
+        names+=("containers-storage:localhost/e2e-many-img:$i")
+    done
+    mkdir -p "$WORKDIR/many" && echo "$$" > "$WORKDIR/many/f"
+    tar -C "$WORKDIR/many" -cf "$WORKDIR/many.tar" f
+    $SH image import "$WORKDIR/many.tar" localhost/e2e-many-other:1 > /dev/null
+    other=containers-storage:localhost/e2e-many-other:1
+
+    $SH manifest create "$list" "${names[@]}" "$other" > /dev/null
+    check "create" 0 $?
+    check "the last image is in the list" 2 "$($SH manifest inspect "$list" | jq '.manifests | length')"
+    $SH manifest rm "$list" > /dev/null
+    out=$($SH manifest create "$list" "${names[@]}" containers-storage:localhost/nosuch 2>&1)
+    check "create with a bad image after the first call" 125 $?
+    $SH manifest exists "$list"
+    check "leaves no list" 1 $?
+
+    $SH manifest create "$list" > /dev/null
+    $SH manifest add "$list" "${names[@]}" "$other" > /dev/null
+    check "add" 0 $?
+    check "the last image is added" 2 "$($SH manifest inspect "$list" | jq '.manifests | length')"
+    $SH manifest rm "$list" > /dev/null
+    $SH image rm "${names[@]#containers-storage:}" localhost/e2e-many-other:1 > /dev/null
+    check "rmi of as many" 0 $?
+}

@@ -1114,9 +1114,11 @@ impl StagingFetcher for RegistryFetch {
             }
             FileKind::Signatures => {
                 let records = crate::signatures::of(&self.service, &pool, reference, max).await?;
-                let bytes = SignedRecord::encoded(records, max).ok_or_else(|| {
-                    FetcherError::unavailable(format!("{reference}: no signature"))
-                })?;
+                let bytes = SignedRecord::encoded(records, max)
+                    .map_err(|e| failed(format!("{reference}: {e}")))?
+                    .ok_or_else(|| {
+                        FetcherError::unavailable(format!("{reference}: no signature"))
+                    })?;
                 Ok((sealed(&bytes)?, None))
             }
             FileKind::Referrers => {

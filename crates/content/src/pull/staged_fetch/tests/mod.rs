@@ -11,7 +11,7 @@ use super::*;
 use crate::activation::Limits;
 use crate::fetcher::fetch::{
     EventKind, FetchEvent as Event, FetcherError, NotLazy, Parts, Probed, TocSource, Urgency,
-    MAX_FDS,
+    MAX_FDS, MAX_HINTS,
 };
 use crate::pull::chunked::Intake;
 use crate::pull::session::Session;
@@ -91,6 +91,49 @@ fn the_reuse_hints_hand_only_the_chunks() {
     assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
     // a file with no hints is given no descriptor
     assert!(reuse.of(&["sha256:g".to_string()]).unwrap().1.is_empty());
+}
+
+/// The files are batched so that a fetch names every chunk of the store it
+/// may (a fetcher refuses a call with more than MAX_HINTS); only a file that
+/// alone has more has some of its chunks left out.
+#[test]
+fn a_batch_has_no_more_reuse_hints_than_a_fetch_takes() {
+    let (store, staging) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let object = store.path().join("object");
+    std::fs::write(&object, b"0").unwrap();
+    let (from, dir) = (
+        File::open(&object).unwrap(),
+        File::open(staging.path()).unwrap(),
+    );
+    let mut reuse = Reuses::default();
+    let mut add = |key: &str, chunks: usize| {
+        for _ in 0..chunks {
+            reuse
+                .hint(&dir, key, "sha256:c".into(), &from, (0, 1))
+                .unwrap();
+        }
+    };
+    let third = MAX_HINTS / 3 + 1;
+    for key in ["a", "b", "c"] {
+        add(key, third);
+    }
+    add("big", MAX_HINTS + 1);
+    let reuse = reuse.sealed().unwrap();
+    let keys: Vec<String> = ["a", "b", "c", "none", "big", "last"]
+        .map(String::from)
+        .into();
+    let batches = reuse.batches(&keys, 4096);
+    assert_eq!(
+        batches,
+        [&["a", "b"][..], &["c", "none"], &["big"], &["last"]]
+    );
+    let hints: Vec<usize> = batches
+        .iter()
+        .map(|b| reuse.of(b).unwrap().0.len())
+        .collect();
+    assert_eq!(hints, [2 * third, third, MAX_HINTS, 0]);
+    // (and no more files than a call takes)
+    assert_eq!(reuse.batches(&keys, 1).len(), keys.len());
 }
 
 /// A fetcher that has the tables of the layers `has` (as `unpack`, which

@@ -8,8 +8,11 @@ use super::{route, Route};
 use crate::engine::engine_call;
 use crate::engine::ImageRemoveOptions;
 use serde_json::{json, Value};
-use velarx_proto::engine::{CommitSpec, ImportSpec, PlatformSpec, PullPolicy, PullSpec, PushSpec};
+use velarx_proto::engine::{
+    calls_of, CommitSpec, ImportSpec, PlatformSpec, PullPolicy, PullSpec, PushSpec,
+};
 use velarx_proto::retry::Retry;
+use velarx_proto::workload::ImagesRemoved;
 use velarx_proto::workload::{Pulled, Pushed};
 
 /// `GET /images/json`: podman's and Docker's list.
@@ -351,10 +354,30 @@ async fn remove_many(call: Call) -> ApiResult {
         call.q_bool("all", false)?,
         call.q_bool("lookupManifest", false)?,
     );
-    let r = engine_call!(
-        call.engine,
-        image_remove_many(images, force, ignore, noprune, all, manifest_list)
-    )?;
+    let mut parts = calls_of(&images).peekable();
+    let mut r: Option<ImagesRemoved> = None;
+    while let Some(part) = parts.next() {
+        let names = part.to_vec();
+        // (every image, with `all`, once those named are gone)
+        let all = all && parts.peek().is_none();
+        let one = engine_call!(
+            call.engine,
+            image_remove_many(names, force, ignore, noprune, all, manifest_list)
+        )?;
+        match &mut r {
+            None => r = Some(one),
+            Some(r) => {
+                // (the last refusal's code, 1 for images not known only)
+                if one.exit_code > 1 || r.exit_code == 0 {
+                    r.exit_code = one.exit_code;
+                }
+                r.deleted.extend(one.deleted);
+                r.untagged.extend(one.untagged);
+                r.errors.extend(one.errors);
+            }
+        }
+    }
+    let r = r.unwrap_or_else(|| unreachable!("there is a call at least"));
     // (Go's omitempty for the lists of ids; no errors are `null`)
     let mut report = serde_json::Map::new();
     if !r.deleted.is_empty() {

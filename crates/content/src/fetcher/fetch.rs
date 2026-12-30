@@ -20,6 +20,10 @@ pub const PROTO: u32 = 1;
 /// The most descriptors of one message.
 pub const MAX_FDS: usize = 16;
 
+/// The most reuse hints of one `Fetch` (a chunk is 16 KiB or more: a
+/// layer of a few GiB).
+pub const MAX_HINTS: usize = 1 << 18;
+
 /// The most bytes of the credentials in a sealed memory file.
 pub const MAX_ACCESS: u64 = 1 << 20;
 
@@ -259,12 +263,25 @@ impl SignedRecord {
     }
 
     /// The JSON of `records` merged, those with no signature left out;
-    /// None when no record is left or it is longer than `max`.
-    pub fn encoded(records: impl IntoIterator<Item = SignedRecord>, max: u64) -> Option<Vec<u8>> {
+    /// None when no record is left.  JSON longer than `max` is an error:
+    /// signatures that cannot be given are not none.
+    pub fn encoded(
+        records: impl IntoIterator<Item = SignedRecord>,
+        max: u64,
+    ) -> Result<Option<Vec<u8>>, String> {
         let mut records = Self::merged(records);
         records.retain(|r| !r.signatures.is_empty());
-        let bytes = serde_json::to_vec(&records).ok()?;
-        (!records.is_empty() && bytes.len() as u64 <= max).then_some(bytes)
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let bytes = serde_json::to_vec(&records).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > max {
+            return Err(format!(
+                "the signatures are too large to give: {} bytes, at most {max}",
+                bytes.len()
+            ));
+        }
+        Ok(Some(bytes))
     }
 }
 
@@ -624,7 +641,17 @@ mod signed_record_tests {
                 record("d", Some("linux/arm64"), &["c"]),
             ]
         );
-        let text = SignedRecord::encoded(merged.clone(), 4096).unwrap();
+        let text = SignedRecord::encoded(merged.clone(), 4096)
+            .unwrap()
+            .unwrap();
+        // too large is an error, only no signature is none
+        let length = text.len() as u64;
+        assert!(SignedRecord::encoded(merged.clone(), length)
+            .unwrap()
+            .is_some());
+        assert!(SignedRecord::encoded(merged.clone(), length - 1).is_err());
+        let unsigned = [record("d", None, &[])];
+        assert_eq!(SignedRecord::encoded(unsigned, 0), Ok(None));
         assert_eq!(
             serde_json::from_slice::<Vec<SignedRecord>>(&text).unwrap(),
             merged

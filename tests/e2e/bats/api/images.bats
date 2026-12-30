@@ -591,3 +591,19 @@ rc=125" "$out"
     check "Docker's distribution does not" true "$out"
     pm rmi -f "$ref" "$dst" > /dev/null 2>&1
 }
+
+# (a call of the API to the engine names at most 64 images)
+@test "removal of more images than a call names" {
+    local i q=
+    for i in $(seq 1 65); do
+        pm tag "$IMG" "localhost/many:$i" > /dev/null
+        q+="&images=localhost/many:$i"
+    done
+    # (a missing image in the first call and one in the last)
+    api -X DELETE "http://d/v5.0.0/libpod/images/remove?images=localhost/gone:1$q&images=localhost/gone:2" > "$WORKDIR/rm.json"
+    check "each name is untagged, in the order given" "$(seq -f 'localhost/many:%g' 1 65 | tr '\n' ' ')" \
+        "$(jq -r '.Untagged[]' "$WORKDIR/rm.json" | tr '\n' ' ')"
+    check "the errors, in the order given" "localhost/gone:1: image not known,localhost/gone:2: image not known" \
+        "$(jq -r '.Errors | join(",")' "$WORKDIR/rm.json")"
+    check "the exit code" 1 "$(jq -r .ExitCode "$WORKDIR/rm.json")"
+}
