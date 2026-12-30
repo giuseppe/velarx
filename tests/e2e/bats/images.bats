@@ -147,6 +147,16 @@ teardown_file () {
     check_match "push regenerates with another compression" "[0-9]+ uploaded, [0-9]+ mounted, [0-9]+ already" "$out"
 }
 
+# A blob in more repositories of a registry than a pusher is told of (5),
+# with the one its layer was pulled from: the later pushes still go.
+@test "push: to more repositories of a registry than the hints name" {
+    local i
+    for i in $(seq 1 7); do
+        run $SH image push -q --tls-verify=false "$IMG" "$REG/e2e/hints-$$-$i:1"
+        check "push to repository $i" 0 "$status"
+    done
+}
+
 # --all-tags: every tag of the repository; a manifest list with its
 # instances
 @test "push --all-tags and a manifest list" {

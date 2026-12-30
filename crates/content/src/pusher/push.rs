@@ -29,8 +29,10 @@ pub const MAX_ACCESS: u64 = 1 << 20;
 /// The most bytes of a manifest that `Commit` takes.
 pub const MAX_MANIFEST: u64 = 4 * 1024 * 1024;
 
-/// The most repositories a hint names for one object.
-pub const MAX_KNOWN_AT: usize = 16;
+/// The most repositories a hint names for one object: each that does not
+/// link it costs a round trip to the registry, and maybe a token, before
+/// the upload (podman tries as many).
+pub const MAX_KNOWN_AT: usize = 5;
 
 /// What an object is for the image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]

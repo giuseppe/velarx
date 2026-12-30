@@ -538,6 +538,14 @@ pub fn delete_image_rows(
                 (SELECT manifest_digest FROM images WHERE id = ?1)",
         [&owned],
     )?;
+    // (and the repositories of its configuration, a blob of no layer, when
+    // no other image has it: nothing else forgets them)
+    tx.execute(
+        "DELETE FROM blob_sources WHERE digest = (SELECT config_digest FROM images WHERE id = ?1)
+             AND NOT EXISTS (SELECT 1 FROM images
+                 WHERE config_digest = blob_sources.digest AND id != ?1)",
+        [&owned],
+    )?;
     let rows = tx.execute("DELETE FROM images WHERE id = ?1", [&owned])?;
     if rows == 0 {
         return Err(no_row());
@@ -659,6 +667,29 @@ mod tests {
     /// named by a sha512 is its 128 hex digits, its record is found by the
     /// digest with the algorithm, and a sha256 of the same bytes is another
     /// image.
+    /// The repositories of a configuration go with the last image that has
+    /// it (no layer forgets them).
+    #[tokio::test]
+    async fn the_repositories_of_a_configuration_go_with_its_last_image() {
+        let db = Database::open_in_memory().await.unwrap();
+        let (a, mut b) = (crate::testing::image("a"), crate::testing::image("b"));
+        b.config_digest = a.config_digest;
+        db.insert_image(&a).await.unwrap();
+        db.insert_image(&b).await.unwrap();
+        let config = a.config_digest;
+        db.add_blob_sources(vec![crate::schema::BlobSource {
+            digest: config,
+            registry: "r".into(),
+            repository: "x".into(),
+        }])
+        .await
+        .unwrap();
+        db.delete_image("a").await.unwrap();
+        assert_eq!(db.blob_sources(&config, "r").await.unwrap(), ["x"]);
+        db.delete_image("b").await.unwrap();
+        assert!(db.blob_sources(&config, "r").await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn an_image_named_by_a_sha512_keeps_its_algorithm() {
         let db = Database::open_in_memory().await.unwrap();
