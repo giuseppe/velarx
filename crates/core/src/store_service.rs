@@ -295,7 +295,8 @@ pub enum StoreError {
     /// that is not `sha256:` and 64 lowercase hex digits or `sha512:` and
     /// 128
     InvalidArgument { reason: String },
-    /// The store cannot answer now (its database)
+    /// The store cannot answer now (its database), or, for `Signatures`, it
+    /// has some and they are larger than `max`
     Unavailable { reason: String },
     /// The store has nothing to give: no such image; for `Index` and
     /// `Profile`: no file, because the store has none for it, or it is
@@ -323,7 +324,7 @@ impl std::fmt::Display for StoreError {
 impl std::error::Error for StoreError {}
 
 /// What a call that has nothing to give answers: the store has none for it,
-/// or it is larger than `max`.
+/// or (an index, a profile) it is larger than `max`.
 fn none_to_give(what: &str, of: &str) -> StoreError {
     StoreError::NotFound {
         reason: format!("no {what} to give for {:?}", short(of)),
@@ -835,7 +836,7 @@ impl StoreService {
     /// The records of the signatures kept with the pulls of `reference` (a
     /// manifest digest, or a `repository:tag`) in a file with no name, as
     /// `GetFile` of signatures carries them (at most [`MAX_RECORDS`], and the file
-    /// at most `max` bytes).
+    /// at most `max` bytes: more is an error, never none).
     pub async fn signatures_of(
         &self,
         reference: &str,
@@ -860,7 +861,7 @@ impl StoreService {
                 });
             }
         }
-        let Some(text) = SignedRecord::encoded(records, max) else {
+        let Some(text) = SignedRecord::encoded(records, max).map_err(unavailable)? else {
             return Ok(None);
         };
         let staging = self.inner.staging.clone();
@@ -1842,7 +1843,7 @@ mod tests {
     }
 
     /// The signatures of the pulls are given as records, by digest and by
-    /// name, and nothing when there is none or they are too large.
+    /// name, nothing when there is none, and an error when they are too large.
     #[tokio::test]
     async fn the_signatures_of_a_name_are_given_as_records() {
         use std::os::unix::fs::FileExt;
@@ -1879,7 +1880,9 @@ mod tests {
             // (the signatures of the pulls together, each once)
             assert_eq!(got[0].signatures.len(), 3, "{reference}");
         }
-        assert!(records(service.signatures_of("r.io/a:1", 10).await.unwrap()).is_none());
+        // (signatures the store has and cannot give are not none)
+        let e = service.signatures_of("r.io/a:1", 10).await.unwrap_err();
+        assert!(matches!(e, StoreError::Unavailable { .. }), "{e}");
         assert!(records(service.signatures_of("r.io/b:1", 4096).await.unwrap()).is_none());
         // (a pull that found no signature has none to give)
         assert!(records(service.signatures_of("r.io/a:2", 4096).await.unwrap()).is_none());

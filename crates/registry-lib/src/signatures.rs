@@ -956,7 +956,7 @@ mod tests {
             platform: None,
             signatures: found.blobs,
         };
-        assert!(SignedRecord::encoded([record], max).is_some());
+        assert!(SignedRecord::encoded([record], max).unwrap().is_some());
     }
 
     /// What is kept of the referrers is bounded by the budget of the

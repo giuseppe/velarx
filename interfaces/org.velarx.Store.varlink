@@ -140,7 +140,8 @@ method Subscribe() -> (
 # 128
 error InvalidArgument (reason: string)
 
-# The store cannot answer now (its database)
+# The store cannot answer now (its database), or, for `Signatures`, it
+# has some and they are larger than `max`
 error Unavailable (reason: string)
 
 # The store has nothing to give: no such image; for `Index` and

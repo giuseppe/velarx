@@ -646,7 +646,9 @@ impl StagingFetcher for PeerSource {
                 let records = answers.iter().flat_map(|answer| {
                     serde_json::from_slice::<Vec<SignedRecord>>(answer).unwrap_or_default()
                 });
-                let Some(bytes) = SignedRecord::encoded(records, max) else {
+                let bytes = SignedRecord::encoded(records, max)
+                    .map_err(|e| FetcherError::failed(format!("{reference}: {e}")))?;
+                let Some(bytes) = bytes else {
                     return Err(FetcherError::unavailable(
                         self.nobody(&format!("{reference}: no peer has a signature"))
                             .await,
