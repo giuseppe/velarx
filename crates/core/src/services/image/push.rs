@@ -18,7 +18,7 @@ use velarx_content::layer::writer::{
     write_canonical_layer, write_layer_level, Compression, Written,
 };
 use velarx_content::push::staged_push::{Destinations, How, StagedPush};
-use velarx_content::pusher::push::{Object, Role};
+use velarx_content::pusher::push::{Object, Role, MAX_KNOWN_AT};
 use velarx_db::BlobSource;
 
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -1295,7 +1295,7 @@ impl PushWorker {
 
     /// The repositories of the destination's registry known to have the blob:
     /// where it was fetched from or pushed to, the latest first, then the one
-    /// the record of its layer names.
+    /// the record of its layer names; no more than a pusher takes.
     async fn mount_sources(
         &self,
         digest: &Digest,
@@ -1321,6 +1321,8 @@ impl PushWorker {
         from.retain(|r| *r != destination.repository);
         let mut seen = std::collections::HashSet::new();
         from.retain(|r| seen.insert(r.clone()));
+        // (the record's may be one more than the store kept)
+        from.truncate(MAX_KNOWN_AT);
         from
     }
 

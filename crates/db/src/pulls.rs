@@ -251,14 +251,39 @@ pub(super) fn write_image(tx: &rusqlite::Transaction, pull: &PullCommit) -> rusq
     Ok(())
 }
 
+/// The most repositories of one registry remembered for a blob, the last
+/// ones it was seen in: a pusher is told no more than this anyway.
+const BLOB_SOURCES_KEPT: usize = 5;
+
+/// Record that `source.repository` has the blob, as the latest of its
+/// registry (nothing is written when it already is), and forget the
+/// repositories past the [`BLOB_SOURCES_KEPT`] latest.
 pub(super) fn add_blob_source(
     tx: &rusqlite::Transaction,
     source: &BlobSource,
 ) -> rusqlite::Result<()> {
-    tx.execute(
-        "INSERT OR IGNORE INTO blob_sources (digest, registry, repository) VALUES (?1, ?2, ?3)",
-        rusqlite::params![source.digest, source.registry, source.repository],
-    )?;
+    let params = rusqlite::params![source.digest, source.registry, source.repository];
+    // (REPLACE gives the row a new rowid, which is the order they are read in)
+    let recorded = tx
+        .prepare_cached(
+            "INSERT OR REPLACE INTO blob_sources (digest, registry, repository)
+             SELECT ?1, ?2, ?3 WHERE ?3 IS NOT
+                 (SELECT repository FROM blob_sources WHERE digest = ?1 AND registry = ?2
+                  ORDER BY rowid DESC LIMIT 1)",
+        )?
+        .execute(params)?;
+    if recorded > 0 {
+        tx.prepare_cached(
+            "DELETE FROM blob_sources WHERE rowid IN
+                 (SELECT rowid FROM blob_sources WHERE digest = ?1 AND registry = ?2
+                  ORDER BY rowid DESC LIMIT -1 OFFSET ?3)",
+        )?
+        .execute(rusqlite::params![
+            source.digest,
+            source.registry,
+            BLOB_SOURCES_KEPT as i64
+        ])?;
+    }
     Ok(())
 }
 
@@ -314,6 +339,40 @@ mod tests {
     use super::*;
     use crate::test_support::{data_version, m_digest};
     use velarx_types::digest::Algorithm;
+
+    /// The repositories of a blob are the latest it was seen in, the latest
+    /// first and no more than [`BLOB_SOURCES_KEPT`] a registry; seeing the
+    /// latest again writes nothing.
+    #[tokio::test]
+    async fn only_the_latest_repositories_of_a_blob_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let db = Database::open(&path).await.unwrap();
+        let other = Database::open(&path).await.unwrap();
+        let digest = m_digest();
+        let source = |registry: &str, i: usize| BlobSource {
+            digest,
+            registry: registry.into(),
+            repository: format!("r{i}"),
+        };
+        let names = |from: &[usize]| from.iter().map(|i| format!("r{i}")).collect::<Vec<_>>();
+        db.add_blob_sources(vec![source("b", 0)]).await.unwrap();
+        for i in 0..BLOB_SOURCES_KEPT + 4 {
+            db.add_blob_sources(vec![source("a", i)]).await.unwrap();
+        }
+        let mut latest: Vec<usize> = (4..BLOB_SOURCES_KEPT + 4).rev().collect();
+        assert_eq!(db.blob_sources(&digest, "a").await.unwrap(), names(&latest));
+        // (the other registry has its own)
+        assert_eq!(db.blob_sources(&digest, "b").await.unwrap(), names(&[0]));
+        // one seen again is the latest again
+        db.add_blob_sources(vec![source("a", 4)]).await.unwrap();
+        latest.retain(|&i| i != 4);
+        latest.insert(0, 4);
+        assert_eq!(db.blob_sources(&digest, "a").await.unwrap(), names(&latest));
+        let before = data_version(&other).await;
+        db.add_blob_sources(vec![source("a", 4)]).await.unwrap();
+        assert_eq!(data_version(&other).await, before);
+    }
 
     /// The signatures of a pull are found by the digest of its manifest, and
     /// by its name and tag (also when it was pulled by a digest as well), not
