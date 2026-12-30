@@ -2091,7 +2091,15 @@ async fn replay_claim(
             for e in &mut toc.entries {
                 e.fsverity = None;
             }
+            let ahead = ahead::ReadAhead::new(
+                toc.entries
+                    .iter()
+                    .filter(|e| e.has_content())
+                    .filter_map(|e| Some(handed.get(&e.content_key()?)?.path.clone()))
+                    .collect(),
+            );
             let mut source = StagedFiles {
+                ahead,
                 index: tarsplit::content_index(&toc),
                 store,
                 handed,
@@ -2252,6 +2260,8 @@ async fn unpack_by_index(
 struct StagedFiles {
     index: ContentIndex,
     store: Option<(Arc<super::session::Session>, HashMap<String, String>)>,
+    /// The handed files, read ahead
+    ahead: Option<ahead::ReadAhead>,
     /// What the intake holds, by the key of each file
     handed: HashMap<String, Copied>,
     /// The files opened, by their key (a file of two names is one copy)
@@ -2278,7 +2288,11 @@ impl Contents for &mut StagedFiles {
             if copy.size != size {
                 return Err(invalid(format!("invalid content for `{norm}`")));
             }
-            let reader = File::open(&copy.path)?;
+            let reader: Box<dyn Read + Send> =
+                match self.ahead.as_mut().and_then(|a| a.take(&copy.path)) {
+                    Some(data) => Box::new(io::Cursor::new(data)),
+                    None => Box::new(File::open(&copy.path)?),
+                };
             let copy = self
                 .used
                 .insert(digest.clone())
@@ -2290,7 +2304,7 @@ impl Contents for &mut StagedFiles {
                 copy,
                 verified: true,
             });
-            return Ok(Box::new(reader));
+            return Ok(reader);
         }
         let stored = self.store.as_ref().and_then(|(sink, hints)| {
             let object = hints.get(&digest)?;
@@ -2541,6 +2555,7 @@ pub fn file_chunks(
     })
 }
 
+mod ahead;
 #[cfg(test)]
 mod index_tests;
 #[cfg(test)]
