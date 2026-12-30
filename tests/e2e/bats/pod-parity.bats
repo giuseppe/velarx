@@ -170,6 +170,17 @@ running_pod () {
     check_match "is said" "filter input must be in the form of filter=value: name is invalid" "$out"
 }
 
+# (a call to the engine names at most 64 containers)
+@test "pod stats of a pod with more containers than a call names" {
+    local i
+    sh_ pod create --name many > /dev/null
+    for i in $(seq 1 64); do
+        sh_ create --pod many "$IMAGE" true > /dev/null
+    done
+    check "a row for each, the infra container too" 65 "$(sh_ pod stats --no-stream --format '{{.CID}}' many | sort -u | wc -l)"
+    sh_ pod rm -t 0 -f many > /dev/null
+}
+
 @test "pod stats: --format, --no-stream, --latest, --all" {
     running_pod sta stb
     out=$(sh_ pod stats --no-stream)

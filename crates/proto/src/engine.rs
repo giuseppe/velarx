@@ -100,8 +100,15 @@ pub const MAX_CONTAINER_SPEC: usize = 4 << 20;
 /// unbounded argument and does not.
 pub const MAX_ARG_BYTES: usize = 32 * 1024;
 
-/// The most filters of a call.
+/// The most filters of a call, and names in one.
 pub const MAX_FILTERS: usize = 64;
+
+/// The names of each of the calls that name `names`, at most
+/// [`MAX_FILTERS`] in one: one call of none when there are none.
+pub fn calls_of(names: &[String]) -> impl Iterator<Item = &[String]> {
+    let none = names.is_empty().then_some(names);
+    none.into_iter().chain(names.chunks(MAX_FILTERS))
+}
 
 /// What `GetInfo` answers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]

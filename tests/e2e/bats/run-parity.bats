@@ -1631,3 +1631,27 @@ for m in tarfile.open(sys.argv[1]):
         sh_ container rm -f -t 0 pindot-c > /dev/null 2>&1
     done
 }
+
+# (a call to the engine names at most 64 containers)
+@test "stats of more containers than a call names" {
+    local i names=() line
+    for i in $(seq -w 1 65); do
+        sh_ create --name "many$i" "$IMAGE" true > /dev/null
+        names+=("many$i")
+    done
+    check "a row for each, in the order given" "${names[*]}" "$(sh_ stats --no-stream --format '{{.Name}}' "${names[@]}" | tr '\n' ' ' | sed 's/ $//')"
+    out=$(sh_ stats --no-stream "${names[@]}" nosuch 2> "$WORKDIR/stats.err")
+    check "a name that is not there fails" 125 $?
+    check "before anything is printed" "" "$out"
+    check_match "and is named" "nosuch" "$(cat "$WORKDIR/stats.err")"
+
+    # two samples of a stream, which ends when the containers are removed
+    exec 4< <(timeout 60 "$SH" stats --interval 1 --no-reset --format '{{.Name}}' "${names[@]}" 2> /dev/null 3>&-)
+    for i in $(seq 1 130); do
+        read -r -t 30 line <&4 || break
+    done
+    check "the second sample is whole" many65 "$line"
+    sh_ container rm -f -t 0 "${names[@]}" > /dev/null
+    cat <&4 > /dev/null
+    exec 4<&-
+}

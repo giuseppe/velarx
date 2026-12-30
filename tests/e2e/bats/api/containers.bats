@@ -795,3 +795,20 @@ second
 third" "$(pm logs jfl 2>&1)"
     pm rm -f -t 0 jfl > /dev/null 2>&1
 }
+
+# (a call of the API to the engine names at most 64 containers)
+@test "libpod stats of more containers than a call names" {
+    local i q=
+    for i in $(seq -w 1 65); do
+        pm create --name "many$i" "$IMG" true > /dev/null
+        q+="&containers=many$i"
+    done
+    check "a row for each, in the order given" "$(seq -f 'many%02g' 1 65 | tr '\n' ' ')" \
+        "$(api "http://d/v5.0.0/libpod/containers/stats?stream=false$q" | jq -r '.Stats[].Name' | tr '\n' ' ')"
+    out=$(api -o /dev/null -w '%{http_code}' "http://d/v5.0.0/libpod/containers/stats?stream=false$q&containers=nosuch")
+    check "a name that is not there is a 404" 404 "$out"
+    # the first two reports of a stream
+    out=$(api -N "http://d/v5.0.0/libpod/containers/stats?interval=1$q" | head -n 2 | jq -r '.Stats | length' | tr '\n' ' ')
+    check "a stream has them all in each report" "65 65 " "$out"
+    pm rm -t 0 -f $(seq -f 'many%02g' 1 65) > /dev/null
+}

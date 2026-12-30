@@ -61,6 +61,17 @@ mkpod () {
 # The containers of a pod join the namespaces of its infra container that
 # the pod shares.
 
+# (a call of the API to the engine names at most 64 containers)
+@test "pod stats of a pod with more containers than a call names" {
+    local i
+    mkpod --name many > /dev/null
+    for i in $(seq 1 64); do
+        pm create --pod many "$IMG" true > /dev/null
+    done
+    check "a row for each, the infra container too" 65 "$(pm pod stats --no-stream --format '{{.CID}}' many | grep -Ec '^[0-9a-f]{12}')"
+    pm pod rm -t 0 -f many > /dev/null
+}
+
 @test "the members of a pod share its namespaces" {
     pm pod create --name nspod --infra-image "$IMG" --infra-command "sleep 1000" > /dev/null
     pm run -d --pod nspod --name nsm1 "$IMG" sleep 1000 > /dev/null

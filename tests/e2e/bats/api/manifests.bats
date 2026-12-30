@@ -341,3 +341,24 @@ $blobs" "$(test_manifest_artifact ',"artifact_type":"text/plain"' "$reg" "$t")"
     "$CLI" manifest rm cart > /dev/null
     rm -f "$WORKDIR/zeroes"
 }
+
+# (a call of the API to the engine names at most 64 images)
+@test "manifest create and add of more images than a call names" {
+    local i q= names=
+    for i in $(seq 1 65); do
+        pm tag "$IMG" "localhost/many:$i" > /dev/null
+        q+="&images=containers-storage:localhost/many:$i"
+        names+=",\"containers-storage:localhost/many:$i\""
+    done
+    check "create" 201 "$(req POST "/v4.0.0/libpod/manifests/manyc?${q#&}")"
+    # (a name without a transport is a registry's, which the engine asks:
+    # this one does not answer)
+    check "create of one that fails after the first call" 500 "$(req POST "/v4.0.0/libpod/manifests/manyf?${q#&}&images=localhost/nosuch")"
+    check "leaves no list" 404 "$(req GET /v4.0.0/libpod/manifests/manyf/exists)"
+    req POST /v4.0.0/libpod/manifests/manya > /dev/null
+    check "add (3.x)" 200 "$(req POST /v3.4.0/libpod/manifests/manya/add "{\"images\":[${names#,}]}")"
+    check "add (4.x)" 200 "$(req PUT /v4.0.0/libpod/manifests/manya "{\"operation\":\"update\",\"images\":[${names#,}]}")"
+    check "which reports every image" 65 "$(body '.images | length')"
+    pm manifest rm manyc > /dev/null
+    pm manifest rm manya > /dev/null
+}
