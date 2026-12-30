@@ -99,6 +99,12 @@ impl Drop for LayerStaging {
             return;
         }
         let path = self.root.join(LAYERS).join(&self.stem);
+        // (the files side by side; what that leaves, and its error, is the
+        // removal's below)
+        let _ = self
+            .dir
+            .try_clone()
+            .and_then(|d| velarx_base::tree::empty_side_by_side(d.into(), "".as_ref()));
         if let Err(e) = velarx_base::tree::remove_dir_all(&path) {
             if e.kind() != io::ErrorKind::NotFound {
                 debug!("The staging {}: {e}", path.display());

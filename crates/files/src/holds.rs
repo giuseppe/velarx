@@ -243,18 +243,7 @@ impl Hold {
     /// with is gone, what it still uses of the store is pinned until the
     /// last user lets go.
     pub fn clear(&self) -> io::Result<()> {
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            if entry.file_name() == PINS {
-                continue;
-            }
-            if entry.file_type()?.is_dir() {
-                velarx_base::tree::remove_dir_all(entry.path())?;
-            } else {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        Ok(())
+        velarx_base::tree::empty_side_by_side(open_dir(&self.dir)?.into(), PINS.as_ref())
     }
 
     /// Pin the `items` of `kind` ([`LAYER`], [`IMAGE`], [`FILE`]): what the
