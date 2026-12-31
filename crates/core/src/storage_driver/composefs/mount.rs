@@ -289,10 +289,19 @@ impl ComposefsDriver {
     ) -> std::io::Result<Lowers> {
         use velarx_runtime::imagemount::{lease, mount_erofs, Parts};
         let m = &p.m;
-        let metas = images
-            .iter()
-            .map(|image| mount_erofs(image, self.options.superblock_share))
-            .collect::<std::io::Result<Vec<_>>>()?;
+        // (overlayfs takes no file system twice: an image the manifest has
+        // again is one lower layer, the topmost, as the copy below it adds
+        // nothing)
+        let mut metas = Vec::new();
+        let mut mounted = Vec::new();
+        for image in images {
+            let meta = mount_erofs(image, self.options.superblock_share)?;
+            let dev = rustix::fs::fstat(&meta)?.st_dev;
+            if !mounted.contains(&dev) {
+                mounted.push(dev);
+                metas.push(meta);
+            }
+        }
         let data = std::iter::once(&m.objects)
             .chain(&m.more_objects)
             .map(|dir| open_dir(dir))
