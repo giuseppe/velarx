@@ -7,7 +7,6 @@ use super::session::Session;
 use super::LayerReport;
 use bytes::Bytes;
 use std::io::{self, Read};
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use velarx_files::sparse::{read_sparse, zeros, Piece};
@@ -19,7 +18,7 @@ pub const FRAME_SIZE: usize = 1024 * 1024;
 
 /// Files up to this size are kept in memory, hashed and written under their
 /// final name: no temporary file, no rename.
-const SMALL_FILE: u64 = 256 * 1024;
+pub(super) const SMALL_FILE: u64 = 256 * 1024;
 
 /// From this size on, the digests of a file of a layer made here are each
 /// computed on a thread of its own (below it the threads cost more than they
@@ -184,7 +183,24 @@ pub(super) fn read_content(
     })
 }
 
-/// Write the content of a regular file to the session.  Both digests of the
+/// [`stage_file`] of the content of a small file, which is in memory.
+pub(super) fn stage_bytes(
+    session: &Session,
+    alg: Algorithm,
+    data: &[u8],
+) -> io::Result<StagedFile> {
+    let content = Digest::of(alg, data).to_string();
+    let verity = velarx_storage::fsverity_digest_of(alg, data);
+    let (key, added) = session.put_measured(&content, &verity, data)?;
+    Ok(StagedFile {
+        key,
+        content,
+        added,
+    })
+}
+
+/// Write the content of a regular file larger than [`SMALL_FILE`] to the
+/// session.  Both digests of the
 /// content are made in the one pass over its bytes: its hash in `alg` (the
 /// algorithm of the digests of its layer), which the layer knows it by, and
 /// its fs-verity digest, which the store names it by; a file the store has is
@@ -197,19 +213,6 @@ pub(super) fn stage_file(
     size: u64,
     seen: &mut dyn FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<StagedFile> {
-    if size <= SMALL_FILE {
-        let mut data = vec![0u8; size as usize];
-        entry.read_exact_at(&mut data, 0)?;
-        seen(&data)?;
-        let content = Digest::of(alg, &data).to_string();
-        let verity = velarx_storage::fsverity_digest_of(alg, &data);
-        let (key, added) = session.put_measured(&content, &verity, &data)?;
-        return Ok(StagedFile {
-            key,
-            content,
-            added,
-        });
-    }
     let (file, path) = session.create_temp()?;
     let mut hasher = file_hasher(size, DigestWriter::new(alg));
     let mut verity = file_hasher(size, velarx_storage::VerityHasher::new(alg));

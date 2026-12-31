@@ -9,7 +9,8 @@
 
 use super::entry::{self, FileUse, MAX_ENTRIES};
 use super::session::Session;
-use super::stream::{file_hasher, read_content, stage_file, Ingested, StagedFile};
+use super::stagers::Stagers;
+use super::stream::{file_hasher, read_content, stage_file, Ingested, StagedFile, SMALL_FILE};
 use super::tar::{Header, Kind};
 use super::LayerReport;
 use crate::layer::dirtar::{self, check_after, open_content, Content, Out};
@@ -17,6 +18,7 @@ use rustix::fd::BorrowedFd;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use velarx_storage::{canonical, Toc, TocEntry, TocEntryType, TOC_VERSION_CANONICAL};
 use velarx_types::digest::{Algorithm, Digest, DigestWriter, Offloaded};
@@ -62,6 +64,7 @@ struct MadeOut<'a> {
     entries: Vec<TocEntry>,
     files: Vec<FileUse>,
     report: LayerReport,
+    stagers: Stagers,
 }
 
 fn kind_of(t: tar::EntryType) -> io::Result<Kind> {
@@ -146,6 +149,20 @@ impl MadeOut<'_> {
     }
 }
 
+/// What staging a file gave, in the report, the entry of the file and its
+/// use.
+fn took(report: &mut LayerReport, e: &mut TocEntry, file: &mut FileUse, staged: StagedFile) {
+    if staged.added {
+        report.fetched_files += 1;
+    } else {
+        report.reused_files += 1;
+    }
+    e.fsverity = velarx_storage::to_toc(&staged.key);
+    file.digest = staged.key;
+    e.chunk_digest = Some(staged.content.clone());
+    e.digest = Some(staged.content);
+}
+
 impl Out for MadeOut<'_> {
     fn pax(&mut self, records: &[(String, &[u8])]) -> io::Result<()> {
         for (k, v) in records {
@@ -181,30 +198,35 @@ impl Out for MadeOut<'_> {
                 } if self.session.holds_object(verity, size)? => Some(*verity),
                 _ => None,
             };
+            let at = self.files.len();
+            self.files.push(FileUse {
+                digest: String::new(),
+                size,
+            });
             let staged = match known {
                 Some(verity) => {
                     let mut hasher = file_hasher(size, DigestWriter::new(self.alg));
                     read_content(file, size, &mut hasher, &mut seen, &mut |_| Ok(()))?;
-                    StagedFile {
+                    Some(StagedFile {
                         key: verity.to_string(),
                         content: hasher.finish().finalize().to_string(),
                         added: false,
-                    }
+                    })
                 }
-                None => stage_file(self.session, self.alg, file, size, &mut seen)?,
+                // (a small file is staged beside the walk: its entry gets
+                // its digests when the walk is over)
+                None if size <= SMALL_FILE => {
+                    let mut data = vec![0u8; size as usize];
+                    file.read_exact_at(&mut data, 0)?;
+                    seen(&data)?;
+                    self.stagers.stage(self.entries.len(), at, data)?;
+                    None
+                }
+                None => Some(stage_file(self.session, self.alg, file, size, &mut seen)?),
             };
-            if staged.added {
-                self.report.fetched_files += 1;
-            } else {
-                self.report.reused_files += 1;
+            if let Some(staged) = staged {
+                took(&mut self.report, &mut e, &mut self.files[at], staged);
             }
-            self.files.push(FileUse {
-                digest: staged.key.clone(),
-                size,
-            });
-            e.fsverity = velarx_storage::to_toc(&staged.key);
-            e.chunk_digest = Some(staged.content.clone());
-            e.digest = Some(staged.content);
         }
         let padding = (BLOCK - size % BLOCK) % BLOCK;
         if padding > 0 {
@@ -283,8 +305,17 @@ pub fn from_walk(
         entries: Vec::new(),
         files: Vec::new(),
         report: LayerReport::default(),
+        stagers: Stagers::new(session.clone(), alg),
     };
     walk(&mut out)?;
+    for (entry, file, staged) in out.stagers.finish()? {
+        took(
+            &mut out.report,
+            &mut out.entries[entry],
+            &mut out.files[file],
+            staged,
+        );
+    }
     // (what the walk gave is what the stream was hashed as: the layer
     // is not made unless the table says the same tar)
     canonical::validate_entries(&out.entries).map_err(|e| {
@@ -395,6 +426,71 @@ mod tests {
         assert_eq!(made.diff_id, Digest::of(alg, &tar));
         canonical::validate_tar(&tar[..]).unwrap();
         assert_eq!(made.files.len(), 4);
+    }
+
+    /// The small files are staged beside the walk, in any order: each
+    /// entry has the digests of its own file, and a content that is there
+    /// twice is staged once.
+    #[test]
+    fn many_small_files_have_each_their_own_digests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let content = |i: usize| format!("{}", i % 150).repeat(i % 150 * 7 + 1);
+        for i in 0..300 {
+            std::fs::write(root.join(format!("f{i:03}")), content(i)).unwrap();
+        }
+        let fd = rustix::fs::openat(
+            rustix::fs::CWD,
+            &root,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let alg = Algorithm::Sha256;
+        let sink = session(tmp.path(), "walk");
+        let walk = || {
+            from_dir(
+                rustix::fd::AsFd::as_fd(&fd),
+                &dirtar::Options::default(),
+                &sink,
+                alg,
+                u64::MAX,
+                Box::new(|_| Ok(())),
+            )
+        };
+        let (made, _) = walk().unwrap();
+        assert_eq!(made.toc.entries.len(), 300);
+        for (i, (e, file)) in made.toc.entries.iter().zip(&made.files).enumerate() {
+            let data = content(i);
+            assert_eq!(e.name, format!("./f{i:03}"));
+            assert_eq!(e.digest, Some(Digest::of(alg, data.as_bytes()).to_string()));
+            assert_eq!(e.content_key().unwrap(), file.digest);
+            assert_eq!(sink.content(&file.digest), data.as_bytes());
+        }
+        // (two threads that stage the same content at once: one keeps it)
+        assert_eq!(made.report.fetched_files, 150);
+        assert_eq!(made.report.reused_files, 150);
+        // a file that cannot be written fails the layer
+        std::fs::remove_dir_all(sink.dir()).unwrap();
+        std::fs::write(root.join("new"), b"not staged yet").unwrap();
+        let fd = rustix::fs::openat(
+            rustix::fs::CWD,
+            &root,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        from_dir(
+            rustix::fd::AsFd::as_fd(&fd),
+            &dirtar::Options::default(),
+            &sink,
+            alg,
+            u64::MAX,
+            Box::new(|_| Ok(())),
+        )
+        .map(|_| ())
+        .unwrap_err();
     }
 
     /// A sparse file is staged sparse, with the digests and the diff id of
