@@ -11,8 +11,8 @@
 # registry has uploads nothing, a pushed image that was pulled, and
 # `system check`.  The base is $BASE pushed again by velarx.  An image of
 # containers/storage (`alpine-plain:chunked`), whose TOCs give no
-# fs-verity digests, is refused, lazily or not, before anything is stored; a
-# lazy pull of the images pushed with gzip or uncompressed is refused.  skopeo (the
+# fs-verity digests, is pulled whole, and refused lazily before anything is
+# stored; a lazy pull of the images pushed with gzip or uncompressed is refused.  skopeo (the
 # containers image library, no store) reads the images too.  Rootless.
 #
 # The tests share one daemon at a time, on the store the last `use_store`
@@ -246,17 +246,18 @@ print(len(e) > 0 and ok)')
 # pushed again with another compression (it states its merged EROFS) and back
 # as zstd:chunked, which the layer writer makes: the base of the build
 
-@test "base: TOCs without fs-verity digests are refused, lazily or not" {
+@test "base: TOCs without fs-verity digests are refused lazily and pulled whole" {
     local plain=$E2E_REGISTRY/alpine-plain:chunked
     curl -sf -m 5 "http://$E2E_REGISTRY/v2/alpine-plain/manifests/chunked" -o /dev/null -H 'Accept: application/vnd.oci.image.manifest.v1+json' || e2e_fail_with "no $plain in the registry: tools/test-registries start makes the registries of the tests (CONTRIBUTING.md)"
     use_store plain
-    for lazy in --lazy ""; do
-        sh_ image pull $lazy --tls-verify=false "$plain" > "$WORKDIR/pull.out" 2>&1
-        check "a pull ($lazy) of TOCs without fs-verity digests is refused" "125 1" \
-            "$? $(grep -c 'layer sha256:[0-9a-f]*: its table of contents has no fs-verity digest for' "$WORKDIR/pull.out")"
-        check "before anything is in the store" "0 0 " \
-            "$(sqlite3 "file:$STORE/store/db.sqlite?mode=ro" "SELECT count(*) FROM images") $(sqlite3 "file:$STORE/store/db.sqlite?mode=ro" "SELECT count(*) FROM layers") $(sh_ image pulls -q)"
-    done
+    sh_ image pull --lazy --tls-verify=false "$plain" > "$WORKDIR/pull.out" 2>&1
+    check "a lazy pull of TOCs without fs-verity digests is refused" "125 1" \
+        "$? $(grep -c 'layer sha256:[0-9a-f]*: its table of contents has no fs-verity digest for' "$WORKDIR/pull.out")"
+    check "before anything is in the store" "0 0 " \
+        "$(sqlite3 "file:$STORE/store/db.sqlite?mode=ro" "SELECT count(*) FROM images") $(sqlite3 "file:$STORE/store/db.sqlite?mode=ro" "SELECT count(*) FROM layers") $(sh_ image pulls -q)"
+    sh_ image pull --tls-verify=false "$plain" > "$WORKDIR/pull.out" 2>&1
+    check "a pull takes the whole layers" 0 $?
+    check "one image" 1 "$(sqlite3 "file:$STORE/store/db.sqlite?mode=ro" "SELECT count(*) FROM images")"
 }
 
 @test "base: pushed again with another compression and back as zstd:chunked" {

@@ -853,6 +853,7 @@ fn class_of(e: &ImageError) -> Class {
         | E::ComposefsDigest(_)
         | E::Manifest(_)
         | E::Layer(_)
+        | E::NoVerity(_)
         | E::Invalid(_)
         | E::NotFound(_)
         | E::Pulling(_)

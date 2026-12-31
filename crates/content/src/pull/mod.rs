@@ -47,6 +47,7 @@ use session::Session;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
+use tracing::debug;
 use velarx_config::PullConfig;
 use velarx_db::{ChunkLocation, Database, FileRecord, LayerCommit, LayerRecord};
 use velarx_storage::Toc;
@@ -479,8 +480,10 @@ fn layer_done(layer: &OciDescriptor, key: LayerKey, p: chunked::Pulled) -> Layer
 /// Pull one layer and check it against `diff_id`.  A layer whose
 /// descriptor has zstd:chunked labels is pulled through the TOC they name
 /// and stored by it, or not at all: it is never read as a tar stream, whose
-/// view of the filesystem may not be the table's.  Only a layer without
-/// the labels is pulled whole, and is the layer of its blob ([`LayerKey`]).
+/// view of the filesystem may not be the table's.  A layer without the
+/// labels, or whose table gives a file no fs-verity digest (as other tools
+/// write them), is pulled whole, its table ignored, and is the layer of its
+/// blob ([`LayerKey`]).
 pub async fn pull_layer(
     ctx: &PullCtx,
     layer: &OciDescriptor,
@@ -492,8 +495,10 @@ pub async fn pull_layer(
         let p = progress.clone();
         let key = LayerKey::Toc(info.checksum);
         let toc_ctx = ctx.clone().with_layer(key);
-        let pulled = chunked::pull(&toc_ctx, layer, &info, diff_id, move |n| p(n)).await?;
-        return Ok(layer_done(layer, key, pulled));
+        match chunked::pull(&toc_ctx, layer, &info, diff_id, move |n| p(n)).await {
+            Err(ImageError::NoVerity(why)) => debug!("{why}: pulling it whole"),
+            pulled => return Ok(layer_done(layer, key, pulled?)),
+        }
     }
     // a layer with no table of contents, through the fetchers: one
     // unpacks it, the replay proves it

@@ -112,16 +112,19 @@ EOF
     [[ "$output" == *"Pulled (lazy)"* ]]
 }
 
-@test "chunked-sha256-only is refused, lazily or not: no fs-verity digests" {
-    for lazy in --lazy ""; do
-        run lf image pull $lazy --tls-verify=false "$REPO:chunked-sha256-only"
-        echo "$output"
-        [ "$status" != 0 ]
-        [[ "$output" == *"its table of contents has no fs-verity digest for"* ]]
-        # (refused before anything exists: no image)
-        run lf image exists "$REPO:chunked-sha256-only"
-        [ "$status" != 0 ]
-    done
+@test "chunked-sha256-only: refused lazily, pulled whole: no fs-verity digests" {
+    run lf image pull --lazy --tls-verify=false "$REPO:chunked-sha256-only"
+    echo "$output"
+    [ "$status" != 0 ]
+    [[ "$output" == *"its table of contents has no fs-verity digest for"* ]]
+    # (refused before anything exists: no image)
+    run lf image exists "$REPO:chunked-sha256-only"
+    [ "$status" != 0 ]
+    run lf image pull --tls-verify=false "$REPO:chunked-sha256-only"
+    echo "$output"
+    [ "$status" = 0 ]
+    run lf image exists "$REPO:chunked-sha256-only"
+    [ "$status" = 0 ]
 }
 
 @test "gzip is refused with ImageNotLazy: no table of contents" {

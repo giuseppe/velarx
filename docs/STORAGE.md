@@ -898,15 +898,16 @@ object name.
   the JSON: a table that cannot be used is an error that names the layer.
   Its key is `toc:` and the table's checksum, so the layer is not the one
   a pull by its JSON TOC stored.
-* **Layers of other tools.**  A zstd:chunked layer is pulled through its
-  TOC or not at all, lazily or not: one whose TOC gives no fs-verity digest
-  for a file (containers/storage writes none unless asked) is refused with
-  an error that names the layer and the file, and Velarx does not compute
-  the digests itself.  Push such an image again with velarx (`push
-  --compression-format zstd:chunked`) to make one it pulls.  A zstd:chunked
-  layer of an archive or a directory, which have no ranges to read the TOC
-  by, is refused too (`load` of such an image is not supported yet), and so
-  is a layer whose tar-split does not describe the entries of its TOC.
+* **Layers of other tools.**  A zstd:chunked layer whose TOC gives no
+  fs-verity digest for a file (containers/storage writes none unless asked)
+  is not pulled by its TOC: the whole blob is pulled, as containers/storage
+  does with a layer it cannot pull in part, checked against the image's
+  diff id and stored by the blob's digest.  Push such an image again with
+  velarx (`push --compression-format zstd:chunked`) to make one it pulls in
+  part.  A zstd:chunked layer of an archive or a directory, which have no
+  ranges to read the TOC by, is refused (`load` of such an image is not
+  supported yet), and so is a layer whose tar-split does not describe the
+  entries of its TOC.
 * Only the main store is written; additional stores are read-only.
   A store whose database has a write-ahead log or a journal with content is
   skipped with a warning: another velarx is running on it, or one ended and

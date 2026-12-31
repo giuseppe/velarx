@@ -516,9 +516,11 @@ async fn test_sparse_files_keep_their_holes() {
 }
 
 /// A layer whose TOC gives only the sha256 of its files (containers/storage
-/// writes them so) is refused, eagerly and lazily, naming the layer and the file, and nothing of the image is stored, the layers above it either.
+/// writes them so) is refused lazily, naming the layer and the file, with
+/// nothing of the image stored; a pull takes the whole blob, and checks it
+/// against the diff id of the configuration.
 #[tokio::test]
-async fn test_a_toc_without_fs_verity_digests_is_refused() {
+async fn test_a_toc_without_fs_verity_digests_is_pulled_whole() {
     let base = build_chunked_plain(&sample());
     let top = build_chunked(&[
         Item::Dir("opt/"),
@@ -531,12 +533,23 @@ async fn test_a_toc_without_fs_verity_digests_is_refused() {
     let e = env().await;
     e.publish(&[&base, &top], &[ZSTD, ZSTD]);
     let before = e.stored().await;
-    for refused in [e.pull().await, e.pull_lazy().await] {
-        let refused = refused.unwrap_err().to_string();
-        assert!(refused.contains(&sha(&base.blob).to_string()), "{refused}");
-        assert!(refused.contains("no fs-verity digest for `"), "{refused}");
-        assert_eq!(e.stored().await, before);
-    }
+    let refused = e.pull_lazy().await.unwrap_err().to_string();
+    assert!(refused.contains(&sha(&base.blob).to_string()), "{refused}");
+    assert!(refused.contains("no fs-verity digest for `"), "{refused}");
+    assert_eq!(e.stored().await, before);
+    e.pull().await.unwrap();
+    assert_ne!(e.stored().await, before);
+
+    // (the diff id of the configuration is another layer's)
+    let mut other = build_chunked_plain(&sample());
+    other.diff_id = sha(b"another layer");
+    let e = env().await;
+    e.publish(&[&other], &[ZSTD]);
+    let before = e.stored().await;
+    assert!(e.pull().await.is_err());
+    assert_eq!(e.stored().await, before);
+    assert!(e.db.list_images().await.unwrap().is_empty());
+    assert_eq!(e.staged_leftovers(), 0);
 }
 
 /// The layers pulled whole (gzip) are deduplicated against the store like

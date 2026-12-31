@@ -474,20 +474,25 @@ PY
     $SH volume rm e2e-holes > /dev/null
 }
 
-@test "an image of a table of contents without fs-verity digests is refused, lazily or not, and nothing is made" {
+@test "a table of contents without fs-verity digests: pulled whole, refused lazily" {
     local plain=$REG/alpine-plain:chunked
     curl -sf -m 5 "http://$REG/v2/alpine-plain/manifests/chunked" -o /dev/null -H 'Accept: application/vnd.oci.image.manifest.v1+json' || e2e_fail_with "no $plain in the registry: tools/test-registries start makes the registries of the tests (CONTRIBUTING.md)"
     for id in $($SH image list -q); do $SH image remove --force "$id" > /dev/null 2>&1; done
     # (the zstd:chunked layers of containers/storage give no fs-verity
-    # digest of their files: a layer with a table is pulled by it or not at
-    # all; no pull in progress, no image)
-    for lazy in --lazy ""; do
-        out=$($SH image pull $lazy --tls-verify=false "$plain" 2>&1)
-        check "pull ($lazy) refused" 125 $?
-        check_match "...saying why" "layer sha256:[0-9a-f]+: its table of contents has no fs-verity digest for" "$out"
-        check "no pull is left" "" "$($SH image pulls -q)"
-        check "no image" "" "$($SH image list -q)"
-    done
+    # digest of their files: none can be fetched by itself, so a lazy pull
+    # refuses them and a pull takes the whole blob, as podman's does with a
+    # layer it cannot pull in part)
+    out=$($SH image pull --lazy --tls-verify=false "$plain" 2>&1)
+    check "a lazy pull refused" 125 $?
+    check_match "...saying why" "layer sha256:[0-9a-f]+: its table of contents has no fs-verity digest for" "$out"
+    check "no pull is left" "" "$($SH image pulls -q)"
+    check "no image" "" "$($SH image list -q)"
+    out=$($SH image pull -q --tls-verify=false "$plain" 2>&1)
+    check "a pull takes the whole layers" 0 $?
+    check "and the image runs" 3 "$($SH run --rm --network none "$plain" cat /etc/alpine-release 2>&1 | cut -d. -f1)"
+    out=$($SH image pull --tls-verify=false "$plain" 2>&1)
+    check "a second pull finds it" 0 $?
+    $SH image remove "$plain" > /dev/null
 }
 
 @test "a single image of another platform is taken with podman's warning" {

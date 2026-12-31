@@ -343,9 +343,11 @@ fn invalid_canonical(layer: &Digest, reason: impl std::fmt::Display) -> ImageErr
 /// version 2 has not) that a descriptor vouches for, checked against what
 /// it says, and for a tar of at most `max_tar` bytes.  The table of a layer is the one of a canonical tar when its
 /// `version` is 2, whatever the annotations say: it must be one, and then
-/// it is all the layer has.  A layer with a table is pulled by it or not at
-/// all: one that has no tar-split and no table of version 2, or whose table
-/// gives a file no fs-verity digest, is an error naming the layer.  The
+/// it is all the layer has.  A table that gives a file no fs-verity digest
+/// is [`ImageError::NoVerity`]: the layer is pulled whole instead
+/// ([`super::pull_layer`]).  Else a layer with a table is pulled by it or
+/// not at all: one that has no tar-split and no table of version 2 is an
+/// error naming the layer.  The
 /// tar-split must describe the entries of the table
 /// ([`super::lazy::replay`]).
 pub fn verify_metadata(
@@ -426,7 +428,7 @@ fn vouched_metadata(
         )));
     };
     if let Some(e) = super::lazy::without_verity(&toc) {
-        return Err(ImageError::Contradicted(format!(
+        return Err(ImageError::NoVerity(format!(
             "layer {layer}: its table of contents has no fs-verity digest for `{}`",
             e.name
         )));
@@ -1862,7 +1864,6 @@ pub async fn pull_whole(
     expected_diff_id: &Digest,
     progress: impl Fn(u64) + Send + Sync + 'static,
 ) -> ImageResult<(Pulled, bool)> {
-    no_table(layer)?;
     let mut by_index = None;
     for again in [false, true].into_iter().filter(|_| !registry_only) {
         match unpack_by_index(ctx, layer, expected_diff_id, again, &progress).await {
@@ -1994,16 +1995,6 @@ pub struct Whole {
     pub fetched: u64,
 }
 
-/// An error unless `layer` is one without a table of contents: the only
-/// layers that are read as a tar stream.  The stream of a layer with a table
-/// may describe another filesystem than the table the manifest vouches for.
-pub fn no_table(layer: &OciDescriptor) -> ImageResult<()> {
-    match parse_info(layer)? {
-        Some(_) => Err(no_table_given(layer)),
-        None => Ok(()),
-    }
-}
-
 /// The refusal of `layer`, which has a table of contents, when the source
 /// gives none.
 fn no_table_given(layer: &OciDescriptor) -> ImageError {
@@ -2021,13 +2012,12 @@ pub async fn unpack_whole(
     expected_diff_id: &Digest,
     progress: impl Fn(u64) + Send + Sync + 'static,
 ) -> ImageResult<Unpacked> {
-    no_table(layer)?;
     let staged = ctx
         .staged
         .as_ref()
         .ok_or_else(|| fail("no fetcher for the layer"))?;
     let staging = staged.open_layer_as(LayerKey::Whole(layer.digest)).await?;
-    let alg = LayerKey::expected(layer).digest().alg();
+    let alg = layer.digest.alg();
     let intake = Intake::new(ctx.sink.clone(), alg, ctx.limits.workers);
     let whole = match staged
         .fetch_whole(&staging, layer, &progress, &intake)

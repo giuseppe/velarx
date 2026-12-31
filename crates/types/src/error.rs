@@ -53,6 +53,11 @@ pub enum ImageError {
     /// Trying again would give the same.
     #[error("the layer is refused: {}", printable(.0))]
     Contradicted(String),
+    /// A zstd:chunked layer whose table of contents gives a file no
+    /// fs-verity digest: it cannot be pulled by its table, and is pulled
+    /// whole, which a pull does before anyone sees this.
+    #[error("layer error: {}", printable(.0))]
+    NoVerity(String),
     #[error("not found: {}", printable(.0))]
     NotFound(String),
     /// A file that a pull, a build or a commit did not bring, for the store
