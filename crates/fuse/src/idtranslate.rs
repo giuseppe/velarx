@@ -34,6 +34,15 @@ impl IdTranslate {
         self.map(&self.gid, id)
     }
 
+    /// The value of a POSIX ACL attribute with the ids it has here.
+    pub(crate) fn acl(&self, value: &[u8]) -> Vec<u8> {
+        crate::acl::map_ids(
+            value,
+            |id| idmap::to_parent(&self.uid, id),
+            |id| idmap::to_parent(&self.gid, id),
+        )
+    }
+
     /// The first of the owners `uids` and `gids` of an image that the
     /// mapping cannot represent, as `("uid", 33)`.
     pub fn first_unmapped_owners(

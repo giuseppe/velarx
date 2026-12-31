@@ -298,6 +298,9 @@ fn node_of(e: &TocEntry, inline: &Inline) -> Result<Node, String> {
             .map_err(|_| format!("`{}`: the attribute {k} is not base64", e.name))?;
         node.xattrs.insert(k.as_bytes().to_vec(), value);
     }
+    if let Some(acl) = node.xattrs.get(crate::acl::ACCESS.as_bytes()) {
+        node.perm = crate::acl::mode_of(acl, node.perm);
+    }
     node.kind = match e.entry_type {
         TocEntryType::Dir => Kind::Dir(BTreeMap::new()),
         TocEntryType::Reg if e.size == 0 => Kind::Reg {
@@ -1142,6 +1145,26 @@ pub(crate) mod tests {
         assert!(!lists(&[]));
         assert!(!lists(std::slice::from_ref(&file)));
         assert!(lists(&[root, file]));
+    }
+
+    /// A file with an access ACL has the mode that goes with it.
+    #[test]
+    fn test_a_file_with_an_acl_has_its_mode() {
+        use crate::erofs_tree::Layer;
+        use base64::Engine;
+        let mut file = TocEntry::new("f".to_string(), TocEntryType::Fifo);
+        file.mode = 0o600;
+        let mut acl = vec![2, 0, 0, 0];
+        for (tag, perm) in [(1u8, 6u8), (4, 0), (16, 4), (32, 0)] {
+            acl.extend([tag, 0, perm, 0, 0, 0, 0, 0]);
+        }
+        file.xattrs.insert(
+            "system.posix_acl_access".into(),
+            base64::engine::general_purpose::STANDARD.encode(acl),
+        );
+        let layer = Layer::open(Box::new(layer_image(&[file]).unwrap().image)).unwrap();
+        let f = layer.lookup(layer.root(), b"f").unwrap();
+        assert_eq!(layer.mode(f).unwrap() & 0o7777, 0o640);
     }
 
     #[test]

@@ -120,6 +120,28 @@ alice:x:1000:1000::/:/bin/sh" "$(run_ localhost/twice:1 cat /x /etc/passwd)"
 kept" "$(run_ localhost/root:1 sh -c 'stat -c "%a %u:%g" /; getfattr --only-values -n user.root /')"
 }
 
+@test "an ACL of the image is read and applied" {
+    local value=0x0200000001000600ffffffff020004006400000004000000ffffffff10000400ffffffff20000000ffffffff
+    local out map
+    for map in "" "--userns auto"; do
+        # shellcheck disable=SC2086
+        out=$(run_ $map localhost/acl:1 sh -c 'stat -c %a /secret; getfattr -n system.posix_acl_access -e hex --absolute-names /secret')
+        check "the mode and the ACL $map" "640
+# file: /secret
+system.posix_acl_access=$value" "$out"
+        # shellcheck disable=SC2086
+        check "the user of the ACL reads $map" "for user 100" \
+            "$(run_ $map --user 100 localhost/acl:1 cat /secret)"
+        # shellcheck disable=SC2086
+        run run_ $map --user 101 localhost/acl:1 cat /secret
+        check_match "another user does not $map" "Permission denied" "$output"
+    done
+    # a copy of the file for the writable layer keeps it
+    out=$(run_ localhost/acl:1 sh -c 'echo more >> /secret; getfattr -n system.posix_acl_access -e hex --absolute-names /secret')
+    check "the ACL of the copy" "# file: /secret
+system.posix_acl_access=$value" "$out"
+}
+
 @test "the member of the group entry added for --user is the user asked for" {
     check "a name" "4321:x:4321:alice" \
         "$(run_ --user alice:4321 localhost/twice:1 sh -c 'while read -r l; do last=$l; done < /etc/group; echo "$last"')"
