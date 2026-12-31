@@ -4,7 +4,8 @@
 -- follow it, which source each field is read from, where the fields of the block lie, the limits
 -- on names and on extension headers, and the sums that count what is read and what is left.  The
 -- statements are in words and in Lean, with no proof.  This file is what a reviewer reads; Lean
--- checks the rest (the proofs are in Flags.lean, Sizes.lean, Magics.lean and Names.lean).
+-- checks the rest (the proofs are in Flags.lean, Sizes.lean, Magics.lean, Names.lean and
+-- Confine.lean).
 --
 -- Why it is needed: the archive comes from an image nobody vouched for.  Its headers say what
 -- an entry is and how big, and the reader believes only what these functions let through: that a
@@ -62,6 +63,7 @@
 --     CheckNamesAcceptsExactlyTheGoodNames  `check_names`: accepted exactly when path and link
 --                                      are at most 4096 bytes, the path has at most 512
 --                                      components and no NUL; which refusal is given
+--     ConfineNeverLeavesTheRoot  `confine`: what it keeps of a name has no `..`
 --
 --   Trusted: Charon and Aeneas (../../pins) and the models of the standard library Aeneas itself
 --   has (the integer operations and their overflow rule, slice and array indexing,
@@ -356,5 +358,23 @@ def CheckNamesAcceptsExactlyTheGoodNames : Prop :=
       r = core.result.Result.Err Refusal.NameTooDeep) ∧
     (path.length ≤ 4096 → link.length ≤ 4096 → components path.val ≤ 512 → 0#u8 ∈ path.val →
       r = core.result.Result.Err Refusal.NulInName) ⦄
+
+/-- A component of a name below the root: a range of the path, not empty, inside it, without
+`/`, and neither `.` nor `..`. -/
+def Component (path : List Std.U8) (range : Std.Usize × Std.Usize) : Prop :=
+  range.1.val < range.2.val ∧ range.2.val ≤ path.length ∧
+    47#u8 ∉ (path.take range.2.val).drop range.1.val ∧
+    (path.take range.2.val).drop range.1.val ≠ [46#u8] ∧
+    (path.take range.2.val).drop range.1.val ≠ [46#u8, 46#u8]
+
+/-- **`confine` never leaves the root.**  For any path, `confine` returns (no overflow, no index
+outside the path or the ranges), the count it gives is not above the ranges it gives, and each of the first `count` ranges
+is a `Component`: the name made of them has no `..`, so it cannot name anything outside the
+directory it is taken from.
+
+Not said: which components are kept (the tests of the crate say). -/
+def ConfineNeverLeavesTheRoot : Prop :=
+  ∀ path : Slice Std.U8, confine path ⦃ r =>
+    r.2.val ≤ r.1.val.length ∧ ∀ range ∈ r.1.val.take r.2.val, Component path.val range ⦄
 
 end TarCore

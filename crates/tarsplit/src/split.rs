@@ -693,7 +693,11 @@ pub(crate) mod tests {
             index.take("a/b", 4).is_err(),
             "a failed take uses the file up"
         );
-        assert!(index.take("escape", 1).is_err());
+        // (a name is cleaned as that of an entry of the layer is)
+        assert_eq!(
+            index.take("escape", 1).unwrap(),
+            file("escape", 1, "k3", 10)
+        );
         assert_eq!(index.take("/c", 1).unwrap(), file("c", 1, "k4", 11));
         assert!(index.take("c", 1).is_err());
         assert!(index.take("..", 1).is_err());

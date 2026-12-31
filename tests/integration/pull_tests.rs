@@ -869,7 +869,7 @@ async fn test_tampered_chunk_is_refused() {
 }
 
 #[tokio::test]
-async fn test_path_traversal_in_a_layer_is_refused() {
+async fn test_path_traversal_in_a_layer_stays_in_the_root() {
     let e = env().await;
     let mut b = tar::Builder::new(Vec::new());
     let mut h = tar::Header::new_gnu();
@@ -888,8 +888,14 @@ async fn test_path_traversal_in_a_layer_is_refused() {
         annotations: HashMap::new(),
     };
     e.publish(&[&layer], &[GZIP]);
-    assert!(e.pull().await.is_err());
-    assert!(!e.store.contains(&vid(b"x")));
+    // (`../evil` is `evil` of the root of the layer)
+    e.pull().await.unwrap();
+    let toc = stored_toc(&e.db, &layer.key()).await;
+    assert!(toc.entries.iter().any(|t| t.name == "evil"), "{toc:?}");
+    assert!(
+        toc.entries.iter().all(|t| !t.name.contains("..")),
+        "{toc:?}"
+    );
 }
 
 #[tokio::test]

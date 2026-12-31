@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 
 use velarx_tar_core::{
-    check_names, classify, consume, entry_size, extension_padding, fits_u32, has_devices,
+    check_names, classify, confine, consume, entry_size, extension_padding, fits_u32, has_devices,
     may_extend, mode_bits, mtime_secs, prefix_field, settle_kind, source, step, Class, Refusal,
     Source,
 };
@@ -506,21 +506,13 @@ impl<R: Read, S: Sink> Read for TarReader<R, S> {
 }
 
 /// The name of an entry as stored in a TOC: no leading `./` or `/`, no
-/// trailing `/`, no empty, `.` or `..` components.  `None` for a name that is
-/// the root or that tries to leave it.
+/// trailing `/`, no empty, `.` or `..` components; a `..` is resolved below
+/// the root, which no name leaves ([`velarx_tar_core::confine`]).  `None`
+/// for a name that is the root.
 pub fn normalize_path(path: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => return None,
-            p => parts.push(p),
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(parts.join("/"))
+    let (ranges, count) = confine(path.as_bytes());
+    let parts: Vec<&str> = ranges[..count].iter().map(|&(a, b)| &path[a..b]).collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 #[cfg(test)]
@@ -1031,21 +1023,23 @@ mod tests {
 
     #[test]
     fn test_normalize_path() {
-        assert_eq!(
-            normalize_path("./etc//passwd").as_deref(),
-            Some("etc/passwd")
-        );
-        assert_eq!(normalize_path("/usr/bin/").as_deref(), Some("usr/bin"));
-        assert_eq!(normalize_path("./"), None);
-        assert_eq!(normalize_path("a/../b"), None);
-        assert_eq!(normalize_path(".."), None);
+        let is = |path, name| assert_eq!(normalize_path(path).as_deref(), name, "{path}");
+        is("./etc//passwd", Some("etc/passwd"));
+        is("/usr/bin/", Some("usr/bin"));
+        is("./", None);
+        is("..", None);
+        // the cases of containers/storage: nothing leaves the root
+        is("../victim/dotdot", Some("victim/dotdot"));
+        is("/../victim/slash-dotdot", Some("victim/slash-dotdot"));
+        is("p/q/../up", Some("p/up"));
+        is("a/../..", None);
+        is("..gitme", Some("..gitme"));
+        is("d/.../f", Some("d/.../f"));
+        is("d/.wh..baz", Some("d/.wh..baz"));
     }
 
-    /// Every path of up to six characters of `a`, `.`, `/` and NUL: a name
-    /// that is accepted has no empty, `.` or `..` component and does not
-    /// begin or end with `/`, normalizing it again changes nothing, it keeps
-    /// the other components in their order, and a path is refused exactly
-    /// when it has a `..` component or no other one is left.
+    /// Every path of up to six characters of `a`, `.` and `/` is cleaned as
+    /// a stack of its components cleans it.
     #[test]
     fn test_normalize_path_of_every_short_path() {
         let mut paths = vec![String::new()];
@@ -1053,37 +1047,24 @@ mod tests {
         for _ in 0..6 {
             last = last
                 .iter()
-                .flat_map(|p| ['a', '.', '/', '\0'].map(|c| format!("{p}{c}")))
+                .flat_map(|p| ['a', '.', '/'].map(|c| format!("{p}{c}")))
                 .collect();
             paths.extend(last.iter().cloned());
         }
-        let (mut taken, mut refused) = (0, 0);
         for path in &paths {
-            let parts: Vec<&str> = path.split('/').collect();
-            let kept: Vec<&str> = parts
-                .iter()
-                .copied()
-                .filter(|p| !p.is_empty() && *p != ".")
-                .collect();
-            match normalize_path(path) {
-                Some(name) => {
-                    taken += 1;
-                    assert!(!parts.contains(&".."), "{path:?}");
-                    assert_eq!(name.split('/').collect::<Vec<_>>(), kept, "{path:?}");
-                    assert!(
-                        name.split('/')
-                            .all(|c| !c.is_empty() && c != "." && c != ".."),
-                        "{path:?}"
-                    );
-                    assert_eq!(normalize_path(&name).as_deref(), Some(name.as_str()));
-                }
-                None => {
-                    refused += 1;
-                    assert!(parts.contains(&"..") || kept.is_empty(), "{path:?}");
+            let mut stack = Vec::new();
+            for part in path.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        stack.pop();
+                    }
+                    p => stack.push(p),
                 }
             }
+            let want = (!stack.is_empty()).then(|| stack.join("/"));
+            assert_eq!(normalize_path(path), want, "{path:?}");
         }
-        assert!(taken > 1000 && refused > 200, "{taken} {refused}");
     }
 
     /// Garbage never panics, whatever the bytes are.

@@ -36,7 +36,7 @@ const MAX_XATTR_VALUE: usize = 64 * 1024;
 pub fn layer_name(path: &str, dir: bool) -> io::Result<String> {
     match normalize_path(path) {
         Some(n) => Ok(n),
-        None if dir && matches!(path, "." | "./" | "/") => Ok("./".to_string()),
+        None if dir && !path.is_empty() => Ok("./".to_string()),
         None => Err(invalid(format!("invalid path `{path}` in the layer"))),
     }
 }
@@ -313,19 +313,20 @@ mod tests {
     }
 
     #[test]
-    fn test_the_root_is_an_entry_and_escapes_are_refused() {
+    fn test_the_root_is_an_entry_and_no_name_leaves_it() {
         for path in [".", "./", "/"] {
             let e = from_header(&header(path, Kind::Directory), None).unwrap();
             assert_eq!((e.name.as_str(), e.entry_type), ("./", TocEntryType::Dir));
             assert_eq!((e.mode, e.uid, e.gid), (0o755, 1, 2));
         }
         assert!(from_header(&header("./", Kind::Regular), Some("sha256:x")).is_err());
-        assert!(from_header(
-            &header("../x", Kind::Regular),
-            Some(&crate::sha256_text(b""))
-        )
-        .is_err());
-        assert!(from_header(&header("a/../../x", Kind::Directory), None).is_err());
+        for (path, name) in [("../x", "x"), ("a/../../x", "x"), ("/../x/y", "x/y")] {
+            let e = from_header(&header(path, Kind::Directory), None).unwrap();
+            assert_eq!(e.name, name, "{path}");
+        }
+        let e = from_header(&header("a/..", Kind::Directory), None).unwrap();
+        assert_eq!(e.name, "./");
+        assert!(from_header(&header("a/..", Kind::Regular), Some("sha256:x")).is_err());
     }
 
     #[test]
@@ -343,7 +344,12 @@ mod tests {
             from_header(&h, None).unwrap().link_name.as_deref(),
             Some("a/b")
         );
-        h.link = Some("../a".to_string());
+        h.link = Some("../../a".to_string());
+        assert_eq!(
+            from_header(&h, None).unwrap().link_name.as_deref(),
+            Some("a")
+        );
+        h.link = Some("x/..".to_string());
         assert!(from_header(&h, None).is_err());
     }
 
@@ -451,10 +457,8 @@ mod tests {
         let alg = Algorithm::Sha256;
         let base = from_header(&header("d", Kind::Directory), None).unwrap();
         let long = "a".repeat(MAX_NAME_LEN + 1);
-        let refused: [fn(&mut TocEntry); 10] = [
+        let refused: [fn(&mut TocEntry); 7] = [
             |e| e.name = "a\0b".into(),
-            |e| e.name = "../x".into(),
-            |e| e.name = "a/../../x".into(),
             |e| e.name = String::new(),
             |e| {
                 e.entry_type = TocEntryType::Symlink;
@@ -463,10 +467,6 @@ mod tests {
             |e| {
                 e.entry_type = TocEntryType::Symlink;
                 e.link_name = Some("a\0b".into());
-            },
-            |e| {
-                e.entry_type = TocEntryType::Hardlink;
-                e.link_name = Some("../x".into());
             },
             |e| {
                 e.xattrs.insert("user.k".into(), "not base64!".into());

@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+# Layers that few writers make, as podman takes them: names that are not
+# UTF-8, a time before 1970 in base 256, names with `..` (confined to the
+# root of the image), a whiteout of a dot file, and foreign layers, pulled
+# from the URLs of their descriptors.  The images are served by
+# edge_images.py over the alpine of $E2E_REGISTRY.  Rootless and as root.
+#
+#   VELARX_BINDIR=target/debug bats tests/e2e/bats/image-edge.bats
+
+load helpers
+
+setup_file () {
+    command -v python3 > /dev/null || skip "no python3"
+    e2e_need_registry "$E2E_REGISTRY"
+    e2e_setup_file
+    mkfifo "$WORKDIR/port"
+    python3 -I "$E2E_DIR/edge_images.py" "$E2E_REGISTRY" "$WORKDIR" > "$WORKDIR/port" 3>&- &
+    echo $! > "$WORKDIR/server.pid"
+    # (blocks until the server listens; an end of file if it could not)
+    read -r port < "$WORKDIR/port" || e2e_fail_with "the server of the images does not start"
+    export EDGE=127.0.0.1:$port
+    export E2E_PUSHED=$E2E_REGISTRY/velarx-e2e/image-edge-$$
+}
+
+teardown_file () {
+    [ -n "${WORKDIR:-}" ] || return 0
+    "$SH" rm -f -a > /dev/null 2>&1
+    kill "$(cat "$WORKDIR/server.pid" 2> /dev/null)" 2> /dev/null
+    e2e_teardown_file
+}
+
+pull () { "$SH" image pull -q --tls-verify=false "$EDGE/edge/$1"; }
+
+in_image () { "$SH" run --rm --network none "$1" sh -c "$2"; }
+
+@test "names and hard link targets with .. stay in the root of the image" {
+    pull dotdot
+    check "confined" "up esc esc2 one two gitme t t" "$(in_image "$EDGE/edge/dotdot" \
+        'echo $(for f in p/up esc esc2 victim/dotdot victim/slash-dotdot ..gitme h t; do cat "/$f"; echo; done)')"
+    check "a link to a link stays one" ../../../../etc "$(in_image "$EDGE/edge/dotdot" 'readlink /hout')"
+}
+
+@test "a whiteout of a dot file" {
+    pull whiteout
+    check "the dot file is gone" kept "$(in_image "$EDGE/edge/whiteout" 'ls -A /w')"
+}
