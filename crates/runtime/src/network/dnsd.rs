@@ -65,11 +65,20 @@ const CAP_SETUID: u64 = 7;
 // no file and no TCP connection allowed by Landlock and a seccomp
 // allowlist.
 
-/// A configuration to the worker over the stream FD: its length with the
-/// sockets, then the configuration (a message of a socket of messages is
-/// limited to the size of the buffer of the socket).
+/// A configuration to the worker over the stream FD: its length and the
+/// number of the sockets, the sockets (as many messages as the kernel needs
+/// for them: one passes 253 descriptors at most), then the configuration (a
+/// message of a socket of messages is limited to the size of the buffer of
+/// the socket).
 fn send_config(fd: BorrowedFd<'_>, data: &[u8], sockets: &[BorrowedFd<'_>]) -> io::Result<()> {
-    velarx_sys::scm::send(fd, &(data.len() as u32).to_le_bytes(), sockets)?;
+    let mut head = [0u8; 8];
+    head[..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    head[4..].copy_from_slice(&(sockets.len() as u32).to_le_bytes());
+    let mut chunks = sockets.chunks(velarx_sys::scm::MAX_PER_MESSAGE);
+    velarx_sys::scm::send(fd, &head, chunks.next().unwrap_or_default())?;
+    for chunk in chunks {
+        velarx_sys::scm::send(fd, &[0], chunk)?;
+    }
     velarx_sys::scm::send(fd, data, &[])
 }
 
@@ -130,9 +139,6 @@ fn load(state: &Path) -> (WorkerConfig, usize) {
         .unwrap_or_default();
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
-        if cfg.nets.len() >= MAX_NETS {
-            break;
-        }
         let bridge = e.file_name().to_string_lossy().into_owned();
         if !velarx_wire::addr::valid_ifname(&bridge) || !e.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
@@ -415,17 +421,28 @@ struct Worker {
 impl Worker {
     /// Take a configuration from the keeper; false when it is gone.
     fn receive(&mut self) -> bool {
-        let mut head = [0u8; 4];
-        let fds = match velarx_sys::scm::recv(
-            &self.keeper,
-            &mut head,
-            2 * MAX_NETS,
-            rustix::net::RecvFlags::empty(),
-        ) {
+        let mut head = [0u8; 8];
+        let recv = |buf: &mut [u8]| {
+            velarx_sys::scm::recv(
+                &self.keeper,
+                buf,
+                velarx_sys::scm::MAX_PER_MESSAGE,
+                rustix::net::RecvFlags::empty(),
+            )
+        };
+        let mut fds = match recv(&mut head) {
             Ok(m) if m.bytes == head.len() => m.fds,
             _ => return false,
         };
-        let len = u32::from_le_bytes(head) as usize;
+        let [l0, l1, l2, l3, s0, s1, s2, s3] = head;
+        let sockets = u32::from_le_bytes([s0, s1, s2, s3]) as usize;
+        while fds.len() < sockets {
+            match recv(&mut [0u8]) {
+                Ok(m) if m.bytes == 1 && !m.fds.is_empty() => fds.extend(m.fds),
+                _ => return false,
+            }
+        }
+        let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
         if len > MAX_CONFIG {
             return false;
         }
@@ -1222,6 +1239,8 @@ pub fn server_main(state: &Path) -> io::Result<Option<velarx_sys::flock::Held>> 
     // It only receives: no datagram goes through it to another socket of
     // the machine (the keeper makes no UNIX socket of its own).
     control.shutdown(std::net::Shutdown::Write)?;
+    // Two sockets for each network, which are as many as there are.
+    velarx_base::hardening::raise_open_files()?;
     confine_keeper(&state).map_err(io::Error::other)?;
     out.write_all(format!("{}\n", std::process::id()).as_bytes())?;
     out.flush()?;
@@ -1563,6 +1582,51 @@ mod tests {
         // the end of the keeper is the end of the worker
         drop(sender.join().unwrap());
         assert!(!w.receive());
+    }
+
+    /// Every network with records is served: more of them than one message
+    /// passes the sockets of.
+    #[test]
+    fn every_network_reaches_the_worker() {
+        const NETS: usize = 300;
+        let state = tempfile::tempdir().unwrap();
+        for i in 0..NETS {
+            let dir = dns_dir(state.path()).join(format!("br{i}"));
+            fs::create_dir_all(&dir).unwrap();
+            let gateway = format!("10.{}.{}.1\n", 100 + i / 256, i % 256);
+            fs::write(dir.join(NETWORK_FILE), gateway).unwrap();
+            fs::write(dir.join("c1"), r#"{"ips": ["10.88.0.2"], "names": ["c1"]}"#).unwrap();
+        }
+        let (cfg, records) = load(state.path());
+        assert_eq!((cfg.nets.len(), records), (NETS, NETS));
+
+        let (mine, theirs) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let data = serde_json::to_vec(&cfg).unwrap();
+        // (the same pair for every network: what counts is their number)
+        let sender = std::thread::spawn(move || {
+            let sockets: Vec<_> = (0..NETS).flat_map(|_| [udp.as_fd(), tcp.as_fd()]).collect();
+            send_config(mine.as_fd(), &data, &sockets).unwrap();
+            mine
+        });
+        velarx_base::hardening::raise_open_files().unwrap();
+        let mut w = Worker {
+            keeper: theirs,
+            nets: Vec::new(),
+            upstreams: Vec::new(),
+            pending: Vec::new(),
+            conns: Vec::new(),
+        };
+        assert!(w.receive());
+        assert_eq!(w.nets.len(), NETS);
+        sender.join().unwrap();
     }
 
     #[test]

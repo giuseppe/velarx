@@ -298,7 +298,6 @@ pub const SERVER_LOG_LIMIT: u64 = 1 << 20;
 /// The first line of a log that was emptied.
 pub const SERVER_LOG_EMPTIED: &[u8] =
     b"the log reached its limit: what was written before is dropped\n";
-pub const MAX_NETS: usize = 120;
 
 /// Empty LOG (appended to) when it is over [`SERVER_LOG_LIMIT`].
 pub fn bound_log(log: &File) -> io::Result<()> {
