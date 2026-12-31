@@ -38,6 +38,7 @@ use fuser::FileType;
 use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
+use velarx_base::filename;
 use velarx_erofs_core::read;
 use velarx_overlay_core::major_minor;
 use velarx_storage::FsVerityHashAlgorithm;
@@ -743,7 +744,7 @@ impl Tree for Layers {
             }
             _ => {
                 let (i, nid) = self.split(parent)?;
-                Self::entry_ino(i, self.layers[i].lookup(nid, name.as_bytes())?)
+                Self::entry_ino(i, self.layers[i].lookup(nid, &filename::to_bytes(name))?)
             }
         }
     }

@@ -92,6 +92,7 @@ use crate::{content_size, size_conflict, toc_time, TocEntry, TocEntryType};
 use base64::Engine;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
+use velarx_base::filename;
 use velarx_overlay_core::{class, rdev, whiteout, Class};
 use velarx_tarsplit_header::emit::{
     path_order, put_decimal, put_octal, put_time, record_len, seal,
@@ -194,7 +195,7 @@ fn path_key(name: &str) -> Result<&str, String> {
         .strip_prefix("./")
         .ok_or("the name does not start with `./`")?;
     let key = rest.strip_suffix('/').unwrap_or(rest);
-    if name.contains('\0') {
+    if !filename::valid(name) {
         return Err("the name has a NUL".into());
     }
     if !rest.is_empty() && key.split('/').any(|c| matches!(c, "" | "." | "..")) {
@@ -246,7 +247,8 @@ impl Checker {
 
     fn push(&mut self, f: &Fields) -> Result<(), String> {
         let key = f.key()?;
-        self.names += f.name.len();
+        let name_len = filename::to_bytes(&f.name).len();
+        self.names += name_len;
         if self.seen.len() >= MAX_ENTRIES || self.names > MAX_NAMES {
             return Err(format!(
                 "the layer has more than {MAX_ENTRIES} entries or {MAX_NAMES} bytes of names"
@@ -256,7 +258,7 @@ impl Checker {
             return Err("a directory is named with a final `/` and nothing else is".into());
         }
         if let Some(previous) = &self.previous {
-            match path_order(previous.as_bytes(), key.as_bytes()) {
+            match path_order(&filename::to_bytes(previous), &filename::to_bytes(key)) {
                 std::cmp::Ordering::Less => {}
                 std::cmp::Ordering::Equal => return Err("the path is in the layer twice".into()),
                 std::cmp::Ordering::Greater => {
@@ -287,7 +289,7 @@ impl Checker {
         }
         let is_link = matches!(f.kind, TocEntryType::Symlink | TocEntryType::Hardlink);
         match (&f.link, is_link) {
-            (Some(l), true) if !l.is_empty() && !l.contains('\0') => {}
+            (Some(l), true) if !l.is_empty() && filename::valid(l) => {}
             (None, false) => {}
             (_, true) => return Err("a link needs a target without NUL".into()),
             (_, false) => return Err("only a link has a target".into()),
@@ -305,7 +307,8 @@ impl Checker {
         if f.xattrs.len() > MAX_XATTRS {
             return Err(format!("the entry has more than {MAX_XATTRS} xattrs"));
         }
-        if f.name.len() > MAX_PATH || f.link.as_ref().is_some_and(|l| l.len() > MAX_PATH) {
+        let long = |l: &String| filename::to_bytes(l).len() > MAX_PATH;
+        if name_len > MAX_PATH || f.link.as_ref().is_some_and(long) {
             return Err(format!("a path is longer than {MAX_PATH} bytes"));
         }
         for (k, v) in &f.xattrs {
@@ -560,11 +563,14 @@ fn pax_data(f: &Fields, first: bool) -> Vec<u8> {
     if first {
         pax_record(&mut out, MARKER.0, MARKER.1.as_bytes());
     }
-    if f.name.len() > NAME_FIELD {
-        pax_record(&mut out, "path", f.name.as_bytes());
+    let name = filename::to_bytes(&f.name);
+    if name.len() > NAME_FIELD {
+        pax_record(&mut out, "path", &name);
     }
-    if let Some(l) = f.link.as_ref().filter(|l| l.len() > NAME_FIELD) {
-        pax_record(&mut out, "linkpath", l.as_bytes());
+    if let Some(l) = f.link.as_deref().map(filename::to_bytes) {
+        if l.len() > NAME_FIELD {
+            pax_record(&mut out, "linkpath", &l);
+        }
     }
     if f.size > MAX_OCTAL_11 {
         pax_number(&mut out, "size", f.size);
@@ -598,7 +604,7 @@ fn headers(f: &Fields, first: bool, out: &mut Vec<u8>) -> Result<(), String> {
     let pax = pax_data(f, first);
     if !pax.is_empty() {
         let key = f.key().unwrap_or("");
-        let base = components(key).last().unwrap_or(".").as_bytes();
+        let base = filename::to_bytes(components(key).last().unwrap_or("."));
         let base = &base[..base.len().min(PAX_BASE_MAX)];
         let mut b = Block::new();
         b.bytes(0, b"PaxHeaders.0/");
@@ -614,7 +620,7 @@ fn headers(f: &Fields, first: bool, out: &mut Vec<u8>) -> Result<(), String> {
         pad(out);
     }
     let mut b = Block::new();
-    let name = f.name.as_bytes();
+    let name = filename::to_bytes(&f.name);
     b.bytes(0, &name[..name.len().min(NAME_FIELD)]);
     b.octal(100, 8, u64::from(f.mode))?;
     b.octal(
@@ -640,7 +646,7 @@ fn headers(f: &Fields, first: bool, out: &mut Vec<u8>) -> Result<(), String> {
     )?;
     b.0[156] = type_flag(f.kind);
     if let Some(l) = &f.link {
-        let l = l.as_bytes();
+        let l = filename::to_bytes(l);
         b.bytes(157, &l[..l.len().min(NAME_FIELD)]);
     }
     if matches!(f.kind, TocEntryType::Char | TocEntryType::Block) {
@@ -854,11 +860,14 @@ struct Pax {
     xattrs: BTreeMap<String, Vec<u8>>,
 }
 
+/// The text of the name `bytes` of a header.
+fn name_of(bytes: &[u8]) -> Result<String, String> {
+    filename::parse(bytes).ok_or_else(|| "a name has a NUL".into())
+}
+
 fn parse_pax(mut data: &[u8]) -> Result<Pax, String> {
     let mut pax = Pax::default();
-    let text = |v: &[u8]| {
-        String::from_utf8(v.to_vec()).map_err(|_| "a PAX value is not UTF-8".to_string())
-    };
+    let text = name_of;
     while !data.is_empty() {
         let record = velarx_tarsplit_header::pax_record(data).map_err(|e| match e {
             PaxError::Length => "bad PAX record length",
@@ -901,8 +910,7 @@ fn decode(h: &[u8; BLOCK], pax: &Pax) -> Result<Fields, String> {
         .find(|(_, flag)| *flag == h[156])
         .map(|(k, _)| *k)
         .ok_or_else(|| format!("the type {:?} is not allowed", h[156] as char))?;
-    let text =
-        |v: &[u8]| String::from_utf8(v.to_vec()).map_err(|_| "a name is not UTF-8".to_string());
+    let text = name_of;
     let id = |p: Option<u64>, at: usize, what: &str| {
         let v = match p {
             Some(v) => v,

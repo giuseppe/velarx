@@ -58,7 +58,9 @@
 use crate::{rfc3339, toc_time, Toc, TocEntry, TocEntryType, TOC_VERSION, TOC_VERSION_CANONICAL};
 use base64::Engine;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use velarx_base::filename;
 use velarx_overlay_core::{class, rdev, Class};
 use velarx_types::digest::{Algorithm, Digest};
 
@@ -322,16 +324,12 @@ fn xattr_map(b: &[u8]) -> HashMap<String, String> {
         let (name, value) = (&b[at + 6..at + 6 + n], &b[at + 6 + n..at + 6 + n + v]);
         at += 6 + n + v;
         set.insert(
-            utf8(name).to_string(),
+            // (checked to be UTF-8 with the set)
+            String::from_utf8_lossy(name).into_owned(),
             base64::engine::general_purpose::STANDARD.encode(value),
         );
     }
     set
-}
-
-/// The text of bytes the table checked to be UTF-8.
-fn utf8(b: &[u8]) -> &str {
-    std::str::from_utf8(b).unwrap_or_default()
 }
 
 /// Whether `name` is a component of a path a table can have.
@@ -434,9 +432,6 @@ impl<'a> Table<'a> {
                 if !component_ok(name) {
                     return bad("an invalid name");
                 }
-                if std::str::from_utf8(name).is_err() {
-                    return bad("a name that is not UTF-8");
-                }
                 let p = parent[i] as usize;
                 if parent[i - 1] == parent[i] && prev_name >= name {
                     return bad("the names of a directory are not sorted");
@@ -493,9 +488,6 @@ impl<'a> Table<'a> {
                     let target = &targets[a..a + b];
                     if target.contains(&0) {
                         return bad("an invalid symlink target");
-                    }
-                    if std::str::from_utf8(target).is_err() {
-                        return bad("a symlink target that is not UTF-8");
                     }
                     target_at += b;
                 }
@@ -583,8 +575,9 @@ impl<'a> Table<'a> {
         Raw::read(&self.s[0][i * ENTRY..])
     }
 
-    fn name(&self, e: &Raw) -> &'a str {
-        utf8(&self.s[1][e.name.0 as usize..][..e.name.1 as usize])
+    /// The text of the name of `e`, which has no NUL.
+    fn name(&self, e: &Raw) -> String {
+        filename::from_bytes(self.s[1][e.name.0 as usize..][..e.name.1 as usize].to_vec())
     }
 
     fn file(&self, i: usize) -> File<'a> {
@@ -744,7 +737,7 @@ impl<'a> Table<'a> {
                 }
                 2 => {
                     let at = e.a as usize..e.a as usize + e.b as usize;
-                    entry.link_name = Some(utf8(&self.s[2][at]).to_string());
+                    entry.link_name = Some(filename::from_bytes(self.s[2][at].to_vec()));
                 }
                 3 => entry.link_name = Some(path(e.a as usize)),
                 4 | 5 => (entry.dev_major, entry.dev_minor) = (Some(e.a), Some(e.b)),
@@ -793,7 +786,7 @@ struct Node {
 /// The components of the path `name` of a table of contents: `./`, `/` or
 /// nothing before them, a `/` after them for a directory; the root has
 /// none.
-fn components(name: &str) -> Result<Vec<&[u8]>, String> {
+fn components(name: &str) -> Result<Vec<Cow<'_, [u8]>>, String> {
     let rest = name
         .strip_prefix("./")
         .or_else(|| name.strip_prefix('/'))
@@ -802,7 +795,7 @@ fn components(name: &str) -> Result<Vec<&[u8]>, String> {
     if rest.is_empty() || rest == "." {
         return Ok(Vec::new());
     }
-    let parts: Vec<&[u8]> = rest.split('/').map(str::as_bytes).collect();
+    let parts: Vec<_> = rest.split('/').map(filename::to_bytes).collect();
     match parts.iter().all(|c| component_ok(c)) {
         true => Ok(parts),
         false => Err(format!("`{name}` is not a path a table can have")),
@@ -822,7 +815,7 @@ type Placed = (u64, (u64, u64), Vec<(u64, u64, Vec<u8>)>);
 pub fn encode(toc: &Toc, alg: Algorithm) -> Result<Vec<u8>, String> {
     let entries = &toc.entries;
     let mut nodes = vec![Node::default()];
-    let mut by_path: HashMap<Vec<&[u8]>, usize> = HashMap::new();
+    let mut by_path: HashMap<Vec<Cow<[u8]>>, usize> = HashMap::new();
     let mut tar_order = Vec::new();
     for (i, e) in entries.iter().enumerate() {
         if e.entry_type == TocEntryType::Chunk {
@@ -1034,12 +1027,14 @@ pub fn encode(toc: &Toc, alg: Algorithm) -> Result<Vec<u8>, String> {
                 TocEntryType::Reg => {}
                 TocEntryType::Symlink => {
                     let t = e.link_name.as_deref().unwrap_or("");
-                    if t.is_empty() || t.len() > MAX_PATH || t.contains('\0') {
+                    let valid = filename::valid(t);
+                    let t = filename::to_bytes(t);
+                    if t.is_empty() || t.len() > MAX_PATH || !valid {
                         return bad("is a symlink with an invalid target");
                     }
                     raw.a = targets.len() as u32;
                     raw.b = t.len() as u32;
-                    targets.extend(t.as_bytes());
+                    targets.extend_from_slice(&t);
                 }
                 TocEntryType::Hardlink => {
                     let target = components(e.link_name.as_deref().unwrap_or(""))
@@ -1402,6 +1397,41 @@ mod tests {
         u64_at(table, 32 + alg.len() + 16 * i) as usize
     }
 
+    /// The table keeps the bytes of names and symlink targets that are not
+    /// UTF-8, and gives their texts back.
+    #[test]
+    fn test_names_that_are_not_utf8_are_kept() {
+        let alg = Algorithm::Sha256;
+        let name = |n: &[u8]| filename::from_bytes(n.to_vec());
+        let mut link = TocEntry::new(name(b"d\xe9/l"), TocEntryType::Symlink);
+        link.link_name = Some(name(b"\xfft"));
+        let entries = vec![
+            TocEntry::new(name(b"d\xe9/"), TocEntryType::Dir),
+            link,
+            TocEntry::new(name(b"d\xe9/z"), TocEntryType::Fifo),
+        ];
+        let toc = Toc {
+            version: TOC_VERSION,
+            entries,
+            tar_split_digest: Some(Digest::of(alg, b"t").to_string()),
+        };
+        let table = encode(&toc, alg).unwrap();
+        let got = decode(&table, 0).unwrap();
+        let of = |t: &Toc| -> Vec<(String, Option<String>)> {
+            t.entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.name.trim_end_matches('/').to_string(),
+                        e.link_name.clone(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(of(&got), of(&toc));
+        assert!(table.windows(3).any(|w| w == b"d\xe9l" || w == b"\xfft"));
+    }
+
     /// The table of [`sample`] with `bytes` at `at`, decoded.
     fn patched(at: impl Fn(&[u8]) -> usize, bytes: &[u8]) -> Result<Toc, String> {
         let alg = Algorithm::Sha256;
@@ -1435,7 +1465,6 @@ mod tests {
             ("name", Box::new(names(1)), b"/".to_vec()),
             ("name", Box::new(names(1)), b".".to_vec()),
             ("name", Box::new(names(1)), b"\0".to_vec()),
-            ("not UTF-8", Box::new(names(1)), vec![0xff]),
             (
                 "fields of its kind",
                 Box::new(ent(1, 20)),

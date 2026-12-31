@@ -1012,18 +1012,16 @@ fn every_byte_of_the_headers_and_the_padding_is_fixed() {
     assert!(tried > 3000, "{tried}");
 }
 
+/// A name that is not UTF-8 is in the header as its bytes, and the order of
+/// the entries is that of the bytes, not of the texts.
 #[test]
-fn a_header_that_names_more_than_the_rules_allow_is_not_canonical() {
-    let mut out = canonical(&[entry("./", DIR), file("./a", 0)]);
-    // make the name field not UTF-8 and the checksum right
-    out[1536 + 2] = 0xff;
-    let sum: u32 = out[1536..2048]
-        .iter()
-        .enumerate()
-        .map(|(i, &b)| u32::from(if (148..156).contains(&i) { b' ' } else { b }))
-        .sum();
-    out[1536 + 148..1536 + 156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    assert!(not_canonical(&out).contains("UTF-8"));
+fn a_name_that_is_not_utf8_is_its_bytes() {
+    let name = velarx_base::filename::from_bytes(b"./\xff".to_vec());
+    let out = canonical(&[entry("./", DIR), file("./z", 0), file(&name, 0)]);
+    assert!(out.windows(4).any(|w| w == b"./\xff\0"));
+    validate_tar(&out[..]).unwrap();
+    validate(&[entry("./", DIR), file("./z", 0), file(&name, 0)]).unwrap();
+    validate(&[entry("./", DIR), file(&name, 0), file("./z", 0)]).unwrap_err();
 }
 
 /// `number` reads a field with spaces around the digits, or in base 256; the

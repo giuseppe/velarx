@@ -14,6 +14,7 @@
 use super::erofs_tree::Layer;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use velarx_base::filename;
 use velarx_base::sync::Locked;
 use velarx_storage::{TocEntry, TocEntryType};
 
@@ -219,7 +220,7 @@ impl ImageTree for ImageView {
             if !layer.is_dir(d) {
                 continue;
             }
-            let Some(c) = layer.lookup(d, name.as_bytes()) else {
+            let Some(c) = layer.lookup(d, &filename::to_bytes(name)) else {
                 continue;
             };
             if layer.is_whiteout(c) {
@@ -272,9 +273,7 @@ impl ImageTree for ImageView {
                 return Ok(Vec::new());
             }
             self.layers[i].readdir(d, &mut |_, _, name| {
-                if let Ok(n) = std::str::from_utf8(name) {
-                    names.insert(n.to_string());
-                }
+                names.insert(filename::from_bytes(name.to_vec()));
                 false
             })?;
         }
@@ -316,8 +315,7 @@ impl ImageTree for ImageView {
                 e.fsverity = digest.as_deref().and_then(velarx_storage::to_toc);
             }
             TocEntryType::Symlink => {
-                e.link_name =
-                    Some(String::from_utf8_lossy(&layer.readlink(nid).ok()?).into_owned());
+                e.link_name = Some(filename::from_bytes(layer.readlink(nid).ok()?.to_vec()));
                 e.size = 0;
             }
             TocEntryType::Char | TocEntryType::Block => {
@@ -484,7 +482,7 @@ mod tests {
         let mut todo = vec![(crate::ROOT, String::new())];
         while let Some((i, path)) = todo.pop() {
             for (name, &c) in &t.node(i).unwrap().children {
-                let p = format!("{path}/{name}");
+                let p = format!("{path}/{}", String::from_utf8_lossy(name));
                 let e = &t.node(c).unwrap().entry;
                 let mut x = e.clone();
                 x.xattrs.retain(|k, _| !crate::image_fs::hidden_xattr(k));

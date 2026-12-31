@@ -33,6 +33,47 @@ pull () { "$SH" image pull -q --tls-verify=false "$EDGE/edge/$1"; }
 
 in_image () { "$SH" run --rm --network none "$1" sh -c "$2"; }
 
+# what a container sees of the image of edge/names, names in bytes
+NAMES='cd /n || exit 1
+b=$(printf "nonutf-\377\376"); l=$(printf "l\376"); d=$(printf "d\351")
+cat "$b"; echo
+[ "$(readlink "$l")" = "$b" ] && cat "$l"; echo
+cat "$(printf "g%.0s" $(seq 150))$(printf "\375")"; echo
+readlink far | tr -d z | od -An -tx1 | tr -d " "
+cat "$d/in"; echo
+ls | grep -c .'
+NAMES_SEEN=$'ff\nff\nlong\n74fd0a\nin\n5'
+
+@test "names that are not UTF-8 are kept" {
+    pull names
+    check "what a container sees" "$NAMES_SEEN" "$(in_image "$EDGE/edge/names" "$NAMES")"
+}
+
+@test "names that are not UTF-8 are kept by export, commit, diff and push" {
+    pull names
+    "$SH" create --name x --network none "$EDGE/edge/names" true
+    "$SH" export -o "$WORKDIR/x.tar" x
+    check "export" ff "$(python3 -I -c '
+import sys, tarfile
+t = tarfile.open(sys.argv[1], errors="surrogateescape")
+f = t.extractfile(t.getmember(b"n/nonutf-\xff\xfe".decode("utf-8", "surrogateescape"))).read()
+print(f.decode())' "$WORKDIR/x.tar")"
+    "$SH" rm x
+    "$SH" run --name y --network none "$EDGE/edge/names" sh -c 'cp "n/$(printf "nonutf-\377\376")" "n/$(printf "new-\200")"'
+    check "diff lists it" 1 "$("$SH" diff y | grep -c '^A /n/new-')"
+    "$SH" commit y localhost/names:committed
+    check "commit" ff "$(in_image localhost/names:committed 'cat "/n/$(printf "new-\200")"')"
+    "$SH" rm y
+    for format in gzip zstd:chunked; do
+        "$SH" image push -q --tls-verify=false --compression-format "$format" localhost/names:committed "$E2E_PUSHED:names"
+        "$SH" image rm -f localhost/names:committed "$EDGE/edge/names" > /dev/null
+        "$SH" image pull -q --tls-verify=false "$E2E_PUSHED:names"
+        check "pushed with $format and pulled" "${NAMES_SEEN%5}6" "$(in_image "$E2E_PUSHED:names" "$NAMES")"
+        "$SH" image tag "$E2E_PUSHED:names" localhost/names:committed
+        "$SH" image untag "$E2E_PUSHED:names"
+    done
+}
+
 @test "a time before 1970 in base 256 is kept" {
     pull oldtime
     check "the time" -1000 "$(in_image "$EDGE/edge/oldtime" 'stat -c %Y /n/old')"

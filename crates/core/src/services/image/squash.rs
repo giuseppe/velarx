@@ -9,12 +9,16 @@ use crate::services::imagecopy::mtime;
 use rustix::fd::{AsFd, OwnedFd};
 use std::collections::{HashMap, HashSet};
 use std::io;
+use velarx_base::filename;
 use velarx_content::layer::dirtar::{self, Content, Out, Recorded};
 use velarx_fuse::{MergedTree, Node, ROOT};
 use velarx_storage::{ObjectOpener, TocEntryType};
 
 /// The directories to visit, the iterator of the children of each.
-type Stack<'a> = Vec<(std::collections::btree_map::Iter<'a, String, usize>, String)>;
+type Stack<'a> = Vec<(
+    std::collections::btree_map::Iter<'a, Vec<u8>, usize>,
+    String,
+)>;
 
 fn header(n: &Node) -> tar::Header {
     let e = &n.entry;
@@ -54,7 +58,7 @@ fn add(
     if e.entry_type != TocEntryType::Dir && n.nlink > 1 {
         if let Some(first) = links.get(&idx) {
             h.set_entry_type(tar::EntryType::Link);
-            return out.link(&mut h, path, first.as_ref());
+            return out.link(&mut h, path, &filename::to_os(first));
         }
         links.insert(idx, path.to_string());
     }
@@ -95,7 +99,8 @@ fn add(
         }
         TocEntryType::Symlink => {
             h.set_entry_type(tar::EntryType::Symlink);
-            out.link(&mut h, path, e.link_name.as_deref().unwrap_or("").as_ref())
+            let target = filename::to_os(e.link_name.as_deref().unwrap_or(""));
+            out.link(&mut h, path, &target)
         }
         TocEntryType::Char | TocEntryType::Block => {
             h.set_entry_type(if e.entry_type == TocEntryType::Char {
@@ -238,14 +243,9 @@ impl Upper {
             .filter(|(i, _)| !written.contains(i))
             .map(|(_, e)| e)
             .collect();
-        rest.sort_by(|a, b| components(&a.path).cmp(components(&b.path)));
+        rest.sort_by(|a, b| dirtar::text_order(&a.path, &b.path));
         rest
     }
-}
-
-/// The components of a path of the layer, a directory's `/` left out.
-fn components(path: &str) -> impl Iterator<Item = &str> {
-    path.trim_end_matches('/').split('/')
 }
 
 /// What the walk of the tree of a squash meets.
@@ -279,8 +279,9 @@ fn walk_tree<'a>(
             stack.pop();
             continue;
         };
+        let name = filename::from_bytes(name.clone());
         let path = if dir.is_empty() {
-            name.clone()
+            name
         } else {
             format!("{dir}/{name}")
         };
@@ -351,7 +352,7 @@ pub(super) fn write_tree(
     let mut next = rest.next();
     let mut before = |out: &mut dyn Out, path: &str| -> io::Result<()> {
         while let (Some(u), Some(e)) = (upper, next) {
-            if components(&e.path).ge(components(path)) {
+            if dirtar::text_order(&e.path, path).is_ge() {
                 break;
             }
             u.write_entry(out, e)?;

@@ -908,6 +908,12 @@ object name.
   ranges to read the TOC by, is refused (`load` of such an image is not
   supported yet), and so is a layer whose tar-split does not describe the
   entries of its TOC.
+* **Names that are not UTF-8.**  A TOC, its JSON and the code that reads it
+  have the names of files and the targets of symbolic links as text.  Each
+  byte that is not part of valid UTF-8 is written there as a NUL, which no
+  name has, followed by the character of its value (U+0080 to U+00FF); a
+  name in UTF-8 is itself.  The table of contents in binary, the canonical
+  tar, the file system and the tar streams have the bytes.
 * Only the main store is written; additional stores are read-only.
   A store whose database has a write-ahead log or a journal with content is
   skipped with a warning: another velarx is running on it, or one ended and

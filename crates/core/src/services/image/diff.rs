@@ -4,7 +4,7 @@
 //! the files a container added from the ones it changed).
 
 use super::*;
-use velarx_content::layer::dirtar::Change;
+use velarx_content::layer::dirtar::{shown_paths, Change};
 use velarx_content::pull::stored::stored_tocs;
 use velarx_storage::TocEntry;
 
@@ -196,14 +196,14 @@ impl ImageService {
     ) -> ImageResult<Vec<(String, Change)>> {
         let from = self.layer_tocs(&self.get(parent).await?).await?;
         let to = self.layer_tocs(&self.get(reference).await?).await?;
-        Ok(changes_between(&from, &to))
+        Ok(shown_paths(changes_between(&from, &to)))
     }
 
     /// What the top layer of an image changes.
     pub async fn image_changes(&self, reference: &str) -> ImageResult<Vec<(String, Change)>> {
         let image = self.get(reference).await?;
         let tocs = self.layer_tocs(&image).await?;
-        Ok(layer_changes(&tocs))
+        Ok(shown_paths(layer_changes(&tocs)))
     }
 }
 

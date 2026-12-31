@@ -40,6 +40,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
+use velarx_base::filename;
 use velarx_erofs_core as erofs;
 use velarx_overlay_core::{class, rdev, Class};
 use velarx_storage::canonical::MAX_ENTRIES;
@@ -314,7 +315,7 @@ fn node_of(e: &TocEntry, inline: &Inline) -> Result<Node, String> {
             held: velarx_types::holds_inline(inline.threshold, e.size),
         },
         TocEntryType::Symlink => match &e.link_name {
-            Some(target) => Kind::Symlink(target.clone().into_bytes()),
+            Some(target) => Kind::Symlink(filename::to_bytes(target).into_owned()),
             None => return Err(format!("`{}` is a symlink with no target", e.name)),
         },
         TocEntryType::Char => Kind::Char(device_of(e)?),
@@ -514,7 +515,7 @@ impl Tree {
         }
         for (dir, name) in layer.whiteouts {
             let parent = node[dir];
-            match tree.child(parent, name.as_bytes()) {
+            match tree.child(parent, &filename::to_bytes(name)) {
                 // a directory of the layer that it removed first: it does
                 // not merge with the one below
                 Some(c) if matches!(tree.nodes[c].kind, Kind::Dir(_)) => {
@@ -561,17 +562,21 @@ impl Tree {
     }
 
     fn link(&mut self, dir: usize, name: &str, node: usize) -> Result<(), String> {
-        if name.len() > 255 {
-            return Err(format!("the name `{name}` is longer than 255 bytes"));
+        let bytes = filename::to_bytes(name);
+        if bytes.len() > 255 {
+            return Err(format!(
+                "the name `{}` is longer than 255 bytes",
+                filename::shown(name)
+            ));
         }
         // (the name of an entry ends at its first NUL for who reads it)
-        if name.contains('\0') {
+        if !filename::valid(name) {
             return Err(format!("the name `{}` has a NUL", name.escape_debug()));
         }
         let Kind::Dir(children) = &mut self.nodes[dir].kind else {
             return Err(format!("the parent of `{name}` is not a directory"));
         };
-        children.insert(name.as_bytes().to_vec(), node);
+        children.insert(bytes.into_owned(), node);
         Ok(())
     }
 
@@ -1900,6 +1905,7 @@ pub(crate) mod tests {
                 out.insert(path.clone(), byte_of(&d.hex()));
             }
             for (name, &c) in &node.children {
+                let name = String::from_utf8_lossy(name);
                 let sep = if path.is_empty() { "" } else { "/" };
                 todo.push((c, format!("{path}{sep}{name}")));
             }

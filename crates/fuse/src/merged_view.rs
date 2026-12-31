@@ -54,7 +54,12 @@ impl ImageTree for MergedView {
         Ok(self
             .tree
             .node(dir)
-            .map(|n| n.children.iter().map(|(k, v)| (k.clone(), *v)).collect())
+            .map(|n| {
+                n.children
+                    .iter()
+                    .map(|(k, v)| (velarx_base::filename::from_bytes(k.clone()), *v))
+                    .collect()
+            })
             .unwrap_or_default())
     }
 

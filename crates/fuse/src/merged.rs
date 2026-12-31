@@ -7,6 +7,7 @@
 
 use crate::layer_erofs::{components, resolve_entries};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use velarx_base::filename;
 use velarx_storage::{Toc, TocEntry, TocEntryType};
 
 #[derive(Debug, Clone)]
@@ -14,8 +15,9 @@ pub struct Node {
     pub entry: TocEntry,
     /// Index of the layer that last wrote the node.
     pub layer: usize,
-    /// Children of a directory.
-    pub children: BTreeMap<String, usize>,
+    /// Children of a directory, by the bytes of their names (the order of a
+    /// layer; [`filename::to_bytes`]).
+    pub children: BTreeMap<Vec<u8>, usize>,
     /// Names that refer to the node (hard links).
     pub nlink: u32,
 }
@@ -76,6 +78,11 @@ impl MergedTree {
     }
 
     pub fn lookup(&self, parent: usize, name: &str) -> Option<usize> {
+        let name = filename::to_bytes(name);
+        self.child(parent, &name)
+    }
+
+    fn child(&self, parent: usize, name: &[u8]) -> Option<usize> {
         self.nodes.get(parent)?.children.get(name).copied()
     }
 
@@ -127,14 +134,14 @@ impl MergedTree {
                 self.nodes[dir].layer = layer;
             }
             if opaque.contains(&from) {
-                let below: Vec<String> = self.nodes[dir].children.keys().cloned().collect();
+                let below: Vec<Vec<u8>> = self.nodes[dir].children.keys().cloned().collect();
                 for name in below {
                     self.unlink(dir, &name);
                 }
             }
             for (name, &c) in &own.nodes[from].children {
                 let e = &own.nodes[c].entry;
-                let below = self.lookup(dir, name);
+                let below = self.child(dir, name);
                 if e.entry_type == TocEntryType::Dir {
                     match below {
                         Some(n) if self.nodes[n].entry.entry_type == TocEntryType::Dir => {
@@ -200,7 +207,7 @@ impl MergedTree {
                     .entry(i)
                     .or_insert_with(|| t.new_node(0, entries[i].clone())),
             };
-            t.link(node[path.parent], path.name, n);
+            t.link(node[path.parent], &filename::to_bytes(path.name), n);
             node.push(n);
         }
         let mut opaque = BTreeSet::new();
@@ -216,7 +223,7 @@ impl MergedTree {
                     (w.entry_type, w.mode, w.dev_major, w.dev_minor) =
                         (TocEntryType::Char, 0, Some(0), Some(0));
                     let n = t.new_node(0, w);
-                    t.link(parent, name, n);
+                    t.link(parent, &filename::to_bytes(name), n);
                 }
             }
         }
@@ -240,8 +247,8 @@ impl MergedTree {
         self.nodes.len() - 1
     }
 
-    fn link(&mut self, parent: usize, name: &str, node: usize) {
-        self.nodes[parent].children.insert(name.to_string(), node);
+    fn link(&mut self, parent: usize, name: &[u8], node: usize) {
+        self.nodes[parent].children.insert(name.to_vec(), node);
         if self.nodes[node].entry.entry_type == TocEntryType::Dir {
             self.nodes[parent].nlink += 1;
         } else {
@@ -249,7 +256,7 @@ impl MergedTree {
         }
     }
 
-    fn unlink(&mut self, parent: usize, name: &str) {
+    fn unlink(&mut self, parent: usize, name: &[u8]) {
         if let Some(n) = self.nodes[parent].children.remove(name) {
             let node = &mut self.nodes[n];
             if node.entry.entry_type == TocEntryType::Dir {
@@ -295,7 +302,12 @@ mod tests {
 
     fn list(t: &MergedTree, path: &str) -> Vec<String> {
         let n = t.resolve(path).unwrap();
-        t.node(n).unwrap().children.keys().cloned().collect()
+        t.node(n)
+            .unwrap()
+            .children
+            .keys()
+            .map(|k| filename::from_bytes(k.clone()))
+            .collect()
     }
 
     #[test]

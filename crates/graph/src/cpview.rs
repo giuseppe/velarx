@@ -22,6 +22,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use velarx_base::filename;
 use velarx_base::tree::{mount_of, MountOf};
 use velarx_fuse::{IdTranslate, ROOT};
 use velarx_storage::TocEntryType;
@@ -279,8 +280,7 @@ impl<'a> StoppedView<'a> {
             Some(r) => self.below(dir, r),
             None => dir
                 .lower
-                .zip(name.to_str())
-                .and_then(|(l, n)| self.image.tree.lookup(l, n)),
+                .and_then(|l| self.image.tree.lookup(l, &filename::from_os(name))),
         };
         let mut meta = false;
         if let Some((fd, st)) = &upper {
@@ -306,10 +306,10 @@ impl<'a> StoppedView<'a> {
 
     /// The node of the image that a `redirect` of an entry of `dir` says.
     fn below(&self, dir: &Entry, redirect: &[u8]) -> Option<usize> {
-        let r = std::str::from_utf8(redirect).ok()?;
+        let r = filename::parse(redirect)?;
         match r.strip_prefix('/') {
             Some(abs) => self.image.tree.resolve(abs),
-            None => self.image.tree.lookup(dir.lower?, r),
+            None => self.image.tree.lookup(dir.lower?, &r),
         }
     }
 
@@ -320,7 +320,7 @@ impl<'a> StoppedView<'a> {
             if self.kind(&cur) != Some(FileType::Directory) {
                 return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
             }
-            match self.child(&cur, OsStr::new(c))? {
+            match self.child(&cur, &filename::to_os(c))? {
                 Some(e) => cur = e,
                 None => return Ok(None),
             }
@@ -330,10 +330,9 @@ impl<'a> StoppedView<'a> {
 
     fn readlink(&self, e: &Entry) -> io::Result<String> {
         match &e.upper {
-            Some((fd, _)) => Ok(String::from_utf8_lossy(
-                readlinkat(fd, "", Vec::new())?.as_bytes(),
-            )
-            .into_owned()),
+            Some((fd, _)) => Ok(filename::from_bytes(
+                readlinkat(fd, "", Vec::new())?.into_bytes(),
+            )),
             None => Ok(e
                 .lower
                 .and_then(|n| self.image.tree.node(n))
@@ -346,12 +345,9 @@ impl<'a> StoppedView<'a> {
     /// one too when `follow_last`): the components and the entry, `None`
     /// if only the last component is missing.
     fn resolve(&self, path: &str, follow_last: bool) -> io::Result<(Vec<String>, Option<Entry>)> {
-        // (every name and target of the view is text)
+        // (every name and target of the view as text)
         let text = |comps: &[std::ffi::OsString]| -> Vec<String> {
-            comps
-                .iter()
-                .map(|c| c.to_string_lossy().into_owned())
-                .collect()
+            comps.iter().map(|c| filename::from_os(c)).collect()
         };
         let (out, missing) = cp::walk(path, follow_last, |comps, last, follow| {
             let Some(e) = self.locate(&text(comps))? else {
@@ -362,7 +358,8 @@ impl<'a> StoppedView<'a> {
                 };
             };
             if follow && self.kind(&e) == Some(FileType::Symlink) {
-                return Ok(cp::Probe::Link(self.readlink(&e)?.into()));
+                let target = filename::to_os(&self.readlink(&e)?).into_owned();
+                return Ok(cp::Probe::Link(target));
             }
             Ok(cp::Probe::Plain)
         })?;
@@ -522,7 +519,7 @@ impl<'a> StoppedView<'a> {
                     .tree
                     .children(l)?
                     .into_iter()
-                    .map(|(n, _)| OsString::from(n)),
+                    .map(|(n, _)| filename::to_os(&n).into_owned()),
             );
         }
         Ok(names.into_iter().collect())
@@ -580,7 +577,7 @@ impl<'a> StoppedView<'a> {
                 }
                 FileType::Symlink => {
                     h.set_entry_type(tar::EntryType::Symlink);
-                    b.append_link(&mut h, path, self.readlink(e)?)?;
+                    b.append_link(&mut h, path, filename::to_os(&self.readlink(e)?))?;
                 }
                 FileType::Fifo => {
                     h.set_entry_type(tar::EntryType::Fifo);
@@ -636,7 +633,8 @@ impl<'a> StoppedView<'a> {
             }
             FileType::Symlink => {
                 h.set_entry_type(tar::EntryType::Symlink);
-                b.append_link(&mut h, path, n.entry.link_name.as_deref().unwrap_or(""))?;
+                let target = n.entry.link_name.as_deref().unwrap_or("");
+                b.append_link(&mut h, path, filename::to_os(target))?;
                 Ok(false)
             }
             FileType::Fifo => {
@@ -673,7 +671,11 @@ impl<'a> StoppedView<'a> {
         }
         use velarx_sys::fs::{open_beneath, Beneath, BeneathError};
         let open = |dir: &OwnedFd, c: &str| {
-            open_beneath(dir.as_fd(), Path::new(c), Beneath::DirectoryPath)
+            open_beneath(
+                dir.as_fd(),
+                Path::new(&filename::to_os(c)),
+                Beneath::DirectoryPath,
+            )
         };
         let mut cur = rustix::io::fcntl_dupfd_cloexec(&self.upper, 0)?;
         let mut lower = Some(ROOT);
@@ -686,7 +688,7 @@ impl<'a> StoppedView<'a> {
                         .and_then(|l| self.image.tree.node(l))
                         .filter(|n| n.entry.entry_type == TocEntryType::Dir)
                         .ok_or_else(enoent)?;
-                    mkdirat(&cur, c.as_str(), Mode::from_raw_mode(0o700))?;
+                    mkdirat(&cur, &*filename::to_os(c), Mode::from_raw_mode(0o700))?;
                     let fd = open(&cur, c)?;
                     self.copy_up_attrs(fd.as_fd(), &n)?;
                     fd
@@ -727,7 +729,7 @@ impl<'a> StoppedView<'a> {
                             true => {
                                 let fd = open_beneath(
                                     self.upper.as_fd(),
-                                    Path::new(&names(&way)),
+                                    Path::new(&filename::to_os(&names(&way))),
                                     Beneath::DirectoryPath,
                                 )?;
                                 let st = fstat(&fd)?;
@@ -744,7 +746,7 @@ impl<'a> StoppedView<'a> {
                 };
                 continue;
             }
-            let e = match self.child(&dir, OsStr::new(&c))? {
+            let e = match self.child(&dir, &filename::to_os(&c))? {
                 Some(e) => e,
                 None => {
                     if dir.upper.is_none() {
@@ -754,8 +756,12 @@ impl<'a> StoppedView<'a> {
                         way.iter_mut().for_each(|w| w.1 = true);
                     }
                     let (parent, _) = dir.upper.as_ref().ok_or_else(enoent)?;
-                    mkdirat(parent, c.as_str(), Mode::from_raw_mode(0o700))?;
-                    let fd = open_beneath(parent.as_fd(), Path::new(&c), Beneath::DirectoryPath)?;
+                    mkdirat(parent, &*filename::to_os(&c), Mode::from_raw_mode(0o700))?;
+                    let fd = open_beneath(
+                        parent.as_fd(),
+                        Path::new(&filename::to_os(&c)),
+                        Beneath::DirectoryPath,
+                    )?;
                     set_attrs(fd.as_fd(), Some((uid, gid)), 0o755)?;
                     let st = fstat(&fd)?;
                     Entry {
@@ -803,10 +809,7 @@ impl<'a> StoppedView<'a> {
         let (comps, _) = self.resolve(path, true)?;
         Ok(move |rel: &Path, fd: BorrowedFd<'_>| {
             let mut at = comps.clone();
-            at.extend(
-                rel.components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned()),
-            );
+            at.extend(rel.components().map(|c| filename::from_os(c.as_os_str())));
             let lower = self.locate(&at)?.and_then(|e| e.lower);
             match lower.and_then(|l| self.image.tree.node(l)) {
                 Some(n) if n.entry.entry_type == TocEntryType::Dir => self.copy_up_attrs(fd, &n),

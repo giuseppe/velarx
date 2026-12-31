@@ -41,6 +41,8 @@ use composefs::tree::{Directory, FileSystem, Inode, LeafContent, RegularFile, St
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
+use velarx_base::filename;
 use velarx_storage::{TocEntry, TocEntryType};
 
 pub use composefs::INLINE_CONTENT_MAX_V0 as INLINE_MAX;
@@ -114,10 +116,8 @@ fn make_parents<H: FsVerityHashValue>(fs: &mut Tree<H>, path: &str) -> Result<()
             prefix.push('/');
         }
         prefix.push_str(part);
-        let (dir, name) = fs
-            .root
-            .split_mut(OsStr::new(&prefix))
-            .map_err(|e| err(&prefix, e))?;
+        let os = filename::to_os(&prefix);
+        let (dir, name) = fs.root.split_mut(&os).map_err(|e| err(&prefix, e))?;
         if dir.lookup(name).is_none() {
             dir.insert(name, Inode::Directory(Box::new(default_dir())));
         }
@@ -146,9 +146,10 @@ fn apply<H: FsVerityHashValue>(
             TocEntryType::Dir => Inode::Directory(Box::new(Directory::new(stat_of(e)))),
             TocEntryType::Hardlink => {
                 let target = path_of(e.link_name.as_deref().unwrap_or(""));
+                let os = filename::to_os(&target);
                 let (dir, name) = fs
                     .root
-                    .split(OsStr::new(&target))
+                    .split(&os)
                     .map_err(|m| err(&e.name, format!("a hard link to {target}: {m}")))?;
                 Inode::leaf(
                     dir.leaf_id(name)
@@ -161,7 +162,9 @@ fn apply<H: FsVerityHashValue>(
                         let Some(target) = &e.link_name else {
                             return Err(err(&e.name, "a symlink with no target"));
                         };
-                        LeafContent::Symlink(OsString::from(target.clone()).into_boxed_os_str())
+                        LeafContent::Symlink(
+                            filename::to_os(target).into_owned().into_boxed_os_str(),
+                        )
                     }
                     TocEntryType::Char => LeafContent::CharacterDevice(libc::makedev(
                         e.dev_major.unwrap_or(0),
@@ -177,18 +180,14 @@ fn apply<H: FsVerityHashValue>(
                 Inode::leaf(fs.push_leaf(stat_of(e), content))
             }
         };
-        if fs.root.split_mut(OsStr::new(&path)).is_err() {
+        if fs.root.split_mut(&filename::to_os(&path)).is_err() {
             make_parents(fs, &path)?;
         }
-        let (dir, name) = fs
-            .root
-            .split_mut(OsStr::new(&path))
-            .map_err(|m| err(&e.name, m))?;
+        let os = filename::to_os(&path);
+        let (dir, name) = fs.root.split_mut(&os).map_err(|m| err(&e.name, m))?;
         match name.as_encoded_bytes().strip_prefix(b".wh.") {
             Some(b".wh..opq") => dir.clear(),
-            Some(target) => dir.remove(OsStr::new(
-                std::str::from_utf8(target).map_err(|m| err(&e.name, m))?,
-            )),
+            Some(target) => dir.remove(OsStr::from_bytes(target)),
             None => dir.merge(name, inode),
         }
     }

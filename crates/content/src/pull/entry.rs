@@ -5,6 +5,7 @@ use super::tar::{normalize_path, Header, Kind, MAX_NAME_LEN, MAX_XATTRS, MAX_XAT
 use base64::Engine;
 use std::collections::HashMap;
 use std::io;
+use velarx_base::filename;
 use velarx_overlay_core::{class, Class};
 use velarx_storage::{rfc3339, toc_time, Toc, TocEntry, TocEntryType};
 use velarx_types::digest::{Algorithm, Digest};
@@ -52,7 +53,7 @@ pub fn layer_name(path: &str, dir: bool) -> io::Result<String> {
 fn layer_entry(e: TocEntry) -> io::Result<TocEntry> {
     use base64::engine::general_purpose::STANDARD;
     use TocEntryType::*;
-    let bad_text = |s: &str| s.len() > MAX_NAME_LEN || s.contains('\0');
+    let bad_text = |s: &str| !filename::valid(s) || filename::to_bytes(s).len() > MAX_NAME_LEN;
     if bad_text(&e.name) {
         return Err(invalid(format!(
             "invalid path `{}` in the layer",

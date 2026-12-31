@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
+use velarx_base::filename;
 use velarx_tar_core::{
     check_names, classify, confine, consume, entry_size, extension_padding, fits_u32, has_devices,
     may_extend, mode_bits, mtime_secs, prefix_field, settle_kind, source, step, Class, Refusal,
@@ -39,7 +40,8 @@ pub const MAX_XATTR_BYTES: usize = 1024 * 1024;
 /// The header of an entry, with the PAX and GNU extensions applied.
 #[derive(Debug, Clone)]
 pub struct Header {
-    /// The name of the entry, as the archive has it (not normalized).
+    /// The name of the entry, as the archive has it (not normalized); this
+    /// and the link target are texts of names ([`filename`]).
     pub path: String,
     /// The type of the entry.
     pub kind: Kind,
@@ -109,8 +111,12 @@ fn num_error(e: NumError, what: &str) -> io::Error {
     })
 }
 
-fn utf8(bytes: &[u8], what: &str) -> io::Result<String> {
-    String::from_utf8(bytes.to_vec()).map_err(|_| invalid(format!("{what} is not UTF-8")))
+/// The text of the name `bytes` of an archive.
+fn name_of(bytes: &[u8]) -> io::Result<String> {
+    if bytes.contains(&0) {
+        return Err(refused(Refusal::NulInName));
+    }
+    Ok(filename::from_bytes(bytes.to_vec()))
 }
 
 /// The properties a PAX record or a GNU extension can override.
@@ -144,8 +150,8 @@ fn parse_pax(data: &[u8], out: &mut Overrides) -> io::Result<()> {
         rest = &rest[record.len..];
         match key {
             // (an empty name keeps that of the header, as for Go)
-            "path" => out.path = nonempty(utf8(value, "PAX path")?),
-            "linkpath" => out.link = nonempty(utf8(value, "PAX linkpath")?),
+            "path" => out.path = nonempty(name_of(value)?),
+            "linkpath" => out.link = nonempty(name_of(value)?),
             "size" => out.size = Some(decimal(value).map_err(|_| invalid("invalid PAX size"))?),
             "uid" | "gid" => {
                 let v = decimal(value).map_err(|_| invalid("invalid PAX id"))?;
@@ -384,7 +390,7 @@ impl<R: Read, S: Sink> TarReader<R, S> {
                 }
                 Class::GnuName | Class::GnuLink => {
                     let data = self.read_extension(size)?;
-                    let name = nonempty(utf8(cstr(&data), "GNU long name")?);
+                    let name = nonempty(name_of(cstr(&data))?);
                     if class == Class::GnuName {
                         gnu_path = name;
                     } else {
@@ -424,13 +430,13 @@ impl<R: Read, S: Sink> TarReader<R, S> {
             None => {
                 let name = cstr(&block[0..100]);
                 if prefix.is_empty() {
-                    utf8(name, "path")?
+                    name_of(name)?
                 } else {
-                    format!("{}/{}", utf8(prefix, "path prefix")?, utf8(name, "path")?)
+                    format!("{}/{}", name_of(prefix)?, name_of(name)?)
                 }
             }
         };
-        let kind = settle_kind(kind, block[156], path.as_bytes());
+        let kind = settle_kind(kind, block[156], &filename::to_bytes(&path));
         let link = match chosen(gnu_link, ov.link) {
             Some(l) => Some(l),
             None => {
@@ -438,12 +444,12 @@ impl<R: Read, S: Sink> TarReader<R, S> {
                 if l.is_empty() {
                     None
                 } else {
-                    Some(utf8(l, "link name")?)
+                    Some(name_of(l)?)
                 }
             }
         };
-        let link_bytes = link.as_deref().unwrap_or("").as_bytes();
-        check_names(path.as_bytes(), link_bytes).map_err(refused)?;
+        let link_bytes = filename::to_bytes(link.as_deref().unwrap_or(""));
+        check_names(&filename::to_bytes(&path), &link_bytes).map_err(refused)?;
 
         let size = entry_size(kind, size, ov.size);
         let uid = chosen(None, ov.uid).map_or_else(|| number(&block[108..116], "uid"), Ok)?;

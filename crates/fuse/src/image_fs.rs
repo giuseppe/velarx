@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tracing::{debug, error, warn};
+use velarx_base::filename;
 use velarx_base::sync::Locked;
 use velarx_storage::FileStore;
 
@@ -686,7 +687,7 @@ impl Filesystem for ImageFs {
     }
 
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let found = name.to_str().and_then(|n| self.tree.lookup(parent, n));
+        let found = self.tree.lookup(parent, &filename::from_os(name));
         match found.and_then(|i| self.tree.attr(i).map(|a| (i, a))) {
             Some((i, a)) => {
                 let kind = a.kind;

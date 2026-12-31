@@ -16,6 +16,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::time::Duration;
+use velarx_base::filename;
 use velarx_base::walk::{open_dir_path, Cursor};
 use velarx_fuse::view::{ImageTree, ViewNode};
 use velarx_fuse::{IdTranslate, LazyFileFetcher};
@@ -425,7 +426,8 @@ impl Walk<'_> {
             };
             let dst = cur.fd();
             let e = &c.entry;
-            let oname = OsStr::new(name.as_str());
+            let oname = filename::to_os(&name);
+            let oname: &OsStr = &oname;
             let ids = self.src.ids(e, self.raw)?;
             let mode = Mode::from_raw_mode(e.mode & 0o7777);
             match e.entry_type {
@@ -485,7 +487,7 @@ impl Walk<'_> {
                 }
                 TocEntryType::Symlink => {
                     let target = e.link_name.as_deref().unwrap_or("");
-                    fs::symlinkat(target, dst, oname)?;
+                    fs::symlinkat(&*filename::to_os(target), dst, oname)?;
                     chown_at(dst, oname, ids)?;
                     set_times(dst, oname, e)?;
                 }

@@ -8,6 +8,7 @@ their own on a port of 127.0.0.1, for tests/e2e/bats/image-edge.bats.
 Takes e2e/alpine:gzip of BASE-REGISTRY as the base, makes the images in
 memory, prints the port and serves them until it is killed:
 
+  edge/names    names that are not UTF-8
   edge/oldtime  a time before 1970 in base 256 (a GNU tar)
   edge/dotdot   names and hard link targets with `..`
   edge/whiteout `.wh..baz` over `.baz`
@@ -41,6 +42,10 @@ blobs = {}
 
 def sha(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def name(b):
+    return b.decode("utf-8", "surrogateescape")
 
 
 def layer(entries, fmt=tarfile.GNU_FORMAT):
@@ -114,6 +119,22 @@ def images(registry, port):
             blobs[sha(z)] = z
         manifests[repo] = image(base, [(d, diff) for d, diff, _ in layers])
 
+    bad, link = name(b"n/nonutf-\xff\xfe"), name(b"n/l\xfe")
+    target = name(b"nonutf-\xff\xfe")
+    add(
+        "names",
+        layer(
+            [
+                D("n"),
+                F(bad, b"ff"),
+                S(link, target),
+                F(name(b"n/" + b"g" * 150 + b"\xfd"), b"long"),
+                S("n/far", name(b"t\xfd" + b"z" * 150)),
+                D(name(b"n/d\xe9")),
+                F(name(b"n/d\xe9/in"), b"in"),
+            ]
+        ),
+    )
     add("oldtime", layer([D("n"), F("n/old", b"old", mtime=-1000)]))
     add(
         "dotdot",

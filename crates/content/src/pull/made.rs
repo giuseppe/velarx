@@ -225,10 +225,8 @@ impl Out for MadeOut<'_> {
     }
 
     fn link(&mut self, h: &mut tar::Header, path: &str, target: &OsStr) -> io::Result<()> {
-        let link = target
-            .to_str()
-            .ok_or_else(|| io::Error::other(format!("the link `{path}` has no UTF-8 target")))?;
-        let header = self.header(h, path, Some(link.to_string()))?;
+        let link = velarx_base::filename::from_os(target);
+        let header = self.header(h, path, Some(link))?;
         let e = self.begin(&header)?;
         self.record(e)
     }

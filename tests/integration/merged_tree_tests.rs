@@ -491,6 +491,7 @@ fn tree_entries(tree: &MergedTree) -> Vec<TocEntry> {
     let mut todo = vec![(ROOT, String::new())];
     while let Some((dir, path)) = todo.pop() {
         for (name, &c) in &tree.node(dir).unwrap().children {
+            let name = velarx_base::filename::from_bytes(name.clone());
             let mut e = tree.node(c).unwrap().entry.clone();
             e.name = if path.is_empty() {
                 name.clone()
