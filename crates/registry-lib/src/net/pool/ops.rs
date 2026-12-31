@@ -720,6 +720,7 @@ impl Pool {
         digest: &Digest,
         size: i64,
         max_uncompressed: u64,
+        urls: &str,
     ) -> ImageResult<LayerFrames> {
         let x = self
             .begin(
@@ -727,6 +728,7 @@ impl Pool {
                     digest: *digest,
                     size,
                     max_uncompressed,
+                    urls: urls.to_string(),
                 },
                 velarx_content::pull::stream::FRAME_SIZE,
                 max_uncompressed,

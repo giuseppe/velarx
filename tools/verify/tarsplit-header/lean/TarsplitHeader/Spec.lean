@@ -6,7 +6,7 @@
 -- order of the paths), in words and in statements, with no proof.  This file
 -- and ../Models.lean are what a reviewer reads; Lean checks the rest (the
 -- proofs are in Cstr.lean, Number.lean, Padding.lean, Crc64.lean, Pax.lean,
--- Emit.lean, Order.lean, Reject.lean, Base256.lean and Checksum.lean).
+-- Emit.lean, Order.lean, Reject.lean, Base256.lean, BeforeEpoch.lean and Checksum.lean).
 --
 -- Why it is needed: a proof is worth what its statement says.  Each
 -- statement here is a `def ... : Prop`: a claim, which `Theorems.lean`
@@ -30,6 +30,8 @@
 --     NumberNeverFails                  number
 --     NumberIsExactlyPaddedOctal        number
 --     NumberReadsBase256                number
+--     BeforeEpochReadsTwosComplement    before_epoch
+--     BeforeEpochLeavesTheRest          before_epoch
 --     ChecksumIsTheSumOfTheBytes        checksum_ok, number
 --     PaddingFillsTheBlock              padding
 --     Crc64NeverFails                   crc64::update
@@ -257,6 +259,35 @@ def NumberReadsBase256 : Prop :=
       else if base256Value first rest < 2 ^ 64 then
         ∃ n : Std.U64, r = core.result.Result.Ok n ∧ n.val = base256Value first rest
       else r = core.result.Result.Err NumError.Overflow ⦄
+
+/-- The number the bytes `rest`, each inverted (255 - b), spell in base 256 after the number `v`. -/
+def complementFold (v : Nat) (rest : List Std.U8) : Nat :=
+  rest.foldl (fun v b => 256 * v + (255 - b.val)) v
+
+/-- The number the bits of a negative base-256 field spell once inverted: the six low bits of
+its first byte inverted, then the bytes after it inverted, most significant first.  A
+two's-complement number `x` below 0 has the inverted bits of `-1 - x`. -/
+def complementValue (first : Std.U8) (rest : List Std.U8) : Nat :=
+  complementFold (63 - first.val % 64) rest
+
+/-- **A time before 1970 is read as the two's-complement number of the field.**  A field whose
+first byte has both the marker and the sign bit (192 or more) is read by `before_epoch` as the
+number `-1 - complementValue` if `complementValue` is below 2^63, and is refused with `Overflow`
+if it is not (an `i64` does not hold it).  Never as a wrong number. -/
+def BeforeEpochReadsTwosComplement : Prop :=
+  ∀ (field : Slice Std.U8) (first : Std.U8) (rest : List Std.U8),
+    field.val = first :: rest → 192 ≤ first.val →
+    before_epoch field ⦃ r =>
+      if complementValue first rest < 2 ^ 63 then
+        ∃ n : Std.I64, r = core.result.Result.Ok (some n) ∧
+          n.val = -(complementValue first rest : Int) - 1
+      else r = core.result.Result.Err NumError.Overflow ⦄
+
+/-- **Any other field is not a time before 1970.**  An empty field, or one whose first byte is
+below 192, gives `None`: `number` reads it. -/
+def BeforeEpochLeavesTheRest : Prop :=
+  ∀ (field : Slice Std.U8), (∀ f ∈ field.val.head?, f.val < 192) →
+    before_epoch field ⦃ r => r = core.result.Result.Ok none ⦄
 
 /-- **`checksum_ok` compares the stored checksum with the sum of the bytes.**  For a header (512
 bytes) whose checksum field (bytes 148 to 155) `number` reads as `n`: if `n` is a number `stored`,

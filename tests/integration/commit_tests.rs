@@ -421,6 +421,7 @@ fn view(tree: &velarx_fuse::MergedTree) -> Vec<String> {
     fn walk(t: &velarx_fuse::MergedTree, idx: usize, path: &str, out: &mut Vec<String>) {
         let n = t.node(idx).unwrap();
         for (name, &c) in &n.children {
+            let name = velarx_base::filename::from_bytes(name.clone());
             let p = format!("{path}/{name}");
             let e = &t.node(c).unwrap().entry;
             out.push(format!(

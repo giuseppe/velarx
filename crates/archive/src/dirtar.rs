@@ -24,9 +24,11 @@
 
 use rustix::fd::{BorrowedFd, OwnedFd};
 use rustix::fs::{fstat, lgetxattr, llistxattr, openat, readlinkat, FileType, Mode, OFlags, Stat};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
+use velarx_base::filename;
 
 use crate::holes::{changed, copy_file, pad, HoleWrite};
 use std::os::unix::ffi::OsStringExt;
@@ -170,7 +172,8 @@ fn join(dir: &str, name: &str) -> String {
 /// directory `dir` below (absolute from the root of the layers, else a name
 /// of the directory).
 fn redirect_to(dir: &str, redirect: &[u8]) -> Option<String> {
-    let r = std::str::from_utf8(redirect).ok()?;
+    let r = filename::parse(redirect)?;
+    let r = r.as_str();
     Some(match r.strip_prefix('/') {
         Some(abs) => abs.to_string(),
         None => join(dir, r),
@@ -199,20 +202,22 @@ pub struct Options {
     /// is not one (the files of a `COPY`), and what it has for `./` is this
     /// entry, the one the layers below leave visible.
     pub below: Option<Arc<BelowEntry>>,
+    /// The root of the layers the layer goes on, which `Root::Changed`
+    /// compares with (none: a plain root).
+    pub onto: Option<Arc<BelowEntry>>,
 }
 
 /// When the layer of the changes in a directory has an entry for its root:
-/// a layer without one has a plain root (0755, root, no time, no
-/// attributes) in place of the one below it.
+/// a layer without one leaves the root of the layers below (a plain one,
+/// 0755, root, no time, no attributes, when none has an entry).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Root {
     /// Never: the directory is not a root file system (the files of a
     /// `COPY`, the diff of a container).
     #[default]
     Never,
-    /// When its mode, owner or attributes are not those of a plain root (the
-    /// root of a build step's container, which has those of the step's base:
-    /// the layer keeps them, as a layer without the entry has a plain root).
+    /// When its mode, owner or attributes are not those of the root below
+    /// (`Options::onto`).
     Changed,
     /// Always, with its mode, owner, time and attributes (a commit).
     Always,
@@ -390,15 +395,6 @@ fn read_xattrs(
     Ok(out)
 }
 
-fn utf8_name(prefix: &str, name: &OsStr) -> io::Result<String> {
-    name.to_str().map(str::to_string).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("`{prefix}{}` is not UTF-8", name.to_string_lossy()),
-        )
-    })
-}
-
 /// Whether `name` of `dir` (whose stat is `st`) is an overlay whiteout,
 /// and whether it is an opaque directory.
 pub fn overlay_marks(dir: BorrowedFd<'_>, name: &OsStr, st: &Stat) -> io::Result<(bool, bool)> {
@@ -538,7 +534,8 @@ impl<W: HoleWrite> Out for TarOut<W> {
     fn entry(&mut self, h: &mut tar::Header, path: &str, content: Content<'_>) -> io::Result<()> {
         let opened = open_content(&content)?;
         // (the header, and the content that follows it)
-        self.builder.append_data(h, path, io::empty())?;
+        self.builder
+            .append_data(h, filename::to_os(path), io::empty())?;
         let Some((file, size)) = opened else {
             return Ok(());
         };
@@ -563,7 +560,8 @@ impl<W: HoleWrite> Out for TarOut<W> {
     }
 
     fn link(&mut self, h: &mut tar::Header, path: &str, target: &OsStr) -> io::Result<()> {
-        self.builder.append_link(h, path, PathBuf::from(target))
+        self.builder
+            .append_link(h, filename::to_os(path), PathBuf::from(target))
     }
 }
 
@@ -799,7 +797,7 @@ impl Walker<'_> {
         at: &UpperDir,
     ) -> io::Result<Option<UpperDir>> {
         let (prefix, below, renamed) = (at.prefix.as_str(), at.below.as_deref(), at.renamed);
-        let name_str = utf8_name(prefix, name)?;
+        let name_str = filename::from_os(name);
         let shown = format!("{prefix}{name_str}");
         let st = *st;
         let kind = FileType::from_raw_mode(st.st_mode);
@@ -838,7 +836,7 @@ impl Walker<'_> {
             (None, Some(d)) => Some(join(d, &name_str)),
             (None, None) => None,
         };
-        if shown.len() + usize::from(kind == FileType::Directory) > MAX_PATH {
+        if filename::to_bytes(&shown).len() + usize::from(kind == FileType::Directory) > MAX_PATH {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -939,7 +937,7 @@ impl Walker<'_> {
             let key = (st.st_dev, st.st_ino);
             if let Some(first) = self.links.get(&key).cloned() {
                 let mut h = self.header(st, tar::EntryType::Link)?;
-                return self.append_link(&mut h, shown, &attrs.xattrs, OsStr::new(&first));
+                return self.append_link(&mut h, shown, &attrs.xattrs, &filename::to_os(&first));
             }
             self.links.insert(key, shown.to_string());
         }
@@ -1059,7 +1057,7 @@ impl Walker<'_> {
                     if let Some(first) = self.lower_links.get(&node.key).cloned() {
                         h.set_entry_type(tar::EntryType::Link);
                         return self
-                            .append_link(&mut h, shown, &xattrs, OsStr::new(&first))
+                            .append_link(&mut h, shown, &xattrs, &filename::to_os(&first))
                             .map(|()| Vec::new());
                     }
                     self.lower_links.insert(node.key, shown.to_string());
@@ -1079,7 +1077,7 @@ impl Walker<'_> {
                     &mut h,
                     shown,
                     &[],
-                    OsStr::new(e.link_name.as_deref().unwrap_or("")),
+                    &filename::to_os(e.link_name.as_deref().unwrap_or("")),
                 )
             }
             T::Char | T::Block => {
@@ -1149,7 +1147,11 @@ fn open_checked(
 /// symbolic link of the path can leave.
 fn open_beneath(root: BorrowedFd<'_>, shown: &str, seen: &Stat) -> io::Result<OwnedFd> {
     use velarx_sys::fs::Beneath;
-    let pfd = velarx_sys::fs::open_beneath(root, std::path::Path::new(shown), Beneath::Path)?;
+    let pfd = velarx_sys::fs::open_beneath(
+        root,
+        std::path::Path::new(&filename::to_os(shown)),
+        Beneath::Path,
+    )?;
     reopen_checked(pfd, seen, shown)
 }
 
@@ -1198,10 +1200,7 @@ impl Visit for UpperWalk<'_, '_> {
         at: &mut UpperDir,
     ) -> io::Result<()> {
         if at.lower_dir.is_some() {
-            at.upper_names = names
-                .iter()
-                .filter_map(|n| n.to_str().map(str::to_string))
-                .collect();
+            at.upper_names = names.iter().map(|n| filename::from_os(n)).collect();
         }
         Ok(())
     }
@@ -1251,8 +1250,12 @@ impl Walker<'_> {
                     (h, read_xattrs(dir, OsStr::new("."), "/", false, true)?)
                 }
             };
-            let plain = (h.mode()?, h.uid()?, h.gid()?) == (0o755, 0, 0) && attrs.xattrs.is_empty();
-            if self.opts.root == Root::Always || !plain {
+            let below: (u32, u64, u64, &[_]) = match &self.opts.onto {
+                Some(e) => (e.mode & 0o7777, e.uid.into(), e.gid.into(), &e.xattrs),
+                None => (0o755, 0, 0, &[]),
+            };
+            let same = (h.mode()?, h.uid()?, h.gid()?, attrs.xattrs.as_slice()) == below;
+            if self.opts.root == Root::Always || !same {
                 self.append(&mut h, "./", &attrs.xattrs, Content::None)?;
             }
         }
@@ -1307,13 +1310,13 @@ pub fn record(dir: BorrowedFd<'_>, opts: &Options) -> io::Result<Vec<Recorded>> 
 /// directory after the rest.
 pub fn sort_canonical(entries: &mut [Recorded]) {
     // (the root, `./`, is the path with no component: it is first)
-    fn key(e: &Recorded) -> &[u8] {
+    fn key(e: &Recorded) -> Cow<'_, [u8]> {
         match e.path.trim_end_matches('/') {
-            "." => b"",
-            path => path.as_bytes(),
+            "." => Cow::Borrowed(b""),
+            path => filename::to_bytes(path),
         }
     }
-    entries.sort_by(|a, b| path_order(key(a), key(b)));
+    entries.sort_by(|a, b| path_order(&key(a), &key(b)));
     first_path_carries_links(entries);
 }
 
@@ -1329,7 +1332,10 @@ fn first_path_carries_links(entries: &mut [Recorded]) {
     // the file (its place) and the places of the links to it
     let mut files: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (i, e) in entries.iter().enumerate() {
-        let target = e.link.as_ref().and_then(|l| at.get(l.to_str()?));
+        let target = e
+            .link
+            .as_ref()
+            .and_then(|l| at.get(&filename::from_os(l.as_os_str())));
         if let (tar::EntryType::Link, Some(&t)) = (e.kind, target) {
             files.entry(t).or_insert_with(|| vec![t]).push(i);
         }
@@ -1348,7 +1354,7 @@ fn first_path_carries_links(entries: &mut [Recorded]) {
             std::mem::swap(&mut a.link, &mut b.link);
             std::mem::swap(&mut a.data, &mut b.data);
         }
-        let name = PathBuf::from(&entries[first].path);
+        let name = PathBuf::from(filename::to_os(&entries[first].path).into_owned());
         for i in paths.into_iter().filter(|&i| i != first) {
             entries[i].link = Some(name.clone());
         }
@@ -1444,8 +1450,25 @@ pub fn changes(dir: BorrowedFd<'_>, opts: &Options) -> io::Result<Vec<(String, C
     WALK.run(dir.try_clone_to_owned()?, root, &mut walk)?;
     let mut out = walk.out;
     // (the parents first, the names of a directory in order)
-    out.sort_by(|a, b| path_order(a.0.as_bytes(), b.0.as_bytes()));
-    Ok(out)
+    out.sort_by(|a, b| text_order(&a.0, &b.0));
+    Ok(shown_paths(out))
+}
+
+/// The order of a layer of two paths that are texts of names: that of the
+/// components of their bytes, a directory's `/` left out.
+pub fn text_order(a: &str, b: &str) -> std::cmp::Ordering {
+    path_order(
+        &filename::to_bytes(a.trim_end_matches('/')),
+        &filename::to_bytes(b.trim_end_matches('/')),
+    )
+}
+
+/// The paths of a list of changes, texts of names, as they are shown.
+pub fn shown_paths(changes: Vec<(String, Change)>) -> Vec<(String, Change)> {
+    changes
+        .into_iter()
+        .map(|(path, change)| (filename::shown(&path).into_owned(), change))
+        .collect()
 }
 
 /// A directory of the upper in the list of changes.
@@ -1476,10 +1499,7 @@ impl Visit for ChangesWalk<'_> {
         at: &mut ChangesDir,
     ) -> io::Result<()> {
         if at.upper.lower_dir.is_some() {
-            at.upper.upper_names = names
-                .iter()
-                .filter_map(|n| n.to_str().map(str::to_string))
-                .collect();
+            at.upper.upper_names = names.iter().map(|n| filename::from_os(n)).collect();
         }
         Ok(())
     }
@@ -1498,7 +1518,7 @@ impl Visit for ChangesWalk<'_> {
             parent.upper.below.as_deref(),
             parent.upper.renamed,
         );
-        let name_str = utf8_name(prefix, name)?;
+        let name_str = filename::from_os(name);
         let path = format!("{prefix}{name_str}");
         let kind = FileType::from_raw_mode(st.st_mode);
         if kind != FileType::Directory && opts.excluded(&path) {

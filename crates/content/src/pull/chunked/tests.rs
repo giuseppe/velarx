@@ -1884,26 +1884,6 @@ fn test_a_table_whose_files_do_not_fit_a_layer_is_an_error_that_names_the_layer(
     refused(&toc, Some((0, 2, 0)), b"ts".to_vec(), u64::MAX);
 }
 
-#[test]
-fn test_a_layer_with_a_table_is_never_read_as_a_stream() {
-    let prefix = "io.github.containers.zstd-chunked.";
-    let chunked = layer(
-        &[
-            (&format!("{prefix}manifest-position"), "100:50:200:1"),
-            (
-                &format!("{prefix}manifest-checksum"),
-                &crate::sha256_text(b""),
-            ),
-        ],
-        ZSTD,
-    );
-    let e = no_table(&chunked).unwrap_err().to_string();
-    assert!(e.contains(&chunked.digest.to_string()), "{e}");
-    assert!(e.contains("zstd:chunked"), "{e}");
-    // (a layer with no labels, or a gzip layer, is one)
-    no_table(&layer(&[], ZSTD)).unwrap();
-}
-
 /// The entries of a table are read apart, on several threads, and are the
 /// ones the whole document has, in its order.
 #[test]

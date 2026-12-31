@@ -248,10 +248,8 @@ impl Out for MadeOut<'_> {
     }
 
     fn link(&mut self, h: &mut tar::Header, path: &str, target: &OsStr) -> io::Result<()> {
-        let link = target
-            .to_str()
-            .ok_or_else(|| io::Error::other(format!("the link `{path}` has no UTF-8 target")))?;
-        let header = self.header(h, path, Some(link.to_string()))?;
+        let link = velarx_base::filename::from_os(target);
+        let header = self.header(h, path, Some(link))?;
         let e = self.begin(&header)?;
         self.record(e)
     }
@@ -662,8 +660,8 @@ mod tests {
     }
 
     /// The root of the directory is the first entry when the walk is asked
-    /// for it: always, or when it is not the plain root a layer without the
-    /// entry has (0755, root, no attributes).
+    /// for it: always, or when it is not the root of the layers below (a
+    /// plain one, 0755, root, no attributes, when nothing says).
     #[test]
     fn the_root_of_the_directory_is_the_first_entry_when_asked() {
         use std::os::unix::fs::PermissionsExt;
@@ -680,7 +678,13 @@ mod tests {
                 size: 1,
             }]
         };
-        let names = |mode: u32, root_entry: dirtar::Root, below: Option<u32>| {
+        let root_of_mode = |mode| {
+            std::sync::Arc::new(dirtar::below_entry(&velarx_storage::TocEntry {
+                mode,
+                ..velarx_storage::TocEntry::new("./", velarx_storage::TocEntryType::Dir)
+            }))
+        };
+        let names = |mode: u32, root_entry: dirtar::Root, below: Option<u32>, onto: Option<u32>| {
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
             let fd = rustix::fs::openat(
                 rustix::fs::CWD,
@@ -693,12 +697,8 @@ mod tests {
                 uid_map: own(rustix::process::getuid().as_raw()),
                 gid_map: own(rustix::process::getgid().as_raw()),
                 root: root_entry,
-                below: below.map(|mode| {
-                    std::sync::Arc::new(dirtar::below_entry(&velarx_storage::TocEntry {
-                        mode,
-                        ..velarx_storage::TocEntry::new("./", velarx_storage::TocEntryType::Dir)
-                    }))
-                }),
+                below: below.map(root_of_mode),
+                onto: onto.map(root_of_mode),
                 ..Default::default()
             };
             let sink: Arc<Session> = session(tmp.path(), "walk");
@@ -720,23 +720,39 @@ mod tests {
             names
         };
         assert_eq!(
-            names(0o755, dirtar::Root::Always, None),
+            names(0o755, dirtar::Root::Always, None, None),
             ["./", "./!x", "./a"]
         );
         assert_eq!(
-            names(0o700, dirtar::Root::Changed, None),
+            names(0o700, dirtar::Root::Changed, None, None),
             ["./", "./!x", "./a"]
         );
-        assert_eq!(names(0o755, dirtar::Root::Changed, None), ["./!x", "./a"]);
-        assert_eq!(names(0o700, dirtar::Root::Never, None), ["./!x", "./a"]);
+        assert_eq!(
+            names(0o755, dirtar::Root::Changed, None, None),
+            ["./!x", "./a"]
+        );
+        assert_eq!(
+            names(0o700, dirtar::Root::Never, None, None),
+            ["./!x", "./a"]
+        );
         // the root of the file system the directory is a copy into is the
         // entry, whatever the directory has
         assert_eq!(
-            names(0o755, dirtar::Root::Changed, Some(0o1750)),
+            names(0o755, dirtar::Root::Changed, Some(0o1750), None),
             ["./", "./!x", "./a"]
         );
         assert_eq!(
-            names(0o700, dirtar::Root::Changed, Some(0o755)),
+            names(0o700, dirtar::Root::Changed, Some(0o755), None),
+            ["./!x", "./a"]
+        );
+        // compared with the root of the layers below: the entry is there to
+        // make a root plain again, and not to repeat theirs
+        assert_eq!(
+            names(0o755, dirtar::Root::Changed, None, Some(0o700)),
+            ["./", "./!x", "./a"]
+        );
+        assert_eq!(
+            names(0o700, dirtar::Root::Changed, None, Some(0o700)),
             ["./!x", "./a"]
         );
     }

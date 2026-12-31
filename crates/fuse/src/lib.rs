@@ -5,6 +5,7 @@
 //! lookups of the engine in the root file system they make (`view`).  The
 //! tree of the tables of contents (`merged`) is what the builds read.
 
+mod acl;
 pub mod canonical;
 pub mod composefs;
 pub mod detached;

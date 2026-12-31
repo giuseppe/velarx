@@ -12,6 +12,7 @@ pub mod docker;
 pub mod entitlement;
 pub mod etchosts;
 pub mod features;
+pub mod filename;
 pub mod hardening;
 pub mod host;
 pub mod idmap;

@@ -509,10 +509,11 @@ fn same_as_tables(view: &ImageView, tree: &MergedTree) {
         if e.entry_type != TocEntryType::Dir {
             continue;
         }
-        let children: BTreeMap<String, usize> = view
+        let children: BTreeMap<Vec<u8>, usize> = view
             .children(v)
             .expect("the entries of a directory")
             .into_iter()
+            .map(|(name, id)| (velarx_base::filename::to_bytes(&name).into_owned(), id))
             .collect();
         assert!(
             children.keys().eq(node.children.keys()),

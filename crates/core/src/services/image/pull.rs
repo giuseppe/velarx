@@ -340,7 +340,12 @@ impl ImageService {
             area: self.staging_area(),
         };
         if lease {
-            let mut keys: Vec<LayerKey> = layers.iter().map(|l| LayerKey::expected(l)).collect();
+            // (the blob too: a zstd:chunked layer may be pulled whole)
+            let mut keys = Vec::with_capacity(2 * layers.len());
+            for l in layers {
+                keys.push(LayerKey::expected(l));
+                keys.push(LayerKey::Whole(l.digest));
+            }
             keys.sort_unstable_by_key(|k| k.file_stem());
             keys.dedup();
             for key in keys {
@@ -1505,7 +1510,7 @@ impl ImageService {
         }
         // the key each layer is looked up by: what the caller knows it is,
         // else what its descriptor asks for
-        let expected: Vec<LayerKey> = manifest
+        let mut expected: Vec<LayerKey> = manifest
             .layers
             .iter()
             .enumerate()
@@ -1546,6 +1551,27 @@ impl ImageService {
         let store = self.lock_store().await?;
         self.keep_indexes(&indexes).await?;
         let mut stored = self.stored_layers(&expected, config).await?;
+        // A zstd:chunked layer may have been pulled whole, as one is whose
+        // table gives a file no fs-verity digest: one that the store has not
+        // by its table and has by its blob is looked up by its blob.
+        if expected
+            .iter()
+            .zip(&stored)
+            .any(|(k, ok)| k.is_toc() && !ok)
+        {
+            let blobs: Vec<LayerKey> = manifest
+                .layers
+                .iter()
+                .map(|l| LayerKey::Whole(l.digest))
+                .collect();
+            let by_blob = self.stored_layers(&blobs, config).await?;
+            for (i, ok) in by_blob.into_iter().enumerate() {
+                if ok && !stored[i] && expected[i].is_toc() {
+                    expected[i] = blobs[i];
+                    stored[i] = true;
+                }
+            }
+        }
         if stored.iter().any(|ok| !ok) {
             if let Some(done) = self
                 .already_stored(
@@ -2180,8 +2206,15 @@ impl ImageService {
         let manifest_alg = s.manifest_digest.alg();
         let mut early = s.made;
         Box::new(move |pulled: &mut Vec<LayerDone>, objects| {
-            // (each layer of the image is under the key it was asked by)
-            let layer_keys = expected;
+            // (each layer of the image is under the key it was asked by, but
+            // a zstd:chunked one that was pulled whole)
+            let mut layer_keys = expected;
+            for (k, l) in layer_keys.iter_mut().zip(&manifest.layers) {
+                let blob = LayerKey::Whole(l.digest);
+                if !pulled.iter().any(|p| p.key == *k) && pulled.iter().any(|p| p.key == blob) {
+                    *k = blob;
+                }
+            }
             let done: HashMap<&LayerKey, &LayerDone> = pulled.iter().map(|p| (&p.key, p)).collect();
             let stored = |d: &LayerKey| handle.block_on(db.get_layer(d));
             let merged =

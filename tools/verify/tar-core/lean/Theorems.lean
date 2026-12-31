@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: the list of what is proved of crates/tar-core.  The statements are in
--- TarCore/Spec.lean, the proofs in TarCore/Flags.lean, Sizes.lean, Magics.lean and Names.lean.
+-- TarCore/Spec.lean, the proofs in TarCore/Flags.lean, Sizes.lean, Magics.lean, Names.lean and Confine.lean.
 -- ../../run ends on this file: it fails unless every line `#proved T` below
 -- prints "proved: T".
 --
@@ -16,6 +16,7 @@ import TarCore.Flags
 import TarCore.Sizes
 import TarCore.Magics
 import TarCore.Names
+import TarCore.Confine
 
 -- Each theorem is a proof of the statement of that name in Spec.lean: Lean
 -- checks the type of each line below, so Theorems.lean and Spec.lean suffice.
@@ -57,6 +58,8 @@ example : TarCore.TooDeepIsDepthAboveTheLimit :=
   TarCore.too_deep_is_depth_above_the_limit
 example : TarCore.CheckNamesAcceptsExactlyTheGoodNames :=
   TarCore.check_names_accepts_exactly_the_good_names
+example : TarCore.ConfineNeverLeavesTheRoot :=
+  TarCore.confine_never_leaves_the_root
 
 #proved TarCore.classify_reads_the_table
 #proved TarCore.classify_accepts_exactly_the_listed_flags
@@ -77,3 +80,4 @@ example : TarCore.CheckNamesAcceptsExactlyTheGoodNames :=
 #proved TarCore.depth_is_the_number_of_components
 #proved TarCore.too_deep_is_depth_above_the_limit
 #proved TarCore.check_names_accepts_exactly_the_good_names
+#proved TarCore.confine_never_leaves_the_root

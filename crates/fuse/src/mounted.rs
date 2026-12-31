@@ -24,6 +24,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use velarx_base::filename;
 use velarx_base::sync::Locked;
 use velarx_storage::TocEntryType;
 use velarx_sys::fs::{open_beneath_with, Beneath, BeneathError};
@@ -39,7 +40,7 @@ pub const MAX_NODES: usize = 2 << 20;
 fn open_in(root: BorrowedFd<'_>, path: &str, what: Beneath) -> Result<OwnedFd, BeneathError> {
     open_beneath_with(
         root,
-        Path::new(path),
+        Path::new(&filename::to_os(path)),
         what,
         rustix::fs::ResolveFlags::NO_XDEV,
     )
@@ -162,7 +163,12 @@ impl MountedImage {
 
 impl ImageTree for MountedImage {
     fn lookup(&self, dir: usize, name: &str) -> Option<usize> {
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || !filename::valid(name)
+        {
             return None;
         }
         let path = {
@@ -185,10 +191,9 @@ impl ImageTree for MountedImage {
 
     fn children(&self, dir: usize) -> io::Result<Vec<(String, usize)>> {
         let fd = self.open(dir, Beneath::Directory)?;
-        // (a name that is not UTF-8 is not one the engine can ask for)
         let mut names: Vec<String> = velarx_base::walk::names_at_most(fd.as_fd(), MAX_NODES)?
             .into_iter()
-            .filter_map(|n| n.into_string().ok())
+            .map(|n| filename::from_os(&n))
             .collect();
         names.sort();
         let parent = self.path(dir).unwrap_or_else(|| "".into());
@@ -231,7 +236,7 @@ impl ImageTree for MountedImage {
             TocEntryType::Symlink => {
                 // (the empty name of an `O_PATH` descriptor of the link)
                 let target = rustix::fs::readlinkat(&fd, "", Vec::new()).ok()?;
-                e.link_name = Some(target.to_string_lossy().into_owned());
+                e.link_name = Some(filename::from_bytes(target.into_bytes()));
             }
             TocEntryType::Char | TocEntryType::Block => {
                 e.dev_major = Some(rustix::fs::major(st.st_rdev));

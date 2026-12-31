@@ -171,18 +171,35 @@ impl HostTransport {
     }
 
     fn build_client(&self) -> Result<reqwest::Client, String> {
-        let certs = self.certs.clone();
-        let insecure = self.insecure;
-        let mut builder = reqwest::Client::builder()
-            .user_agent("velarx/1.0")
+        self.builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .tcp_nodelay(true)
             .dns_resolver(Arc::new(PinResolver(
                 self.pinned.clone(),
                 self.policy.clone(),
             )))
+            .build()
+            .map_err(|e| format!("cannot create the HTTP client: {e}"))
+    }
+
+    /// A client for the `urls` of a foreign layer, as containers/image asks
+    /// them: with the TLS settings of the registry, to whatever address,
+    /// following redirects.
+    pub(crate) fn foreign_client(&self) -> ImageResult<reqwest::Client> {
+        self.builder()
+            .dns_resolver(Arc::new(super::netpolicy::Names))
+            .build()
+            .map_err(|e| ImageError::Registry(format!("cannot create the HTTP client: {e}")))
+    }
+
+    /// What the two clients share.
+    fn builder(&self) -> reqwest::ClientBuilder {
+        let certs = self.certs.clone();
+        let insecure = self.insecure;
+        let mut builder = reqwest::Client::builder()
+            .user_agent("velarx/1.0")
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .tcp_nodelay(true)
             .pool_max_idle_per_host(16)
             // Blobs are large: the default HTTP/2 flow control windows
             // (64 KiB) would stall the transfers on every round trip.
@@ -200,8 +217,6 @@ impl HostTransport {
                 .danger_accept_invalid_hostnames(true);
         }
         builder
-            .build()
-            .map_err(|e| format!("cannot create the HTTP client: {e}"))
     }
 
     /// The HTTP client of this host (connections are pooled and shared by

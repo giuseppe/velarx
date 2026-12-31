@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tracing::{debug, error, warn};
+use velarx_base::filename;
 use velarx_base::sync::Locked;
 use velarx_storage::FileStore;
 
@@ -664,6 +665,9 @@ impl Filesystem for ImageFs {
         // (without it the kernel runs the lookups of a directory one at a
         // time, and one waiting for a fetch holds up the others)
         let _ = config.add_capabilities(consts::FUSE_PARALLEL_DIROPS);
+        // The kernel reads and applies the ACLs of the files: without it a
+        // mount of a user namespace refuses their attributes.
+        let _ = config.add_capabilities(consts::FUSE_POSIX_ACL);
         // Large reads ahead: fewer, larger requests for the I/O threads.
         if let Err(max) = config.set_max_readahead(MAX_READAHEAD) {
             let _ = config.set_max_readahead(max);
@@ -683,7 +687,7 @@ impl Filesystem for ImageFs {
     }
 
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let found = name.to_str().and_then(|n| self.tree.lookup(parent, n));
+        let found = self.tree.lookup(parent, &filename::from_os(name));
         match found.and_then(|i| self.tree.attr(i).map(|a| (i, a))) {
             Some((i, a)) => {
                 let kind = a.kind;
@@ -893,6 +897,10 @@ impl Filesystem for ImageFs {
             .to_str()
             .and_then(|n| xattrs.into_iter().find(|(k, _)| k == n))
             .map(|(_, v)| v);
+        let value = match (&self.translate, name.to_str()) {
+            (Some(t), Some(crate::acl::ACCESS | crate::acl::DEFAULT)) => value.map(|v| t.acl(&v)),
+            _ => value,
+        };
         match value {
             None => reply.error(libc::ENODATA),
             Some(v) if size == 0 => reply.size(v.len() as u32),

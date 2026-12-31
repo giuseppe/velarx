@@ -11,8 +11,9 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
+use velarx_base::filename;
 use velarx_tar_core::{
-    check_names, classify, consume, entry_size, extension_padding, fits_u32, has_devices,
+    check_names, classify, confine, consume, entry_size, extension_padding, fits_u32, has_devices,
     may_extend, mode_bits, mtime_secs, prefix_field, settle_kind, source, step, Class, Refusal,
     Source,
 };
@@ -39,7 +40,8 @@ pub const MAX_XATTR_BYTES: usize = 1024 * 1024;
 /// The header of an entry, with the PAX and GNU extensions applied.
 #[derive(Debug, Clone)]
 pub struct Header {
-    /// The name of the entry, as the archive has it (not normalized).
+    /// The name of the entry, as the archive has it (not normalized); this
+    /// and the link target are texts of names ([`filename`]).
     pub path: String,
     /// The type of the entry.
     pub kind: Kind,
@@ -109,8 +111,12 @@ fn num_error(e: NumError, what: &str) -> io::Error {
     })
 }
 
-fn utf8(bytes: &[u8], what: &str) -> io::Result<String> {
-    String::from_utf8(bytes.to_vec()).map_err(|_| invalid(format!("{what} is not UTF-8")))
+/// The text of the name `bytes` of an archive.
+fn name_of(bytes: &[u8]) -> io::Result<String> {
+    if bytes.contains(&0) {
+        return Err(refused(Refusal::NulInName));
+    }
+    Ok(filename::from_bytes(bytes.to_vec()))
 }
 
 /// The properties a PAX record or a GNU extension can override.
@@ -144,8 +150,8 @@ fn parse_pax(data: &[u8], out: &mut Overrides) -> io::Result<()> {
         rest = &rest[record.len..];
         match key {
             // (an empty name keeps that of the header, as for Go)
-            "path" => out.path = nonempty(utf8(value, "PAX path")?),
-            "linkpath" => out.link = nonempty(utf8(value, "PAX linkpath")?),
+            "path" => out.path = nonempty(name_of(value)?),
+            "linkpath" => out.link = nonempty(name_of(value)?),
             "size" => out.size = Some(decimal(value).map_err(|_| invalid("invalid PAX size"))?),
             "uid" | "gid" => {
                 let v = decimal(value).map_err(|_| invalid("invalid PAX id"))?;
@@ -384,7 +390,7 @@ impl<R: Read, S: Sink> TarReader<R, S> {
                 }
                 Class::GnuName | Class::GnuLink => {
                     let data = self.read_extension(size)?;
-                    let name = nonempty(utf8(cstr(&data), "GNU long name")?);
+                    let name = nonempty(name_of(cstr(&data))?);
                     if class == Class::GnuName {
                         gnu_path = name;
                     } else {
@@ -424,13 +430,13 @@ impl<R: Read, S: Sink> TarReader<R, S> {
             None => {
                 let name = cstr(&block[0..100]);
                 if prefix.is_empty() {
-                    utf8(name, "path")?
+                    name_of(name)?
                 } else {
-                    format!("{}/{}", utf8(prefix, "path prefix")?, utf8(name, "path")?)
+                    format!("{}/{}", name_of(prefix)?, name_of(name)?)
                 }
             }
         };
-        let kind = settle_kind(kind, block[156], path.as_bytes());
+        let kind = settle_kind(kind, block[156], &filename::to_bytes(&path));
         let link = match chosen(gnu_link, ov.link) {
             Some(l) => Some(l),
             None => {
@@ -438,19 +444,26 @@ impl<R: Read, S: Sink> TarReader<R, S> {
                 if l.is_empty() {
                     None
                 } else {
-                    Some(utf8(l, "link name")?)
+                    Some(name_of(l)?)
                 }
             }
         };
-        let link_bytes = link.as_deref().unwrap_or("").as_bytes();
-        check_names(path.as_bytes(), link_bytes).map_err(refused)?;
+        let link_bytes = filename::to_bytes(link.as_deref().unwrap_or(""));
+        check_names(&filename::to_bytes(&path), &link_bytes).map_err(refused)?;
 
         let size = entry_size(kind, size, ov.size);
         let uid = chosen(None, ov.uid).map_or_else(|| number(&block[108..116], "uid"), Ok)?;
         let gid = chosen(None, ov.gid).map_or_else(|| number(&block[116..124], "gid"), Ok)?;
         let mtime = match chosen(None, ov.mtime) {
             Some(m) => m,
-            None => (mtime_secs(number(&block[136..148], "mtime")?), 0),
+            None => {
+                let field = &block[136..148];
+                let secs = match header::before_epoch(field).map_err(|e| num_error(e, "mtime"))? {
+                    Some(secs) => secs,
+                    None => mtime_secs(number(field, "mtime")?),
+                };
+                (secs, 0)
+            }
         };
         let uid = fits_u32(uid).ok_or_else(|| invalid("uid is too large"))?;
         let gid = fits_u32(gid).ok_or_else(|| invalid("gid is too large"))?;
@@ -506,21 +519,13 @@ impl<R: Read, S: Sink> Read for TarReader<R, S> {
 }
 
 /// The name of an entry as stored in a TOC: no leading `./` or `/`, no
-/// trailing `/`, no empty, `.` or `..` components.  `None` for a name that is
-/// the root or that tries to leave it.
+/// trailing `/`, no empty, `.` or `..` components; a `..` is resolved below
+/// the root, which no name leaves ([`velarx_tar_core::confine`]).  `None`
+/// for a name that is the root.
 pub fn normalize_path(path: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => return None,
-            p => parts.push(p),
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(parts.join("/"))
+    let (ranges, count) = confine(path.as_bytes());
+    let parts: Vec<&str> = ranges[..count].iter().map(|&(a, b)| &path[a..b]).collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 #[cfg(test)]
@@ -586,6 +591,24 @@ mod tests {
         assert_eq!(entries[0].0.mtime, (1_700_000_000, 250_000_000));
         assert_eq!(entries[1].0.mtime, (-2, 500_000_000));
         assert_eq!(entries[2].0.mtime, (1_700_000_000, 0));
+    }
+
+    /// A time before 1970 as GNU tar writes it in the header: base 256,
+    /// two's complement.
+    #[test]
+    fn test_mtime_before_the_epoch_in_the_header() {
+        for secs in [-1i64, -86_400, i64::MIN] {
+            let mut h = tar::Header::new_gnu();
+            h.set_path("f").unwrap();
+            h.set_size(0);
+            let mut field = [0xff; 12];
+            field[4..].copy_from_slice(&secs.to_be_bytes());
+            h.as_old_mut().mtime = field;
+            h.set_cksum();
+            let mut archive = h.as_bytes().to_vec();
+            archive.extend_from_slice(&[0u8; 1024]);
+            assert_eq!(read_all(archive).unwrap()[0].0.mtime, (secs, 0));
+        }
     }
 
     #[test]
@@ -1031,21 +1054,23 @@ mod tests {
 
     #[test]
     fn test_normalize_path() {
-        assert_eq!(
-            normalize_path("./etc//passwd").as_deref(),
-            Some("etc/passwd")
-        );
-        assert_eq!(normalize_path("/usr/bin/").as_deref(), Some("usr/bin"));
-        assert_eq!(normalize_path("./"), None);
-        assert_eq!(normalize_path("a/../b"), None);
-        assert_eq!(normalize_path(".."), None);
+        let is = |path, name| assert_eq!(normalize_path(path).as_deref(), name, "{path}");
+        is("./etc//passwd", Some("etc/passwd"));
+        is("/usr/bin/", Some("usr/bin"));
+        is("./", None);
+        is("..", None);
+        // the cases of containers/storage: nothing leaves the root
+        is("../victim/dotdot", Some("victim/dotdot"));
+        is("/../victim/slash-dotdot", Some("victim/slash-dotdot"));
+        is("p/q/../up", Some("p/up"));
+        is("a/../..", None);
+        is("..gitme", Some("..gitme"));
+        is("d/.../f", Some("d/.../f"));
+        is("d/.wh..baz", Some("d/.wh..baz"));
     }
 
-    /// Every path of up to six characters of `a`, `.`, `/` and NUL: a name
-    /// that is accepted has no empty, `.` or `..` component and does not
-    /// begin or end with `/`, normalizing it again changes nothing, it keeps
-    /// the other components in their order, and a path is refused exactly
-    /// when it has a `..` component or no other one is left.
+    /// Every path of up to six characters of `a`, `.` and `/` is cleaned as
+    /// a stack of its components cleans it.
     #[test]
     fn test_normalize_path_of_every_short_path() {
         let mut paths = vec![String::new()];
@@ -1053,37 +1078,24 @@ mod tests {
         for _ in 0..6 {
             last = last
                 .iter()
-                .flat_map(|p| ['a', '.', '/', '\0'].map(|c| format!("{p}{c}")))
+                .flat_map(|p| ['a', '.', '/'].map(|c| format!("{p}{c}")))
                 .collect();
             paths.extend(last.iter().cloned());
         }
-        let (mut taken, mut refused) = (0, 0);
         for path in &paths {
-            let parts: Vec<&str> = path.split('/').collect();
-            let kept: Vec<&str> = parts
-                .iter()
-                .copied()
-                .filter(|p| !p.is_empty() && *p != ".")
-                .collect();
-            match normalize_path(path) {
-                Some(name) => {
-                    taken += 1;
-                    assert!(!parts.contains(&".."), "{path:?}");
-                    assert_eq!(name.split('/').collect::<Vec<_>>(), kept, "{path:?}");
-                    assert!(
-                        name.split('/')
-                            .all(|c| !c.is_empty() && c != "." && c != ".."),
-                        "{path:?}"
-                    );
-                    assert_eq!(normalize_path(&name).as_deref(), Some(name.as_str()));
-                }
-                None => {
-                    refused += 1;
-                    assert!(parts.contains(&"..") || kept.is_empty(), "{path:?}");
+            let mut stack = Vec::new();
+            for part in path.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        stack.pop();
+                    }
+                    p => stack.push(p),
                 }
             }
+            let want = (!stack.is_empty()).then(|| stack.join("/"));
+            assert_eq!(normalize_path(path), want, "{path:?}");
         }
-        assert!(taken > 1000 && refused > 200, "{taken} {refused}");
     }
 
     /// Garbage never panics, whatever the bytes are.

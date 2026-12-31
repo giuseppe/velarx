@@ -13,7 +13,7 @@
 //! (`meta/<stem>/layer.json`) is never removed by an eager pull or the sweep.
 
 use super::staged::LayerLease;
-use crate::fetcher::fetch::Blob;
+use crate::fetcher::fetch::{Blob, URLS};
 use crate::fetcher::fetch_client::{CallError, FetchConn, Scoping};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -55,6 +55,22 @@ type Sources = (
 
 /// The device and inode of a staging directory.
 type StagingId = (u64, u64);
+
+/// The blob of `layer` as the fetchers are told of it.
+fn blob_of(layer: &velarx_types::OciDescriptor) -> Blob {
+    Blob {
+        digest: layer.digest.to_string(),
+        size: u64::try_from(layer.size).unwrap_or(0),
+        media_type: layer.media_type.clone(),
+        annotations: (!layer.annotations.is_empty()).then(|| {
+            layer
+                .annotations
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        }),
+    }
+}
 
 /// A pull through the engine's ordered list of fetchers: the scope each
 /// was given (each its own; the credentials only to the registry
@@ -242,6 +258,12 @@ impl StagedFetch {
         let max_objects = fetchers.iter().map(|f| f.max_objects).min().unwrap_or(1);
         let unwilling = fetchers.iter().map(|_| Default::default()).collect();
         let parsed: velarx_types::OciManifest = serde_json::from_slice(manifest)?;
+        let mut blobs: Vec<Blob> = parsed.layers.iter().map(blob_of).collect();
+        // (the `urls` of the layers, which a descriptor does not keep)
+        for (i, urls) in velarx_types::oci::layer_urls(manifest)? {
+            let annotations = blobs[i].annotations.get_or_insert_default();
+            annotations.insert(URLS.to_string(), urls);
+        }
         Ok(Arc::new(Self {
             verity,
             euid: rustix::process::geteuid().as_raw(),
@@ -249,21 +271,7 @@ impl StagedFetch {
             fetchers,
             origin,
             root: root.to_path_buf(),
-            blobs: parsed
-                .layers
-                .iter()
-                .map(|l| Blob {
-                    digest: l.digest.to_string(),
-                    size: u64::try_from(l.size).unwrap_or(0),
-                    media_type: l.media_type.clone(),
-                    annotations: (!l.annotations.is_empty()).then(|| {
-                        l.annotations
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect()
-                    }),
-                })
-                .collect(),
+            blobs,
             layers: parsed.layers.iter().map(|l| l.digest).collect(),
             max_objects,
             told: Mutex::default(),

@@ -5967,6 +5967,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "velarx-base",
  "velarx-tar-core",
  "velarx-tarsplit-header",
  "zstd",

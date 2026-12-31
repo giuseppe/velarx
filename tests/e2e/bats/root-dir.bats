@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # The root directory of a container is the root directory of the layers of its
-# image: the mode, owner, time and attributes of the entry `./` of the top
-# layer, with the owner as the container's user namespace shows it, whatever
+# image: the mode, owner, time and attributes of the entry `./` of the highest
+# layer that has one, with the owner as the container's user namespace shows it, whatever
 # the storage driver.  As root the composefs driver mounts the root with the
 # kernel, rootless the monitor serves it by FUSE.  The image is imported from a
 # tar: no registry is needed.
@@ -18,7 +18,7 @@ setup_file () {
     mkdir -p "$WORKDIR/composefs"
     sed "s|^storage.root = .*|storage.root = \"$WORKDIR/composefs\"|; s|^root_dir = .*|root_dir = \"$WORKDIR/composefs\"|" \
         "$XDG_CONFIG_HOME/velarx/config.toml" > "$WORKDIR/composefs.toml"
-    BINARIES="sh cat env sleep true false echo ls stat getfattr chmod" e2e_make_rootfs
+    BINARIES="sh cat env sleep true false echo ls stat getfattr chmod chown" e2e_make_rootfs
     # the files of the image, and a first entry `./` that is not a plain
     # directory: mode 01750, owner 1000:1000, a time before 1970, an attribute
     # (the second has an attribute the engine cannot set, the first a plain
@@ -94,9 +94,8 @@ dg
         echo "FAIL: not one warning naming the attribute" >&2; exit 1; }
 }
 
-# The image a commit or a build step makes of a container keeps its root: the
-# layer has the entry `./` (a layer without it has a plain root), whatever the
-# step is (those that run a container and those that copy files or make
+# The image a commit or a build step makes of a container keeps its root (a
+# layer without the entry `./` leaves the root below), whatever the step is (those that run a container and those that copy files or make
 # directories), and for a build that squashes its layers.
 @test "composefs: a commit and a build step keep the root" {
     local d step
@@ -109,10 +108,12 @@ dg
         v container rm c > /dev/null
         check "the root of the image of a commit on $d" "1750 1000:1000" \
             "$(v container run --rm --network none localhost/root-dir:commit stat -c '%a %u:%g' /)"
-        for step in "RUN true" "COPY f /f" "ADD f /g" "WORKDIR /w" "VOLUME /v" "RUN chmod 0711 /"; do
+        # (the last one makes the root plain: its layer has to say so)
+        for step in "RUN true" "COPY f /f" "ADD f /g" "WORKDIR /w" "VOLUME /v" "RUN chmod 0711 /" "RUN chmod 0755 / && chown 0:0 /"; do
             printf 'FROM localhost/root-dir:1\n%s\n' "$step" > "$WORKDIR/ctx/Containerfile"
             want="1750 1000:1000"
             [ "$step" != "RUN chmod 0711 /" ] || want="711 1000:1000"
+            [ "$step" != "RUN chmod 0755 / && chown 0:0 /" ] || want="755 0:0"
             v build -q --no-cache -t localhost/root-dir:built "$WORKDIR/ctx" > /dev/null || exit 1
             check "the root of the image of $step on $d" "$want" \
                 "$(v container run --rm --network none localhost/root-dir:built stat -c '%a %u:%g' /)"

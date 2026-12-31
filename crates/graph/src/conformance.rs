@@ -1847,12 +1847,11 @@ pub async fn pull_reads_back_byte_for_byte(f: &Factory) {
 }
 
 /// A layer whose table of contents names its files by the sha256 of their
-/// content only (no fs-verity digest: what containers/storage writes) is
-/// refused, naming the layer and the file, and nothing of it is stored: the
-/// fs-verity digests are not made here, and the layer is not read as a
-/// stream instead.
-pub async fn a_layer_keyed_by_sha256_only_is_refused(f: &Factory) {
-    let (_tmp, s) = begin!(f, "a_layer_keyed_by_sha256_only_is_refused");
+/// content only (no fs-verity digest: what containers/storage writes) has no
+/// file that can be fetched by itself: it is read whole, held to its diff
+/// id, stored by the digest of its blob, and reads back byte for byte.
+pub async fn a_layer_keyed_by_sha256_only_is_read_whole(f: &Factory) {
+    let (_tmp, s) = begin!(f, "a_layer_keyed_by_sha256_only_is_read_whole");
     let reg = Registry::start().await;
     let tar = base_layer();
     let (layer, _) = chunked_layer_made(&reg, &tar, false, |d| d, |b| b.to_vec());
@@ -1870,10 +1869,20 @@ pub async fn a_layer_keyed_by_sha256_only_is_refused(f: &Factory) {
         layers,
         _registry: Some(reg),
     };
-    let refused = offer.pull(&s, engine_check()).await.err().expect("refused");
-    let text = refused.to_string();
-    assert!(text.contains(&digest.to_string()), "{text}");
-    assert!(text.contains("no fs-verity digest for `"), "{text}");
+    let pulled = offer.pull(&s, engine_check()).await.expect("pull");
+    let done = &pulled.layers[0];
+    assert_eq!(done.key, LayerKey::Whole(digest));
+    record(&s, &pulled).await;
+    let stored = open_layer_for(&s, &done.key, &done.diff_id)
+        .await
+        .expect("open_layer");
+    let mut out = Vec::new();
+    stored
+        .verified_stream(Arc::new(DriverObjects::new(s.driver.clone())))
+        .unwrap()
+        .read_to_end(&mut out)
+        .unwrap();
+    assert!(out == tar, "the layer is not what was pulled");
 }
 
 /// A gzip layer of a registry, which has no table of contents to fetch by,
@@ -4841,7 +4850,7 @@ macro_rules! conformance_suite_with {
             a_layer_read_whole_asks_only_for_what_the_store_lacks,
             a_layer_read_whole_that_is_not_sound_stores_nothing,
             pull_reads_back_byte_for_byte,
-            a_layer_keyed_by_sha256_only_is_refused,
+            a_layer_keyed_by_sha256_only_is_read_whole,
             a_gzip_layer_of_a_registry_is_pulled_and_read_back,
             a_layer_that_is_not_stored_is_an_error,
             the_files_of_a_stored_layer_are_the_bytes_the_pull_gave,

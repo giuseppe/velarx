@@ -749,7 +749,10 @@ impl RegistryFetch {
         let max = self.service.limits.inflate_cap(size);
         let verity = scope.verity;
         let run = async {
-            let mut frames = pool.layer(&digest, size, max).await?;
+            let urls = (blob.annotations.as_ref())
+                .and_then(|a| a.get(velarx_content::fetcher::fetch::URLS))
+                .map_or("", String::as_str);
+            let mut frames = pool.layer(&digest, size, max, urls).await?;
             let (tx, rx) = tokio::sync::mpsc::channel(velarx_content::pull::stream::CHANNEL_DEPTH);
             let dir = dirs.clone();
             let files = velarx_content::unpack::Files::new(out.clone());

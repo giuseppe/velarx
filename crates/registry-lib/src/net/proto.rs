@@ -347,6 +347,8 @@ pub enum Request {
         digest: Digest,
         size: i64,
         max_uncompressed: u64,
+        /// The `urls` of its descriptor, one a line (a foreign layer)
+        urls: String,
     },
     /// Ranges of a blob as they arrive (`tag` is the range, `offset` the
     /// position in the blob).

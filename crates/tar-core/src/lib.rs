@@ -315,6 +315,57 @@ pub fn depth(path: &[u8]) -> usize {
     }
 }
 
+/// The components of a name below the root, as ranges of `path`: the first
+/// `n` of the ranges, for the `n` returned.  The name is cleaned as that of
+/// an absolute path is (as containers/storage does in the root it unpacks
+/// into): an empty component and `.` change nothing, and `..` takes the one
+/// before it off, nothing at the root.  So no name leaves the root.
+pub fn confine(path: &[u8]) -> (Vec<(usize, usize)>, usize) {
+    let mut kept: Vec<(usize, usize)> = Vec::new();
+    let mut count: usize = 0;
+    let mut start = 0;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == b'/' {
+            count = confine_one(path, start, i, &mut kept, count);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    count = confine_one(path, start, path.len(), &mut kept, count);
+    (kept, count)
+}
+
+/// What the piece `start..end` of `path` does to the `count` components of
+/// [`confine`] before it: the number of them after it.
+fn confine_one(
+    path: &[u8],
+    start: usize,
+    end: usize,
+    kept: &mut Vec<(usize, usize)>,
+    count: usize,
+) -> usize {
+    let len = end - start;
+    if len == 0 || (len == 1 && path[start] == b'.') {
+        count
+    } else if len == 2 && path[start] == b'.' && path[start + 1] == b'.' {
+        count.saturating_sub(1)
+    } else {
+        keep(kept, count, (start, end))
+    }
+}
+
+/// `range` as the component after the `count` first of `kept`: the number of
+/// them with it.
+fn keep(kept: &mut Vec<(usize, usize)>, count: usize, range: (usize, usize)) -> usize {
+    if count < kept.len() {
+        kept[count] = range;
+    } else {
+        kept.push(range);
+    }
+    count + 1
+}
+
 /// Whether a path has more than [`MAX_PATH_DEPTH`] components.
 pub fn too_deep(path: &[u8]) -> bool {
     depth(path) > MAX_PATH_DEPTH
@@ -446,6 +497,18 @@ mod tests {
         assert_eq!(fits_u32(u64::from(u32::MAX) + 1), None);
         assert_eq!(mtime_secs(i64::MAX as u64), i64::MAX);
         assert_eq!(mtime_secs(i64::MAX as u64 + 1), 0);
+    }
+
+    #[test]
+    fn test_confine() {
+        let cleaned = |path: &'static [u8]| {
+            let (ranges, count) = confine(path);
+            let parts: Vec<&[u8]> = ranges[..count].iter().map(|&(a, b)| &path[a..b]).collect();
+            parts.join(&b'/')
+        };
+        assert_eq!(cleaned(b"/../a/./b//c/../d/"), b"a/b/d");
+        assert_eq!(cleaned(b"a/../../.."), b"");
+        assert_eq!(cleaned(b"../..a/.../..b"), b"..a/.../..b");
     }
 
     #[test]

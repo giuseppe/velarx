@@ -76,6 +76,37 @@ fn base256(field: &[u8]) -> Result<u64, NumError> {
     }
 }
 
+/// The value of a time field that holds a time before 1970, `None` for any
+/// other field (which [`number`] reads).  Only base 256 can write one, in
+/// two's complement, as GNU tar does: the marker and the sign bit of the
+/// first byte are set.
+pub fn before_epoch(field: &[u8]) -> Result<Option<i64>, NumError> {
+    if !field.is_empty() && field[0] & 0xc0 == 0xc0 {
+        match complement256(field) {
+            Some(n) => Ok(Some(-n - 1)),
+            None => Err(NumError::Overflow),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+/// The bits of a negative base-256 field inverted, big endian: `-1 - value`
+/// of the field.  `None` when an `i64` does not hold it.
+fn complement256(field: &[u8]) -> Option<i64> {
+    let mut value = u64::from(!field[0] & 0x3f);
+    let mut overflow = false;
+    for &b in &field[1..] {
+        overflow |= value >> 55 != 0;
+        value = (value << 8) | u64::from(!b);
+    }
+    if overflow {
+        None
+    } else {
+        Some(value as i64)
+    }
+}
+
 /// Octal digits, with spaces before and after; nothing at all is 0.
 fn octal(field: &[u8]) -> Result<u64, NumError> {
     let mut start = 0;

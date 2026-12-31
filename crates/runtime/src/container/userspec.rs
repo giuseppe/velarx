@@ -149,6 +149,10 @@ pub struct EntryOptions<'a> {
     /// The user and group names of the entries (`--userns=keep-id` uses
     /// those of the host); by default the uid and the gid.
     pub identity: Option<(&'a str, &'a str)>,
+    /// The user as it was asked for (`--user` or the image's): without
+    /// `identity`, its user part is the member of the group entry, a name
+    /// or a uid, as podman writes it.
+    pub user: &'a str,
 }
 
 const PASSWD_TEMPLATE: &str = "$USERNAME:*:$UID:$GID:$NAME:$HOME:/bin/sh";
@@ -261,8 +265,8 @@ pub fn added_entries(
         ("NAME", gecos),
         ("HOME", workdir),
     ];
-    let line = |what: &'static str, template: &str| {
-        let l = expand(template, &vars);
+    let line = |what: &'static str, template: &str, vars: &[(&str, &str)]| {
+        let l = expand(template, vars);
         if l.contains(['\n', '\r', '\0']) {
             return Err(UserError::Entry(what, template.to_string()));
         }
@@ -272,14 +276,30 @@ pub fn added_entries(
         true => None,
         false => Some(with_line(
             passwd,
-            line("passwd", opts.passwd_template.unwrap_or(PASSWD_TEMPLATE))?.as_bytes(),
+            line(
+                "passwd",
+                opts.passwd_template.unwrap_or(PASSWD_TEMPLATE),
+                &vars,
+            )?
+            .as_bytes(),
         )),
     };
+    let (asked, _) = velarx_user_core::split_user(opts.user.as_bytes());
+    let asked = String::from_utf8_lossy(asked);
+    let mut group_vars = vars;
+    if opts.identity.is_none() && !asked.is_empty() {
+        group_vars[0].1 = &asked;
+    }
     let new_group = match velarx_user_core::has_gid(group, user.gid) {
         true => None,
         false => Some(with_line(
             group,
-            line("group", opts.group_template.unwrap_or(GROUP_TEMPLATE))?.as_bytes(),
+            line(
+                "group",
+                opts.group_template.unwrap_or(GROUP_TEMPLATE),
+                &group_vars,
+            )?
+            .as_bytes(),
         )),
     };
     Ok((new_passwd, new_group))
@@ -727,6 +747,26 @@ audio:x:63:\nnum:x:4294967295:alice\n";
         assert_eq!(g.unwrap(), "root:x:0:\n4242:x:4242:0\n");
     }
 
+    /// The member of an added group is the user as it was asked for, as
+    /// podman writes it: the name when it was a name, the uid when a uid.
+    #[test]
+    fn the_member_of_an_added_group_is_the_user_asked_for() {
+        for (asked, member) in [
+            ("alice:4321", "alice"),
+            ("1000:4321", "1000"),
+            ("root:4321", "root"),
+            ("5555:4321", "5555"),
+        ] {
+            let u = resolve_user(PASSWD, GROUP, asked, &[]).unwrap();
+            let opts = EntryOptions {
+                user: asked,
+                ..Default::default()
+            };
+            let (_, g) = added_entries(PASSWD, GROUP, &u, "/", &opts).unwrap();
+            assert_eq!(g.unwrap(), format!("{GROUP}4321:x:4321:{member}\n"));
+        }
+    }
+
     #[test]
     fn entry_templates_and_identity() {
         let u = r("4242", &[]).unwrap();
@@ -734,6 +774,7 @@ audio:x:63:\nnum:x:4294967295:alice\n";
             passwd_template: Some("$USERNAME:x:$UID:$GID:$NAME:$HOME:/bin/false:$UIDX$"),
             group_template: Some("g$GROUPNAME:x:$GID:"),
             identity: None,
+            user: "",
         };
         let (p, g) = added_entries("", "root:x:0:", &u, "/h", &opts).unwrap();
         assert_eq!(

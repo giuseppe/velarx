@@ -4,9 +4,9 @@
 
 use super::*;
 
-/// The walk of a layer of files put on `image`: it has the root of the
-/// image when that is not a plain one, as a layer without one would give
-/// the image a plain root.
+/// The walk of a layer of files of a stage that is at `image`: it has the
+/// root of that image when the image the layer goes on has another one (the
+/// squashed layer of a stage, which goes on its base).
 pub(super) fn files_onto(image: Option<String>) -> Walk {
     Walk {
         root: WalkRoot::Changed,

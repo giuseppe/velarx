@@ -20,6 +20,7 @@ path = "src/lib.rs"
 doctest = true
 
 [dependencies]
+velarx-base = { path = "../base" }
 velarx-tar-core = { path = "../tar-core" }
 velarx-tarsplit-header = { path = "../tarsplit-header" }
 zstd.workspace = true

@@ -12,8 +12,10 @@ use crate::crc64;
 use crate::tar::{normalize_path, Header, Sink};
 use base64::Engine;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use velarx_base::filename;
 
 /// Largest line (one entry) accepted.
 const MAX_LINE: u64 = 64 * 1024 * 1024;
@@ -113,13 +115,16 @@ impl<R: BufRead> Entries<R> {
                         if raw.contains(&0) {
                             return Err(invalid("invalid name"));
                         }
-                        String::from_utf8(raw).map_err(|_| invalid("name is not UTF-8"))?
+                        filename::from_bytes(raw)
                     }
-                    None => line.name.unwrap_or_default(),
+                    None => {
+                        let name = line.name.unwrap_or_default();
+                        if name.contains('\0') {
+                            return Err(invalid("invalid name"));
+                        }
+                        name
+                    }
                 };
-                if name.contains('\0') {
-                    return Err(invalid("invalid name"));
-                }
                 Ok(Some(Item::File { name, size }))
             }
             other => Err(invalid(format!("unknown entry type {other}"))),
@@ -403,17 +408,27 @@ impl<W: Write> Writer<W> {
             .file
             .take()
             .ok_or_else(|| invalid("file end outside a file entry"))?;
-        let name = serde_json::to_string(&f.name).map_err(|e| invalid(e.to_string()))?;
+        // (a name that is not UTF-8 is its bytes, as for tar-split)
+        let name = match filename::to_bytes(&f.name) {
+            Cow::Borrowed(_) => format!(
+                "\"name\":{}",
+                serde_json::to_string(&f.name).map_err(|e| invalid(e.to_string()))?
+            ),
+            Cow::Owned(raw) => format!(
+                "\"name_raw\":\"{}\"",
+                base64::engine::general_purpose::STANDARD.encode(raw)
+            ),
+        };
         let line = if f.size > 0 {
             format!(
-                "{{\"type\":1,\"name\":{name},\"size\":{},\"payload\":\"{}\",\"position\":{}}}",
+                "{{\"type\":1,{name},\"size\":{},\"payload\":\"{}\",\"position\":{}}}",
                 f.size,
                 base64::engine::general_purpose::STANDARD.encode(f.crc.to_be_bytes()),
                 self.position
             )
         } else {
             format!(
-                "{{\"type\":1,\"name\":{name},\"payload\":null,\"position\":{}}}",
+                "{{\"type\":1,{name},\"payload\":null,\"position\":{}}}",
                 self.position
             )
         };
@@ -559,6 +574,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// A name that is not UTF-8 is written as `name_raw`, as tar-split does,
+    /// and read back.
+    #[test]
+    fn test_a_name_that_is_not_utf8_is_written_raw() {
+        let name = filename::from_bytes(b"d/f\xff".to_vec());
+        let mut w = Writer::new(Vec::new());
+        w.file_begin(&name).unwrap();
+        w.file_end().unwrap();
+        let out = w.finish().unwrap().0;
+        assert_eq!(
+            String::from_utf8(out.clone()).unwrap(),
+            "{\"type\":1,\"name_raw\":\"ZC9m/w==\",\"payload\":null,\"position\":0}\n"
+        );
+        let entries: io::Result<Vec<_>> = Entries::new(io::Cursor::new(out)).collect();
+        assert!(matches!(&entries.unwrap()[..], [Item::File { name: n, .. }] if *n == name));
+    }
+
     #[test]
     fn test_short_file_is_an_error() {
         let ts = line(0, 1, &[0; 8], Some("f"), 10);
@@ -693,7 +725,11 @@ pub(crate) mod tests {
             index.take("a/b", 4).is_err(),
             "a failed take uses the file up"
         );
-        assert!(index.take("escape", 1).is_err());
+        // (a name is cleaned as that of an entry of the layer is)
+        assert_eq!(
+            index.take("escape", 1).unwrap(),
+            file("escape", 1, "k3", 10)
+        );
         assert_eq!(index.take("/c", 1).unwrap(), file("c", 1, "k4", 11));
         assert!(index.take("c", 1).is_err());
         assert!(index.take("..", 1).is_err());

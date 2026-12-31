@@ -71,15 +71,21 @@ pub struct Resumed {
 }
 
 impl Resumed {
-    /// The blob `digest` of `target`, from the first endpoint that has it;
+    /// The blob `digest` of `target`, from the first of `urls` that serves
+    /// it (a foreign layer: [`RegistryClient::get_external`]), else from the
+    /// first endpoint that has it;
     /// the answer itself when its status is not a success, for the caller
     /// to tell in its own words.
     pub async fn open(
         client: &RegistryClient,
         target: &Target,
         digest: &Digest,
+        urls: &str,
     ) -> ImageResult<Result<Self, Response>> {
-        let resp = client.get_blob(target, digest, None).await?;
+        let resp = match client.get_external(target, urls).await? {
+            Some(resp) => resp,
+            None => client.get_blob(target, digest, None).await?,
+        };
         if !resp.status().is_success() {
             return Ok(Err(resp));
         }
@@ -319,7 +325,7 @@ mod tests {
             .target(&ImageReference::parse(&format!("{host}/r:latest")).unwrap())
             .unwrap();
         let digest: Digest = DIGEST.parse().unwrap();
-        let Ok(mut body) = Resumed::open(&client, &target, &digest).await? else {
+        let Ok(mut body) = Resumed::open(&client, &target, &digest, "").await? else {
             panic!("the first answer is no success")
         };
         body.pause = Duration::ZERO;

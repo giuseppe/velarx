@@ -185,8 +185,9 @@ pub enum WalkRoot {
     /// `COPY`, the diff of a container)
     #[default]
     Never,
-    /// When its mode, owner or attributes are not those of a plain root
-    /// (for a directory of files, the root of `Walk::root_of`)
+    /// When its mode, owner or attributes are not those of the root of the
+    /// image the layer goes on (for a directory of files, the root compared
+    /// and written is that of `Walk::root_of`)
     Changed,
     /// Always, with its mode, owner, time and attributes
     Always,
@@ -217,8 +218,8 @@ pub struct Walk {
     pub root: WalkRoot,
     #[serde(default)]
     pub mtime: WalkMtime,
-    /// The image whose root a layer of files keeps with `WalkRoot::Changed`
-    /// (the image the files are put on; none: a plain root)
+    /// The image whose root a layer of files has with `WalkRoot::Changed`
+    /// (the image of the stage; none: a plain root)
     #[serde(default)]
     pub root_of: Option<String>,
 }
