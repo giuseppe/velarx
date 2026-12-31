@@ -84,6 +84,22 @@ pub struct OciDescriptor {
     pub annotations: HashMap<String, String>,
 }
 
+/// The `urls` of the layers of `manifest` that have them, one a line, each
+/// with the place of its layer: what an [`OciDescriptor`] does not keep, for
+/// the pull of a foreign layer.
+pub fn layer_urls(manifest: &[u8]) -> serde_json::Result<Vec<(usize, String)>> {
+    let manifest: serde_json::Value = serde_json::from_slice(manifest)?;
+    let layers = manifest["layers"].as_array().into_iter().flatten();
+    Ok(layers
+        .enumerate()
+        .filter_map(|(i, layer)| {
+            let urls = layer["urls"].as_array()?.iter();
+            let urls: Vec<&str> = urls.filter_map(|u| u.as_str()).collect();
+            Some((i, urls.join("\n")))
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OciConfig {
     pub architecture: String,

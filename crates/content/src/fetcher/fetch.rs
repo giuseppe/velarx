@@ -79,6 +79,12 @@ impl TryFrom<u8> for Urgency {
     }
 }
 
+/// The annotation of a [`Blob`] with the `urls` of its descriptor, one a line:
+/// where a blob is that its registry may not have (a foreign layer).  (A
+/// manifest that has an annotation of this name says no more by it than by
+/// `urls`.)
+pub const URLS: &str = "velarx.urls";
+
 /// A blob of the image, as the manifest the engine hashed describes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 pub struct Blob {

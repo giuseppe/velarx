@@ -28,6 +28,7 @@ use reqwest::header::{
 use reqwest::{Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
@@ -2052,6 +2053,36 @@ impl RegistryClient {
         }
         let body = serde_json::to_vec(&serde_json::json!({ "repositories": repositories }))?;
         Ok((false, Bytes::from(body)))
+    }
+
+    /// GET the blob of a foreign layer from the first of `urls` (the `urls`
+    /// of its descriptor, one a line) that serves it, as containers/image
+    /// does: `http` and `https` only, without credentials.  None when there
+    /// is no such URL: the registry is then asked, as for any blob.
+    pub async fn get_external(&self, t: &Target, urls: &str) -> ImageResult<Option<Response>> {
+        let mut failures = String::new();
+        for url in urls.lines() {
+            let Ok(parsed) = reqwest::Url::parse(url) else {
+                continue;
+            };
+            if !matches!(parsed.scheme(), "http" | "https") {
+                continue;
+            }
+            let client = self.host(t)?.foreign_client()?;
+            let failure = match client.get(parsed).send().await {
+                Ok(resp) if resp.status() == StatusCode::OK => return Ok(Some(resp)),
+                Ok(resp) => resp.status().to_string(),
+                Err(e) => e.to_string(),
+            };
+            // (writing to a String does not fail)
+            let _ = write!(failures, "; {url}: {failure}");
+        }
+        if failures.is_empty() {
+            return Ok(None);
+        }
+        Err(ImageError::Registry(format!(
+            "failed fetching external blob from all urls{failures}"
+        )))
     }
 
     async fn get_blob_from(
@@ -5319,6 +5350,43 @@ mod tests {
         let host = listener.local_addr().unwrap().to_string();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (host, seen)
+    }
+
+    #[tokio::test]
+    async fn a_foreign_layer_is_read_from_its_first_url_that_serves() {
+        let app = Router::new().route(
+            "/blob",
+            get(|h: AxHeaders| async move {
+                match h.get(header::AUTHORIZATION) {
+                    None => BLOB.into_response(),
+                    Some(_) => AxStatus::BAD_REQUEST.into_response(),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = client_for(&host, true, true);
+        let image = ImageReference::parse(&format!("{host}/r:latest")).unwrap();
+        let target = client.target(&image).unwrap();
+        let urls = format!("file:///etc/hostname\nhttp://{host}/none\nhttp://{host}/blob");
+        let resp = client.get_external(&target, &urls).await.unwrap().unwrap();
+        assert_eq!(resp.bytes().await.unwrap(), BLOB);
+        // none of http: the registry is to be asked
+        for urls in ["", "file:///etc/hostname\nftp://h/b\nnot a URL"] {
+            assert!(client.get_external(&target, urls).await.unwrap().is_none());
+        }
+        let urls = format!("http://{host}/none\nhttp://{host}/nothing");
+        let e = client.get_external(&target, &urls).await.unwrap_err();
+        let e = e.to_string();
+        assert!(
+            e.contains("failed fetching external blob from all urls"),
+            "{e}"
+        );
+        assert!(
+            e.contains("/none: 404") && e.contains("/nothing: 404"),
+            "{e}"
+        );
     }
 
     /// A registry that asks for a token from its own `/token` (which notes

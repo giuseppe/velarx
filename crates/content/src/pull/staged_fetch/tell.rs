@@ -2,8 +2,7 @@
 //! Telling the fetchers of a layer and of its staging directory.
 
 use super::fetcher::{fault, Breaker};
-use super::{StagedFetch, LAYERS};
-use crate::fetcher::fetch::Blob;
+use super::{blob_of, StagedFetch, LAYERS};
 use crate::fetcher::fetch_client::CallError;
 use std::fs::File;
 use std::os::fd::OwnedFd;
@@ -122,18 +121,10 @@ impl StagedFetch {
                 .map(velarx_base::sealed::sealed_memory)
                 .transpose()
                 .map_err(ImageError::Io)?;
-            let described = Blob {
-                digest: name.clone(),
-                size: u64::try_from(layer.size).unwrap_or(0),
-                media_type: layer.media_type.clone(),
-                annotations: (!layer.annotations.is_empty()).then(|| {
-                    layer
-                        .annotations
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect()
-                }),
-            };
+            // (the one of the manifest has the `urls`)
+            let described = (self.blobs.iter().find(|b| b.digest == name))
+                .cloned()
+                .unwrap_or_else(|| blob_of(layer));
             // (every fetcher is told, by the engine)
             for (i, fetcher) in self.fetchers.iter().enumerate() {
                 let asked = fw::asks(breaker.usable(i), with_origin, Some(i) == self.origin);

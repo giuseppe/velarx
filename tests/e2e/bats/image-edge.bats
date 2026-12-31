@@ -49,3 +49,32 @@ in_image () { "$SH" run --rm --network none "$1" sh -c "$2"; }
     pull whiteout
     check "the dot file is gone" kept "$(in_image "$EDGE/edge/whiteout" 'ls -A /w')"
 }
+
+@test "a foreign layer is pulled from a URL of its descriptor" {
+    pull foreign
+    check "its content" foreign "$(in_image "$EDGE/edge/foreign" 'cat /from-foreign')"
+}
+
+@test "a foreign layer without a URL of http is asked of the registry" {
+    pull file
+    check "its content" file "$(in_image "$EDGE/edge/file" 'cat /from-file')"
+}
+
+@test "a foreign layer that cannot be had is an error that says why" {
+    run pull badsum
+    check "other bytes at the URL" 125 "$status"
+    check_match "...by their digest" "digest" "$output"
+    # (as podman: the registry has the blob, but is not asked for it)
+    run pull gone
+    check "nothing at the URL" 125 "$status"
+    check_match "...saying so" "failed fetching external blob from all urls" "$output"
+    for i in lost nourl; do
+        run pull "$i"
+        check "$i: not in the registry either" 125 "$status"
+        check_match "$i: ...saying so" "404" "$output"
+    done
+    for i in badsum gone lost nourl; do
+        run "$SH" image exists "$EDGE/edge/$i"
+        check "no image $i" 1 "$status"
+    done
+}

@@ -11,6 +11,13 @@ memory, prints the port and serves them until it is killed:
   edge/oldtime  a time before 1970 in base 256 (a GNU tar)
   edge/dotdot   names and hard link targets with `..`
   edge/whiteout `.wh..baz` over `.baz`
+  edge/foreign  a foreign layer at a URL of this server, after one that is
+                not of http and one that has nothing
+  edge/badsum   one whose URL has other bytes
+  edge/gone     one whose URL has nothing, which the registry has
+  edge/file     one whose URL is not of http, which the registry has
+  edge/lost     one whose URL is not of http, which the registry has not
+  edge/nourl    one without URLs that no registry has
 """
 import gzip
 import hashlib
@@ -27,6 +34,7 @@ from registry_client import call  # noqa: E402
 OCI = "application/vnd.oci.image.manifest.v1+json"
 CONFIG = "application/vnd.oci.image.config.v1+json"
 GZIP = "application/vnd.oci.image.layer.v1.tar+gzip"
+FOREIGN = "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip"
 
 blobs = {}
 
@@ -128,6 +136,27 @@ def images(registry, port):
     )
     add("whiteout", layer([D("w"), F("w/.baz"), F("w/kept")]), layer([D("w"), F("w/.wh..baz")]))
 
+    def foreign(repo, urls, served=None, in_registry=False):
+        d, diff, z = layer([F(f"from-{repo}", repo.encode())])
+        d = dict(d, mediaType=FOREIGN)
+        if urls:
+            d["urls"] = urls
+        if served is not None:
+            blobs["foreign/" + repo] = served(z)
+        if in_registry:
+            blobs[d["digest"]] = z
+        manifests[repo] = image(base, [(d, diff)])
+
+    file = "file:///etc/hostname"
+    good = [file, f"{here}/nothing", f"{here}/foreign/foreign"]
+    foreign("foreign", good, served=lambda z: z)
+    # (the same stream in another blob: the time in the gzip header differs)
+    other = lambda z: z[:4] + b"\x01" + z[5:]
+    foreign("badsum", [f"{here}/foreign/badsum"], served=other)
+    foreign("gone", [f"{here}/nothing/gone"], in_registry=True)
+    foreign("file", [file], in_registry=True)
+    foreign("lost", [file])
+    foreign("nourl", None)
     return manifests
 
 

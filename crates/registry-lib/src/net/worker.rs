@@ -215,7 +215,7 @@ impl State {
 
     /// A blob as the registry has it, in data frames, exactly SIZE bytes.
     async fn blob(&self, digest: &Digest, size: u64) -> Result<(), ErrorMsg> {
-        let mut body = match Resumed::open(&self.client, &self.target, digest)
+        let mut body = match Resumed::open(&self.client, &self.target, digest, "")
             .await
             .map_err(image_failed)?
         {
@@ -463,8 +463,8 @@ impl State {
 
     /// A layer, decompressed.  The compressed bytes are hashed here; the
     /// daemon hashes the tar stream and checks both.
-    async fn layer(&self, digest: Digest, size: i64, max: u64) -> Result<(), ErrorMsg> {
-        let body = match Resumed::open(&self.client, &self.target, &digest)
+    async fn layer(&self, digest: Digest, size: i64, max: u64, urls: &str) -> Result<(), ErrorMsg> {
+        let body = match Resumed::open(&self.client, &self.target, &digest, urls)
             .await
             .map_err(image_failed)?
         {
@@ -934,9 +934,10 @@ async fn serve(socket: tokio::net::UnixStream) -> io::Result<()> {
                     digest,
                     size,
                     max_uncompressed,
+                    urls,
                 },
                 Some(s),
-            ) => s.layer(digest, size, max_uncompressed).await,
+            ) => s.layer(digest, size, max_uncompressed, &urls).await,
             (
                 Request::Ranges {
                     digest,
