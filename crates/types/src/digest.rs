@@ -569,14 +569,21 @@ impl Absorb for DigestWriter {
 /// much as reading it), and the hashes of the same bytes run side by side.
 /// The hasher comes back with [`Offloaded::finish`], to be finalized.
 pub struct Offloaded<H: Absorb + Send + 'static> {
-    /// The pieces to hash (none once the last was handed over)
-    pieces: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    /// What the thread is to do, in order (none once the last was handed
+    /// over)
+    work: Option<std::sync::mpsc::SyncSender<Work<H>>>,
     /// The pieces the thread has hashed, to fill again
     spent: std::sync::mpsc::Receiver<Vec<u8>>,
     gathering: Vec<u8>,
     thread: Option<std::thread::JoinHandle<H>>,
     /// The hasher itself, when no thread could be made: it hashes here
     inline: Option<H>,
+}
+
+/// What the thread of an [`Offloaded`] hash is given.
+enum Work<H> {
+    Piece(Vec<u8>),
+    Call(Box<dyn FnOnce(&mut H) + Send>),
 }
 
 impl<H: Absorb + Send + 'static> Offloaded<H> {
@@ -588,7 +595,7 @@ impl<H: Absorb + Send + 'static> Offloaded<H> {
     /// A hash on a thread of its own; when none can be made (a limit on the
     /// tasks of the process or the user), it is computed by `update`.
     pub fn new(hasher: H) -> Self {
-        let (pieces, work) = std::sync::mpsc::sync_channel::<Vec<u8>>(Self::WAITING);
+        let (work, todo) = std::sync::mpsc::sync_channel::<Work<H>>(Self::WAITING);
         let (back, spent) = std::sync::mpsc::channel();
         let (give, take) = std::sync::mpsc::channel::<H>();
         let thread = std::thread::Builder::new()
@@ -597,10 +604,15 @@ impl<H: Absorb + Send + 'static> Offloaded<H> {
                 let Ok(mut hasher) = take.recv() else {
                     unreachable!("the hasher is given as soon as the thread exists")
                 };
-                for mut piece in work {
-                    hasher.absorb(&piece);
-                    piece.clear();
-                    let _ = back.send(piece);
+                for next in todo {
+                    match next {
+                        Work::Piece(mut piece) => {
+                            hasher.absorb(&piece);
+                            piece.clear();
+                            let _ = back.send(piece);
+                        }
+                        Work::Call(call) => call(&mut hasher),
+                    }
                 }
                 hasher
             });
@@ -610,7 +622,7 @@ impl<H: Absorb + Send + 'static> Offloaded<H> {
         // (the thread is waiting for it: the receiver is alive)
         let _ = give.send(hasher);
         Self {
-            pieces: Some(pieces),
+            work: Some(work),
             spent,
             gathering: Vec::with_capacity(Self::PIECE),
             thread: Some(thread),
@@ -618,10 +630,10 @@ impl<H: Absorb + Send + 'static> Offloaded<H> {
         }
     }
 
-    /// A hash computed by `update` itself.
-    fn here(hasher: H) -> Self {
+    /// A hash computed by `update` itself, for what a thread is not worth.
+    pub fn here(hasher: H) -> Self {
         Self {
-            pieces: None,
+            work: None,
             spent: std::sync::mpsc::channel().1,
             gathering: Vec::new(),
             thread: None,
@@ -646,10 +658,27 @@ impl<H: Absorb + Send + 'static> Offloaded<H> {
             .try_recv()
             .unwrap_or_else(|_| Vec::with_capacity(Self::PIECE));
         let piece = std::mem::replace(&mut self.gathering, next);
-        if let Some(pieces) = &self.pieces {
+        self.send(Work::Piece(piece));
+    }
+
+    fn send(&self, next: Work<H>) {
+        if let Some(work) = &self.work {
             // (a thread that is gone has panicked: `finish` says so)
-            let _ = pieces.send(piece);
+            let _ = work.send(next);
         }
+    }
+
+    /// Call `f` on the hasher, after what was given to `update` so far: for
+    /// what a hasher takes in that is no bytes (the length of a hole).
+    pub fn call(&mut self, f: impl FnOnce(&mut H) + Send + 'static) {
+        if let Some(hasher) = &mut self.inline {
+            f(hasher);
+            return;
+        }
+        if !self.gathering.is_empty() {
+            self.hand_over();
+        }
+        self.send(Work::Call(Box::new(f)));
     }
 
     pub fn finish(mut self) -> H {
@@ -657,7 +686,7 @@ impl<H: Absorb + Send + 'static> Offloaded<H> {
             return hasher;
         }
         self.hand_over();
-        self.pieces = None;
+        self.work = None;
         self.thread
             .take()
             .expect("the thread is joined once")
@@ -786,6 +815,22 @@ mod tests {
                 .finalize(),
             Digest::empty(Algorithm::Sha256)
         );
+    }
+
+    #[test]
+    fn a_call_on_a_hasher_is_in_the_order_of_what_it_was_given() {
+        for mut h in [
+            Offloaded::new(DigestWriter::new(Algorithm::Sha256)),
+            Offloaded::here(DigestWriter::new(Algorithm::Sha256)),
+        ] {
+            h.update(b"before ");
+            h.call(|h| h.update(b"between "));
+            h.update(b"after");
+            assert_eq!(
+                h.finish().finalize(),
+                Digest::of(Algorithm::Sha256, b"before between after")
+            );
+        }
     }
 
     #[test]
