@@ -308,6 +308,7 @@ pub(super) fn resolve_container_user(
             passwd_template: req.passwd_entry.as_deref(),
             group_template: req.group_entry.as_deref(),
             identity: None,
+            user: &config.user,
         };
         // the entries of the user of the host first, then those of the
         // user the container runs as when its ids still have none

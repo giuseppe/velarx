@@ -119,3 +119,10 @@ alice:x:1000:1000::/:/bin/sh" "$(run_ localhost/twice:1 cat /x /etc/passwd)"
     check "the root" "700 3:4
 kept" "$(run_ localhost/root:1 sh -c 'stat -c "%a %u:%g" /; getfattr --only-values -n user.root /')"
 }
+
+@test "the member of the group entry added for --user is the user asked for" {
+    check "a name" "4321:x:4321:alice" \
+        "$(run_ --user alice:4321 localhost/twice:1 sh -c 'while read -r l; do last=$l; done < /etc/group; echo "$last"')"
+    check "a uid" "4321:x:4321:1000" \
+        "$(run_ --user 1000:4321 localhost/twice:1 sh -c 'while read -r l; do last=$l; done < /etc/group; echo "$last"')"
+}
