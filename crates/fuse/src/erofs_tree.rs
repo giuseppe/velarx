@@ -340,6 +340,14 @@ impl Layer {
         self.root
     }
 
+    /// Whether the layer has an entry for its root: without one, the mode,
+    /// owner and attributes of the root are those of the layers below.
+    pub fn lists_root(&self) -> bool {
+        self.raw_xattrs(self.root)
+            .iter()
+            .all(|(name, _)| name != crate::layer_erofs::XATTR_UNLISTED.as_bytes())
+    }
+
     /// The number of its inodes.
     pub fn inodes(&self) -> u64 {
         self.inos

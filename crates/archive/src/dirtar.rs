@@ -199,20 +199,22 @@ pub struct Options {
     /// is not one (the files of a `COPY`), and what it has for `./` is this
     /// entry, the one the layers below leave visible.
     pub below: Option<Arc<BelowEntry>>,
+    /// The root of the layers the layer goes on, which `Root::Changed`
+    /// compares with (none: a plain root).
+    pub onto: Option<Arc<BelowEntry>>,
 }
 
 /// When the layer of the changes in a directory has an entry for its root:
-/// a layer without one has a plain root (0755, root, no time, no
-/// attributes) in place of the one below it.
+/// a layer without one leaves the root of the layers below (a plain one,
+/// 0755, root, no time, no attributes, when none has an entry).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Root {
     /// Never: the directory is not a root file system (the files of a
     /// `COPY`, the diff of a container).
     #[default]
     Never,
-    /// When its mode, owner or attributes are not those of a plain root (the
-    /// root of a build step's container, which has those of the step's base:
-    /// the layer keeps them, as a layer without the entry has a plain root).
+    /// When its mode, owner or attributes are not those of the root below
+    /// (`Options::onto`).
     Changed,
     /// Always, with its mode, owner, time and attributes (a commit).
     Always,
@@ -1251,8 +1253,12 @@ impl Walker<'_> {
                     (h, read_xattrs(dir, OsStr::new("."), "/", false, true)?)
                 }
             };
-            let plain = (h.mode()?, h.uid()?, h.gid()?) == (0o755, 0, 0) && attrs.xattrs.is_empty();
-            if self.opts.root == Root::Always || !plain {
+            let below: (u32, u64, u64, &[_]) = match &self.opts.onto {
+                Some(e) => (e.mode & 0o7777, e.uid.into(), e.gid.into(), &e.xattrs),
+                None => (0o755, 0, 0, &[]),
+            };
+            let same = (h.mode()?, h.uid()?, h.gid()?, attrs.xattrs.as_slice()) == below;
+            if self.opts.root == Root::Always || !same {
                 self.append(&mut h, "./", &attrs.xattrs, Content::None)?;
             }
         }

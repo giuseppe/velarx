@@ -15,8 +15,10 @@
 //! fs-verity digest of the file) that redirects (`trusted.overlay.redirect`)
 //! to the object of the store, `/ab/cdef...`, in the data-only layers.  A
 //! directory the layer has files in but does not list is a plain one (0755,
-//! root), and so is its root when it has no `./` entry: they take the place
-//! of the ones below, as when the layer is extracted.  The overlay's own
+//! root): it takes the place of the one below, as when the layer is
+//! extracted.  So is its root when it has no `./` entry, which the image
+//! says (`XATTR_UNLISTED`): the root of a container is that of the highest
+//! layer that lists one.  The overlay's own
 //! attributes and the SELinux labels of the entries are not kept.  A hard
 //! link names a file of its layer: one to a file of a layer below is an
 //! error (an image made with the layers below would depend on the image the
@@ -62,6 +64,10 @@ const OPAQUE_MARKER: &str = ".wh..wh..opq";
 pub const XATTR_METACOPY: &str = "trusted.overlay.metacopy";
 pub const XATTR_REDIRECT: &str = "trusted.overlay.redirect";
 pub const XATTR_OPAQUE: &str = "trusted.overlay.opaque";
+/// On the root of the image of a layer that has no `./` entry: its root is
+/// there for its files only, and says nothing of the one below.  The overlay
+/// ignores it.
+pub(crate) const XATTR_UNLISTED: &str = "trusted.overlay.unlisted";
 
 /// The names of the ACLs, which EROFS knows by their index alone.
 const EXACT: [(&[u8], u8); 2] = [
@@ -525,6 +531,11 @@ impl Tree {
                     tree.link(parent, name, idx)?;
                 }
             }
+        }
+        if layer.paths[ROOT].entry.is_none() {
+            tree.nodes[ROOT]
+                .xattrs
+                .insert(XATTR_UNLISTED.as_bytes().to_vec(), b"y".to_vec());
         }
         for dir in layer.opaque {
             tree.nodes[node[dir]]
@@ -1117,6 +1128,22 @@ pub(crate) mod tests {
     /// A device the numbers of which do not fit the image is an error that
     /// names the entry: it is not made into another device or into a
     /// whiteout.  The numbers at the edge that fit are kept.
+    /// A layer says whether it has a `./`.
+    #[test]
+    fn test_the_image_says_an_unlisted_root() {
+        use crate::erofs_tree::Layer;
+        let lists = |entries: &[TocEntry]| {
+            Layer::open(Box::new(layer_image(entries).unwrap().image))
+                .unwrap()
+                .lists_root()
+        };
+        let root = TocEntry::new("./".to_string(), TocEntryType::Dir);
+        let file = TocEntry::new("f".to_string(), TocEntryType::Fifo);
+        assert!(!lists(&[]));
+        assert!(!lists(std::slice::from_ref(&file)));
+        assert!(lists(&[root, file]));
+    }
+
     #[test]
     fn a_device_that_does_not_fit_is_refused() {
         for (major, minor) in [(4096, 0), (0, 1 << 20), (8192, 5), (1 << 20, 1 << 20)] {
@@ -1547,18 +1574,19 @@ pub(crate) mod tests {
         );
         assert_eq!(
             id.erofs,
-            "sha256:bb63dffe4723e8233e3df8cc28a7c43313192b90fb9fe84f5715f4e6d62d581e"
+            "sha256:9abd9e6bf81f13a181dd478e0d9a8c789901303fccd1df06b0a18ada6c82be07"
         );
         assert_eq!(id.owners, "[[0,1000],[0,100]]");
         let id512 = layer_identity(Algorithm::Sha512, &entries).unwrap();
         assert_eq!(
             id512.erofs,
-            "sha512:33b525f9233cded27a3a06d56e1e0c7dc47f0653b444b715729c53f7434f5fe4c9bcd7d6df5c7623f0769452bac20b22bf8e0e8118361c0559acc4f5f4dff574"
+            "sha512:2a694b8c7bb0efc55aa7249e10727dbd0c141ab8f710baf9be077c0de9266f4fd1a3d83805a0c941c2bffd907a152184edc836c406ae2710bcbbd1769207ba10"
         );
     }
 
     /// The root and a directory the layer adds to and does not list are
-    /// plain: 0755, root, no time, no attributes.
+    /// plain: 0755, root, no time, no attributes but the one that says the
+    /// root is not listed.
     #[test]
     fn the_root_and_the_parents_of_a_layer_are_plain() {
         let list = listing(&layer_image(&[file("a/b/c", 2, 3)]).unwrap().image);
@@ -1568,7 +1596,11 @@ pub(crate) mod tests {
                 .find(|l| l.starts_with(&format!("{dir} ")))
                 .unwrap();
             assert!(l.starts_with(&format!("{dir} 40755 0:0 0 ")), "{l}");
-            assert!(l.ends_with(" []"), "{l}");
+            let attrs = match dir {
+                "" => r#" ["trusted.overlay.unlisted=y"]"#,
+                _ => " []",
+            };
+            assert!(l.ends_with(attrs), "{l}");
         }
     }
 

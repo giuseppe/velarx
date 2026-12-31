@@ -288,7 +288,12 @@ impl ImageTree for ImageView {
     fn node(&self, id: usize) -> Option<ViewNode> {
         use base64::Engine;
         let (path, parts) = self.parts(id)?;
-        let &(i, nid) = parts.first()?;
+        // (the attributes of the root are not the top layer's when that one
+        // has no entry for it)
+        let listed = (id == VIEW_ROOT)
+            .then(|| parts.iter().find(|(i, _)| self.layers[*i].lists_root()))
+            .flatten();
+        let &(i, nid) = listed.or_else(|| parts.first())?;
         let layer = &self.layers[i];
         let a = layer.attr(nid)?;
         let mut e = crate::dir_entry(&path);
@@ -615,15 +620,15 @@ mod tests {
         (v, t)
     }
 
-    /// A layer with no root entry has a plain root over a layer with a
-    /// private one, and the one with an entry has its own.
+    /// A layer with no root entry leaves the root of the layers below, and
+    /// the highest one with an entry gives it.
     #[test]
-    fn the_root_of_a_layer_is_its_own() {
+    fn the_root_is_the_one_of_the_highest_layer_that_lists_it() {
         let mut root = entry("", TocEntryType::Dir);
         (root.mode, root.uid) = (0o700, 7);
         let (v, _) = agree(&[&[root.clone(), file("a", 1, 1)], &[file("b", 2, 1)]]);
         let n = v.node(VIEW_ROOT).unwrap().entry;
-        assert_eq!((n.mode, n.uid), (0o755, 0));
+        assert_eq!((n.mode, n.uid), (0o700, 7));
         let (v, _) = agree(&[&[file("a", 1, 1)], &[root, file("b", 2, 1)]]);
         let n = v.node(VIEW_ROOT).unwrap().entry;
         assert_eq!((n.mode, n.uid), (0o700, 7));

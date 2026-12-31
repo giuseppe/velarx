@@ -114,3 +114,8 @@ run_ () {
     check "the files of both layers" "x
 alice:x:1000:1000::/:/bin/sh" "$(run_ localhost/twice:1 cat /x /etc/passwd)"
 }
+
+@test "the root is the one of the highest layer that lists it" {
+    check "the root" "700 3:4
+kept" "$(run_ localhost/root:1 sh -c 'stat -c "%a %u:%g" /; getfattr --only-values -n user.root /')"
+}

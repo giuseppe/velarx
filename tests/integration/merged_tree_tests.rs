@@ -633,12 +633,12 @@ fn layers_make_the_tree_the_oci_spec_says() {
     check(&[base, second, third]);
 }
 
-/// The root of a layer with no entry for it is a plain directory, and so is
-/// a directory it adds files to and does not list, whatever the layers
-/// below have: in the view of the images, stacked as an overlay stacks
-/// them, and in the tables merged.
+/// A layer with no entry for the root keeps that of the layers below, and a
+/// directory it adds files to and does not list is a plain one, whatever the
+/// layers below have: in the view of the images, stacked as an overlay
+/// stacks them, and in the tables merged.
 #[test]
-fn a_layer_has_its_own_root_and_parents() {
+fn a_layer_keeps_the_root_below_and_has_its_own_parents() {
     let base = make(serde_json::json!([
         {"name": "./", "type": "dir", "mode": 0o700, "uid": 3, "gid": 4},
         {"name": "a", "type": "dir", "mode": 0o750, "uid": 1000, "gid": 1000},
@@ -658,8 +658,9 @@ fn a_layer_has_its_own_root_and_parents() {
     let view_tree = ImageView::new(mapped);
     let owner = |e: &TocEntry| (e.mode & 0o7777, e.uid, e.gid);
     let want = (0o755, 0, 0);
-    assert_eq!(owner(&view_tree.node(VIEW_ROOT).unwrap().entry), want);
-    assert_eq!(owner(&tree.node(ROOT).unwrap().entry), want);
+    let root = (0o700, 3, 4);
+    assert_eq!(owner(&view_tree.node(VIEW_ROOT).unwrap().entry), root);
+    assert_eq!(owner(&tree.node(ROOT).unwrap().entry), root);
     for path in ["a", "a/b"] {
         let n = view_tree.resolve(path).unwrap();
         assert_eq!(owner(&view_tree.node(n).unwrap().entry), want, "{path}");

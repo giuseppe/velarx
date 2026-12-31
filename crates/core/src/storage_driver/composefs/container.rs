@@ -91,20 +91,24 @@ impl ContainerRoots for ComposefsDriver {
         let prepared = self.mount_plan(b, false)?;
         // (the root of the merged tree is the root of the upper directory,
         // which the overlay shows in place of the root of the layers: it
-        // is the root of the top layer, or a plain one when it has none)
-        if let Some(top) = prepared.m.layers.last() {
-            let root_of_top = || -> std::io::Result<()> {
+        // is the root of the highest layer that lists one, or a plain one)
+        let root_of_image = || -> std::io::Result<()> {
+            let mut layers = prepared.m.layers.iter().rev().peekable();
+            while let Some(l) = layers.next() {
                 // (the layer reads a copy of the descriptor: the lock is
                 // let go, for a forked copy too, when the root is read)
-                let image = cfs::read_layer_image(&top.image)?;
+                let image = cfs::read_layer_image(&l.image)?;
                 let layer = velarx_fuse::erofs_tree::Layer::of_checked_file(
                     image.file().try_clone()?,
-                    &top.image,
+                    &l.image,
                 )?;
-                set_root(&p.upper, &layer, b.translate)
-            };
-            root_of_top().map_err(|e| DriverError::io(NAME, e))?;
-        }
+                if layer.lists_root() || layers.peek().is_none() {
+                    return set_root(&p.upper, &layer, b.translate);
+                }
+            }
+            Ok(())
+        };
+        root_of_image().map_err(|e| DriverError::io(NAME, e))?;
         Ok(Some(Planned::overlay(
             b.mapping.is_some(),
             b.label.is_some(),

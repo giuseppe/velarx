@@ -402,8 +402,9 @@ pub fn walk_options(w: &velarx_proto::buildwork::Walk) -> dirtar::Options {
 
 impl ImageService {
     /// The options of the commit of a build: `progress` gets the progress
-    /// of the layer.  The root of a layer of files (`WalkRoot::Changed`) is
-    /// that of the image `walk.root_of`.
+    /// of the layer.  With `WalkRoot::Changed` the layer has a root when it
+    /// is not that of the image it goes on; that of a layer of files is the
+    /// one of the image `walk.root_of`.
     pub async fn layer_commit_options(
         &self,
         spec: velarx_proto::buildwork::LayerCommit,
@@ -421,15 +422,19 @@ impl ImageService {
             .map(velarx_registry::target::Platform::parse)
             .transpose()
             .map_err(ImageError::Invalid)?;
-        let below = match (&spec.walk.root_of, spec.walk.root) {
-            (Some(image), WalkRoot::Changed) => self
-                .root_entry(image)
-                .await?
-                .map(|e| Arc::new(dirtar::below_entry(&e))),
-            _ => None,
+        let changed = spec.walk.root == WalkRoot::Changed;
+        let root_of = |image: Option<String>| async move {
+            let root = match image.filter(|_| changed) {
+                Some(image) => self.root_entry(&image).await?,
+                None => None,
+            };
+            Ok::<_, ImageError>(root.map(|e| Arc::new(dirtar::below_entry(&e))))
         };
+        let below = root_of(spec.walk.root_of.clone()).await?;
+        let onto = root_of(spec.parent.clone()).await?;
         let walk = dirtar::Options {
             below,
+            onto,
             ..walk_options(&spec.walk)
         };
         Ok(CommitOptions {

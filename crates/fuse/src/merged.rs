@@ -105,23 +105,27 @@ impl MergedTree {
 
     /// Lay one more layer over those applied (`build` does it for each), as
     /// the overlay lays the image of a layer over the images below it: the
-    /// layer as its image has it (`MergedTree::of_layer`), whose root and
-    /// directories take the place of those below with their attributes and
-    /// merge with them unless they are opaque, whose whiteouts hide what is
+    /// layer as its image has it (`MergedTree::of_layer`), whose listed root
+    /// and whose directories take the place of those below with their
+    /// attributes and merge with them unless they are opaque, whose whiteouts hide what is
     /// below, and whose other files take the place of what is below.
     fn push_layer(&mut self, layer: usize, entries: &[TocEntry]) -> Result<(), String> {
-        let (own, opaque) = Self::of_layer(entries).map_err(|m| format!("layer {layer}, {m}"))?;
+        let (own, opaque, lists_root) =
+            Self::of_layer(entries).map_err(|m| format!("layer {layer}, {m}"))?;
         // (the node of the layer each file of its tree is: a file with
         // several names is one node)
         let mut made: HashMap<usize, usize> = HashMap::new();
         let mut todo = vec![(ROOT, ROOT)];
         while let Some((dir, from)) = todo.pop() {
-            let name = std::mem::take(&mut self.nodes[dir].entry.name);
-            self.nodes[dir].entry = TocEntry {
-                name,
-                ..own.nodes[from].entry.clone()
-            };
-            self.nodes[dir].layer = layer;
+            // (a root the layer does not list is the one below)
+            if dir != ROOT || lists_root {
+                let name = std::mem::take(&mut self.nodes[dir].entry.name);
+                self.nodes[dir].entry = TocEntry {
+                    name,
+                    ..own.nodes[from].entry.clone()
+                };
+                self.nodes[dir].layer = layer;
+            }
             if opaque.contains(&from) {
                 let below: Vec<String> = self.nodes[dir].children.keys().cloned().collect();
                 for name in below {
@@ -164,7 +168,7 @@ impl MergedTree {
     }
 
     /// The tree of one layer as its image has it (`layer_erofs`), and its
-    /// opaque directories.  What a path names is what an extraction of the
+    /// opaque directories, and whether it lists its root.  What a path names is what an extraction of the
     /// entries in their order makes of it ([`resolve_entries`]).  The root
     /// is the `./` entry, or a plain directory (`dir_entry`), and so is a
     /// directory the layer has entries in and does not list (named by its
@@ -172,7 +176,7 @@ impl MergedTree {
     /// the name of its entry).  A whiteout is
     /// a device 0:0, unless the layer has the name: a directory of the layer
     /// that it removes is opaque, as is one with an opaque marker.
-    fn of_layer(entries: &[TocEntry]) -> Result<(Self, BTreeSet<usize>), String> {
+    fn of_layer(entries: &[TocEntry]) -> Result<(Self, BTreeSet<usize>, bool), String> {
         let layer = resolve_entries(entries)?;
         let mut t = Self::new();
         if let Some(i) = layer.paths[ROOT].entry {
@@ -217,7 +221,7 @@ impl MergedTree {
             }
         }
         opaque.extend(layer.opaque.iter().map(|&d| node[d]));
-        Ok((t, opaque))
+        Ok((t, opaque, layer.paths[ROOT].entry.is_some()))
     }
 
     fn new_node(&mut self, layer: usize, entry: TocEntry) -> usize {
@@ -301,15 +305,18 @@ mod tests {
         (root.mode, root.uid) = (0o750, 3);
         let l0 = toc(vec![root, file("a", &d1)]);
         let l1 = toc(vec![file("b", &d1)]);
-        // the root is the one of the top layer, plain when it lists none:
-        // the children stay
+        // the root is the one of the highest layer that lists it, plain when
+        // none does: the children stay
         let t = MergedTree::build(&[&l0]).unwrap();
         let r = &t.node(ROOT).unwrap().entry;
         assert_eq!((r.mode, r.uid, r.name.as_str()), (0o750, 3, ""));
         let t = MergedTree::build(&[&l0, &l1]).unwrap();
         let r = &t.node(ROOT).unwrap().entry;
-        assert_eq!((r.mode, r.uid, r.name.as_str()), (0o755, 0, ""));
+        assert_eq!((r.mode, r.uid, r.name.as_str()), (0o750, 3, ""));
         assert_eq!(list(&t, "/"), ["a", "b"]);
+        let plain = MergedTree::build(&[&l1]).unwrap();
+        let r = &plain.node(ROOT).unwrap().entry;
+        assert_eq!((r.mode, r.uid), (0o755, 0));
         let mut top = e(".", TocEntryType::Dir);
         top.mode = 0o711;
         let l2 = toc(vec![top]);
