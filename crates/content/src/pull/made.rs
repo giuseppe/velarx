@@ -9,7 +9,7 @@
 
 use super::entry::{self, FileUse, MAX_ENTRIES};
 use super::session::Session;
-use super::stream::{read_content, stage_file, Ingested, StagedFile};
+use super::stream::{file_hasher, read_content, stage_file, Ingested, StagedFile};
 use super::tar::{Header, Kind};
 use super::LayerReport;
 use crate::layer::dirtar::{self, check_after, open_content, Content, Out};
@@ -19,7 +19,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::sync::Arc;
 use velarx_storage::{canonical, Toc, TocEntry, TocEntryType, TOC_VERSION_CANONICAL};
-use velarx_types::digest::{Algorithm, Digest, DigestWriter};
+use velarx_types::digest::{Algorithm, Digest, DigestWriter, Offloaded};
 
 const BLOCK: u64 = 512;
 
@@ -27,9 +27,10 @@ const BLOCK: u64 = 512;
 /// walk (the operation was cancelled).
 pub type Observe<'a> = Box<dyn FnMut(u64) -> io::Result<()> + 'a>;
 
-/// The tar stream the walk stands for: hashed as it goes by, never stored.
+/// The tar stream the walk stands for: hashed as it goes by, on a thread
+/// of its own, never stored.
 struct Stream<'a> {
-    diff: DigestWriter,
+    diff: Offloaded<DigestWriter>,
     size: u64,
     max: u64,
     observe: Observe<'a>,
@@ -182,11 +183,11 @@ impl Out for MadeOut<'_> {
             };
             let staged = match known {
                 Some(verity) => {
-                    let mut hasher = DigestWriter::new(self.alg);
+                    let mut hasher = file_hasher(size, DigestWriter::new(self.alg));
                     read_content(file, size, &mut hasher, &mut seen, &mut |_| Ok(()))?;
                     StagedFile {
                         key: verity.to_string(),
-                        content: hasher.finalize().to_string(),
+                        content: hasher.finish().finalize().to_string(),
                         added: false,
                     }
                 }
@@ -274,7 +275,7 @@ pub fn from_walk(
         alg,
         xattrs: BTreeMap::new(),
         stream: Stream {
-            diff: DigestWriter::new(alg),
+            diff: Offloaded::new(DigestWriter::new(alg)),
             size: 0,
             max: max_size,
             observe,
@@ -303,7 +304,7 @@ pub fn from_walk(
             }),
             files: out.files,
             report: out.report,
-            diff_id: out.stream.diff.finalize(),
+            diff_id: out.stream.diff.finish().finalize(),
             tarsplit: bytes::Bytes::new(),
         },
         size,

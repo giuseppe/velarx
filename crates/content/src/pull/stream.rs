@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use velarx_files::sparse::{read_sparse, zeros, Piece};
 use velarx_storage::Toc;
-use velarx_types::digest::{Algorithm, Digest, DigestWriter};
+use velarx_types::digest::{Absorb, Algorithm, Digest, DigestWriter, Offloaded};
 
 /// Size of the frames of the uncompressed stream.
 pub const FRAME_SIZE: usize = 1024 * 1024;
@@ -20,6 +20,21 @@ pub const FRAME_SIZE: usize = 1024 * 1024;
 /// Files up to this size are kept in memory, hashed and written under their
 /// final name: no temporary file, no rename.
 const SMALL_FILE: u64 = 256 * 1024;
+
+/// From this size on, the digests of a file of a layer made here are each
+/// computed on a thread of its own (below it the threads cost more than they
+/// save).
+const BESIDE_MIN: u64 = 1024 * 1024;
+
+/// The hasher of a file of `size` bytes: beside the read and the other
+/// hashes of the same bytes when the file is big.
+pub(super) fn file_hasher<H: Absorb + Send + 'static>(size: u64, hasher: H) -> Offloaded<H> {
+    if size >= BESIDE_MIN {
+        Offloaded::new(hasher)
+    } else {
+        Offloaded::here(hasher)
+    }
+}
 
 /// Frames in flight between two stages.
 pub const CHANNEL_DEPTH: usize = 4;
@@ -149,7 +164,7 @@ pub(super) struct StagedFile {
 pub(super) fn read_content(
     file: &std::fs::File,
     size: u64,
-    hasher: &mut DigestWriter,
+    hasher: &mut Offloaded<DigestWriter>,
     seen: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     data: &mut dyn FnMut(Piece<'_>) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -161,24 +176,10 @@ pub(super) fn read_content(
         }
         Piece::Zeros(len) => {
             data(Piece::Zeros(len))?;
-            // (in steps: an error of `seen`, a cancelled commit, does not
-            // wait for the hash of a whole hole)
-            let mut left = len;
-            while left > 0 {
-                let step = left.min(1 << 30);
-                left -= step;
-                std::thread::scope(|s| {
-                    let mut hash = || zeros(step).for_each(|z| hasher.update(z));
-                    // (a long hole: its two hashes side by side)
-                    if step >= 64 << 20 {
-                        std::thread::Builder::new().spawn_scoped(s, hash)?;
-                    } else {
-                        hash();
-                    }
-                    zeros(step).try_for_each(&mut *seen)
-                })?;
-            }
-            Ok(())
+            zeros(len).try_for_each(|z| {
+                hasher.update(z);
+                seen(z)
+            })
         }
     })
 }
@@ -210,8 +211,8 @@ pub(super) fn stage_file(
         });
     }
     let (file, path) = session.create_temp()?;
-    let mut hasher = DigestWriter::new(alg);
-    let mut verity = velarx_storage::VerityHasher::new(alg);
+    let mut hasher = file_hasher(size, DigestWriter::new(alg));
+    let mut verity = file_hasher(size, velarx_storage::VerityHasher::new(alg));
     let result = (|| -> io::Result<()> {
         // a sparse file keeps its holes, which cost no disk
         let mut out = velarx_storage::SparseWriter::new(&file);
@@ -221,7 +222,7 @@ pub(super) fn stage_file(
                 out.write(d)
             }
             Piece::Zeros(len) => {
-                verity.update_zeros(len);
+                verity.call(move |v| v.update_zeros(len));
                 out.write_zeros(len)
             }
         })?;
@@ -232,8 +233,9 @@ pub(super) fn stage_file(
         let _ = std::fs::remove_file(&path);
         return Err(e);
     }
-    let content = hasher.finalize().to_string();
-    let (key, added) = session.adopt_measured(&path, &content, &verity.finish(), size)?;
+    let content = hasher.finish().finalize().to_string();
+    let verity = verity.finish().finish();
+    let (key, added) = session.adopt_measured(&path, &content, &verity, size)?;
     Ok(StagedFile {
         key,
         content,
