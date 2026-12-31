@@ -450,7 +450,14 @@ impl<R: Read, S: Sink> TarReader<R, S> {
         let gid = chosen(None, ov.gid).map_or_else(|| number(&block[116..124], "gid"), Ok)?;
         let mtime = match chosen(None, ov.mtime) {
             Some(m) => m,
-            None => (mtime_secs(number(&block[136..148], "mtime")?), 0),
+            None => {
+                let field = &block[136..148];
+                let secs = match header::before_epoch(field).map_err(|e| num_error(e, "mtime"))? {
+                    Some(secs) => secs,
+                    None => mtime_secs(number(field, "mtime")?),
+                };
+                (secs, 0)
+            }
         };
         let uid = fits_u32(uid).ok_or_else(|| invalid("uid is too large"))?;
         let gid = fits_u32(gid).ok_or_else(|| invalid("gid is too large"))?;
@@ -578,6 +585,24 @@ mod tests {
         assert_eq!(entries[0].0.mtime, (1_700_000_000, 250_000_000));
         assert_eq!(entries[1].0.mtime, (-2, 500_000_000));
         assert_eq!(entries[2].0.mtime, (1_700_000_000, 0));
+    }
+
+    /// A time before 1970 as GNU tar writes it in the header: base 256,
+    /// two's complement.
+    #[test]
+    fn test_mtime_before_the_epoch_in_the_header() {
+        for secs in [-1i64, -86_400, i64::MIN] {
+            let mut h = tar::Header::new_gnu();
+            h.set_path("f").unwrap();
+            h.set_size(0);
+            let mut field = [0xff; 12];
+            field[4..].copy_from_slice(&secs.to_be_bytes());
+            h.as_old_mut().mtime = field;
+            h.set_cksum();
+            let mut archive = h.as_bytes().to_vec();
+            archive.extend_from_slice(&[0u8; 1024]);
+            assert_eq!(read_all(archive).unwrap()[0].0.mtime, (secs, 0));
+        }
     }
 
     #[test]

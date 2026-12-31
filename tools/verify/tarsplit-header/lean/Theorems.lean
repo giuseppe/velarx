@@ -4,7 +4,7 @@
 -- TarsplitHeader/Cstr.lean, TarsplitHeader/Number.lean,
 -- TarsplitHeader/Padding.lean, TarsplitHeader/Crc64.lean, TarsplitHeader/Pax.lean,
 -- TarsplitHeader/Emit.lean, TarsplitHeader/Order.lean, TarsplitHeader/Reject.lean,
--- TarsplitHeader/Base256.lean and TarsplitHeader/Checksum.lean.
+-- TarsplitHeader/Base256.lean, TarsplitHeader/BeforeEpoch.lean and TarsplitHeader/Checksum.lean.
 -- ../../run ends on this file: it fails unless every line `#proved T` below
 -- prints "proved: T".
 --
@@ -25,6 +25,7 @@ import TarsplitHeader.Emit
 import TarsplitHeader.Order
 import TarsplitHeader.Reject
 import TarsplitHeader.Base256
+import TarsplitHeader.BeforeEpoch
 import TarsplitHeader.Checksum
 
 -- Each theorem is a proof of the statement of that name in Spec.lean: Lean
@@ -53,6 +54,9 @@ example : TarsplitHeader.DecimalRefusesWhatIsNotDigits :=
 example : TarsplitHeader.NumberIsExactlyPaddedOctal :=
   TarsplitHeader.number_is_exactly_padded_octal
 example : TarsplitHeader.NumberReadsBase256 := TarsplitHeader.number_reads_base256
+example : TarsplitHeader.BeforeEpochReadsTwosComplement :=
+  TarsplitHeader.before_epoch_reads_twos_complement
+example : TarsplitHeader.BeforeEpochLeavesTheRest := TarsplitHeader.before_epoch_leaves_the_rest
 example : TarsplitHeader.ChecksumIsTheSumOfTheBytes := TarsplitHeader.checksum_ok_is_the_sum
 
 #proved TarsplitHeader.cstr_is_the_prefix
@@ -74,4 +78,6 @@ example : TarsplitHeader.ChecksumIsTheSumOfTheBytes := TarsplitHeader.checksum_o
 #proved TarsplitHeader.decimal_refuses_what_is_not_digits
 #proved TarsplitHeader.number_is_exactly_padded_octal
 #proved TarsplitHeader.number_reads_base256
+#proved TarsplitHeader.before_epoch_reads_twos_complement
+#proved TarsplitHeader.before_epoch_leaves_the_rest
 #proved TarsplitHeader.checksum_ok_is_the_sum

@@ -8,6 +8,7 @@ their own on a port of 127.0.0.1, for tests/e2e/bats/image-edge.bats.
 Takes e2e/alpine:gzip of BASE-REGISTRY as the base, makes the images in
 memory, prints the port and serves them until it is killed:
 
+  edge/oldtime  a time before 1970 in base 256 (a GNU tar)
   edge/dotdot   names and hard link targets with `..`
   edge/whiteout `.wh..baz` over `.baz`
 """
@@ -105,6 +106,7 @@ def images(registry, port):
             blobs[sha(z)] = z
         manifests[repo] = image(base, [(d, diff) for d, diff, _ in layers])
 
+    add("oldtime", layer([D("n"), F("n/old", b"old", mtime=-1000)]))
     add(
         "dotdot",
         layer(

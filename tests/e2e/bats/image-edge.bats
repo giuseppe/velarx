@@ -33,6 +33,11 @@ pull () { "$SH" image pull -q --tls-verify=false "$EDGE/edge/$1"; }
 
 in_image () { "$SH" run --rm --network none "$1" sh -c "$2"; }
 
+@test "a time before 1970 in base 256 is kept" {
+    pull oldtime
+    check "the time" -1000 "$(in_image "$EDGE/edge/oldtime" 'stat -c %Y /n/old')"
+}
+
 @test "names and hard link targets with .. stay in the root of the image" {
     pull dotdot
     check "confined" "up esc esc2 one two gitme t t" "$(in_image "$EDGE/edge/dotdot" \
