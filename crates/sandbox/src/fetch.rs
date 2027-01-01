@@ -726,7 +726,9 @@ mod tests {
                 EPERM,
             ),
             (libc::SYS_clone3, [0; 6], ENOSYS),
+            #[cfg(target_arch = "x86_64")]
             (libc::SYS_fork, [0; 6], EPERM),
+            #[cfg(target_arch = "x86_64")]
             (libc::SYS_vfork, [0; 6], EPERM),
             (libc::SYS_execve, [0; 6], EPERM),
             (libc::SYS_execveat, [0; 6], EPERM),

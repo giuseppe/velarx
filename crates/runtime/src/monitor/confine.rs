@@ -476,6 +476,7 @@ mod tests {
     }
 
     /// The length and the FNV-1a hash of the instructions of a program.
+    #[cfg(target_arch = "x86_64")]
     fn fingerprint(program: &[libc::sock_filter]) -> (usize, u64) {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for i in program {

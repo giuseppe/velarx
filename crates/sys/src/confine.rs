@@ -994,7 +994,7 @@ mod tests {
             .collect();
         let unix = libc::AF_UNIX as u64 | 1 << 32;
         let dgram = libc::SOCK_DGRAM as u64;
-        let mut calls = vec![
+        let calls = vec![
             (libc::SYS_unshare, [0; 6]),
             (libc::SYS_socket, [unix, dgram, 0, 0, 0, 0]),
             (libc::SYS_socket, [libc::AF_INET as u64, dgram, 0, 0, 0, 0]),
@@ -1014,7 +1014,7 @@ mod tests {
             ),
         ];
         #[cfg(target_arch = "x86_64")]
-        calls.push((libc::SYS_getpid | 0x4000_0000, [0; 6]));
+        let calls = [calls, vec![(libc::SYS_getpid | 0x4000_0000, [0; 6])]].concat();
         let answers = std::thread::spawn(move || {
             seccomp_thread(&program).unwrap();
             calls
