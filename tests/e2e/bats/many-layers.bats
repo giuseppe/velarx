@@ -198,7 +198,8 @@ teardown () {
     check_match "and the limit" "more than the 249 that a lazy pull can mount" "$out"
     check_match "and why" "two for each of its layers.*pull it without --lazy" "$out"
     check "nothing of it is a pull" "$pulls" "$(vx image pulls -q 2>&1)"
-    check "the same image is pulled whole" 0 "$(vx image pull --tls-verify=false "$REPO:z250" > /dev/null 2>&1; echo $?)"
+    out=$(vx image pull --tls-verify=false "$REPO:z250" 2>&1)
+    check "the same image is pulled whole: $out" 0 $?
     vx image rm -f "$REPO:z250" > /dev/null 2>&1
 }
 

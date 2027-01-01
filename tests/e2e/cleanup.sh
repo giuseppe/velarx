@@ -110,6 +110,15 @@ e2e_stop_pauses () {
     done
 }
 
+# e2e_stop_monitors DIR: kill the monitors of the stores whose run
+# directories are below DIR, and their containers, and wait for their end:
+# what a test killed half way, or did not remove, leaves running after its
+# work directory is gone.
+e2e_stop_monitors () {
+    local w=${E2E_WAIT:-$(dirname "${BASH_SOURCE[0]}")/wait.py}
+    python3 -I "$w" monitors "$1" 10
+}
+
 # e2e_unshare_rm DIR VELARX...: remove DIR in the rootless namespaces of
 # the store of VELARX... (`unshare`: the files of the containers' sub ids
 # too), the pause processes of the stores below DIR stopped first, from in
@@ -134,6 +143,7 @@ e2e_remove_workdir () {
     # (the velarx-api of the file, started by e2e_start_api, goes first)
     api=$(cat "$dir/api.pid" 2> /dev/null)
     [ -z "$api" ] || kill "$api" 2> /dev/null
+    e2e_stop_monitors "$dir"
     e2e_stop_pauses "$dir"
     # (a process of the store that is still going away, a monitor that
     # removes its container, may write in it meanwhile: again, for a few

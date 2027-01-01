@@ -143,8 +143,9 @@ pub fn write_layer_images_in(
     objects: &Path,
     mut durable: Durable<'_>,
 ) -> std::io::Result<HashMap<LayerKey, LayerArtifact>> {
-    // (a layer of a pull holds its lease, and each of its two files the lock
-    // it has until it has its name: `OPEN_FILES_PER_LAYER`, all at once)
+    // (each of the two files of a layer holds its lock until it has its name,
+    // all at once; a pull has made room for its leases beside them,
+    // `open_files_to_pull`)
     velarx_base::hardening::ensure_open_files(velarx_base::hardening::open_files_needed(
         layers.len(),
     ))

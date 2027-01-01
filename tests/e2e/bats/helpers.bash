@@ -335,7 +335,8 @@ e2e_make_image () {
 }
 
 # e2e_teardown_file: stop the daemon of the file (the pid in
-# $WORKDIR/daemon.pid), free the bridge slot (root) and remove the work
+# $WORKDIR/daemon.pid), kill the monitors and containers that are left
+# (e2e_stop_monitors), free the bridge slot (root) and remove the work
 # directory (kept when E2E_KEEP is set).  The containers are the file's
 # business (its teardown_file).  A rootless podman of the file (`podman
 # unshare`) has left its pause process, whose pid is in the run directory of
@@ -358,6 +359,7 @@ e2e_teardown_file () {
         kill -INT "$pid" 2> /dev/null
         e2e_wait_exit "$pid" 10 || kill -KILL "$pid" 2> /dev/null
     fi
+    [ -n "${E2E_KEEP:-}" ] || e2e_stop_monitors "$WORKDIR"
     e2e_bridge_release "$WORKDIR"
     if [ -z "${E2E_KEEP:-}" ]; then
         e2e_stop_pauses "$WORKDIR"
