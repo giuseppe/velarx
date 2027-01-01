@@ -69,6 +69,17 @@ pub fn open_files_needed(layers: usize) -> u64 {
     (layers as u64).saturating_mul(OPEN_FILES_PER_LAYER) + OPEN_FILES_BASE
 }
 
+/// What an eager pull holds at most while it names the images of its layers:
+/// the `leases` of their stagings (one for each layer, two for a zstd:chunked
+/// one, which may be pulled whole), the locks of the two files of the image of
+/// each layer, and [`OPEN_FILES_BASE`].
+pub fn open_files_to_pull(layers: usize, leases: usize) -> u64 {
+    (layers as u64)
+        .saturating_mul(2)
+        .saturating_add(leases as u64)
+        .saturating_add(OPEN_FILES_BASE)
+}
+
 /// A process cannot have as many open files as it needs: only a higher hard
 /// limit mends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

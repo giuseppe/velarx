@@ -348,6 +348,17 @@ impl ImageService {
             }
             keys.sort_unstable_by_key(|k| k.file_stem());
             keys.dedup();
+            // (the leases are held until the pull ends, beside what the
+            // images of the layers take: before the first, and before
+            // anything is fetched)
+            let needed = velarx_base::hardening::open_files_to_pull(layers.len(), keys.len());
+            velarx_base::hardening::ensure_open_files(needed).map_err(|e| {
+                ImageError::Storage(format!(
+                    "pulling {} layers needs {needed} open files, more than the hard limit of {}: raise the hard limit of open files (`ulimit -Hn`, `LimitNOFILE=` of the unit)",
+                    layers.len(),
+                    e.hard.unwrap_or(0)
+                ))
+            })?;
             for key in keys {
                 let area = locks.area.clone();
                 let file = tokio::task::spawn_blocking(move || area.lease_layer(&key))
