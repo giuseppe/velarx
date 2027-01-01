@@ -556,6 +556,7 @@ mod tests {
             &sink,
             velarx_types::digest::Algorithm::Sha256,
             u64::MAX,
+            &Default::default(),
             Box::new(|_| Ok(())),
         )?;
         Ok(made

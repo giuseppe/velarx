@@ -16,6 +16,7 @@ use super::*;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use velarx_content::layer::dirtar;
+use velarx_content::pull::made::Known;
 use velarx_content::pull::net::Net;
 use velarx_content::pull::stored::stored_tocs;
 
@@ -69,6 +70,9 @@ pub struct CommitOptions {
     /// Fields of the configuration set at its top (`os.version`); null
     /// removes one.
     pub config_root: Vec<(String, Value)>,
+    /// The files of the directory that the client of a build knows of, and
+    /// what the layer measures of them.
+    pub known: Arc<Known>,
 }
 
 impl Default for CommitOptions {
@@ -91,6 +95,7 @@ impl Default for CommitOptions {
             omit_history: false,
             annotations: HashMap::new(),
             config_root: Vec::new(),
+            known: Arc::default(),
         }
     }
 }
@@ -201,6 +206,7 @@ impl ImageService {
         &self,
         changes: Changes,
         walk: &dirtar::Options,
+        known: Arc<Known>,
         alg: Algorithm,
         meter: Meter,
         cancel: crate::services::Cancel,
@@ -214,6 +220,7 @@ impl ImageService {
                 sink,
                 alg,
                 max,
+                &known,
                 observe,
             )
         });
@@ -455,6 +462,7 @@ impl ImageService {
             omit_history: spec.omit_history,
             annotations: spec.annotations.into_iter().collect(),
             config_root: spec.config_root,
+            known: Arc::new(Known::new(spec.known)),
         })
     }
 
@@ -767,8 +775,9 @@ impl ImageService {
                     "streaming",
                     0,
                 );
+                let known = opts.known.clone();
                 Some(
-                    self.layer_of_changes(changes, &walk, alg, meter, cancel)
+                    self.layer_of_changes(changes, &walk, known, alg, meter, cancel)
                         .await?,
                 )
             }

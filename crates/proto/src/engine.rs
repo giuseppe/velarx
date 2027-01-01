@@ -70,11 +70,11 @@ use crate::workload::{
     ArtifactInspected, ArtifactListed, BuildPruned, Committed, ContainerInspected, ContainerListed,
     CriuStatistics, EventListed, ExecInspected, ExecSpec, HealthChecked, ImageCompleted,
     ImageHistoryListed, ImageInspected, ImageListed, ImageMounted, ImagePruneListed, ImageRemoved,
-    ImageTreeInspected, ImagesRemoved, ManifestListRecord, ManifestRemoved, MetricDescriptorListed,
-    NetworkCreated, NetworkInspected, NetworkListed, NetworkSpec, PodInspected, PodListed,
-    PodLogListed, PodMetricsListed, Pruned, Pulled, PullingAnswer, PullsListed, Pushed, Reclaimed,
-    RegistryDigested, RemoteImage, Scopes, SecretInspected, SecretListed, StatsListed,
-    VolumeInspected, VolumeListed, VolumeSpec, VolumesPruned,
+    ImageTreeInspected, ImagesRemoved, LayerCommitted, ManifestListRecord, ManifestRemoved,
+    MetricDescriptorListed, NetworkCreated, NetworkInspected, NetworkListed, NetworkSpec,
+    PodInspected, PodListed, PodLogListed, PodMetricsListed, Pruned, Pulled, PullingAnswer,
+    PullsListed, Pushed, Reclaimed, RegistryDigested, RemoteImage, Scopes, SecretInspected,
+    SecretListed, StatsListed, VolumeInspected, VolumeListed, VolumeSpec, VolumesPruned,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -3198,7 +3198,7 @@ pub trait EngineProxy {
         dir: Option<u32>,
         #[zlink(fds)] fds: Vec<OwnedFd>,
     ) -> zlink::Result<
-        impl zlink::futures_util::Stream<Item = zlink::Result<Result<Committed, EngineError>>>,
+        impl zlink::futures_util::Stream<Item = zlink::Result<Result<LayerCommitted, EngineError>>>,
     >;
 
     /// Commit the writable layer of the container `name` (of a build: it
@@ -3211,7 +3211,7 @@ pub trait EngineProxy {
         spec: u32,
         #[zlink(fds)] fds: Vec<OwnedFd>,
     ) -> zlink::Result<
-        impl zlink::futures_util::Stream<Item = zlink::Result<Result<Committed, EngineError>>>,
+        impl zlink::futures_util::Stream<Item = zlink::Result<Result<LayerCommitted, EngineError>>>,
     >;
 
     /// The changes of the writable layer of the container `name` (of a

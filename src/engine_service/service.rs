@@ -1667,7 +1667,8 @@ impl Engine {
         spec: u32,
         dir: Option<u32>,
         #[zlink(fds)] fds: Vec<OwnedFd>,
-    ) -> impl futures::Stream<Item = Result<zlink::Reply<Committed>, EngineError>> + Unpin {
+    ) -> impl futures::Stream<Item = Result<zlink::Reply<LayerCommitted>, EngineError>> + Unpin
+    {
         builds::commit_dir(self, more, spec, dir, fds).await
     }
 
@@ -1681,7 +1682,8 @@ impl Engine {
         name: String,
         spec: u32,
         #[zlink(fds)] fds: Vec<OwnedFd>,
-    ) -> impl futures::Stream<Item = Result<zlink::Reply<Committed>, EngineError>> + Unpin {
+    ) -> impl futures::Stream<Item = Result<zlink::Reply<LayerCommitted>, EngineError>> + Unpin
+    {
         builds::commit_writable(self, more, name, spec, fds).await
     }
 

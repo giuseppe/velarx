@@ -154,6 +154,8 @@ pub(super) struct StagedFile {
     pub(super) content: String,
     /// Whether the file was written: it was not if the store has it
     pub(super) added: bool,
+    /// Its fs-verity digest, where [`stage_file`] measured it
+    pub(super) verity: Option<String>,
 }
 
 /// Give the first `size` bytes of `file` to the digest of its content
@@ -196,6 +198,7 @@ pub(super) fn stage_bytes(
         key,
         content,
         added,
+        verity: None,
     })
 }
 
@@ -243,5 +246,6 @@ pub(super) fn stage_file(
         key,
         content,
         added,
+        verity: Some(verity),
     })
 }

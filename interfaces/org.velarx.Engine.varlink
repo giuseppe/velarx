@@ -4358,12 +4358,24 @@ method BuildCachePut(hold: string, parent: string, key: string, id: string) -> (
 # read to its end), `dir` the directory, a descriptor the client
 # opened (none: the configuration only).  The replies are the
 # progress of the layer, then the id of the image.
-method ImageCommitDir(spec: int, dir: ?int) -> (progress: ?TransferProgress, id: ?string)
+method ImageCommitDir(spec: int, dir: ?int) -> (
+	progress: ?TransferProgress,
+	id: ?string,
+	# With the id: the fs-verity digests of the files of
+	# `LayerCommit.known`, in its order (empty: not known).
+	verities: ?[]string
+)
 
 # Commit the writable layer of the container `name` (of a build: it
 # does not run) as a new image, as `ImageCommitDir` does a directory:
 # `spec` is the descriptor of the pipe of its `LayerCommit`.
-method ContainerCommitWritable(name: string, spec: int) -> (progress: ?TransferProgress, id: ?string)
+method ContainerCommitWritable(name: string, spec: int) -> (
+	progress: ?TransferProgress,
+	id: ?string,
+	# With the id: the fs-verity digests of the files of
+	# `LayerCommit.known`, in its order (empty: not known).
+	verities: ?[]string
+)
 
 # The changes of the writable layer of the container `name` (of a
 # build: it does not run) as a directory in the overlay's form

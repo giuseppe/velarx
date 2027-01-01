@@ -194,7 +194,7 @@ impl VarlinkBackend {
     where
         S: velarx_proto::zlink::futures_util::Stream<
             Item = velarx_proto::zlink::Result<
-                Result<velarx_proto::workload::Committed, EngineError>,
+                Result<velarx_proto::workload::LayerCommitted, EngineError>,
             >,
         >,
     {
