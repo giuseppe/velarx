@@ -265,8 +265,11 @@ file; the image of the tests, also in the TLS registry),
 `alpine-plain:chunked` (as containers/storage writes it, without those
 digests: a layer like that is refused, and the tests of the refusal use
 it) and `e2e/alpine:gzip`, all from `VELARX_TEST_ALPINE` (alpine 3.22,
-pinned by digest).  Starting twice is harmless, and `stop` signals only
-the processes of its own pid files.
+pinned by digest).  Starting twice is harmless, and makes `alpine:chunked`
+again with the velarx of the build: its layer states the digest of the
+EROFS image velarx makes of it, which changes with the format, so run
+`start` again after a change to the format.  `stop` signals only the
+processes of its own pid files.
 
 The tests find the registries through `E2E_REGISTRY` (host:port, plain
 HTTP, default `localhost:5000`; `E2E_IMAGE` defaults to
