@@ -274,6 +274,7 @@ impl<'a> Build<'a> {
                 Some(LayerChanges::Dir(dir)),
                 files_onto(root_of),
                 None,
+                Default::default(),
             )
             .await?;
         } else if !st.pending().is_empty()
@@ -297,6 +298,7 @@ impl<'a> Build<'a> {
                     empty.map(LayerChanges::Dir),
                     Walk::default(),
                     Some(&key),
+                    Default::default(),
                 )
                 .await?;
             }
@@ -572,7 +574,8 @@ impl<'a> Build<'a> {
                 .run(job, &upper, JobSource::Dir(source.clone()), &self.cancel)
                 .await
                 .map_err(|e| self.failed(i, e))?;
-            self.commit_copy(st, i, &upper, None, false).await?;
+            self.commit_copy(st, i, &upper, None, false, Default::default())
+                .await?;
             match st.squash_dir.clone() {
                 Some(sq) => self.merge_squash(
                     squash::Source::Path(&upper),

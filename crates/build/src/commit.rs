@@ -3,6 +3,7 @@
 //! manifest of the final image, and the squash of its layers.
 
 use super::*;
+use filecache::Hints;
 
 /// What the images of the stage give the final image: the annotations of the
 /// manifest, and the fields of the configuration.
@@ -134,7 +135,7 @@ impl<'a> Build<'a> {
         };
         let id = self.svc.backend.commit(None, commit).await;
         let _ = forwarded.await;
-        let id = id.map_err(|e| self.stopped(e))?;
+        let (id, _) = id.map_err(|e| self.stopped(e))?;
         self.say(format!("--> {}\n", &id[..12.min(id.len())])).await;
         self.intermediates.push(id.clone());
         st.image = Some(id);
@@ -142,7 +143,8 @@ impl<'a> Build<'a> {
     }
 
     /// Commit `changes` (none: the configuration only) as the next image of
-    /// the stage, recorded in the build cache with `key`.
+    /// the stage, recorded in the build cache with `key`.  `hints`: the
+    /// large files of a layer of files.
     pub(super) async fn commit(
         &mut self,
         st: &mut StageState,
@@ -150,6 +152,7 @@ impl<'a> Build<'a> {
         changes: Option<LayerChanges>,
         mut walk: Walk,
         key: Option<&str>,
+        mut hints: Hints,
     ) -> BuildResult<()> {
         let parent = st.image.clone().unwrap_or_else(|| SCRATCH.to_string());
         let (progress, forwarded) = self.blobs();
@@ -170,6 +173,7 @@ impl<'a> Build<'a> {
             omit_history: self.opts.flags.omit_history,
             hold: self.hold_name.clone(),
             platform: self.platform.as_ref().map(|p| p.to_string()),
+            known: std::mem::take(&mut hints.files),
             ..LayerCommit::default()
         };
         self.final_commit(st, &mut spec);
@@ -180,7 +184,11 @@ impl<'a> Build<'a> {
         };
         let id = self.svc.backend.commit(changes, commit).await;
         let _ = forwarded.await;
-        let id = id.map_err(|e| self.stopped(e))?;
+        let (id, verities) = id.map_err(|e| self.stopped(e))?;
+        // (the next build writes these files again otherwise)
+        if let Err(e) = crate::blocking(|| hints.learn(&verities)) {
+            tracing::warn!("Cannot keep the digests of the files of a context: {e}");
+        }
         self.say_commit(st).await;
         self.say(format!("--> {}\n", &id[..12.min(id.len())])).await;
         self.intermediates.push(id.clone());
@@ -221,6 +229,7 @@ impl<'a> Build<'a> {
         upper: &Path,
         mut key: Option<String>,
         of_context: bool,
+        hints: Hints,
     ) -> BuildResult<()> {
         if self.caching(st) && (key.is_none() || of_context && !self.opts.no_cache) {
             let dir = upper.to_path_buf();
@@ -239,6 +248,7 @@ impl<'a> Build<'a> {
             Some(LayerChanges::Dir(upper.to_path_buf())),
             files_onto(st.image.clone()),
             key.as_deref(),
+            hints,
         )
         .await
     }

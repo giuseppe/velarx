@@ -3,6 +3,7 @@
 //! makes and the containers and cache images it prunes.
 
 use super::*;
+use filecache::FileCache;
 
 /// Builds images.
 pub struct BuildService {
@@ -74,6 +75,7 @@ impl BuildService {
             );
         }
         let cache_dir = cache_mounts_dir(&work_dir);
+        let files_dir = context_files_dir(&work_dir);
         let work = holds::Hold::create(&work_dir, &holds::new_name("build"))?;
         let work_dir = work.path().to_path_buf();
         Ok(Self {
@@ -85,6 +87,7 @@ impl BuildService {
                 exe: worker,
                 timeout: settings.worker_timeout,
                 store: settings.store,
+                files: Some(FileCache { dir: files_dir }),
             },
             limits: settings.limits,
             builds: tokio::sync::Semaphore::new(settings.max_concurrent.max(1)),

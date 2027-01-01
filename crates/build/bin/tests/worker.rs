@@ -6,6 +6,7 @@ use std::io::Read;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use velarx_build::copy::{CopyJob, Item, Source};
+use velarx_build::filecache::FileCache;
 use velarx_build::worker::{JobSource, Runner};
 use velarx_build::{Containerfile, Ignore};
 
@@ -31,6 +32,8 @@ fn job(source: Source, items: &[(&str, &str, bool)]) -> CopyJob {
         mounted: false,
         digest: false,
         unchanged_since: None,
+        cache: None,
+        report: false,
         hidden: Vec::new(),
     }
 }
@@ -38,6 +41,7 @@ fn job(source: Source, items: &[(&str, &str, bool)]) -> CopyJob {
 fn worker() -> Runner {
     Runner {
         store: Vec::new(),
+        files: None,
         exe: Some(env!("CARGO_BIN_EXE_velarx-build").into()),
         ..Runner::default()
     }
@@ -327,6 +331,7 @@ async fn test_the_worker_stops_bombs_and_hangs() {
     let (reader, writer) = std::io::pipe().unwrap();
     let runner = Runner {
         store: Vec::new(),
+        files: None,
         exe: Some(env!("CARGO_BIN_EXE_velarx-build").into()),
         timeout: std::time::Duration::from_secs(1),
     };
@@ -341,6 +346,47 @@ async fn test_the_worker_stops_bombs_and_hangs() {
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
     drop(writer);
+}
+
+/// The confined worker is given the table of the files of a context and
+/// leaves the new one, and says where it put the large files.
+#[tokio::test]
+async fn test_the_build_worker_keeps_and_reports_files() {
+    let d = tempfile::tempdir().unwrap();
+    let (ctx, out, tables) = (
+        d.path().join("ctx"),
+        d.path().join("out"),
+        d.path().join("t"),
+    );
+    std::fs::create_dir(&ctx).unwrap();
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(ctx.join("big"), vec![7u8; 1 << 20]).unwrap();
+    let runner = Runner {
+        files: Some(FileCache {
+            dir: tables.clone(),
+        }),
+        ..worker()
+    };
+    let cancel = velarx_build::Cancel::default();
+    let items = job(Source::Context, &[("big", "/big", false)]);
+    let source = || JobSource::Dir(ctx.clone());
+    let plain = worker()
+        .digest(items.clone(), &out, source(), &cancel)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let digest = runner
+            .digest(items.clone(), &out, source(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(digest, plain);
+    }
+    let copy = CopyJob {
+        report: true,
+        ..items
+    };
+    runner.run(copy, &out, source(), &cancel).await.unwrap();
+    assert_eq!(std::fs::read(out.join("big")).unwrap().len(), 1 << 20);
 }
 
 #[test]

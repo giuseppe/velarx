@@ -904,6 +904,13 @@ pub async fn build_prune(
     space += tokio::task::spawn_blocking(move || crate::prune_cache_mounts(&dir))
         .await
         .map_err(|e| FrontError::Failed(e.to_string()))??;
+    // (and what is remembered of the files of the contexts)
+    let files = crate::filecache::FileCache {
+        dir: crate::context_files_dir(&front.config.paths().build()),
+    };
+    space += tokio::task::spawn_blocking(move || files.trim(0, 0))
+        .await
+        .map_err(|e| FrontError::Failed(e.to_string()))??;
     for id in &deleted {
         host.image_event("remove", id).await;
     }

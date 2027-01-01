@@ -1395,6 +1395,7 @@ impl Build<'_> {
                             Some(LayerChanges::Container(id.clone())),
                             walk,
                             (!mounts.changed).then_some(&key),
+                            Default::default(),
                         )
                         .await
                         .and_then(|()| match (st.squash_dir.clone(), squash) {
