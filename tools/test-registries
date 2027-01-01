@@ -45,7 +45,8 @@
 # (default alpine 3.22 by digest), copied with skopeo; the velarx that makes
 # alpine:chunked is the one the tests run, $VELARX_BINDIR/velarx (default
 # the debug build: $CARGO_TARGET_DIR/debug, else target/debug), so build
-# first.  The CRI tests (tests/cri) copy their own images.
+# first; it is made again at every start, as its layer states the digest of
+# the EROFS image that velarx makes of it.  The CRI tests (tests/cri) copy their own images.
 set -eu
 
 top_srcdir=$(cd "$(dirname "$0")/.." && pwd)
@@ -152,6 +153,14 @@ wait_one() {
   die "the $1 registry does not answer on $(url "$1") after 10 s (see $dir/$1.log)"
 }
 
+# remove_store STORE: remove the store that velarx made alpine:chunked in.
+# The pause process of its rootless namespaces outlives the command, and
+# nothing but this ends it (as the tests do, e2e_stop_pauses).
+remove_store() {
+  python3 -I "$top_srcdir/tests/e2e/wait.py" pause "$1/run" 10 || die "cannot stop the pause process of $1"
+  rm -rf "$1"
+}
+
 populate() {
   local plain=localhost:$port
   get plain /v2/e2e/alpine/manifests/gzip -H "Accept: $oci" ||
@@ -160,26 +169,25 @@ populate() {
   get plain /v2/alpine-plain/manifests/chunked -H "Accept: $oci" ||
     skopeo copy -q --format oci --src-tls-verify=false --dest-tls-verify=false --dest-compress-format zstd:chunked \
       --dest-force-compress-format "docker://$plain/e2e/alpine:gzip" "docker://$plain/alpine-plain:chunked"
-  if ! get plain /v2/alpine/manifests/chunked -H "Accept: $oci"; then
-    [ -x "$velarx" ] || die "$velarx is not built (make build-debug, or set VELARX_BINDIR)"
-    # a store of its own and no configuration: nothing of the user's is read
-    local store=$dir/populate-store
-    local v=("$velarx" --config /dev/null --root "$store/root" --runroot "$store/run" --tmpdir "$store/tmp")
-    rm -rf "$store"
-    mkdir -p "$store/tmp"
-    quiet "${v[@]}" image pull --tls-verify=false "$plain/e2e/alpine:gzip"
-    quiet "${v[@]}" image push --tls-verify=false --compression-format zstd:chunked \
-      "$plain/e2e/alpine:gzip" "$plain/alpine:chunked"
-    rm -rf "$store"
-  fi
-  get tls /v2/alpine/manifests/chunked -H "Accept: $oci" ||
-    skopeo copy -q --src-tls-verify=false --dest-cert-dir "$dir/certs" \
-      "docker://$plain/alpine:chunked" "docker://localhost:$tlsport/alpine:chunked"
+  # made again at every start, by the velarx under test: what it states
+  # (the digests of the EROFS images of the layers) changes with the format
+  [ -x "$velarx" ] || die "$velarx is not built (make build-debug, or set VELARX_BINDIR)"
+  # a store of its own and no configuration: nothing of the user's is read
+  local store=$dir/populate-store
+  local v=("$velarx" --config /dev/null --root "$store/root" --runroot "$store/run" --tmpdir "$store/tmp")
+  remove_store "$store"
+  mkdir -p "$store/tmp"
+  quiet "${v[@]}" image pull --tls-verify=false "$plain/e2e/alpine:gzip"
+  quiet "${v[@]}" image push --tls-verify=false --compression-format zstd:chunked \
+    "$plain/e2e/alpine:gzip" "$plain/alpine:chunked"
+  remove_store "$store"
+  skopeo copy -q --src-tls-verify=false --dest-cert-dir "$dir/certs" \
+    "docker://$plain/alpine:chunked" "docker://localhost:$tlsport/alpine:chunked"
 }
 
 case $cmd in
 start)
-  for t in openssl curl skopeo; do
+  for t in openssl curl skopeo python3; do
     command -v $t >/dev/null || die "$t is needed"
   done
   [ -x "$registry" ] || die "registry (the distribution registry) is needed"
