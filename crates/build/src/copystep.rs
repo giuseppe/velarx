@@ -43,9 +43,10 @@ pub(crate) fn change_horizon() -> (i64, i64) {
 
 impl<'a> Build<'a> {
     /// Download `url` into the new directory `dir` (a file named after the
-    /// URL, mode 0600, the time of its Last-Modified as Docker does), at
-    /// most what a copy may write, checked against `checksum`
-    /// (`sha256:HEX` or `sha512:HEX`) if given.  Returns the name of the file.
+    /// URL, mode 0600, the time of its Last-Modified as Docker does, the
+    /// epoch without a valid one), at most what a copy may write, checked
+    /// against `checksum` (`sha256:HEX` or `sha512:HEX`) if given.  Returns
+    /// the name of the file.
     pub(super) async fn download(
         &self,
         url: &str,
@@ -109,9 +110,8 @@ impl<'a> Build<'a> {
                 )));
             }
         }
-        if let Some(t) = modified {
-            file.set_modified(t).map_err(|e| e.to_string())?;
-        }
+        file.set_modified(modified.unwrap_or(std::time::UNIX_EPOCH))
+            .map_err(|e| e.to_string())?;
         Ok(name)
     }
 
