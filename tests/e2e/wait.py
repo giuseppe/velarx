@@ -20,6 +20,12 @@
                                when it has the recorded start time) and
                                wait until it has ended; nothing to do when
                                none is recorded or it is gone
+  wait.py monitors DIR LIMIT   kill the monitors of the stores whose run
+                               directories are below DIR (those that hold a
+                               `mon/ID/monitor.lock` there, also one that
+                               is removed by now) with every process below
+                               them, which has their containers, and wait
+                               until they have ended
   wait.py group PGID LIMIT     until no process of the group PGID is left
   wait.py line FILE REGEX LIMIT [COUNT]
                                until COUNT (default 1) lines of FILE match
@@ -395,6 +401,71 @@ def unit(args):
             pass
 
 
+def monitor_of(pid, below):
+    """Whether the process PID is a monitor of a store below BELOW."""
+    try:
+        with open("/proc/%d/comm" % pid) as f:
+            if not f.read().startswith("velarx-monitor"):
+                return False
+        for fd in os.listdir("/proc/%d/fd" % pid):
+            target = os.readlink("/proc/%d/fd/%s" % (pid, fd)).removesuffix(" (deleted)")
+            if target.startswith(below) and re.search(r"/mon/[^/]+/monitor\.lock$", target):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def parents():
+    """The parent of every process."""
+    found = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                with open("/proc/%s/stat" % d, "rb") as f:
+                    found[int(d)] = int(f.read().rsplit(b")", 1)[1].split()[1])
+            except OSError:
+                pass
+    return found
+
+
+def stop_monitors(directory, limit):
+    below = os.path.realpath(directory) + "/"
+    held = {}  # pid: pidfd
+
+    def stop(pid):
+        try:
+            fd = os.pidfd_open(pid)
+            signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        except ProcessLookupError:
+            return
+        held[pid] = fd
+
+    for pid in [int(d) for d in os.listdir("/proc") if d.isdigit()]:
+        if monitor_of(pid, below):
+            stop(pid)
+    # (what is below them: the OCI runtime and the containers, whose parent
+    # a monitor becomes; no cgroup is needed, which a container may not have.
+    # A stopped process forks no more and a stopped monitor restarts none:
+    # again until none is new)
+    while True:
+        new = [p for p, parent in parents().items() if parent in held and p not in held]
+        if not new:
+            break
+        for pid in new:
+            stop(pid)
+    for fd in held.values():
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + limit
+    for pid, fd in held.items():
+        if not select.select([fd], [], [], max(deadline - time.monotonic(), 0))[0]:
+            return timed_out("the process %d of a monitor of %s did not end" % (pid, directory), limit)
+    return 0
+
+
 def main(argv):
     cmd = argv[1]
     if cmd == "ready":
@@ -409,6 +480,8 @@ def main(argv):
         return process_exit(argv[2], float(argv[3]))
     if cmd == "pause":
         return stop_pause(argv[2], float(argv[3]))
+    if cmd == "monitors":
+        return stop_monitors(argv[2], float(argv[3]))
     if cmd == "group":
         return group(argv[2], float(argv[3]))
     if cmd == "line":
