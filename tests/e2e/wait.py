@@ -50,7 +50,7 @@ LIMIT is an upper bound, not a delay; the exit status is 0 when the event
 came and 1 when the limit passed (with what was waited for, and what was
 seen, on stderr); 2 for arguments that name nothing to wait for.
 """
-import ctypes, ctypes.util, os, re, select, signal, socket, struct, sys, time
+import ctypes, ctypes.util, fcntl, os, re, select, signal, socket, struct, sys, time
 
 IN_MODIFY, IN_CREATE, IN_MOVED_TO, IN_CLOSE_WRITE, IN_DELETE, IN_MOVED_FROM = 0x2, 0x100, 0x80, 0x8, 0x200, 0x40
 libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
@@ -412,17 +412,28 @@ def holds_monitor_lock(pid, below):
     except OSError:
         return False
     for fd in fds:
-        # (a descriptor may be closed meanwhile: the others are still looked at)
+        # (a descriptor may be closed meanwhile: the others are still looked
+        # at.  It may also be reused: the file is pinned, and the lock must
+        # be on the pinned file, never on one that took the descriptor)
         try:
-            target = os.readlink("/proc/%d/fd/%s" % (pid, fd)).removesuffix(" (deleted)")
+            pinned = os.open("/proc/%d/fd/%s" % (pid, fd), os.O_PATH)
+        except OSError:
+            continue
+        try:
+            target = os.readlink("/proc/self/fd/%d" % pinned).removesuffix(" (deleted)")
             if not (target.startswith(below) and re.search(r"/mon/[^/]+/monitor\.lock$", target)):
                 continue
-            # (the kernel lists a record lock only for the process that owns it)
-            with open("/proc/%d/fdinfo/%s" % (pid, fd)) as f:
-                if re.search(r"^lock:.* POSIX .* WRITE ", f.read(), re.M):
-                    return True
+            # (the owner of the lock of the pinned file itself, as the kernel
+            # says it; closing this descriptor releases no lock of the owner's)
+            with open("/proc/self/fd/%d" % pinned, "rb") as f:
+                want = struct.pack("hhqqi4x", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+                kind, _, _, _, owner = struct.unpack("hhqqi4x", fcntl.fcntl(f, fcntl.F_GETLK, want))
+            if kind == fcntl.F_WRLCK and owner == pid:
+                return True
         except OSError:
             pass
+        finally:
+            os.close(pinned)
     return False
 
 
