@@ -6,14 +6,15 @@
 #
 # podman runs the pinned golang image (tests/cri/versions), in a scratch store under CACHEDIR (the
 # default store is not touched), clones the pinned tag, checks that it is the pinned commit and builds
-# the plugins of the tests into OUTDIR.  OUTDIR/.built says it is done: a second run builds nothing.
+# the plugins of the tests into OUTDIR.  NRI_GOLANG_IMAGE names another copy of the image (a mirror,
+# the same digest).  OUTDIR/.built says it is done: a second run builds nothing.
 # Exit status 2: it cannot be built here (no podman, no network), which skips the tests that use them.
 set -u
 cache=${1:?usage: nri-plugins.sh CACHEDIR OUTDIR}
 out=${2:?usage: nri-plugins.sh CACHEDIR OUTDIR}
 here=$(cd "$(dirname "$0")" && pwd)
 pin () { sed -n "s/^$1=//p" "$here/versions"; }
-version=$(pin NRI_VERSION) commit=$(pin NRI_COMMIT) image=$(pin NRI_GOLANG_IMAGE)
+version=$(pin NRI_VERSION) commit=$(pin NRI_COMMIT) image=${NRI_GOLANG_IMAGE:-$(pin NRI_GOLANG_IMAGE)}
 plugins="logger device-injector hook-injector ulimit-adjuster template differ"
 stamp="$version $commit $image"
 if [ "$(cat "$out/.built" 2> /dev/null)" = "$stamp" ]; then

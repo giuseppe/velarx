@@ -24,9 +24,10 @@
 # build can replace them meanwhile.  BATS_ARGS are given to bats (--filter
 # ...).  E2E_TIMEOUT (default 1800) is the seconds a file may take.
 # E2E_LOGDIR (default a new directory in /var/tmp) keeps the output (TAP) of
-# each file.  VELARX_E2E_HOST_CHANGES=1 runs the tests that change a setting
-# of the whole host for a while (the I/O scheduler of /dev/nullb0); they put
-# it back in their teardown and skip themselves without it.
+# each file, and in `failed` the logs of the files that failed or timed
+# out.  VELARX_E2E_HOST_CHANGES=1 runs the tests that change a setting of
+# the whole host for a while (the I/O scheduler of /dev/nullb0); they put it
+# back in their teardown and skip themselves without it.
 #
 # As root, fetcher-confine mounts over the system directories:
 # it runs in a mount namespace of its own (unshare -m --propagation
@@ -213,7 +214,8 @@ failed=$(printf '%s\n' "${results[@]}" | grep -c -e '^FAIL' -e '^TIMEOUT')
 printf 'e2e: %d files, %d failed, %.0f s wall, logs in %s\n' \
     ${#results[@]} "$failed" "$(echo "$(now) - $start" | bc)" "$LOGDIR"
 printf '%s\n' "${results[@]}" | grep -e '^FAIL' -e '^TIMEOUT' | while read -r _ _ _ name _; do
+    logof "$name" >&3
     echo "--- $name"
     grep -e '^not ok' -e FAIL -e panicked "$(logof "$name")" | head -5
-done
+done 3> "$LOGDIR/failed"
 [ "$failed" = 0 ]
