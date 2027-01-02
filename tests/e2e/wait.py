@@ -21,11 +21,12 @@
                                wait until it has ended; nothing to do when
                                none is recorded or it is gone
   wait.py monitors DIR LIMIT   kill the monitors of the stores whose run
-                               directories are below DIR (those that hold a
-                               `mon/ID/monitor.lock` there, also one that
-                               is removed by now) with every process below
-                               them, which has their containers, and wait
-                               until they have ended
+                               directories are below DIR (the processes that
+                               hold the lock of a `mon/ID/monitor.lock` there,
+                               also of one that is removed by now: a
+                               `velarx-monitor`, a `velarx run --no-monitor`)
+                               with every process below them, which has their
+                               containers, and wait until they have ended
   wait.py group PGID LIMIT     until no process of the group PGID is left
   wait.py line FILE REGEX LIMIT [COUNT]
                                until COUNT (default 1) lines of FILE match
@@ -401,59 +402,86 @@ def unit(args):
             pass
 
 
-def monitor_of(pid, below):
-    """Whether the process PID is a monitor of a store below BELOW."""
+def holds_monitor_lock(pid, below):
+    """Whether the process PID holds the lock of a monitor of a store below
+    BELOW: a `velarx-monitor`, or a `velarx run --no-monitor`, which is the
+    monitor of its container itself.  A process that only has the file open
+    (it asks whether a monitor lives) holds none."""
     try:
-        with open("/proc/%d/comm" % pid) as f:
-            if not f.read().startswith("velarx-monitor"):
-                return False
-        for fd in os.listdir("/proc/%d/fd" % pid):
-            target = os.readlink("/proc/%d/fd/%s" % (pid, fd)).removesuffix(" (deleted)")
-            if target.startswith(below) and re.search(r"/mon/[^/]+/monitor\.lock$", target):
-                return True
+        fds = os.listdir("/proc/%d/fd" % pid)
     except OSError:
-        pass
+        return False
+    for fd in fds:
+        # (a descriptor may be closed meanwhile: the others are still looked at)
+        try:
+            target = os.readlink("/proc/%d/fd/%s" % (pid, fd)).removesuffix(" (deleted)")
+            if not (target.startswith(below) and re.search(r"/mon/[^/]+/monitor\.lock$", target)):
+                continue
+            # (the kernel lists a record lock only for the process that owns it)
+            with open("/proc/%d/fdinfo/%s" % (pid, fd)) as f:
+                if re.search(r"^lock:.* POSIX .* WRITE ", f.read(), re.M):
+                    return True
+        except OSError:
+            pass
     return False
 
 
-def parents():
-    """The parent of every process."""
-    found = {}
-    for d in os.listdir("/proc"):
-        if d.isdigit():
-            try:
-                with open("/proc/%s/stat" % d, "rb") as f:
-                    found[int(d)] = int(f.read().rsplit(b")", 1)[1].split()[1])
-            except OSError:
-                pass
-    return found
+def parent_of(pid):
+    """The parent of the process PID, None when it is gone."""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            return int(f.read().rsplit(b")", 1)[1].split()[1])
+    except (OSError, IndexError):
+        return None
 
 
 def stop_monitors(directory, limit):
     below = os.path.realpath(directory) + "/"
     held = {}  # pid: pidfd
 
-    def stop(pid):
+    def ended(fd):
+        return bool(select.select([fd], [], [], 0)[0])
+
+    def stop(pid, ours):
+        """Stop the process PID when OURS() says it is one to kill."""
         try:
             fd = os.pidfd_open(pid)
-            signal.pidfd_send_signal(fd, signal.SIGSTOP)
         except ProcessLookupError:
-            return
-        held[pid] = fd
+            return False
+        # (the pidfd first, then the check, then that the process still
+        # lives: what was checked is the process of the pidfd, never one
+        # that took the pid meanwhile)
+        if ours() and not ended(fd):
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGSTOP)
+                held[pid] = fd
+                return True
+            except ProcessLookupError:
+                pass
+        os.close(fd)
+        return False
 
     for pid in [int(d) for d in os.listdir("/proc") if d.isdigit()]:
-        if monitor_of(pid, below):
-            stop(pid)
+        stop(pid, lambda: holds_monitor_lock(pid, below))
     # (what is below them: the OCI runtime and the containers, whose parent
     # a monitor becomes; no cgroup is needed, which a container may not have.
     # A stopped process forks no more and a stopped monitor restarts none:
     # again until none is new)
+    passed = set()  # ended, or no longer below: not looked at again
+
+    def below_held(pid):
+        parent = parent_of(pid)
+        return parent in held and not ended(held[parent])
+
     while True:
-        new = [p for p, parent in parents().items() if parent in held and p not in held]
+        new = [d for d in os.listdir("/proc") if d.isdigit()]
+        new = [p for p in map(int, new)
+               if p not in held and p not in passed and parent_of(p) in held]
         if not new:
             break
         for pid in new:
-            stop(pid)
+            if not stop(pid, lambda: below_held(pid)):
+                passed.add(pid)
     for fd in held.values():
         try:
             signal.pidfd_send_signal(fd, signal.SIGKILL)
