@@ -158,6 +158,15 @@ pub(super) async fn cache_put(
 /// client named (`LayerCommit::known`).
 type Made = (String, Vec<String>);
 
+/// The image `id`, committed as `opts` say.
+fn made(id: String, opts: &velarx_core::services::CommitOptions) -> Made {
+    let known = opts.known.lock().map(|mut k| std::mem::take(&mut *k));
+    (
+        id,
+        known.unwrap_or_default().into_iter().map(|f| f.1).collect(),
+    )
+}
+
 /// The replies of a commit of a build: the progress of the layer (with
 /// `more`), then the id of the image `work` makes.
 fn committed_replies<Fut>(
@@ -254,9 +263,7 @@ pub(super) async fn commit_dir(
             .image_service
             .commit_changes(parent.as_deref(), changes, &opts)
             .await?;
-        let known = opts.known.lock().map(|mut k| std::mem::take(&mut *k));
-        let verities = known.unwrap_or_default().into_iter().map(|f| f.1).collect();
-        Ok((id, verities))
+        Ok(made(id, &opts))
     })
 }
 
@@ -298,7 +305,7 @@ pub(super) async fn commit_writable(
             .image_service
             .commit_changes(parent.as_deref(), diff.map(Changes::Writable), &opts)
             .await?;
-        Ok((id, Vec::new()))
+        Ok(made(id, &opts))
     })
 }
 

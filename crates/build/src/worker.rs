@@ -169,10 +169,13 @@ impl Runner {
         let horizon = super::copystep::change_horizon();
         let table = Some(large.try_clone()?);
         let mut copied = self.copied(job, dest, source, table, cancel).await?;
-        let large = filecache::decode_large(&filecache::read_all(&large)?);
-        if !large.is_empty() {
-            copied.hints = Hints::new(cache.clone(), path, large, horizon);
-        }
+        crate::blocking(|| {
+            let large = filecache::decode_large(&filecache::read_all(&large)?);
+            if !large.is_empty() {
+                copied.hints = Hints::new(cache.clone(), path, large, horizon);
+            }
+            io::Result::Ok(())
+        })?;
         Ok(copied)
     }
 
@@ -245,9 +248,14 @@ impl Runner {
         cancel: &Cancel,
     ) -> io::Result<String> {
         let (source, path, root) = table_of(cache, &job, source)?;
-        let old = FileCache::load(&path);
-        let table = memory_file()?;
-        old.write(&table)?;
+        // (a table is read, written and synced where that holds no other
+        // task up)
+        let (old, table) = crate::blocking(|| {
+            let old = FileCache::load(&path);
+            let table = memory_file()?;
+            old.write(&table)?;
+            io::Result::Ok((old, table))
+        })?;
         let job = CopyJob {
             cache: Some(super::copystep::change_horizon()),
             ..job
@@ -255,13 +263,16 @@ impl Runner {
         let answer = self
             .start(job, dest, source, Some(table.try_clone()?), cancel)
             .await?;
-        let new = Table::read(&table)?;
-        if new != old && !(new.is_empty() && old.is_empty()) {
-            // (the digest stands without its table)
-            if let Err(e) = cache.save(&path, &new, Some(root.as_fd())) {
-                tracing::warn!("Cannot keep the digests of the files of a context: {e}");
+        crate::blocking(|| {
+            let new = Table::read(&table)?;
+            if new != old && !(new.is_empty() && old.is_empty()) {
+                // (the digest stands without its table)
+                if let Err(e) = cache.save(&path, &new, Some(root.as_fd())) {
+                    tracing::warn!("Cannot keep the digests of the files of a context: {e}");
+                }
             }
-        }
+            io::Result::Ok(())
+        })?;
         Ok(answer)
     }
 

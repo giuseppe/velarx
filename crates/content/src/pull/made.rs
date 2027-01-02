@@ -15,7 +15,7 @@ use super::tar::{Header, Kind};
 use super::LayerReport;
 use crate::layer::dirtar::{self, check_after, open_content, Content, Out};
 use rustix::fd::BorrowedFd;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -62,6 +62,8 @@ pub type Known = Mutex<Vec<KnownFile>>;
 
 struct MadeOut<'a> {
     known: &'a Known,
+    /// The place in `known` of each path.
+    told: HashMap<String, usize>,
     session: &'a Session,
     alg: Algorithm,
     /// The extended attributes of the next entry.
@@ -204,8 +206,7 @@ impl Out for MadeOut<'_> {
                     if size >= KNOWN_MIN =>
                 {
                     let known = self.known.lock().map_err(poisoned)?;
-                    let at = known.iter().position(|f| f.0 == path);
-                    at.map(|i| (i, known[i].1.clone()))
+                    self.told.get(path).map(|&i| (i, known[i].1.clone()))
                 }
                 _ => None,
             };
@@ -339,8 +340,12 @@ fn make(
     observe: Observe<'_>,
     walk: impl FnOnce(&mut dyn Out) -> io::Result<()>,
 ) -> io::Result<(Ingested, u64)> {
+    let told = (known.lock().map_err(poisoned)?.iter().enumerate())
+        .map(|(i, f)| (f.0.clone(), i))
+        .collect();
     let mut out = MadeOut {
         known,
+        told,
         session,
         alg,
         xattrs: BTreeMap::new(),

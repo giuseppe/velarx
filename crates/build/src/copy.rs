@@ -323,6 +323,9 @@ struct Dest<'a> {
     kept: u64,
     /// [`Copied::large`], of which what is replaced is taken out.
     large: std::cell::RefCell<Vec<LargeFile>>,
+    /// The files of [`Self::large`] by the inode of their copy, for its
+    /// other names.
+    large_made: std::cell::RefCell<std::collections::HashMap<u64, Id>>,
     /// The regular files with other links copied so far, by the node of
     /// the source: their copy (its directory below the destination, name and
     /// node), which a copy of another link of the source becomes a link of.
@@ -733,8 +736,15 @@ impl Dest<'_> {
     fn remove(&self, dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
         plain_name(name)?;
         match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(st) if kind(&st) == FileType::Directory => self.large.borrow_mut().clear(),
-            Ok(st) => self.large.borrow_mut().retain(|f| f.made != st.st_ino),
+            Ok(st) if kind(&st) == FileType::Directory => {
+                self.large.borrow_mut().clear();
+                self.large_made.borrow_mut().clear();
+            }
+            Ok(st) => {
+                if self.large_made.borrow_mut().remove(&st.st_ino).is_some() {
+                    self.large.borrow_mut().retain(|f| f.made != st.st_ino);
+                }
+            }
             Err(rustix::io::Errno::NOENT) => return Ok(()),
             Err(e) => return Err(e.into()),
         }
@@ -785,7 +795,11 @@ impl Dest<'_> {
                         {
                             self.remove(dst, name)?;
                             let first = first.as_os_str();
-                            return Ok(linkat(&dir, first, dst, name, AtFlags::empty())?);
+                            linkat(&dir, first, dst, name, AtFlags::empty())?;
+                            if st.st_size.max(0) as u64 >= KNOWN_MIN {
+                                self.note_link(*ino, at, name);
+                            }
+                            return Ok(());
                         }
                     }
                 }
@@ -862,13 +876,29 @@ impl Dest<'_> {
             return Ok(());
         }
         if let Some(path) = at.join(name).to_str() {
+            let made = fstat(out)?.st_ino;
+            self.large_made.borrow_mut().insert(made, id);
             self.large.borrow_mut().push(LargeFile {
                 path: path.to_string(),
                 id,
-                made: fstat(out)?.st_ino,
+                made,
             });
         }
         Ok(())
+    }
+
+    /// `name` in `at` is another name of the copy with the inode `made`.  A
+    /// layer gives the content to the first of its names in the order of
+    /// the tar, which may be this one: the commit is told of both.
+    fn note_link(&self, made: u64, at: &Path, name: &OsStr) {
+        let path = at.join(name);
+        if let (Some(&id), Some(path)) = (self.large_made.borrow().get(&made), path.to_str()) {
+            self.large.borrow_mut().push(LargeFile {
+                path: path.to_string(),
+                id,
+                made,
+            });
+        }
     }
 
     /// Copy what the directory `src` (opened with `O_PATH`, seen as `st`)
@@ -1480,6 +1510,7 @@ pub fn run(
         kept: 0,
         linked: Default::default(),
         large: Default::default(),
+        large_made: Default::default(),
     };
     run_dest(&mut d, source)?;
     d.copied.large = d.large.take();
@@ -2125,7 +2156,15 @@ impl Digester<'_> {
     /// table remembers it.
     fn cached_content(&mut self, input: OwnedFd, st: &Stat, size: u64) -> io::Result<Vec<u8>> {
         let id = Id::of(st);
-        if let Some(cache) = &mut self.cache {
+        // (one that grew since the walk saw it would be hashed short, as one
+        // that shrank fails when it is read; one written to otherwise is
+        // read, and nothing of it is remembered)
+        let now = fstat(&input)?;
+        if now.st_size != st.st_size {
+            return Err(io::Error::other("a file changed while it was read"));
+        }
+        let same = self.cache.is_some() && Id::of(&now) == id;
+        if let Some(cache) = self.cache.as_mut().filter(|_| same) {
             if let Some((content, verity)) = cache.old.get(&id, cache.horizon) {
                 let verity = verity.to_string();
                 cache.new.put(id, cache.horizon, content, verity);
@@ -2133,7 +2172,7 @@ impl Digester<'_> {
             }
         }
         let content = self.content(input, size)?;
-        if let Some(cache) = &mut self.cache {
+        if let Some(cache) = self.cache.as_mut().filter(|_| same) {
             if let (true, Ok(digest)) = (st.st_dev == cache.dev, content.as_slice().try_into()) {
                 cache.new.put(id, cache.horizon, digest, String::new());
             }
@@ -2582,6 +2621,50 @@ mod tests {
     }
 
     #[test]
+    fn a_file_changed_since_the_walk_saw_it_is_read() {
+        let s = setup();
+        let path = s.ctx.join("a/one.txt");
+        let seen = fstat(open_file(&path)).unwrap();
+        let mut old = Table::default();
+        old.put(Id::of(&seen), (i64::MAX, 0), [7; 32], String::new());
+        let (job, ignore) = (job(&[]), Ignore::default());
+        let mut h = Digester {
+            job: &job,
+            hasher: Default::default(),
+            out: Vec::new(),
+            records: 0,
+            pending: Vec::new(),
+            linked: Default::default(),
+            ignore: &ignore,
+            exclude: &ignore,
+            source: String::new(),
+            below: String::new(),
+            since: None,
+            changed: false,
+            buf: vec![0u8; 64 * sparse::HOLE_BLOCK],
+            cache: Some(Cache {
+                horizon: (i64::MAX, 0),
+                old,
+                new: Table::default(),
+                dev: seen.st_dev,
+            }),
+        };
+        let mut content = || {
+            let input = open_file(&path).into();
+            h.cached_content(input, &seen, 1)
+        };
+        assert_eq!(content().unwrap(), [7; 32]);
+        // (written in place with the same size)
+        std::fs::write(&path, "2").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        assert_ne!(content().unwrap(), [7; 32]);
+        // (grown: hashed at the size the walk saw, it would be the old key)
+        std::fs::write(&path, "23").unwrap();
+        assert!(content().is_err());
+    }
+
+    #[test]
     fn a_copy_reports_the_large_files_it_does_not_replace() {
         let s = setup();
         std::fs::create_dir(s.ctx.join("big")).unwrap();
@@ -2624,6 +2707,12 @@ mod tests {
         tar.finish().unwrap();
         let added = [("big/f", "/d/x", false), ("over/a.tar", "/d/", true)];
         assert!(report_job(&added, true).is_empty());
+        // (each name of a file with several: which has the content in the
+        // layer is not the copy's to say)
+        std::fs::hard_link(s.ctx.join("big/f"), s.ctx.join("big/a")).unwrap();
+        let mut both = report(&[("big/f", "/h/", true), ("big/a", "/h/", true)]);
+        both.sort();
+        assert_eq!(both, ["h/a", "h/f"]);
     }
 
     fn open_file(p: &Path) -> std::fs::File {

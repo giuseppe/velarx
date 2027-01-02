@@ -75,7 +75,9 @@ impl BuildService {
             );
         }
         let cache_dir = cache_mounts_dir(&work_dir);
-        let files_dir = context_files_dir(&work_dir);
+        // (below the directory of the cache mounts: a prune of the build
+        // cache removes it with them)
+        let files_dir = cache_dir.join("context-files");
         let work = holds::Hold::create(&work_dir, &holds::new_name("build"))?;
         let work_dir = work.path().to_path_buf();
         Ok(Self {

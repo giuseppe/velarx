@@ -61,7 +61,7 @@ has_context () {
 fresh () {
     local kept name=$1
     shift
-    kept=$(find "$WORKDIR" -type d -name build-files)
+    kept=$(find "$WORKDIR" -type d -name context-files)
     mv "$kept" "$WORKDIR/kept"
     build "$name" --no-cache "$@"
     rm -rf "$kept"
@@ -71,7 +71,7 @@ fresh () {
 @test "the files of a context are remembered and a rebuild is the same image" {
     settle
     first=$(build a)
-    kept=$(find "$WORKDIR" -type d -name build-files)
+    kept=$(find "$WORKDIR" -type d -name context-files)
     [ -n "$kept" ] && [ -n "$(ls "$kept")" ]
     check "the manifest" "$first" "$(build b)"
     check "the manifest" "$first" "$(build c --no-cache)"
@@ -143,4 +143,15 @@ EOF
     has_file n /over/big "$CTX/two/big"
     has_file n /over/other "$CTX/data/sub/other"
     has_file n /unpacked/big "$WORKDIR/ar/big"
+}
+
+# (the engine's BuildCachePrune, as its BuildPrune, which POST /build/prune
+# is, removes them with the cache mounts)
+@test "a prune of the build cache removes what is remembered of the contexts" {
+    settle
+    build p > /dev/null
+    kept=$(find "$WORKDIR" -type d -name context-files)
+    [ -n "$(ls "$kept")" ]
+    sc image prune --build-cache -f > /dev/null
+    [ ! -e "$kept" ]
 }

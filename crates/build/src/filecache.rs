@@ -35,9 +35,14 @@ const MAX_KNOWN_PATHS: usize = 1 << 19;
 
 /// The most files a table holds.
 const MAX_ENTRIES: usize = 1 << 18;
-/// The most tables, and the most bytes of them all.
+/// The most tables, and the most bytes of them all, and of what a worker is
+/// given or gives back.
 const MAX_TABLES: usize = 256;
 const MAX_BYTES: u64 = 64 << 20;
+/// The bytes of a record, without its text.
+const RECORD: usize = 7 * 8 + 32 + 2;
+// (a full table, each with the longest digest, SHA-512, is within it)
+const _: () = assert!(36 + MAX_ENTRIES * (RECORD + 135) <= MAX_BYTES as usize);
 
 const MAGIC: &[u8; 4] = b"VFC1";
 
@@ -116,6 +121,10 @@ fn take_record(b: &mut &[u8]) -> Option<(Id, [u8; 32], String)> {
 pub fn encode_large(large: &[LargeFile]) -> Vec<u8> {
     let mut out = Vec::new();
     for f in large {
+        // (the commit writes what is not reported)
+        if out.len() + RECORD + f.path.len() > MAX_BYTES as usize {
+            break;
+        }
         put_record(&mut out, &f.id, &[0; 32], &f.path);
     }
     out
@@ -129,9 +138,16 @@ pub fn decode_large(mut b: &[u8]) -> Vec<LargeFile> {
     large
 }
 
-/// All that `file` holds (what a worker is given or gives back).
+/// All that `file` holds (what a worker is given or gives back), which is
+/// not trusted to be of any size.
 pub fn read_all(file: &File) -> io::Result<Vec<u8>> {
-    let mut bytes = vec![0; file.metadata()?.len() as usize];
+    let len = file.metadata()?.len();
+    if len > MAX_BYTES {
+        return Err(io::Error::other(format!(
+            "the build worker left a file of {len} bytes"
+        )));
+    }
+    let mut bytes = vec![0; len as usize];
     file.read_exact_at(&mut bytes, 0)?;
     Ok(bytes)
 }
@@ -251,19 +267,18 @@ impl FileCache {
             .mode(0o700)
             .create(&self.dir)?;
         velarx_base::atomic_file::write(path, &table.encode(), 0o600)?;
-        self.trim(MAX_TABLES, MAX_BYTES).map(drop)
+        self.trim(MAX_TABLES, MAX_BYTES)
     }
 
     /// Remove the tables used least recently until there are `tables` at
-    /// most, of `bytes` at most (the last used stays whatever its size,
-    /// unless `tables` is 0).  The bytes removed.
-    pub fn trim(&self, tables: usize, bytes: u64) -> io::Result<u64> {
+    /// most, of `bytes` at most (the last used stays whatever its size).
+    fn trim(&self, tables: usize, bytes: u64) -> io::Result<()> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(e) => e,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        let (mut all, mut total, mut freed) = (Vec::new(), 0, 0);
+        let (mut all, mut total) = (Vec::new(), 0);
         for e in entries {
             let e = e?;
             // (one that another build removed meanwhile)
@@ -280,11 +295,9 @@ impl FileCache {
             }
             let (_, len, path) = all.swap_remove(oldest);
             total -= len;
-            if std::fs::remove_file(path).is_ok() {
-                freed += len;
-            }
+            let _ = std::fs::remove_file(path);
         }
-        Ok(freed)
+        Ok(())
     }
 }
 
@@ -419,6 +432,21 @@ mod tests {
         let mut flipped = bytes.clone();
         *flipped.last_mut().unwrap() ^= 1;
         assert!(Table::decode(&flipped).is_empty());
+    }
+
+    #[test]
+    fn what_a_worker_gives_back_is_bounded() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(MAX_BYTES + 1).unwrap();
+        assert!(read_all(&file).is_err());
+        let one = LargeFile {
+            path: "p".repeat(4000),
+            id: id(1),
+            made: 0,
+        };
+        let bytes = encode_large(&vec![one; MAX_BYTES as usize / 4000 + 1]);
+        assert!(bytes.len() as u64 <= MAX_BYTES);
+        assert!(!decode_large(&bytes).is_empty());
     }
 
     #[test]
