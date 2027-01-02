@@ -190,11 +190,11 @@ impl VarlinkBackend {
         replies: S,
         progress: Option<mpsc::Sender<TransferProgress>>,
         mut cancel: Cancel,
-    ) -> BuildResult<String>
+    ) -> BuildResult<(String, Vec<String>)>
     where
         S: velarx_proto::zlink::futures_util::Stream<
             Item = velarx_proto::zlink::Result<
-                Result<velarx_proto::workload::Committed, EngineError>,
+                Result<velarx_proto::workload::LayerCommitted, EngineError>,
             >,
         >,
     {
@@ -214,7 +214,7 @@ impl VarlinkBackend {
                 let _ = tx.try_send(p);
             }
             if let Some(id) = committed.id {
-                return Ok(id);
+                return Ok((id, committed.verities.unwrap_or_default()));
             }
         }
     }
@@ -538,7 +538,11 @@ impl BuildBackend for VarlinkBackend {
         Ok((pruned.ids, pruned.space))
     }
 
-    async fn commit(&self, changes: Option<LayerChanges>, commit: Commit) -> BuildResult<String> {
+    async fn commit(
+        &self,
+        changes: Option<LayerChanges>,
+        commit: Commit,
+    ) -> BuildResult<(String, Vec<String>)> {
         let Commit {
             spec,
             progress,

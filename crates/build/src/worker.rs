@@ -49,6 +49,7 @@
 //! rootless setup, never takes the fallback.
 
 use super::copy::{self, Copied, CopyJob, Source};
+use super::filecache::{self, FileCache, Hints, Table};
 use super::helper;
 use crate::Cancel;
 use landlock::{
@@ -69,6 +70,9 @@ use velarx_sandbox as sandbox;
 
 const DEST_FD: i32 = 3;
 const SOURCE_FD: i32 = 4;
+/// The anonymous file of a job that keeps or reports files (`CopyJob::cache`,
+/// `CopyJob::report`).
+const TABLE_FD: i32 = 5;
 /// The largest job a worker reads.
 const MAX_JOB: u64 = 64 * 1024 * 1024;
 
@@ -112,6 +116,8 @@ pub struct Runner {
     /// The directories of the store, which no job reads when a source has
     /// them (a context that is a home directory).
     pub store: Vec<PathBuf>,
+    /// The tables of the files of the contexts, if they are kept.
+    pub files: Option<FileCache>,
 }
 
 impl Default for Runner {
@@ -120,6 +126,7 @@ impl Default for Runner {
             exe: None,
             timeout: Duration::from_secs(3600),
             store: Vec::new(),
+            files: None,
         }
     }
 }
@@ -144,11 +151,29 @@ impl Runner {
         source: JobSource,
         cancel: &Cancel,
     ) -> io::Result<Copied> {
+        // (large files are reported for a table of them only)
+        let cache = self
+            .files
+            .as_ref()
+            .filter(|_| job.report && job.source == Source::Context);
         let job = CopyJob {
             digest: false,
+            report: cache.is_some(),
             ..job
         };
-        self.copied(job, dest, source, cancel).await
+        let Some(cache) = cache else {
+            return self.copied(job, dest, source, None, cancel).await;
+        };
+        let (source, path, _) = table_of(cache, &job, source)?;
+        let large = memory_file()?;
+        let horizon = super::copystep::change_horizon();
+        let table = Some(large.try_clone()?);
+        let mut copied = self.copied(job, dest, source, table, cancel).await?;
+        let large = filecache::decode_large(&filecache::read_all(&large)?);
+        if !large.is_empty() {
+            copied.hints = Hints::new(cache.clone(), path, large, horizon);
+        }
+        Ok(copied)
     }
 
     /// Whether what [`Runner::digest`] of `job` reads changed since
@@ -164,7 +189,7 @@ impl Runner {
             digest: true,
             ..job
         };
-        Ok(self.copied(job, dest, source, cancel).await?.changed)
+        Ok(self.copied(job, dest, source, None, cancel).await?.changed)
     }
 
     /// Run a job that answers what it did.
@@ -173,9 +198,10 @@ impl Runner {
         job: CopyJob,
         dest: &Path,
         source: JobSource,
+        table: Option<std::fs::File>,
         cancel: &Cancel,
     ) -> io::Result<Copied> {
-        let answer = self.start(job, dest, source, cancel).await?;
+        let answer = self.start(job, dest, source, table, cancel).await?;
         serde_json::from_str(&answer).map_err(io::Error::other)
     }
 
@@ -193,7 +219,12 @@ impl Runner {
             digest: true,
             ..job
         };
-        let answer = self.start(job, dest, source, cancel).await?;
+        let answer = match &self.files {
+            Some(cache) if job.source == Source::Context => {
+                self.cached_digest(cache, job, dest, source, cancel).await?
+            }
+            _ => self.start(job, dest, source, None, cancel).await?,
+        };
         if answer.parse::<velarx_types::digest::Digest>().is_err() {
             return Err(io::Error::other(format!(
                 "the build worker answered `{}` for a digest",
@@ -203,12 +234,45 @@ impl Runner {
         Ok(answer)
     }
 
-    /// Run `job` in a worker (or here) and take its answer.
+    /// The digest of a context with the table of its files that `cache`
+    /// keeps, which is brought up to what the walk saw.
+    async fn cached_digest(
+        &self,
+        cache: &FileCache,
+        job: CopyJob,
+        dest: &Path,
+        source: JobSource,
+        cancel: &Cancel,
+    ) -> io::Result<String> {
+        let (source, path, root) = table_of(cache, &job, source)?;
+        let old = FileCache::load(&path);
+        let table = memory_file()?;
+        old.write(&table)?;
+        let job = CopyJob {
+            cache: Some(super::copystep::change_horizon()),
+            ..job
+        };
+        let answer = self
+            .start(job, dest, source, Some(table.try_clone()?), cancel)
+            .await?;
+        let new = Table::read(&table)?;
+        if new != old && !(new.is_empty() && old.is_empty()) {
+            // (the digest stands without its table)
+            if let Err(e) = cache.save(&path, &new, Some(root.as_fd())) {
+                tracing::warn!("Cannot keep the digests of the files of a context: {e}");
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Run `job` in a worker (or here) and take its answer; `table`: the
+    /// anonymous file of a job that keeps or reports files.
     async fn start(
         &self,
         job: CopyJob,
         dest: &Path,
         source: JobSource,
+        table: Option<std::fs::File>,
         cancel: &Cancel,
     ) -> io::Result<String> {
         use std::os::unix::fs::MetadataExt;
@@ -228,12 +292,13 @@ impl Runner {
         let (exe, timeout) = (self.exe.clone(), self.timeout);
         let here = cancel.clone();
         helper::stoppable(cancel, move |stop| match exe {
-            None => run_here(&job, dest_fd.as_fd(), source_fd, &here),
+            None => run_here(&job, dest_fd.as_fd(), source_fd, table.as_ref(), &here),
             Some(exe) => spawn(
                 &exe,
                 &job,
                 dest_fd.as_fd(),
                 source_fd.as_fd(),
+                table.as_ref().map(|f| f.as_fd()),
                 timeout,
                 stop,
             ),
@@ -242,15 +307,39 @@ impl Runner {
     }
 }
 
+/// Where the table of `job` on `source` is, and the source as a descriptor
+/// and another of the same.
+fn table_of(
+    cache: &FileCache,
+    job: &CopyJob,
+    source: JobSource,
+) -> io::Result<(JobSource, PathBuf, OwnedFd)> {
+    let fd = match source {
+        JobSource::Dir(p) => open_dir(&p, rustix::fs::OFlags::PATH)?,
+        JobSource::Stream(fd) | JobSource::Fd(fd) => fd,
+    };
+    let path = cache.table(&rustix::fs::fstat(&fd)?, &copy::job_digest(job));
+    let other = fd.try_clone()?;
+    Ok((JobSource::Fd(fd), path, other))
+}
+
+/// An anonymous file in memory, for what a worker is given or gives back
+/// that its answer is too short for.
+fn memory_file() -> io::Result<std::fs::File> {
+    use rustix::fs::{memfd_create, MemfdFlags};
+    Ok(memfd_create(c"build-files", MemfdFlags::CLOEXEC)?.into())
+}
+
 /// Run a job in this process: its answer, as a worker's.
 fn run_here(
     job: &CopyJob,
     dest: BorrowedFd<'_>,
     source: OwnedFd,
+    table: Option<&std::fs::File>,
     cancel: &Cancel,
 ) -> io::Result<String> {
     if job.digest && job.unchanged_since.is_none() {
-        return copy::digest(job, source);
+        return copy::digest_cached(job, source, table);
     }
     let copied = if job.digest {
         Copied {
@@ -258,7 +347,12 @@ fn run_here(
             ..Copied::default()
         }
     } else {
-        copy::run(job, dest, source, cancel)?
+        let copied = copy::run(job, dest, source, cancel)?;
+        if let Some(table) = table.filter(|_| job.report) {
+            use std::os::unix::fs::FileExt;
+            table.write_all_at(&filecache::encode_large(&copied.large), 0)?;
+        }
+        copied
     };
     serde_json::to_string(&copied).map_err(io::Error::other)
 }
@@ -288,11 +382,13 @@ fn spawn(
     job: &CopyJob,
     dest: BorrowedFd<'_>,
     source: BorrowedFd<'_>,
+    table: Option<BorrowedFd<'_>>,
     timeout: Duration,
     stop: BorrowedFd<'_>,
 ) -> io::Result<String> {
     use std::process::{Command, Stdio};
-    let (dest_raw, source_raw) = (dest.as_raw_fd(), source.as_raw_fd());
+    let mut fds = vec![dest.as_raw_fd(), source.as_raw_fd()];
+    fds.extend(table.map(|t| t.as_raw_fd()));
     let mut cmd = Command::new(exe);
     cmd.arg("build-worker")
         .env_clear()
@@ -300,8 +396,9 @@ fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     velarx_sys::spawn::pre_exec(&mut cmd, move |child| {
-        // In place as 3 and 4 (out of each other's way, close-on-exec cleared).
-        child.place_fds(&[dest_raw, source_raw], DEST_FD)
+        // In place as 3, 4 and 5 (out of each other's way, close-on-exec
+        // cleared).
+        child.place_fds(&fds, DEST_FD)
     });
     let child = cmd.spawn().map_err(|e| {
         io::Error::new(
@@ -758,21 +855,28 @@ fn seccomp_program(pid: u32) -> Result<BpfProgram, String> {
     velarx_sys::confine::seccompiler_program(filter)
 }
 
+/// The descriptors of a confined worker: the destination and the source as
+/// it has them, and the file of `CopyJob::cache` or `CopyJob::report`.
+type Confined = (OwnedFd, OwnedFd, Option<std::fs::File>);
+
 /// Confine this process.  Call it before any thread is started.  The
 /// destination and the source it was given (put in place by the daemon, as
-/// 3 and 4) are returned as the confined process has them.
+/// 3 and 4) are returned as the confined process has them, and with `table`
+/// the file it was given as 5.
 fn confine(
     startup: &velarx_sys::fd::Startup,
     max_bytes: u64,
     decompressors: bool,
     image: bool,
-) -> Result<(OwnedFd, OwnedFd), String> {
+    table: bool,
+) -> Result<Confined, String> {
     // Standard error to the answer: no descriptor of a host file.
     rc(
         rustix::stdio::dup2_stderr(rustix::stdio::stdout()),
         "redirect stderr",
     )?;
-    startup.close_from((SOURCE_FD + 1) as u32);
+    let last = if table { TABLE_FD } else { SOURCE_FD };
+    startup.close_from((last + 1) as u32);
     // The xz and bzip2 archives of ADD are extracted by the system
     // programs, which this process cannot execute once confined: its
     // spawner (a process of its own, confined) does, before the root changes.
@@ -782,6 +886,14 @@ fn confine(
     let (Some(given_dest), Some(given_source)) = (startup.adopt(DEST_FD), startup.adopt(SOURCE_FD))
     else {
         return Err("the descriptors of the job are not open".into());
+    };
+    let table = match table {
+        true => Some(std::fs::File::from(
+            startup
+                .adopt(TABLE_FD)
+                .ok_or("the file of the job is not open")?,
+        )),
+        false => None,
     };
     let source_is_dir = rustix::fs::fstat(&given_source)
         .map(|st| {
@@ -818,7 +930,7 @@ fn confine(
     landlock(dest.as_fd(), source_is_dir.then(|| source.as_fd()))?;
     let program = seccomp_program(std::process::id())?;
     seccompiler::apply_filter(&program).map_err(|e| format!("seccomp: {e}"))?;
-    Ok((dest, source))
+    Ok((dest, source, table))
 }
 
 /// What the confined worker cannot do: `(what, as it should be)`.
@@ -988,13 +1100,15 @@ pub fn main(startup: &velarx_sys::fd::Startup) -> anyhow::Result<()> {
             .as_ref()
             .is_none_or(|j| j.add || matches!(j.source, copy::Source::Unpack));
         let image = job.as_ref().is_some_and(|j| j.source == Source::Image);
-        let (dest, source) = confine(startup, max_bytes, decompressors, image)
+        let table = job.as_ref().is_some_and(|j| j.cache.is_some() || j.report);
+        let (dest, source, table) = confine(startup, max_bytes, decompressors, image, table)
             .map_err(|e| format!("the build worker cannot confine itself: {e}"))?;
         let Some(job) = job else {
             let report = serde_json::to_string(&probes(dest.as_fd())).map_err(|e| e.to_string())?;
             return Err(format!("self-test {report}"));
         };
-        run_here(&job, dest.as_fd(), source, &Cancel::default()).map_err(|e| e.to_string())
+        let table = table.as_ref();
+        run_here(&job, dest.as_fd(), source, table, &Cancel::default()).map_err(|e| e.to_string())
     })();
     match result {
         Ok(answer) => {

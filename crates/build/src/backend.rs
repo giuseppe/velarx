@@ -259,7 +259,11 @@ pub trait BuildBackend: Send + Sync {
     /// Commit `changes` (none: the configuration only) on top of the parent
     /// the commit names (none: an image of its own): the id of the new
     /// image.
-    async fn commit(&self, changes: Option<LayerChanges>, commit: Commit) -> BuildResult<String>;
+    async fn commit(
+        &self,
+        changes: Option<LayerChanges>,
+        commit: Commit,
+    ) -> BuildResult<(String, Vec<String>)>;
 
     /// The changes of the build container `id` as a directory, read as
     /// `walk` says ([`LayerChanges::Container`]); none if it has no

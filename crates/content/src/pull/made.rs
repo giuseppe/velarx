@@ -19,7 +19,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use velarx_proto::buildwork::{KnownFile, KNOWN_MIN};
 use velarx_storage::{canonical, Toc, TocEntry, TocEntryType, TOC_VERSION_CANONICAL};
 use velarx_types::digest::{Algorithm, Digest, DigestWriter, Offloaded};
 
@@ -55,7 +56,12 @@ impl Stream<'_> {
     }
 }
 
+/// What a build knows of files of the directory a layer is made of: the walk
+/// gives each the fs-verity digest it measures.
+pub type Known = Mutex<Vec<KnownFile>>;
+
 struct MadeOut<'a> {
+    known: &'a Known,
     session: &'a Session,
     alg: Algorithm,
     /// The extended attributes of the next entry.
@@ -191,11 +197,34 @@ impl Out for MadeOut<'_> {
             // (the store has the file, known by its fs-verity digest: what
             // goes by is the stream's and is hashed here, once, for the
             // digest of its content; nothing is written or measured twice)
-            let known = match &content {
+            // (of a file of the directory: one seen in the walk, not an
+            // object of an image)
+            let told = match &content {
+                Content::Upper { .. } | Content::Opened { seen: Some(_), .. }
+                    if size >= KNOWN_MIN =>
+                {
+                    let known = self.known.lock().map_err(poisoned)?;
+                    let at = known.iter().position(|f| f.0 == path);
+                    at.map(|i| (i, known[i].1.clone()))
+                }
+                _ => None,
+            };
+            let verity = match &content {
                 Content::Opened {
                     known: Some(verity),
                     ..
-                } if self.session.holds_object(verity, size)? => Some(*verity),
+                } => Some(*verity),
+                _ => told.as_ref().map(|t| t.1.as_str()),
+            };
+            // (a digest in the algorithm of the layer: what else is no name
+            // of an object of it)
+            let known = match verity {
+                Some(verity)
+                    if Digest::parse_fsverity(verity).is_ok_and(|d| d.alg() == self.alg)
+                        && self.session.holds_object(verity, size)? =>
+                {
+                    Some(verity)
+                }
                 _ => None,
             };
             let at = self.files.len();
@@ -211,6 +240,7 @@ impl Out for MadeOut<'_> {
                         key: verity.to_string(),
                         content: hasher.finish().finalize().to_string(),
                         added: false,
+                        verity: None,
                     })
                 }
                 // (a small file is staged beside the walk: its entry gets
@@ -224,7 +254,10 @@ impl Out for MadeOut<'_> {
                 }
                 None => Some(stage_file(self.session, self.alg, file, size, &mut seen)?),
             };
-            if let Some(staged) = staged {
+            if let Some(mut staged) = staged {
+                if let (Some((i, _)), Some(verity)) = (&told, staged.verity.take()) {
+                    self.known.lock().map_err(poisoned)?[*i].1 = verity;
+                }
                 took(&mut self.report, &mut e, &mut self.files[at], staged);
             }
         }
@@ -255,6 +288,10 @@ impl Out for MadeOut<'_> {
     }
 }
 
+fn poisoned<T>(_: std::sync::PoisonError<T>) -> io::Error {
+    io::Error::other("a walk panicked")
+}
+
 fn dirtar_changed(path: &str) -> io::Error {
     crate::layer::holes::changed(path)
 }
@@ -268,6 +305,7 @@ pub fn from_dir(
     session: &Arc<Session>,
     alg: Algorithm,
     max_size: u64,
+    known: &Known,
     observe: Observe<'_>,
 ) -> io::Result<(Ingested, u64)> {
     // (the walk gives the entries in the order of the directories, a
@@ -275,7 +313,7 @@ pub fn from_dir(
     // the order of its tar)
     let mut entries = dirtar::record(dir, opts)?;
     dirtar::sort_canonical(&mut entries);
-    from_walk(session, alg, max_size, observe, |out| {
+    make(session, alg, max_size, known, observe, |out| {
         entries.iter().try_for_each(|e| dirtar::replay(e, dir, out))
     })
 }
@@ -290,7 +328,19 @@ pub fn from_walk(
     observe: Observe<'_>,
     walk: impl FnOnce(&mut dyn Out) -> io::Result<()>,
 ) -> io::Result<(Ingested, u64)> {
+    make(session, alg, max_size, &Known::default(), observe, walk)
+}
+
+fn make(
+    session: &Arc<Session>,
+    alg: Algorithm,
+    max_size: u64,
+    known: &Known,
+    observe: Observe<'_>,
+    walk: impl FnOnce(&mut dyn Out) -> io::Result<()>,
+) -> io::Result<(Ingested, u64)> {
     let mut out = MadeOut {
+        known,
         session,
         alg,
         xattrs: BTreeMap::new(),
@@ -387,6 +437,7 @@ mod tests {
             &sink,
             alg,
             u64::MAX,
+            &Known::default(),
             Box::new(|n| {
                 seen += n;
                 Ok(())
@@ -426,6 +477,49 @@ mod tests {
         assert_eq!(made.files.len(), 4);
     }
 
+    /// A file the client of a build knows: its digest is told when it has
+    /// none, and with one of an object the store has it is not written.
+    #[test]
+    fn a_known_file_the_store_has_is_not_staged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("big"), vec![7u8; 700_000]).unwrap();
+        let fd = std::fs::File::open(&root).unwrap();
+        let alg = Algorithm::Sha256;
+        let make_with = |sink: &Arc<Session>, verity: &str| {
+            let known = Known::new(vec![("big".to_string(), verity.to_string())]);
+            let (made, _) = from_dir(
+                rustix::fd::AsFd::as_fd(&fd),
+                &dirtar::Options::default(),
+                sink,
+                alg,
+                u64::MAX,
+                &known,
+                Box::new(|_| Ok(())),
+            )
+            .unwrap();
+            (made, known.into_inner().unwrap().remove(0).1)
+        };
+        let first = session(tmp.path(), "walk");
+        let (made, measured) = make_with(&first, "");
+        let verity = velarx_storage::fsverity_digest_of(alg, &vec![7u8; 700_000]);
+        assert_eq!(measured, verity);
+        let has = session(tmp.path(), "has");
+        has.put_as(&verity, &vec![7u8; 700_000]).unwrap();
+        let (again, measured) = make_with(&has, &verity);
+        assert_eq!(measured, verity);
+        assert_eq!(again.diff_id, made.diff_id);
+        assert_eq!(again.toc.entries[0].digest, made.toc.entries[0].digest);
+        assert_eq!(again.files[0].digest, verity);
+        assert_eq!(again.report.reused_files, 1);
+        // (of an object the store does not have: the file is staged)
+        let other = velarx_storage::fsverity_digest_of(alg, b"other");
+        let (staged, measured) = make_with(&session(tmp.path(), "new"), &other);
+        assert_eq!(measured, verity);
+        assert_eq!(staged.diff_id, made.diff_id);
+    }
+
     /// The small files are staged beside the walk, in any order: each
     /// entry has the digests of its own file, and a content that is there
     /// twice is staged once.
@@ -454,6 +548,7 @@ mod tests {
                 &sink,
                 alg,
                 u64::MAX,
+                &Known::default(),
                 Box::new(|_| Ok(())),
             )
         };
@@ -485,6 +580,7 @@ mod tests {
             &sink,
             alg,
             u64::MAX,
+            &Known::default(),
             Box::new(|_| Ok(())),
         )
         .map(|_| ())
@@ -519,6 +615,7 @@ mod tests {
             &by_walk,
             alg,
             u64::MAX,
+            &Known::default(),
             Box::new(|_| Ok(())),
         )
         .unwrap();
@@ -618,6 +715,7 @@ mod tests {
             &sink,
             Algorithm::Sha256,
             u64::MAX,
+            &Known::default(),
             Box::new(|_| Ok(())),
         )
         .unwrap();
@@ -652,6 +750,7 @@ mod tests {
             &sink,
             Algorithm::Sha256,
             u64::MAX,
+            &Known::default(),
             Box::new(|_| Ok(())),
         )
         .map(|_| ())
@@ -708,6 +807,7 @@ mod tests {
                 &sink,
                 Algorithm::Sha256,
                 u64::MAX,
+                &Known::default(),
                 Box::new(|_| Ok(())),
             )
             .unwrap();

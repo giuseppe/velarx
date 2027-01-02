@@ -14,6 +14,12 @@ pub fn cache_mounts_dir(work_dir: &Path) -> PathBuf {
     work_dir.with_file_name("build-cache")
 }
 
+/// The directory of what the builds whose work directory is `work_dir`
+/// remember of the files of their contexts: next to it too.
+pub fn context_files_dir(work_dir: &Path) -> PathBuf {
+    work_dir.with_file_name("build-files")
+}
+
 /// The lock of a cache directory, taken as `exclusive` says; `wait`: until
 /// it is free, else `None` when it is held.
 pub fn lock_file(

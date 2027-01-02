@@ -610,6 +610,11 @@ impl<'a> Build<'a> {
             key = Some(k);
         }
         let of_context = jobs.iter().any(|(j, _)| j.source == Source::Context);
+        // (the large files of the copy of a context, the last job: a commit
+        // that has the digests of those it was told of does not write them
+        // again.  What the jobs before it copied is new each time.)
+        let report = key.is_some();
+        let mut hints = filecache::Hints::default();
         let mut space = self.svc.scratch.reservation();
         let mut ran = Ok(());
         for (job, source) in jobs {
@@ -619,6 +624,7 @@ impl<'a> Build<'a> {
                 limits: self.svc.job_limits(&mut space)?,
                 // (an image does not change)
                 unchanged_since: (key.is_some() && job.source == Source::Context).then_some(since),
+                report,
                 ..job
             };
             ran = match self.svc.runner.run(job, &upper, source, &self.cancel).await {
@@ -632,6 +638,7 @@ impl<'a> Build<'a> {
                     if copied.skipped > 0 {
                         self.say_skipped(&copied).await;
                     }
+                    hints = copied.hints;
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -654,7 +661,9 @@ impl<'a> Build<'a> {
         let r = match ran.map_err(|e| self.failed(i, e)) {
             Ok(()) => {
                 space.set(disk_usage(&upper)?)?;
-                let r = self.commit_copy(st, i, &upper, key, of_context).await;
+                let r = self
+                    .commit_copy(st, i, &upper, key, of_context, hints)
+                    .await;
                 match (st.squash_dir.clone(), r) {
                     (Some(sq), Ok(())) => self.merge_squash(
                         squash::Source::Path(&upper),

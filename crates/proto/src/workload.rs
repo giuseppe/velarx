@@ -1271,6 +1271,21 @@ pub struct Committed {
     pub id: Option<String>,
 }
 
+/// A reply of `ImageCommitDir` and `ContainerCommitWritable`, the commits of
+/// a build (as [`Committed`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "proxy", derive(zlink::introspect::Type))]
+pub struct LayerCommitted {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<TransferProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// With the id: the fs-verity digests of the files of
+    /// `LayerCommit.known`, in its order (empty: not known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verities: Option<Vec<String>>,
+}
+
 /// A reply of `ImageHistory` (as [`ContainerListed`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "proxy", derive(zlink::introspect::Type))]

@@ -224,6 +224,15 @@ pub struct Walk {
     pub root_of: Option<String>,
 }
 
+/// A regular file of the directory of a commit that the build knows of: its
+/// path in the directory and the fs-verity digest of its content as the store
+/// names a file (empty: not known).  One the store has is not written again.
+pub type KnownFile = (String, String);
+
+/// From this size on a file is worth knowing to the commit: a smaller one is
+/// checked against the store before it is written anyway.
+pub const KNOWN_MIN: u64 = 256 << 10;
+
 /// The most bytes of a [`LayerCommit`].
 pub const MAX_LAYER_COMMIT: usize = 4 << 20;
 
@@ -278,4 +287,8 @@ pub struct LayerCommit {
     /// removes one
     #[serde(default)]
     pub config_root: Vec<(String, Value)>,
+    /// Large files of the directory: their digests are trusted, as the
+    /// directory itself is.
+    #[serde(default)]
+    pub known: Vec<KnownFile>,
 }

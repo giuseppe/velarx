@@ -154,6 +154,10 @@ pub(super) async fn cache_put(
         .await
 }
 
+/// The id of a committed image, and the fs-verity digests of the files its
+/// client named (`LayerCommit::known`).
+type Made = (String, Vec<String>);
+
 /// The replies of a commit of a build: the progress of the layer (with
 /// `more`), then the id of the image `work` makes.
 fn committed_replies<Fut>(
@@ -163,9 +167,9 @@ fn committed_replies<Fut>(
         Arc<AppState>,
         Option<tokio::sync::mpsc::Sender<velarx_core::services::TransferProgress>>,
     ) -> Fut,
-) -> Replies<Committed>
+) -> Replies<LayerCommitted>
 where
-    Fut: Future<Output = crate::api::podman::error::ApiResult<String>> + Send + 'static,
+    Fut: Future<Output = crate::api::podman::error::ApiResult<Made>> + Send + 'static,
 {
     use futures::StreamExt;
     let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -175,9 +179,10 @@ where
     );
     let progress = futures::stream::unfold(rx, |mut rx| async move {
         let p = rx.recv().await?;
-        let reply = Committed {
+        let reply = LayerCommitted {
             progress: Some(velarx_core::services::meter::progress_record(p)),
             id: None,
+            verities: None,
         };
         Some((
             Ok(zlink::Reply::new(Some(reply)).set_continues(Some(true))),
@@ -185,10 +190,11 @@ where
         ))
     });
     let end = futures::stream::once(async move {
-        committed.await.map(|id| {
-            zlink::Reply::new(Some(Committed {
+        committed.await.map(|(id, verities)| {
+            zlink::Reply::new(Some(LayerCommitted {
                 progress: None,
                 id: Some(id),
+                verities: (!verities.is_empty()).then_some(verities),
             }))
             .set_continues(Some(false))
         })
@@ -211,7 +217,7 @@ pub(super) async fn commit_dir(
     spec: u32,
     dir: Option<u32>,
     fds: Vec<OwnedFd>,
-) -> Replies<Committed> {
+) -> Replies<LayerCommitted> {
     let mut fds = Descriptors::new(fds);
     let taken = fds.take("the commit", spec).and_then(|spec| {
         let dir = fds.take_opt("the directory", dir)?;
@@ -244,10 +250,13 @@ pub(super) async fn commit_dir(
             .layer_commit_options(spec, progress)
             .await?;
         let changes = dir.map(|d| Changes::DirFd(Arc::new(d)));
-        Ok(state
+        let id = state
             .image_service
             .commit_changes(parent.as_deref(), changes, &opts)
-            .await?)
+            .await?;
+        let known = opts.known.lock().map(|mut k| std::mem::take(&mut *k));
+        let verities = known.unwrap_or_default().into_iter().map(|f| f.1).collect();
+        Ok((id, verities))
     })
 }
 
@@ -257,7 +266,7 @@ pub(super) async fn commit_writable(
     name: String,
     spec: u32,
     fds: Vec<OwnedFd>,
-) -> Replies<Committed> {
+) -> Replies<LayerCommitted> {
     let spec = match document_of(fds, spec, MAX_LAYER_COMMIT, "the commit").await {
         Ok(bytes) => bytes,
         Err(e) => return refused(e),
@@ -285,10 +294,11 @@ pub(super) async fn commit_writable(
         walk.root = opts.walk.root;
         walk.mtime = opts.walk.mtime;
         opts.walk = walk;
-        Ok(state
+        let id = state
             .image_service
             .commit_changes(parent.as_deref(), diff.map(Changes::Writable), &opts)
-            .await?)
+            .await?;
+        Ok((id, Vec::new()))
     })
 }
 

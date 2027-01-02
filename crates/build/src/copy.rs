@@ -22,6 +22,7 @@
 //! directories (BuildKit walks the tree below the first wildcard and does
 //! not descend through a link).
 
+use super::filecache::{Hints, Id, LargeFile, Table};
 use crate::Cancel;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{
@@ -38,6 +39,7 @@ use std::path::{Component, Path, PathBuf};
 use velarx_base::walk::{Cursor, Visit, Walk};
 use velarx_copykey_core as key;
 use velarx_files::sparse;
+use velarx_proto::buildwork::KNOWN_MIN;
 use velarx_sys::fs::{get_xattr_at, list_xattrs_at, openat2_retry, openat_in_root};
 use velarx_wire::cp::{clean_path, open_resolved, walk_in_root, MAX_DEPTH};
 use velarx_wire::parse::{fnmatch, has_glob, Ignore};
@@ -138,6 +140,13 @@ pub struct CopyJob {
     /// changed (its ctime) at or after this time (seconds, nanoseconds): what
     /// it copied may then not be what a digest taken from then on read.
     pub unchanged_since: Option<(i64, i64)>,
+    /// A digest of a context that is given the table of its files (see
+    /// [`FileCache`](super::filecache::FileCache)): the change horizon of
+    /// what it trusts and remembers.
+    pub cache: Option<(i64, i64)>,
+    /// A copy that says where it put the large files and what they were
+    /// ([`Copied::large`]).
+    pub report: bool,
     /// Directories (device, inode) that are not in the source though they
     /// are below it: those of the store, which the build writes in.
     pub hidden: Vec<(u64, u64)>,
@@ -158,6 +167,8 @@ impl CopyJob {
             mounted: false,
             digest: false,
             unchanged_since: None,
+            cache: None,
+            report: false,
             hidden: Vec::new(),
         }
     }
@@ -174,6 +185,13 @@ pub struct Copied {
     /// `NAME_SHOWN` bytes.
     pub skipped: u64,
     pub skipped_names: Vec<String>,
+    /// The large files copied (`CopyJob::report`) and still where they
+    /// were put.
+    #[serde(skip)]
+    pub large: Vec<LargeFile>,
+    /// What the commit of the copy is told of the large files.
+    #[serde(skip)]
+    pub hints: Hints,
 }
 
 /// The paths of what was passed over that a job answers with.
@@ -303,6 +321,8 @@ struct Dest<'a> {
     copied: Copied,
     /// The entries met in the source trees that the ignore file keeps.
     kept: u64,
+    /// [`Copied::large`], of which what is replaced is taken out.
+    large: std::cell::RefCell<Vec<LargeFile>>,
     /// The regular files with other links copied so far, by the node of
     /// the source: their copy (its directory below the destination, name and
     /// node), which a copy of another link of the source becomes a link of.
@@ -490,7 +510,7 @@ impl Dest<'_> {
             Err(rustix::io::Errno::EXIST) => {
                 let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
                 if kind(&st) != FileType::Directory {
-                    remove_tree(dir, name)?;
+                    self.remove(dir, name)?;
                     mkdirat(dir, name, Mode::from_raw_mode(mode))?;
                     created = true;
                 }
@@ -707,6 +727,20 @@ impl Dest<'_> {
         }
     }
 
+    /// [`remove_tree`] of what another node is about to replace: a large
+    /// file that was copied there is not one any more (of a directory: all
+    /// are forgotten, it is rare).
+    fn remove(&self, dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
+        plain_name(name)?;
+        match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if kind(&st) == FileType::Directory => self.large.borrow_mut().clear(),
+            Ok(st) => self.large.borrow_mut().retain(|f| f.made != st.st_ino),
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        remove_tree(dir, name)
+    }
+
     /// Copy a node that is not a directory to `name` in `dst`.
     fn copy_leaf(
         &mut self,
@@ -749,14 +783,14 @@ impl Dest<'_> {
                         if statat(&dir, first.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
                             .is_ok_and(|now| now.st_ino == *ino)
                         {
-                            remove_tree(dst, name)?;
+                            self.remove(dst, name)?;
                             let first = first.as_os_str();
                             return Ok(linkat(&dir, first, dst, name, AtFlags::empty())?);
                         }
                     }
                 }
                 self.spend(st.st_size.max(0) as u64, 0)?;
-                remove_tree(dst, name)?;
+                self.remove(dst, name)?;
                 let input = open.open(st)?;
                 let out = openat(
                     dst,
@@ -778,6 +812,7 @@ impl Dest<'_> {
                 )?;
                 self.finish(out.as_fd(), st, self.owner(st))?;
                 copy_xattrs(attrs.as_fd(), out.as_fd())?;
+                self.note_large(attrs.as_fd(), out.as_fd(), st, at, name)?;
                 if st.st_nlink > 1 {
                     let copy = (at.to_path_buf(), name.to_owned(), fstat(&out)?.st_ino);
                     self.linked.insert(source, copy);
@@ -785,13 +820,13 @@ impl Dest<'_> {
                 Ok(())
             }
             FileType::Symlink => {
-                remove_tree(dst, name)?;
+                self.remove(dst, name)?;
                 let target = readlinkat(src, "", Vec::new())?;
                 symlinkat(target.as_c_str(), dst, name)?;
                 self.finish_named(dst, name, st, self.owner(st), false)
             }
             FileType::Fifo => {
-                remove_tree(dst, name)?;
+                self.remove(dst, name)?;
                 make_fifo(dst, name)?;
                 self.finish_named(dst, name, st, self.owner(st), true)
             }
@@ -805,6 +840,35 @@ impl Dest<'_> {
                 Ok(())
             }
         }
+    }
+
+    /// Whether where a copy of the node of `st` is put matters later.
+    fn placed(&self, st: &Stat) -> bool {
+        st.st_nlink > 1 || (self.job.report && st.st_size.max(0) as u64 >= KNOWN_MIN)
+    }
+
+    /// Say that the file `input`, seen as `st`, was copied to `name` in
+    /// `at`, if it is large and did not change while it was.
+    fn note_large(
+        &self,
+        input: BorrowedFd<'_>,
+        out: BorrowedFd<'_>,
+        st: &Stat,
+        at: &Path,
+        name: &OsStr,
+    ) -> io::Result<()> {
+        let id = Id::of(st);
+        if !self.job.report || id.size() < KNOWN_MIN || Id::of(&fstat(input)?) != id {
+            return Ok(());
+        }
+        if let Some(path) = at.join(name).to_str() {
+            self.large.borrow_mut().push(LargeFile {
+                path: path.to_string(),
+                id,
+                made: fstat(out)?.st_ino,
+            });
+        }
+        Ok(())
     }
 
     /// Copy what the directory `src` (opened with `O_PATH`, seen as `st`)
@@ -923,8 +987,8 @@ impl Visit for CopyWalk<'_, '_> {
                 st: &cst,
                 rel: child_rel.as_deref(),
             };
-            // (only a file with other links is remembered by where it is)
-            let at = match cst.st_nlink > 1 {
+            // (only some files are remembered by where they are)
+            let at = match d.placed(&cst) {
                 true => self.at.join(self.dst.path().iter().collect::<PathBuf>()),
                 false => PathBuf::new(),
             };
@@ -1268,7 +1332,7 @@ impl Dest<'_> {
                 tar::EntryType::Regular
                 | tar::EntryType::Continuous
                 | tar::EntryType::GNUSparse => {
-                    remove_tree(dir.as_fd(), name)?;
+                    self.remove(dir.as_fd(), name)?;
                     let out = openat(
                         &dir,
                         name,
@@ -1294,7 +1358,7 @@ impl Dest<'_> {
                         .link_name_bytes()
                         .ok_or_else(|| invalid(format!("the link `{path}` has no target")))?
                         .into_owned();
-                    remove_tree(dir.as_fd(), name)?;
+                    self.remove(dir.as_fd(), name)?;
                     symlinkat(OsStr::from_bytes(&target), &dir, name)?;
                     self.finish_named(dir.as_fd(), name, &st, owner, false)?;
                 }
@@ -1306,7 +1370,7 @@ impl Dest<'_> {
                     self.hard_link(&target, &place, dir.as_fd(), name)?;
                 }
                 tar::EntryType::Fifo => {
-                    remove_tree(dir.as_fd(), name)?;
+                    self.remove(dir.as_fd(), name)?;
                     make_fifo(dir.as_fd(), name)?;
                     self.finish_named(dir.as_fd(), name, &st, owner, true)?;
                 }
@@ -1381,7 +1445,7 @@ impl Dest<'_> {
                 target.display()
             )));
         }
-        remove_tree(dir, name)?;
+        self.remove(dir, name)?;
         linkat(&from, base.as_str(), dir, name, AtFlags::empty())?;
         Ok(())
     }
@@ -1415,8 +1479,10 @@ pub fn run(
         copied: Default::default(),
         kept: 0,
         linked: Default::default(),
+        large: Default::default(),
     };
     run_dest(&mut d, source)?;
+    d.copied.large = d.large.take();
     for (path, mtime) in d.created.iter().rev() {
         let fd = openat2_retry(
             dest,
@@ -1543,8 +1609,31 @@ pub const DIGEST_VERSION: u32 = 2;
 /// Equal digests make copies that differ in their times at most, whether
 /// the sources are a context or the files of a stage or an image.
 pub fn digest(job: &CopyJob, source: OwnedFd) -> io::Result<String> {
+    digest_cached(job, source, None)
+}
+
+/// [`digest`] of a context, `job.cache` set, with the table of its files in
+/// `table`: a file it remembers is not read.  The table of the files of
+/// this walk replaces it.
+pub fn digest_cached(
+    job: &CopyJob,
+    source: OwnedFd,
+    table: Option<&std::fs::File>,
+) -> io::Result<String> {
     use sha2::Digest;
-    let (hasher, _) = digest_walk(job, source, None)?;
+    let cache = match job.cache.zip(table) {
+        Some((horizon, table)) => Some(Cache {
+            horizon,
+            old: Table::read(table)?,
+            new: Table::default(),
+            dev: fstat(&source)?.st_dev,
+        }),
+        None => None,
+    };
+    let (hasher, _, cache) = digest_walk(job, source, None, cache)?;
+    if let (Some(cache), Some(table)) = (cache, table) {
+        cache.new.write(table)?;
+    }
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
@@ -1555,7 +1644,7 @@ pub fn digest(job: &CopyJob, source: OwnedFd) -> io::Result<String> {
 /// directory read changes it, an ignored one too.  Nothing is read but what
 /// the times are of.  The sources of `job` are names, not patterns.
 pub fn changed(job: &CopyJob, source: OwnedFd) -> io::Result<bool> {
-    Ok(digest_walk(job, source, job.unchanged_since)?.1)
+    Ok(digest_walk(job, source, job.unchanged_since, None)?.1)
 }
 
 fn owner_of((uid, gid): (u32, u32)) -> key::Owner {
@@ -1613,7 +1702,8 @@ fn digest_walk(
     job: &CopyJob,
     source: OwnedFd,
     since: Option<(i64, i64)>,
-) -> io::Result<(sha2::Sha256, bool)> {
+    cache: Option<Cache>,
+) -> io::Result<(sha2::Sha256, bool, Option<Cache>)> {
     use sha2::{Digest, Sha256};
     if job.source == Source::Unpack {
         return Err(invalid("an archive has no digest".into()));
@@ -1634,6 +1724,7 @@ fn digest_walk(
         since,
         changed: false,
         buf: vec![0u8; 64 * sparse::HOLE_BLOCK],
+        cache,
     };
     key::encode_params(&params(job), &mut h.out);
     h.flush_out();
@@ -1677,7 +1768,7 @@ fn digest_walk(
             h.node(&src, &Opener::InRoot(root, &m.to), &st, name, to)?;
         }
     }
-    Ok((h.hasher, h.changed))
+    Ok((h.hasher, h.changed, h.cache))
 }
 
 /// What the walk of a digest keeps of a directory it is in.
@@ -1797,6 +1888,18 @@ struct Digester<'a> {
     since: Option<(i64, i64)>,
     changed: bool,
     buf: Vec<u8>,
+    cache: Option<Cache>,
+}
+
+/// The table of the files of a context as a walk has it: the one it was
+/// given, and that of what it sees.
+struct Cache {
+    horizon: (i64, i64),
+    old: Table,
+    new: Table,
+    /// The device of the context: only its file system is synced before
+    /// the table is kept.
+    dev: u64,
 }
 
 impl Digester<'_> {
@@ -1994,7 +2097,7 @@ impl Digester<'_> {
                 let input = open.open(st)?;
                 let attrs = self.attrs(st, self.xattrs(input.as_fd())?);
                 let size = st.st_size.max(0) as u64;
-                let content = self.content(input, size)?;
+                let content = self.cached_content(input, st, size)?;
                 key::Record::File(name, attrs, size, content)
             }
             FileType::Symlink => {
@@ -2016,6 +2119,26 @@ impl Digester<'_> {
             self.linked.insert(node, self.records - 1);
         }
         Ok(())
+    }
+
+    /// [`Digester::content`] of the file seen as `st`, not read when the
+    /// table remembers it.
+    fn cached_content(&mut self, input: OwnedFd, st: &Stat, size: u64) -> io::Result<Vec<u8>> {
+        let id = Id::of(st);
+        if let Some(cache) = &mut self.cache {
+            if let Some((content, verity)) = cache.old.get(&id, cache.horizon) {
+                let verity = verity.to_string();
+                cache.new.put(id, cache.horizon, content, verity);
+                return Ok(content.to_vec());
+            }
+        }
+        let content = self.content(input, size)?;
+        if let Some(cache) = &mut self.cache {
+            if let (true, Ok(digest)) = (st.st_dev == cache.dev, content.as_slice().try_into()) {
+                cache.new.put(id, cache.horizon, digest, String::new());
+            }
+        }
+        Ok(content)
     }
 
     /// The digest of the content of the file `input`, of `size` bytes (see
@@ -2372,6 +2495,8 @@ mod tests {
             mounted: false,
             digest: false,
             unchanged_since: None,
+            cache: None,
+            report: false,
             hidden: Vec::new(),
         }
     }
@@ -2411,6 +2536,98 @@ mod tests {
     fn run_job(s: &Setup, j: &CopyJob) -> io::Result<()> {
         let out = open(&s.out);
         run(j, out.as_fd(), open(&s.ctx), &Cancel::default()).map(drop)
+    }
+
+    /// The table of a digest: what it remembers is not read (a wrong
+    /// digest in it changes the key), what changed is, and the files of the
+    /// walk are all it keeps.
+    #[test]
+    fn the_digest_with_a_table_of_the_files() {
+        let s = setup();
+        let job = CopyJob {
+            // (the files were just written: a horizon after them)
+            cache: Some((i64::MAX, 0)),
+            ..job(&[("a", "/a", false)])
+        };
+        let plain = digest_of(&s, &job).unwrap();
+        let table: std::fs::File = tempfile::tempfile().unwrap();
+        let cached = || digest_cached(&job, open(&s.ctx), Some(&table)).unwrap();
+        assert_eq!(cached(), plain);
+        let one = Id::of(&fstat(open_file(&s.ctx.join("a/one.txt"))).unwrap());
+        let mut kept = Table::read(&table).unwrap();
+        assert!(kept.get(&one, (i64::MAX, 0)).is_some());
+        assert_eq!(cached(), plain);
+        kept.put(one, (i64::MAX, 0), [7; 32], String::new());
+        kept.write(&table).unwrap();
+        assert_ne!(cached(), plain, "the file was read again");
+        // (the same size, and the time of the content set back: the ctime
+        // tells)
+        let path = s.ctx.join("a/one.txt");
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, "2").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(mtime).unwrap();
+        assert_eq!(cached(), digest_of(&s, &job).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        cached();
+        let kept = Table::read(&table).unwrap();
+        assert!(kept.get(&one, (i64::MAX, 0)).is_none());
+        // (nothing within the horizon is remembered)
+        let late = CopyJob {
+            cache: Some((0, 0)),
+            ..job.clone()
+        };
+        digest_cached(&late, open(&s.ctx), Some(&table)).unwrap();
+        assert!(Table::read(&table).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_copy_reports_the_large_files_it_does_not_replace() {
+        let s = setup();
+        std::fs::create_dir(s.ctx.join("big")).unwrap();
+        std::fs::write(s.ctx.join("big/f"), vec![1u8; KNOWN_MIN as usize]).unwrap();
+        std::fs::write(s.ctx.join("big/small"), "x").unwrap();
+        let report_job = |items: &[(&str, &str, bool)], add| {
+            let out = tempfile::tempdir().unwrap();
+            let job = CopyJob {
+                add,
+                report: true,
+                ..job(items)
+            };
+            let copied = run(
+                &job,
+                open(out.path()).as_fd(),
+                open(&s.ctx),
+                &Cancel::default(),
+            );
+            let large = copied.unwrap().large;
+            large.into_iter().map(|f| f.path).collect::<Vec<_>>()
+        };
+        let report = |items| report_job(items, false);
+        assert_eq!(report(&[("big", "/d/big", false)]), ["d/big/f"]);
+        assert_eq!(report(&[("big/f", "/x/y", false)]), ["x/y"]);
+        std::fs::create_dir(s.ctx.join("over")).unwrap();
+        std::fs::write(s.ctx.join("over/f"), "y").unwrap();
+        let twice = [("big/f", "/x", true), ("over/f", "/x", true)];
+        assert!(report(&twice).is_empty());
+        // (only what was replaced is forgotten)
+        let other = [
+            ("big/f", "/y", true),
+            ("big/f", "/x", true),
+            ("over/f", "/x", true),
+        ];
+        assert_eq!(report(&other), ["y/f"]);
+        let archive = s.ctx.join("over/a.tar");
+        let mut tar = tar::Builder::new(std::fs::File::create(&archive).unwrap());
+        tar.append_path_with_name(s.ctx.join("over/f"), "x")
+            .unwrap();
+        tar.finish().unwrap();
+        let added = [("big/f", "/d/x", false), ("over/a.tar", "/d/", true)];
+        assert!(report_job(&added, true).is_empty());
+    }
+
+    fn open_file(p: &Path) -> std::fs::File {
+        std::fs::File::open(p).unwrap()
     }
 
     #[test]

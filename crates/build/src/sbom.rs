@@ -218,7 +218,7 @@ impl Build<'_> {
                 .commit(Some(LayerChanges::Dir(upper.clone())), commit)
                 .await;
             let _ = forwarded.await;
-            let new = committed.map_err(|e| self.stopped(e))?;
+            let (new, _) = committed.map_err(|e| self.stopped(e))?;
             self.say(format!("--> {}\n", &new[..12.min(new.len())]))
                 .await;
             self.intermediates.push(new.clone());
